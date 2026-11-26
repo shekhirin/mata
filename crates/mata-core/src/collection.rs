@@ -8,13 +8,14 @@ use sha1::{Digest, Sha1};
 use crate::cardgen::{CardGenRequest, GeneratedCard, generate_cards};
 use crate::error::{MataError, MataResult};
 use crate::platform::{Clock, DeterministicClock, IdGenerator, MonotonicIdGenerator, Rng};
+use crate::revlog::{ReviewKind, RevlogInterval, current_step_delay_secs};
 use crate::schema::{init_schema_v18, open_anki_file, open_anki_in_memory, sanity_check_conn};
 use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 use crate::schema_proto::{
     CARD_REQUIREMENT_ALL, CARD_REQUIREMENT_ANY, CARD_REQUIREMENT_NONE, CardRequirement,
-    FieldConfig, NotetypeConfig, OriginalStockKind, decode_notetype_config, decode_template_config,
-    default_deck_common_bytes, default_deck_kind_bytes, encode_field_config,
-    encode_notetype_config, encode_template_spec,
+    DeckConfigProto, FieldConfig, NotetypeConfig, OriginalStockKind, deck_kind, decode_deck_config,
+    decode_deck_kind, decode_notetype_config, decode_template_config, default_deck_common_bytes,
+    default_deck_kind_bytes, encode_field_config, encode_notetype_config, encode_template_spec,
 };
 use crate::template::{RenderContext, render_template};
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
@@ -218,8 +219,14 @@ pub struct ReviewCommit {
     pub card_id: i64,
     pub now_epoch_ms: i64,
     pub ease: i64,
-    pub rev_type: i64,
+    /// Kind of the state the card was answered in (`revlog.type`).
+    pub kind: ReviewKind,
+    /// Raw answer time; capped to the home deck's `cap_answer_time_to_secs` on commit.
     pub time_ms: i64,
+    /// Interval of the state the answer moves the card to (`revlog.ivl`).
+    pub revlog_ivl: RevlogInterval,
+    /// Interval of the state the card was answered in (`revlog.lastIvl`).
+    pub revlog_last_ivl: RevlogInterval,
     pub next_card_type: i64,
     pub next_queue: i64,
     pub next_due: i64,
@@ -1320,6 +1327,67 @@ impl Collection {
         Ok(cards)
     }
 
+    /// Options that govern answering `card`: its home deck's (a card in a filtered deck
+    /// keeps its home deck's options). Like upstream, a deck whose options row is gone
+    /// falls back to the default preset.
+    fn home_deck_config(&self, card: &CardRecord) -> MataResult<DeckConfigProto> {
+        let home_deck = if card.odid != 0 {
+            card.odid
+        } else {
+            card.deck_id
+        };
+        let kind: Option<Vec<u8>> = self
+            .anki_conn
+            .query_row("SELECT kind FROM decks WHERE id = ?1", [home_deck], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let config_id = match kind {
+            Some(blob) => match decode_deck_kind(&blob)?.kind {
+                Some(deck_kind::Kind::Normal(normal)) => Some(normal.config_id),
+                _ => None,
+            },
+            None => None,
+        };
+        let blob: Option<Vec<u8>> = match config_id {
+            Some(id) => self
+                .anki_conn
+                .query_row("SELECT config FROM deck_config WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+            None => None,
+        };
+        match blob {
+            Some(blob) => decode_deck_config(&blob),
+            None => Ok(DeckConfigProto::default_preset()),
+        }
+    }
+
+    /// Upstream caps recorded answer time to the options' `cap_answer_time_to_secs`.
+    fn answer_time_cap_ms(&self, card: &CardRecord) -> MataResult<i64> {
+        Ok(i64::from(self.home_deck_config(card)?.cap_answer_time_to_secs) * 1_000)
+    }
+
+    /// Interval of the state `card` is in now, as upstream records it in `revlog.lastIvl`
+    /// before day conversion: new cards `Seconds(0)`, (re)learning cards the delay of
+    /// their current step, review cards their interval in days. Callers apply
+    /// [`RevlogInterval::maybe_as_days`] with their day boundary, as upstream does.
+    pub fn answered_state_interval(&self, card: &CardRecord) -> MataResult<RevlogInterval> {
+        Ok(match card.card_type {
+            0 => RevlogInterval::Seconds(0),
+            1 => {
+                let cfg = self.home_deck_config(card)?;
+                RevlogInterval::Seconds(current_step_delay_secs(&cfg.learn_steps, card.left))
+            }
+            3 => {
+                let cfg = self.home_deck_config(card)?;
+                RevlogInterval::Seconds(current_step_delay_secs(&cfg.relearn_steps, card.left))
+            }
+            _ => RevlogInterval::Days(u32::try_from(card.ivl.max(0)).unwrap_or(u32::MAX)),
+        })
+    }
+
     pub fn commit_review(
         &mut self,
         review: ReviewCommit,
@@ -1329,12 +1397,6 @@ impl Collection {
             return Err(MataError::InvalidInput(format!(
                 "invalid review ease {} (expected 1..=4)",
                 review.ease
-            )));
-        }
-        if !(0..=4).contains(&review.rev_type) {
-            return Err(MataError::InvalidInput(format!(
-                "invalid review type {} (expected 0..=4)",
-                review.rev_type
             )));
         }
         if review.time_ms < 0 || review.now_epoch_ms < 0 {
@@ -1401,16 +1463,17 @@ impl Collection {
         let revlog_clock = DeterministicClock::new(review.now_epoch_ms);
         let revlog_id = self.id_gen.next_id(&revlog_clock);
 
+        let time_cap_ms = self.answer_time_cap_ms(&prev_card)?;
         let revlog = ReviewLogRecord {
             id: revlog_id,
             card_id: review.card_id,
             usn: -1,
             ease: review.ease,
-            ivl: review.next_ivl,
-            last_ivl: prev_card.ivl,
+            ivl: review.revlog_ivl.revlog_value(),
+            last_ivl: review.revlog_last_ivl.revlog_value(),
             factor: review.next_factor,
-            time_ms: review.time_ms,
-            rev_type: review.rev_type,
+            time_ms: review.time_ms.min(time_cap_ms),
+            rev_type: review.kind.revlog_type(),
         };
 
         let snapshot = UndoSnapshot {
@@ -1963,6 +2026,160 @@ mod tests {
     }
 
     #[test]
+    fn revlog_rows_use_upstream_interval_and_kind_encoding() -> MataResult<()> {
+        let (mut col, mut clock, mut rng, nt) = setup_basic_collection()?;
+        let fields = vec!["火".to_string(), "fire".to_string()];
+        let (_, cards) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &fields,
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        let card_id = cards[0].id;
+        let answer = |col: &mut Collection,
+                      clock: &mut DeterministicClock,
+                      ease: i64,
+                      kind: ReviewKind,
+                      time_ms: i64,
+                      ivl: RevlogInterval,
+                      last: RevlogInterval,
+                      (card_type, queue, card_ivl, left): (i64, i64, i64, i64)|
+         -> MataResult<(i64, i64, i64, i64, i64)> {
+            clock.advance_ms(1_000);
+            let rec = col.commit_review(
+                ReviewCommit {
+                    card_id,
+                    now_epoch_ms: clock.now_epoch_ms(),
+                    ease,
+                    kind,
+                    time_ms,
+                    revlog_ivl: ivl,
+                    revlog_last_ivl: last,
+                    next_card_type: card_type,
+                    next_queue: queue,
+                    next_due: 1,
+                    next_ivl: card_ivl,
+                    next_factor: 2500,
+                    next_reps: 1,
+                    next_lapses: 0,
+                    next_left: left,
+                },
+                None,
+            )?;
+            Ok(col.anki_connection().query_row(
+                "SELECT ivl, lastIvl, type, time, ease FROM revlog WHERE id = ?1",
+                [rec.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?)
+        };
+
+        // New card → first learning step (1 min): ivl -60, lastIvl 0, type learn.
+        let row = answer(
+            &mut col,
+            &mut clock,
+            1,
+            ReviewKind::Learning,
+            4_000,
+            RevlogInterval::Seconds(60),
+            RevlogInterval::Seconds(0),
+            (1, 1, 0, 2),
+        )?;
+        assert_eq!(row, (-60, 0, 0, 4_000, 1));
+
+        // Learning (1 min) → graduate to 3 days; the answer time is capped at the
+        // default preset's 60 s.
+        let row = answer(
+            &mut col,
+            &mut clock,
+            3,
+            ReviewKind::Learning,
+            95_000,
+            RevlogInterval::Days(3),
+            RevlogInterval::Seconds(60),
+            (2, 2, 3, 0),
+        )?;
+        assert_eq!(row, (3, -60, 0, 60_000, 3));
+
+        // Review lapse → relearning step of 10 minutes.
+        let row = answer(
+            &mut col,
+            &mut clock,
+            1,
+            ReviewKind::Review,
+            2_000,
+            RevlogInterval::Seconds(600),
+            RevlogInterval::Days(3),
+            (3, 1, 1, 1),
+        )?;
+        assert_eq!(row, (-600, 3, 1, 2_000, 1));
+
+        // Relearning step → back to review at 1 day.
+        let row = answer(
+            &mut col,
+            &mut clock,
+            3,
+            ReviewKind::Relearning,
+            1_500,
+            RevlogInterval::Days(1),
+            RevlogInterval::Seconds(600),
+            (2, 2, 1, 0),
+        )?;
+        assert_eq!(row, (1, -600, 2, 1_500, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn answer_time_cap_follows_the_home_deck_options() -> MataResult<()> {
+        let (mut col, mut clock, mut rng, nt) = setup_basic_collection()?;
+        let mut cfg = DeckConfigProto::default_preset();
+        cfg.cap_answer_time_to_secs = 15;
+        col.anki_connection().execute(
+            "UPDATE deck_config SET config = ?1 WHERE id = 1",
+            [crate::schema_proto::encode_deck_config(&cfg)],
+        )?;
+        let fields = vec!["風".to_string(), "wind".to_string()];
+        let (_, cards) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &fields,
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        clock.advance_ms(1_000);
+        let rec = col.commit_review(
+            ReviewCommit {
+                card_id: cards[0].id,
+                now_epoch_ms: clock.now_epoch_ms(),
+                ease: 3,
+                kind: ReviewKind::Learning,
+                time_ms: 40_000,
+                revlog_ivl: RevlogInterval::Days(1),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
+                next_card_type: 2,
+                next_queue: 2,
+                next_due: 1,
+                next_ivl: 1,
+                next_factor: 2500,
+                next_reps: 1,
+                next_lapses: 0,
+                next_left: 0,
+            },
+            None,
+        )?;
+        assert_eq!(rec.time_ms, 15_000);
+        Ok(())
+    }
+
+    #[test]
     fn commit_review_and_lifo_undo_with_rwkv_and_sync_guard() -> MataResult<()> {
         let (mut col, mut clock, mut rng, nt) = setup_basic_collection()?;
         let fields = vec!["水".to_string(), "water".to_string()];
@@ -1992,7 +2209,9 @@ mod tests {
                 card_id: card0.id,
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 3,
-                rev_type: 0,
+                kind: ReviewKind::Learning,
+                revlog_ivl: RevlogInterval::Days(1),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
                 time_ms: 1200,
                 next_card_type: 2,
                 next_queue: 2,
@@ -2019,7 +2238,9 @@ mod tests {
                 card_id: card0.id,
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 4,
-                rev_type: 1,
+                kind: ReviewKind::Review,
+                revlog_ivl: RevlogInterval::Days(4),
+                revlog_last_ivl: RevlogInterval::Days(1),
                 time_ms: 900,
                 next_card_type: 2,
                 next_queue: 2,
@@ -2249,7 +2470,9 @@ mod tests {
                 card_id: c1.id,
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 3,
-                rev_type: 0,
+                kind: ReviewKind::Learning,
+                revlog_ivl: RevlogInterval::Days(1),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
                 time_ms: 500,
                 next_card_type: 2,
                 next_queue: 2,
@@ -2269,7 +2492,9 @@ mod tests {
                 card_id: c2.id,
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 3,
-                rev_type: 0,
+                kind: ReviewKind::Learning,
+                revlog_ivl: RevlogInterval::Days(2),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
                 time_ms: 600,
                 next_card_type: 2,
                 next_queue: 2,

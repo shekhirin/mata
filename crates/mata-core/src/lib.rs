@@ -5,6 +5,7 @@ pub mod html_text;
 pub mod media;
 pub mod package;
 pub mod platform;
+pub mod revlog;
 pub mod schema;
 pub mod schema11;
 pub mod schema_proto;
@@ -30,6 +31,7 @@ pub use package::{
     PackageMetadata, ZSTD_MAGIC, export_apkg_bytes, import_apkg_bytes,
 };
 pub use platform::{Clock, DeterministicClock, DeterministicRng, IdGenerator, Rng};
+pub use revlog::{ReviewKind, RevlogInterval, current_step_delay_secs};
 pub use schema::{
     ANKI_SCHEMA_V18_INDEXES, ANKI_SCHEMA_V18_TABLES, ANKI_SCHEMA_VERSION, open_anki_file,
     open_anki_in_memory, register_anki_collations, sanity_check_conn, verify_schema_v18,

@@ -60,6 +60,12 @@ impl SchedTiming {
         Self::new(now_ms, crt, rollover_hour, utc_offset_secs)
     }
 
+    /// Seconds from `now_ms` until the next day boundary, as upstream's
+    /// `secs_until_rollover` (0 once past it).
+    pub fn secs_until_rollover(&self, now_ms: i64) -> u32 {
+        u32::try_from((self.next_day_at_secs - now_ms.div_euclid(1000)).max(0)).unwrap_or(u32::MAX)
+    }
+
     /// Day number of a moment at or before now (a review id is its timestamp in ms).
     pub fn day_offset(&self, at_ms: i64) -> i64 {
         let secs = at_ms.div_euclid(1000);

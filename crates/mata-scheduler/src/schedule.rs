@@ -2,7 +2,9 @@
 //! RWKV-Curve / FSRS-5, and writing `cards` + `revlog` through `mata-core`.
 
 use mata_core::schema_proto::{decode_deck_kind, deck_kind};
-use mata_core::{CardRecord, Collection, MataError, MataResult, ReviewCommit};
+use mata_core::{
+    CardRecord, Collection, MataError, MataResult, ReviewCommit, ReviewKind, RevlogInterval,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{QueryCard, RwkvEngine};
@@ -161,12 +163,13 @@ pub fn rank_instant(
 }
 
 /// The RWKV review state (`card_type` input) and `revlog.type` of answering `card` now.
-fn answer_kind(card: &CardRecord) -> (i64, i64) {
+/// Normal decks never record `Filtered`: upstream clamps an early review's due to today.
+fn answer_kind(card: &CardRecord) -> (i64, ReviewKind) {
     match card.card_type {
-        CARD_TYPE_NEW => (CARD_TYPE_LEARNING_START, REVLOG_LEARN),
-        CARD_TYPE_LEARNING => (REVLOG_LEARN + 1, REVLOG_LEARN),
-        CARD_TYPE_RELEARNING => (REVLOG_RELEARN + 1, REVLOG_RELEARN),
-        _ => (REVLOG_REVIEW + 1, REVLOG_REVIEW),
+        CARD_TYPE_NEW => (CARD_TYPE_LEARNING_START, ReviewKind::Learning),
+        CARD_TYPE_LEARNING => (REVLOG_LEARN + 1, ReviewKind::Learning),
+        CARD_TYPE_RELEARNING => (REVLOG_RELEARN + 1, ReviewKind::Relearning),
+        _ => (REVLOG_REVIEW + 1, ReviewKind::Review),
     }
 }
 
@@ -203,7 +206,7 @@ fn commit(
     col: &mut Collection,
     card: &CardRecord,
     rating: Rating,
-    rev_type: i64,
+    kind: ReviewKind,
     now_ms: i64,
     duration_ms: i64,
     ivl: i64,
@@ -211,14 +214,22 @@ fn commit(
 ) -> MataResult<(i64, i64)> {
     assert!(ivl >= 1, "review interval must be at least one day");
     let due = timing.days_elapsed + ivl;
+    // RWKV and FSRS modes move every answer straight to review, so only `lastIvl` can be
+    // a (re)learning step: one left by an official client or an older Mata.
+    let last_ivl = col
+        .answered_state_interval(card)?
+        .maybe_as_days(timing.secs_until_rollover(now_ms));
+    let revlog_ivl = RevlogInterval::Days(u32::try_from(ivl).unwrap_or(u32::MAX));
     let lapsed = rating == Rating::Again && card.card_type == CARD_TYPE_REVIEW;
     let revlog = col.commit_review(
         ReviewCommit {
             card_id: card.id,
             now_epoch_ms: now_ms,
             ease: rating.ease(),
-            rev_type,
+            kind,
             time_ms: duration_ms,
+            revlog_ivl,
+            revlog_last_ivl: last_ivl,
             next_card_type: CARD_TYPE_REVIEW,
             next_queue: QUEUE_REVIEW,
             next_due: due,
@@ -262,7 +273,7 @@ pub fn review_card(
             "now_epoch_ms {now_ms} precedes card {card_id}'s last review {last}"
         )));
     }
-    let (card_type, rev_type) = answer_kind(&card);
+    let (card_type, kind) = answer_kind(&card);
     let (ivl, button_intervals) = match mode {
         SchedulingMode::RwkvCurve => {
             let heads = engine.answer_previews(
@@ -290,7 +301,7 @@ pub fn review_card(
             ));
         }
     };
-    let (revlog_id, due) = commit(col, &card, rating, rev_type, now_ms, duration_ms, ivl, &timing)?;
+    let (revlog_id, due) = commit(col, &card, rating, kind, now_ms, duration_ms, ivl, &timing)?;
     engine.sync(col, &timing)?;
     Ok(ReviewOutcome {
         card_id,
@@ -316,10 +327,10 @@ pub fn review_card_fsrs(
     config.validate()?;
     let timing = config.timing(col, now_ms)?;
     let (card, _) = query_card(col, card_id)?;
-    let (_, rev_type) = answer_kind(&card);
+    let (_, kind) = answer_kind(&card);
     let ivl = fsrs_interval(col, fsrs, card_id, rating, now_ms, &timing)?
         .clamp(1, i64::from(config.max_interval_days));
-    let (revlog_id, due) = commit(col, &card, rating, rev_type, now_ms, duration_ms, ivl, &timing)?;
+    let (revlog_id, due) = commit(col, &card, rating, kind, now_ms, duration_ms, ivl, &timing)?;
     Ok(ReviewOutcome {
         card_id,
         rating,

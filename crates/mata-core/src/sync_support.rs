@@ -1045,6 +1045,7 @@ mod tests {
     use super::*;
     use crate::collection::{NewNote, ReviewCommit, TemplateSpec};
     use crate::platform::{DeterministicClock, DeterministicRng};
+    use crate::revlog::{ReviewKind, RevlogInterval};
 
     #[test]
     fn delta_chunk_pagination_graves_and_mark_synced_clear_undo() -> MataResult<()> {
@@ -1090,7 +1091,9 @@ mod tests {
                 card_id: card_ids[0],
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 3,
-                rev_type: 0,
+                kind: ReviewKind::Learning,
+                revlog_ivl: RevlogInterval::Days(1),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
                 time_ms: 800,
                 next_card_type: 2,
                 next_queue: 2,
@@ -1224,7 +1227,9 @@ mod tests {
                 card_id: existing_cards[0].id,
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 3,
-                rev_type: 0,
+                kind: ReviewKind::Learning,
+                revlog_ivl: RevlogInterval::Days(1),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
                 time_ms: 500,
                 next_card_type: 2,
                 next_queue: 2,

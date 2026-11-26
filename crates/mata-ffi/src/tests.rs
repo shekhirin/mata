@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mata_core::{Clock, DeterministicClock};
+use mata_core::{Clock, DeterministicClock, MataError};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::memory::InMemorySyncServer;
 use mata_sync::{SyncEndpoint, SyncHeader, SyncRequest};
@@ -127,6 +127,23 @@ async fn new_collection_has_stock_notetypes_and_survives_reopen() -> Result<(), 
     Ok(())
 }
 
+/// `(ivl, lastIvl, type, time)` of every revlog row, oldest first, read through a second
+/// connection so the collection worker stays untouched.
+fn revlog_rows(dir: &TempDir) -> Result<Vec<(i64, i64, i64, i64)>, MataFfiError> {
+    let conn = mata_core::schema::open_anki_file(&dir.0.join("collection.anki2"))?;
+    let mut stmt = conn
+        .prepare("SELECT ivl, lastIvl, type, time FROM revlog ORDER BY id")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(MataError::from)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(MataError::from)?);
+    }
+    Ok(out)
+}
+
 /// FSRS with the default deck options: learning steps 1m 10m, then FSRS review intervals.
 #[tokio::test]
 async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
@@ -196,6 +213,21 @@ async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
     );
     assert_eq!(card(&col, card_id).await?.kind, CardKind::Relearning);
     assert_eq!(card(&col, card_id).await?.lapses, 1);
+
+    // Revlog rows carry upstream's encoding: (re)learning intervals as negative seconds,
+    // reviews in days, `type` the state answered in, answer time capped at 60 s.
+    let rows = revlog_rows(&dir)?;
+    let graduated_days = graduated.interval_secs / DAY_SECS;
+    let second_days = second.interval_secs / DAY_SECS;
+    assert_eq!(
+        rows,
+        vec![
+            (-600, 0, 0, 4_000),
+            (graduated_days, -600, 0, 3_000),
+            (second_days, graduated_days, 1, 3_000),
+            (-600, second_days, 1, 2_000),
+        ]
+    );
 
     let undo = session.undo().await?;
     assert_eq!(undo.removed_revlog_id, lapse.revlog_id);

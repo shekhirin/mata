@@ -17,7 +17,7 @@ use mata_ankiconnect::{
 use mata_core::collection::TemplateSpec;
 use mata_core::{
     Clock, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MediaStore,
-    NewNote, ReviewCommit, Rng,
+    NewNote, ReviewCommit, ReviewKind, RevlogInterval, Rng,
 };
 use mata_sync::client::{ClientError, ClientMediaState, SyncClient, SyncTransport, TransportError};
 use mata_sync::collection::{CLOCK_SKEW_SECS_MAX, read_markers};
@@ -374,14 +374,26 @@ impl World {
             .get_card(card_id)
             .map_err(err("get card"))?
             .ok_or("card vanished")?;
+        let last_ivl = dev
+            .col
+            .answered_state_interval(&card)
+            .map_err(err("last interval"))?;
         dev.col
             .commit_review(
                 ReviewCommit {
                     card_id,
                     now_epoch_ms: dev.clock.now_epoch_ms(),
                     ease: 3,
-                    rev_type: 1,
+                    kind: match card.card_type {
+                        0 | 1 => ReviewKind::Learning,
+                        3 => ReviewKind::Relearning,
+                        _ => ReviewKind::Review,
+                    },
                     time_ms: 1_000,
+                    revlog_ivl: RevlogInterval::Days(
+                        u32::try_from(card.ivl + 1).map_err(|_| "card ivl out of range")?,
+                    ),
+                    revlog_last_ivl: last_ivl,
                     next_card_type: 2,
                     next_queue: 2,
                     next_due: card.due + 1,

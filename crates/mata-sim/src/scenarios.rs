@@ -6,9 +6,9 @@ use mata_core::package::fixtures::{
 };
 use mata_core::{
     ChunkCursor, Clock, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore,
-    MataError, MediaStore, NewNote, PackageFormat, RenderContext, ReviewCommit, Rng,
-    RwkvStateRecord, SEARCH_DEPTH_MAX, TEMPLATE_DEPTH_MAX, apply_changes, apply_chunk,
-    apply_graves, compute_field_checksum, compute_sanity_counts, export_apkg_bytes,
+    MataError, MediaStore, NewNote, PackageFormat, RenderContext, ReviewCommit, ReviewKind,
+    RevlogInterval, Rng, RwkvStateRecord, SEARCH_DEPTH_MAX, TEMPLATE_DEPTH_MAX, apply_changes,
+    apply_chunk, apply_graves, compute_field_checksum, compute_sanity_counts, export_apkg_bytes,
     export_sqlite_bytes, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
     import_apkg_bytes, mark_synced, render_template, replace_from_sqlite_bytes, verify_schema_v18,
 };
@@ -467,8 +467,18 @@ fn run_review_undo_rwkv_scenario(seed: u64) -> Result<(), String> {
                     card_id: initial_card.id,
                     now_epoch_ms: clock.now_epoch_ms(),
                     ease: 3,
-                    rev_type: if step == 0 { 0 } else { 1 },
+                    kind: if step == 0 {
+                        ReviewKind::Learning
+                    } else {
+                        ReviewKind::Review
+                    },
                     time_ms: 800 + (step as i64) * 100,
+                    revlog_ivl: RevlogInterval::Days((step as u32 + 1) * 3),
+                    revlog_last_ivl: if step == 0 {
+                        RevlogInterval::Seconds(0)
+                    } else {
+                        RevlogInterval::Days(step as u32 * 3)
+                    },
                     next_card_type: 2,
                     next_queue: 2,
                     next_due: 10 + step as i64,
@@ -572,8 +582,10 @@ fn run_search_parity_scenario(seed: u64) -> Result<(), String> {
                 card_id: c1[0].id,
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 3,
-                rev_type: 0,
+                kind: ReviewKind::Learning,
                 time_ms: 500,
+                revlog_ivl: RevlogInterval::Days(12),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
                 next_card_type: 2,
                 next_queue: 2,
                 next_due: 0,
@@ -679,8 +691,10 @@ fn run_sync_delta_sanity_scenario(seed: u64) -> Result<(), String> {
                 card_id: a_cards[0].id,
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 3,
-                rev_type: 0,
+                kind: ReviewKind::Learning,
                 time_ms: 400,
+                revlog_ivl: RevlogInterval::Days(1),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
                 next_card_type: 2,
                 next_queue: 2,
                 next_due: 5,

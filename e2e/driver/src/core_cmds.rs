@@ -28,8 +28,8 @@ mod enabled {
     };
     use mata_core::{
         Clock, Collection, DeterministicClock, DeterministicRng, DuplicateScope, MataError,
-        MataResult, NewNote, RenderContext, ReviewCommit, RwkvStateRecord, TemplateSpec,
-        render_template, verify_schema_v18,
+        MataResult, NewNote, RenderContext, ReviewCommit, ReviewKind, RevlogInterval,
+        RwkvStateRecord, TemplateSpec, render_template, verify_schema_v18,
     };
     use prost::Message;
     use serde::{Deserialize, Serialize};
@@ -827,13 +827,78 @@ mod enabled {
         state_blob_hex: String,
     }
 
+    /// Review input in the harness's flat JSON shape. `rev_type` is `revlog.type`;
+    /// `revlog_ivl`/`revlog_last_ivl` are signed `revlog` values (negative = seconds) and
+    /// default to `next_ivl` read the same way and to upstream's interval of the state the
+    /// card is answered in.
+    #[derive(Deserialize)]
+    struct ReviewCommitDto {
+        card_id: i64,
+        now_epoch_ms: i64,
+        ease: i64,
+        rev_type: i64,
+        time_ms: i64,
+        #[serde(default)]
+        revlog_ivl: Option<i64>,
+        #[serde(default)]
+        revlog_last_ivl: Option<i64>,
+        next_card_type: i64,
+        next_queue: i64,
+        next_due: i64,
+        next_ivl: i64,
+        next_factor: i64,
+        next_reps: i64,
+        next_lapses: i64,
+        next_left: i64,
+    }
+
+    fn review_commit(col: &Collection, dto: ReviewCommitDto) -> MataResult<ReviewCommit> {
+        let invalid = |what: &str, v: i64| MataError::InvalidInput(format!("invalid {what} {v}"));
+        let kind = ReviewKind::from_revlog_type(dto.rev_type)
+            .ok_or_else(|| invalid("review type (expected 0..=3)", dto.rev_type))?;
+        let revlog_ivl = match dto.revlog_ivl {
+            Some(v) => {
+                RevlogInterval::from_revlog_value(v).ok_or_else(|| invalid("revlog_ivl", v))?
+            }
+            // Legacy payloads carried one signed interval for both the card and the revlog.
+            None => RevlogInterval::from_revlog_value(dto.next_ivl)
+                .ok_or_else(|| invalid("next_ivl", dto.next_ivl))?,
+        };
+        let revlog_last_ivl = match dto.revlog_last_ivl {
+            Some(v) => {
+                RevlogInterval::from_revlog_value(v).ok_or_else(|| invalid("revlog_last_ivl", v))?
+            }
+            None => match col.get_card(dto.card_id)? {
+                Some(card) => col.answered_state_interval(&card)?,
+                None => return Err(MataError::NotFound(format!("card {}", dto.card_id))),
+            },
+        };
+        Ok(ReviewCommit {
+            card_id: dto.card_id,
+            now_epoch_ms: dto.now_epoch_ms,
+            ease: dto.ease,
+            kind,
+            time_ms: dto.time_ms,
+            revlog_ivl,
+            revlog_last_ivl,
+            next_card_type: dto.next_card_type,
+            next_queue: dto.next_queue,
+            next_due: dto.next_due,
+            next_ivl: dto.next_ivl,
+            next_factor: dto.next_factor,
+            next_reps: dto.next_reps,
+            next_lapses: dto.next_lapses,
+            next_left: dto.next_left,
+        })
+    }
+
     #[derive(Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case")]
     enum ReviewUndoReq {
         CommitReview {
             anki_db_path: String,
             sidecar_db_path: String,
-            review: ReviewCommit,
+            review: Box<ReviewCommitDto>,
             rwkv_state: Option<RwkvStateDto>,
             #[serde(default = "default_clock_ms")]
             clock_ms: i64,
@@ -885,6 +950,10 @@ mod enabled {
                         })
                     }
                     None => None,
+                };
+                let review = match review_commit(&col, *review) {
+                    Ok(r) => r,
+                    Err(e) => return map_mata_err(e),
                 };
                 match col.commit_review(review, state_rec.as_ref()) {
                     Ok(rec) => emit_ok(rec),

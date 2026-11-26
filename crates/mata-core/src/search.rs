@@ -1227,6 +1227,7 @@ mod tests {
     use super::*;
     use crate::collection::{NewNote, ReviewCommit, TemplateSpec};
     use crate::platform::{DeterministicClock, DeterministicRng};
+    use crate::revlog::{ReviewKind, RevlogInterval};
 
     #[test]
     fn search_qualifiers_boolean_escaping_and_bounds() -> MataResult<()> {
@@ -1282,7 +1283,9 @@ mod tests {
                 card_id: c1[0].id,
                 now_epoch_ms: clock.now_epoch_ms(),
                 ease: 3,
-                rev_type: 0,
+                kind: ReviewKind::Learning,
+                revlog_ivl: RevlogInterval::Days(5),
+                revlog_last_ivl: RevlogInterval::Seconds(0),
                 time_ms: 1000,
                 next_card_type: 2,
                 next_queue: 2,

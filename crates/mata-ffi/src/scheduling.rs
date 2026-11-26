@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use mata_core::schema_proto::{DeckConfigProto, deck_kind, decode_deck_config, decode_deck_kind};
-use mata_core::{CardRecord, Collection, MataError, ReviewCommit};
+use mata_core::{CardRecord, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval};
 use mata_scheduler::{
     ANKI_IVL_MAX_DAYS, BundleSummary, CARD_TYPE_LEARNING_START, ComputeBackend, CpuBackend,
     FsrsMemoryState, FsrsScheduler, ModelBundle, Rating as CoreRating, RwkvEngine, SchedTiming,
@@ -462,7 +462,10 @@ pub(crate) struct Planned {
     pub due: i64,
     pub ivl: i64,
     pub left: i64,
-    pub rev_type: i64,
+    pub kind: ReviewKind,
+    /// `revlog.ivl` of this answer: the step in seconds (days once it crosses the day
+    /// boundary) or the review interval in days, as upstream records it.
+    pub revlog_ivl: RevlogInterval,
     pub lapse: bool,
     /// Delay until the card is shown again: seconds for steps, whole days for reviews.
     pub interval_secs: i64,
@@ -471,7 +474,7 @@ pub(crate) struct Planned {
 /// A (re)learning step the card moves to.
 struct StepTarget {
     card_type: i64,
-    rev_type: i64,
+    kind: ReviewKind,
     /// Steps still ahead, including the one being scheduled (upstream's `left`).
     remaining: usize,
     delay_secs: i64,
@@ -495,20 +498,23 @@ fn planned_step(target: StepTarget, now_ms: i64, timing: &SchedTiming) -> Planne
         due,
         ivl: target.ivl,
         left: target.remaining as i64,
-        rev_type: target.rev_type,
+        kind: target.kind,
+        revlog_ivl: RevlogInterval::Seconds(u32::try_from(target.delay_secs).unwrap_or(u32::MAX))
+            .maybe_as_days(timing.secs_until_rollover(now_ms)),
         lapse: target.lapse,
         interval_secs: target.delay_secs,
     }
 }
 
-fn planned_review(ivl: i64, rev_type: i64, lapse: bool, timing: &SchedTiming) -> Planned {
+fn planned_review(ivl: i64, kind: ReviewKind, lapse: bool, timing: &SchedTiming) -> Planned {
     Planned {
         card_type: CARD_TYPE_REVIEW,
         queue: QUEUE_REVIEW,
         due: timing.days_elapsed + ivl,
         ivl,
         left: 0,
-        rev_type,
+        kind,
+        revlog_ivl: RevlogInterval::Days(u32::try_from(ivl).unwrap_or(u32::MAX)),
         lapse,
         interval_secs: ivl * SECS_PER_DAY,
     }
@@ -539,7 +545,7 @@ pub(crate) fn plan_answers(
                     StepOutcome::Step { index, delay_secs } => planned_step(
                         StepTarget {
                             card_type: CARD_TYPE_LEARNING,
-                            rev_type: REVLOG_LEARN,
+                            kind: ReviewKind::Learning,
                             remaining: steps.len() - index,
                             delay_secs,
                             lapse: false,
@@ -548,7 +554,9 @@ pub(crate) fn plan_answers(
                         now_ms,
                         &timing,
                     ),
-                    StepOutcome::Graduate => planned_review(ivl, REVLOG_LEARN, false, &timing),
+                    StepOutcome::Graduate => {
+                        planned_review(ivl, ReviewKind::Learning, false, &timing)
+                    }
                 }
             }
             CARD_TYPE_RELEARNING => {
@@ -557,7 +565,7 @@ pub(crate) fn plan_answers(
                     StepOutcome::Step { index, delay_secs } => planned_step(
                         StepTarget {
                             card_type: CARD_TYPE_RELEARNING,
-                            rev_type: REVLOG_RELEARN,
+                            kind: ReviewKind::Relearning,
                             remaining: steps.len() - index,
                             delay_secs,
                             lapse: false,
@@ -566,7 +574,9 @@ pub(crate) fn plan_answers(
                         now_ms,
                         &timing,
                     ),
-                    StepOutcome::Graduate => planned_review(ivl, REVLOG_RELEARN, false, &timing),
+                    StepOutcome::Graduate => {
+                        planned_review(ivl, ReviewKind::Relearning, false, &timing)
+                    }
                 }
             }
             _ => {
@@ -576,7 +586,7 @@ pub(crate) fn plan_answers(
                     planned_step(
                         StepTarget {
                             card_type: CARD_TYPE_RELEARNING,
-                            rev_type: REVLOG_REVIEW,
+                            kind: ReviewKind::Review,
                             remaining: steps.len(),
                             delay_secs: step_secs(steps[0]),
                             lapse: true,
@@ -586,7 +596,7 @@ pub(crate) fn plan_answers(
                         &timing,
                     )
                 } else {
-                    planned_review(ivl, REVLOG_REVIEW, rating == Rating::Again, &timing)
+                    planned_review(ivl, ReviewKind::Review, rating == Rating::Again, &timing)
                 }
             }
         }
@@ -613,13 +623,19 @@ pub(crate) fn answer(
         )));
     }
     let planned = plan_answers(state, kind, &card, now_ms, answer_ms)?[rating.index()];
+    let last_ivl = state
+        .col
+        .answered_state_interval(&card)?
+        .maybe_as_days(timing(state, now_ms)?.secs_until_rollover(now_ms));
     let revlog = state.col.commit_review(
         ReviewCommit {
             card_id,
             now_epoch_ms: now_ms,
             ease: rating.to_core().ease(),
-            rev_type: planned.rev_type,
+            kind: planned.kind,
             time_ms: answer_ms,
+            revlog_ivl: planned.revlog_ivl,
+            revlog_last_ivl: last_ivl,
             next_card_type: planned.card_type,
             next_queue: planned.queue,
             next_due: planned.due,
