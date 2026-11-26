@@ -1,47 +1,69 @@
-//! Deterministic spaced-repetition scheduling for Mata: `JSchoreels/anki-rwkv`-style RWKV
-//! models (`RWKV-Instant` default, `RWKV-Curve`) plus the FSRS-5 fallback.
+//! Deterministic spaced-repetition scheduling for Mata.
 //!
-//! The recurrent state is always advanced by the canonical pure-Rust math in [`model`], so
-//! state blobs persisted in `mata_state.db` are bit-identical across devices and backends.
-//! [`ComputeBackend`] implementations (CPU here, Metal in `mata-metal`) only accelerate the
-//! batched read-out (query forward pass + head + forgetting curve).
+//! Mata runs `JSchoreels/anki-rwkv` models natively: it loads the reference's export
+//! bundles ([`ModelBundle`]), reproduces its feature encoding and forward pass
+//! ([`SrsModel`]), replays the collection's canonical review history ([`RwkvEngine`]) and
+//! schedules with `RWKV-Instant` (default: lowest predicted recall first) or `RWKV-Curve`
+//! (calendar intervals from the forgetting curve). FSRS-5 is the fallback when no model is
+//! installed and the source of shadow `due`/`ivl` under RWKV-Instant.
+//!
+//! [`ComputeBackend`] implementations only batch the query read-out; recurrent state is
+//! always advanced by the CPU path so persisted state is identical on every device.
 
-mod cpu;
-mod curve;
+mod bundle;
+mod engine;
+mod features;
 mod fsrs;
 mod history;
-mod instant;
-pub mod model;
-mod review;
+mod id_rng_table;
+mod intervals;
+mod math;
+mod model;
+mod schedule;
+#[doc(hidden)]
+pub mod synthetic;
 mod weights;
 
-pub use cpu::{CpuBackend, validate_states};
-pub use curve::RwkvCurveScheduler;
+pub use bundle::{
+    ArchitectureSpec, BUNDLE_FORMAT, BUNDLE_SPEC_VERSION, BundleError, BundleErrorKind,
+    BundleSummary, ModelBundle, StreamSpec,
+};
+pub use engine::{
+    CardMemory, HistoryCursor, QueryCard, QueryRow, RWKV_SCOPE_CARD, RWKV_SCOPE_DECK,
+    RWKV_SCOPE_GLOBAL, RWKV_SCOPE_NOTE, RWKV_SCOPE_PRESET, RwkvEngine, SyncOutcome,
+};
+pub use features::{CARD_TYPE_LEARNING_START, FeatureState, ReviewInput};
 pub use fsrs::{
     FSRS_STABILITY_MIN_DAYS, FSRS5_DECAY, FSRS5_DEFAULT_WEIGHTS, FSRS5_FACTOR, FSRS5_WEIGHT_COUNT,
     FsrsMemoryState, FsrsScheduler, FsrsStep,
 };
-pub use history::{RWKV_SCOPE_CARD, RWKV_SCOPE_CARD_LEGACY};
-pub use instant::{RwkvInstantScheduler, commit_instant_review};
-pub use mata_core::{MataError, MataResult};
-pub use model::{Head, Prediction, RecurrentState, StateBatch};
-pub use review::ReviewOutcome;
-pub use weights::{
-    D_MODEL_MAX, LayerWeights, N_LAYER_MAX, T24_RANK_MAX, WEIGHT_PACKAGE_BYTES_MAX, WeightMatrix,
-    WeightPackage, WeightSummary,
+pub use history::{HistoryRow, SchedTiming, canonical_history, review_inputs};
+pub use intervals::{
+    S90_TARGET_RETENTION, answer_intervals, interval_days, round_interval, unrounded_interval,
 };
+pub use mata_core::{MataError, MataResult};
+pub use model::{
+    FlatModel, LayerState, ModuleState, ReviewCurve, ReviewHeads, STREAM_CARD, STREAM_DECK,
+    STREAM_NOTE, STREAM_PRESET, STREAM_USER, SrsModel, StreamStates, TimeState,
+};
+pub use schedule::{
+    ReviewOutcome, SchedulerConfig, query_card, rank_instant, review_card, review_card_fsrs,
+};
+pub use weights::{WEIGHT_FILE_BYTES_MAX, WeightPrecision};
 
 use serde::{Deserialize, Serialize};
 
-/// Largest batch a single `ComputeBackend` call accepts (caller policy). One batch covers the
-/// largest collections Mata targets (~1M cards); bigger requests must be chunked by the caller
-/// so a single GPU command buffer stays well inside the platform GPU watchdog window.
+/// Largest batch a single [`ComputeBackend::score`] call accepts (caller policy): one batch
+/// covers the largest collections Mata targets (~1M cards) while bounding a GPU dispatch.
 pub const SCORE_BATCH_MAX: usize = 1 << 20;
 
 /// Anki's maximum review interval (`deck_config.maxIvl` default and hard ceiling), in days.
-pub const ANKI_IVL_MAX_DAYS: i64 = 36_500;
+pub const ANKI_IVL_MAX_DAYS: u32 = 36_500;
 
-/// Default scheduling mode in Mata is `RwkvInstant` (dynamic GPU-ranked lowest-R queue).
+/// Probability clamp the reference applies to the instant head (`prob_clamp`).
+pub const PROB_CLAMP: f32 = 1e-5;
+
+/// Scheduling mode; RWKV-Instant is Mata's default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SchedulingMode {
     #[default]
@@ -62,8 +84,7 @@ pub enum Rating {
 impl Rating {
     pub const ALL: [Rating; 4] = [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy];
 
-    /// Maps an Anki `revlog.ease` value; `0` (manual reschedule) and out-of-range values are
-    /// not answers and yield `None`.
+    /// Maps an Anki `revlog.ease`; `0` (manual reschedule) and others are not answers.
     pub fn from_ease(ease: i64) -> Option<Rating> {
         match ease {
             1 => Some(Rating::Again),
@@ -79,107 +100,116 @@ impl Rating {
     }
 }
 
-/// Supported `JSchoreels/anki-rwkv` binary weight formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WeightFormat {
-    F32,
-    Int8,
-    T24,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardScore {
     pub card_id: i64,
-    /// Predicted probability of recall at the queried timestamp, strictly in `[0.0, 1.0]`.
+    /// RWKV-Instant recall probability (`1 - P(Again)`), clamped to `[1e-5, 1 - 1e-5]`.
     pub retrievability: f32,
 }
 
-impl CardScore {
-    pub fn new(card_id: i64, retrievability: f32) -> Self {
-        assert!(retrievability.is_finite(), "retrievability must be finite");
-        assert!(
-            (0.0..=1.0).contains(&retrievability),
-            "retrievability must be within [0.0, 1.0]"
-        );
-        Self {
-            card_id,
-            retrievability,
-        }
-    }
+/// One scored query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryOutput {
+    pub card_id: i64,
+    /// `1 - P(Again)`, clamped like the reference (`prob_clamp`).
+    pub retrievability: f32,
+    pub button_probabilities: [f32; 4],
+    pub curve: ReviewCurve,
 }
 
-/// Pluggable compute backend (Metal GPU on Apple targets, pure-Rust CPU fallback on server/CI).
+/// Batched query scoring (Metal GPU on Apple targets, the CPU reference elsewhere).
 pub trait ComputeBackend {
     fn name(&self) -> &'static str;
 
-    fn weights(&self) -> &WeightPackage;
+    /// SHA-256 of the weight file the backend runs.
+    fn model_hash(&self) -> &str;
 
-    /// Runs the query forward pass from each state, evaluates `head`, and returns the
-    /// forgetting-curve parameters plus `R(elapsed_days)` per card.
-    fn predict(
-        &self,
-        states: StateBatch<'_>,
-        elapsed_days: &[f32],
-        head: Head,
-    ) -> MataResult<Vec<Prediction>>;
-
-    /// Scores cards without review history (cold-start zero state) with the `RWKV-Instant` head.
-    fn score_batch(&self, card_ids: &[i64], elapsed_days: &[f32]) -> MataResult<Vec<CardScore>> {
-        validate_batch(card_ids.len(), elapsed_days)?;
-        let predictions = self.predict(StateBatch::Zero, elapsed_days, Head::Instant)?;
-        assert_eq!(
-            predictions.len(),
-            card_ids.len(),
-            "backend returned wrong batch length"
-        );
-        Ok(card_ids
-            .iter()
-            .zip(&predictions)
-            .map(|(&card_id, p)| CardScore::new(card_id, p.retrievability))
-            .collect())
-    }
+    /// Scores every row; outputs are in row order.
+    fn score(&self, rows: &[QueryRow]) -> MataResult<Vec<QueryOutput>>;
 }
 
-/// Pluggable spaced-repetition scheduler (`RwkvInstantScheduler`, `RwkvCurveScheduler`).
-pub trait Scheduler {
-    fn mode(&self) -> SchedulingMode;
-    fn rank_due_cards(
-        &self,
-        candidate_card_ids: &[i64],
-        now_epoch_ms: i64,
-    ) -> MataResult<Vec<CardScore>>;
-}
-
-/// Validates a scoring batch before any backend work: shared by every `ComputeBackend` so CPU
-/// and GPU reject identical inputs with identical errors.
-pub fn validate_batch(card_count: usize, elapsed_days: &[f32]) -> MataResult<()> {
-    if card_count != elapsed_days.len() {
-        return Err(MataError::InvalidInput(format!(
-            "batch length mismatch: {card_count} cards but {} elapsed_days",
-            elapsed_days.len()
-        )));
-    }
-    if card_count > SCORE_BATCH_MAX {
+/// Validates a scoring batch before backend work, so every backend rejects identical inputs
+/// with identical errors.
+pub fn validate_rows(model: &SrsModel, rows: &[QueryRow]) -> MataResult<()> {
+    if rows.len() > SCORE_BATCH_MAX {
         return Err(MataError::BoundExceeded {
             name: "score_batch_cards",
             limit: SCORE_BATCH_MAX,
         });
     }
-    validate_elapsed_days(elapsed_days)
-}
-
-pub(crate) fn validate_elapsed_days(elapsed_days: &[f32]) -> MataResult<()> {
-    for (index, &days) in elapsed_days.iter().enumerate() {
-        if !days.is_finite() {
+    let layers = model.module_layers();
+    for row in rows {
+        if row.features.len() != bundle::CARD_FEATURES
+            || row.features.iter().any(|v| !v.is_finite())
+        {
             return Err(MataError::InvalidInput(format!(
-                "elapsed_days[{index}] is not finite"
+                "card {}: features must be {} finite values",
+                row.card_id,
+                bundle::CARD_FEATURES
             )));
         }
-        if days < 0.0 {
-            return Err(MataError::InvalidInput(format!(
-                "elapsed_days[{index}] = {days} is negative"
-            )));
+        for (stream, state) in row.states.iter().enumerate() {
+            if let Some(state) = state {
+                let valid_shape = state.layers.len() == layers[stream]
+                    && state.layers.iter().all(|l| {
+                        l.time.x_shift.len() == bundle::D_MODEL
+                            && l.time.matrix.len()
+                                == bundle::HEADS * bundle::HEAD_SIZE * bundle::HEAD_SIZE
+                            && l.channel_shift.as_ref().is_none_or(|c| c.len() == bundle::D_MODEL)
+                    });
+                if !valid_shape {
+                    return Err(MataError::InvalidInput(format!(
+                        "card {}: state of stream {stream} does not match the model",
+                        row.card_id
+                    )));
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Pure-Rust reference backend: servers, CI, and the parity oracle for GPU backends.
+pub struct CpuBackend {
+    model: SrsModel,
+    model_hash: String,
+}
+
+impl CpuBackend {
+    pub fn new(bundle: &ModelBundle) -> MataResult<Self> {
+        Ok(Self {
+            model: SrsModel::new(bundle)?,
+            model_hash: bundle.model_hash().to_string(),
+        })
+    }
+
+    pub fn model(&self) -> &SrsModel {
+        &self.model
+    }
+}
+
+impl ComputeBackend for CpuBackend {
+    fn name(&self) -> &'static str {
+        "cpu"
+    }
+
+    fn model_hash(&self) -> &str {
+        &self.model_hash
+    }
+
+    fn score(&self, rows: &[QueryRow]) -> MataResult<Vec<QueryOutput>> {
+        validate_rows(&self.model, rows)?;
+        rows.iter()
+            .map(|row| {
+                let states: StreamStates<'_> = std::array::from_fn(|i| row.states[i].as_ref());
+                let heads = self.model.review(&row.features, states)?;
+                Ok(QueryOutput {
+                    card_id: row.card_id,
+                    retrievability: heads.retrievability.clamp(PROB_CLAMP, 1.0 - PROB_CLAMP),
+                    button_probabilities: heads.button_probabilities,
+                    curve: heads.curve,
+                })
+            })
+            .collect()
+    }
 }

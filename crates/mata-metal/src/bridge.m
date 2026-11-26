@@ -9,9 +9,8 @@
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
 @property(nonatomic, strong) id<MTLComputePipelineState> pipeline;
-@property(nonatomic, strong) id<MTLBuffer> tensors;
-@property(nonatomic, strong) id<MTLBuffer> fbuf;
-@property(nonatomic, strong) id<MTLBuffer> qbuf;
+@property(nonatomic, strong) id<MTLBuffer> weights;
+@property(nonatomic, strong) id<MTLBuffer> tables;
 @end
 
 @implementation MataMetalContext
@@ -53,9 +52,8 @@ static id<MTLBuffer> upload_verified(id<MTLDevice> device, const void *bytes, si
 }
 
 int32_t mata_metal_create(const char *shader_source, size_t shader_len,
-                          const MataMetalTensor *tensors, size_t tensor_count,
-                          const float *fbuf, size_t fbuf_len,
-                          const int8_t *qbuf, size_t qbuf_len,
+                          const float *weights, size_t weights_len,
+                          const uint32_t *tables, size_t tables_len,
                           void **out_ctx, char *err, size_t err_cap) {
     @autoreleasepool {
         *out_ctx = NULL;
@@ -76,9 +74,9 @@ int32_t mata_metal_create(const char *shader_source, size_t shader_len,
             write_error(err, err_cap, error.localizedDescription);
             return MATA_METAL_ERR_COMPILE;
         }
-        id<MTLFunction> function = [library newFunctionWithName:@"rwkv_predict"];
+        id<MTLFunction> function = [library newFunctionWithName:@"rwkv_query"];
         if (function == nil) {
-            write_error(err, err_cap, @"kernel rwkv_predict not found");
+            write_error(err, err_cap, @"kernel rwkv_query not found");
             return MATA_METAL_ERR_COMPILE;
         }
         id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
@@ -86,51 +84,50 @@ int32_t mata_metal_create(const char *shader_source, size_t shader_len,
             write_error(err, err_cap, error.localizedDescription);
             return MATA_METAL_ERR_COMPILE;
         }
-
         MataMetalContext *ctx = [[MataMetalContext alloc] init];
         ctx.device = device;
         ctx.queue = [device newCommandQueue];
         ctx.pipeline = pipeline;
-        int32_t rc = MATA_METAL_OK;
-        ctx.tensors = upload_verified(device, tensors, tensor_count * sizeof(MataMetalTensor), &rc);
-        if (rc != MATA_METAL_OK) {
-            write_error(err, err_cap, @"tensor table upload failed");
-            return rc;
-        }
-        ctx.fbuf = upload_verified(device, fbuf, fbuf_len * sizeof(float), &rc);
-        if (rc != MATA_METAL_OK) {
-            write_error(err, err_cap, @"f32 weight upload failed");
-            return rc;
-        }
-        ctx.qbuf = upload_verified(device, qbuf, qbuf_len, &rc);
-        if (rc != MATA_METAL_OK) {
-            write_error(err, err_cap, @"int8 weight upload failed");
-            return rc;
-        }
         if (ctx.queue == nil) {
             write_error(err, err_cap, @"failed to create command queue");
             return MATA_METAL_ERR_BUFFER;
+        }
+        int32_t rc = MATA_METAL_OK;
+        ctx.weights = upload_verified(device, weights, weights_len * sizeof(float), &rc);
+        if (rc != MATA_METAL_OK) {
+            write_error(err, err_cap, @"weight upload failed");
+            return rc;
+        }
+        ctx.tables = upload_verified(device, tables, tables_len * sizeof(uint32_t), &rc);
+        if (rc != MATA_METAL_OK) {
+            write_error(err, err_cap, @"offset table upload failed");
+            return rc;
         }
         *out_ctx = (__bridge_retained void *)ctx;
         return MATA_METAL_OK;
     }
 }
 
-int32_t mata_metal_predict(void *raw_ctx, const MataMetalParams *params,
-                           const float *states, size_t states_len,
-                           const float *elapsed, float *out, size_t out_len,
-                           char *err, size_t err_cap) {
+uint64_t mata_metal_max_buffer_length(void *raw_ctx) {
+    MataMetalContext *ctx = (__bridge MataMetalContext *)raw_ctx;
+    return (uint64_t)ctx.device.maxBufferLength;
+}
+
+int32_t mata_metal_query(void *raw_ctx, const MataMetalParams *params,
+                         const float *features, size_t features_len,
+                         const float *states, size_t states_len,
+                         const uint32_t *state_index, size_t state_index_len,
+                         float *out, size_t out_len, char *err, size_t err_cap) {
     @autoreleasepool {
         MataMetalContext *ctx = (__bridge MataMetalContext *)raw_ctx;
         id<MTLDevice> device = ctx.device;
-        size_t cards = params->cards;
-        if (cards == 0) {
+        if (params->cards == 0) {
             return MATA_METAL_OK;
         }
         int32_t rc = MATA_METAL_OK;
-        id<MTLBuffer> params_buf = upload_verified(device, params, sizeof(MataMetalParams), &rc);
+        id<MTLBuffer> features_buf = upload_verified(device, features, features_len * sizeof(float), &rc);
         if (rc != MATA_METAL_OK) {
-            write_error(err, err_cap, @"params upload failed");
+            write_error(err, err_cap, @"feature upload failed");
             return rc;
         }
         id<MTLBuffer> states_buf = upload_verified(device, states, states_len * sizeof(float), &rc);
@@ -138,37 +135,33 @@ int32_t mata_metal_predict(void *raw_ctx, const MataMetalParams *params,
             write_error(err, err_cap, @"state upload failed");
             return rc;
         }
-        id<MTLBuffer> elapsed_buf = upload_verified(device, elapsed, cards * sizeof(float), &rc);
+        id<MTLBuffer> index_buf = upload_verified(device, state_index, state_index_len * sizeof(uint32_t), &rc);
         if (rc != MATA_METAL_OK) {
-            write_error(err, err_cap, @"elapsed upload failed");
+            write_error(err, err_cap, @"state index upload failed");
             return rc;
         }
-        size_t scratch_len = cards * (size_t)params->scratch_stride * sizeof(float);
         size_t out_bytes = out_len * sizeof(float);
-        if (scratch_len > device.maxBufferLength || out_bytes > device.maxBufferLength) {
+        if (out_bytes > device.maxBufferLength) {
             write_error(err, err_cap, @"batch exceeds the device maxBufferLength");
             return MATA_METAL_ERR_BUFFER_TOO_LARGE;
         }
-        id<MTLBuffer> scratch_buf = [device newBufferWithLength:scratch_len options:MTLResourceStorageModePrivate];
         id<MTLBuffer> out_buf = [device newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
-        if (scratch_buf == nil || out_buf == nil) {
-            write_error(err, err_cap, @"failed to allocate scratch/output buffers");
+        if (out_buf == nil) {
+            write_error(err, err_cap, @"failed to allocate the output buffer");
             return MATA_METAL_ERR_BUFFER;
         }
-
         id<MTLCommandBuffer> command = [ctx.queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         [encoder setComputePipelineState:ctx.pipeline];
-        [encoder setBuffer:params_buf offset:0 atIndex:0];
-        [encoder setBuffer:ctx.tensors offset:0 atIndex:1];
-        [encoder setBuffer:ctx.fbuf offset:0 atIndex:2];
-        [encoder setBuffer:ctx.qbuf offset:0 atIndex:3];
+        [encoder setBytes:params length:sizeof(MataMetalParams) atIndex:0];
+        [encoder setBuffer:ctx.weights offset:0 atIndex:1];
+        [encoder setBuffer:ctx.tables offset:0 atIndex:2];
+        [encoder setBuffer:features_buf offset:0 atIndex:3];
         [encoder setBuffer:states_buf offset:0 atIndex:4];
-        [encoder setBuffer:elapsed_buf offset:0 atIndex:5];
-        [encoder setBuffer:scratch_buf offset:0 atIndex:6];
-        [encoder setBuffer:out_buf offset:0 atIndex:7];
+        [encoder setBuffer:index_buf offset:0 atIndex:5];
+        [encoder setBuffer:out_buf offset:0 atIndex:6];
         NSUInteger width = ctx.pipeline.threadExecutionWidth;
-        [encoder dispatchThreads:MTLSizeMake(cards, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+        [encoder dispatchThreads:MTLSizeMake(params->cards, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
         [encoder endEncoding];
         [command commit];
         [command waitUntilCompleted];

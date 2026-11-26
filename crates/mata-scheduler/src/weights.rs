@@ -1,490 +1,288 @@
+//! Parser for `anki-rwkv` export weight files (`weights.f32.bin`, `weights.int8.bin`).
+//!
+//! Layout (little-endian): magic, `u32` tensor count, then per tensor a `u16`-length UTF-8
+//! name, (int8 only) a `u8` encoding, a `u8` rank, `rank` × `u32` dims, and the values.
+//! Encoding 0 is raw `f32`; encoding 1 (rank 2 only) is one positive `f32` scale per row
+//! followed by `i8` codes in `[-127, 127]`, decoded as `code * scale`.
+
+use std::collections::BTreeMap;
+
 use mata_core::{MataError, MataResult};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::WeightFormat;
+const MAGIC_F32: &[u8] = b"ARWKVWEIGHTS1";
+const MAGIC_INT8: &[u8] = b"ARWKVWEIGHTS8PC1";
 
-pub const WEIGHT_PACKAGE_MAGIC: &[u8; 8] = b"ANKIRWKV";
-pub const WEIGHT_PACKAGE_VERSION: u32 = 1;
-pub const WEIGHT_PACKAGE_HEADER_BYTES: usize = 32;
-pub const WEIGHT_PACKAGE_TRAILER_BYTES: usize = 4;
-pub const WEIGHT_PACKAGE_MIN_BYTES: usize =
-    WEIGHT_PACKAGE_HEADER_BYTES + WEIGHT_PACKAGE_TRAILER_BYTES;
-pub const WEIGHT_PACKAGE_BYTES_MAX: usize = 64 * 1024 * 1024;
-pub const D_MODEL_MAX: usize = 1024;
-pub const N_LAYER_MAX: usize = 32;
-pub const T24_RANK_MAX: usize = 64;
+/// Largest weight file Mata accepts. The biggest released export (the big model) is ~13 MiB;
+/// 64 MiB leaves room for future sizes while bounding allocation from untrusted input.
+pub const WEIGHT_FILE_BYTES_MAX: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightSummary {
-    pub format: WeightFormat,
-    pub d_model: u32,
-    pub n_layer: u32,
-    pub t24_rank: u32,
-    pub tensor_count: usize,
-    pub model_hash: String,
+/// Storage precision of an export weight file. Both decode to the same `f32` math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum WeightPrecision {
+    F32,
+    Int8,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum WeightMatrix {
-    F32 {
-        rows: usize,
-        cols: usize,
-        data: Vec<f32>,
-    },
-    Int8 {
-        rows: usize,
-        cols: usize,
-        scale: f32,
-        zero_point: i32,
-        data: Vec<i8>,
-    },
-    T24 {
-        rows: usize,
-        cols: usize,
-        rank: usize,
-        a: Vec<f32>,
-        b: Vec<f32>,
-    },
-}
-
-impl WeightMatrix {
-    pub fn rows(&self) -> usize {
+impl WeightPrecision {
+    /// File name of this precision inside an export bundle directory.
+    pub fn file_name(self) -> &'static str {
         match self {
-            Self::F32 { rows, .. } | Self::Int8 { rows, .. } | Self::T24 { rows, .. } => *rows,
-        }
-    }
-
-    pub fn cols(&self) -> usize {
-        match self {
-            Self::F32 { cols, .. } | Self::Int8 { cols, .. } | Self::T24 { cols, .. } => *cols,
+            WeightPrecision::F32 => "weights.f32.bin",
+            WeightPrecision::Int8 => "weights.int8.bin",
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct LayerWeights {
-    pub w_r: WeightMatrix,
-    pub w_k: WeightMatrix,
-    pub w_v: WeightMatrix,
-    pub w_ffn: WeightMatrix,
+pub(crate) struct Tensor {
+    pub(crate) shape: Vec<usize>,
+    pub(crate) values: Vec<f32>,
 }
 
+/// Every named tensor of one weight file, decoded to `f32`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct WeightPackage {
-    format: WeightFormat,
-    d_model: usize,
-    n_layer: usize,
-    t24_rank: usize,
-    model_hash: String,
-    layers: Vec<LayerWeights>,
-    head_instant: WeightMatrix,
-    head_curve: WeightMatrix,
+pub(crate) struct WeightMap {
+    pub(crate) precision: WeightPrecision,
+    pub(crate) tensors: BTreeMap<String, Tensor>,
 }
 
-impl WeightPackage {
-    pub fn from_bytes(bytes: &[u8]) -> MataResult<Self> {
-        if bytes.len() > WEIGHT_PACKAGE_BYTES_MAX {
+fn invalid(msg: impl Into<String>) -> MataError {
+    MataError::InvalidInput(format!("RWKV weights: {}", msg.into()))
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn bytes(&mut self, len: usize) -> MataResult<&'a [u8]> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| invalid("offset overflow"))?;
+        let bytes = self
+            .data
+            .get(self.offset..end)
+            .ok_or_else(|| invalid(format!("file ended early at byte {}", self.offset)))?;
+        self.offset = end;
+        Ok(bytes)
+    }
+
+    fn array<const N: usize>(&mut self) -> MataResult<[u8; N]> {
+        let mut out = [0; N];
+        out.copy_from_slice(self.bytes(N)?);
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> MataResult<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u16(&mut self) -> MataResult<u16> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> MataResult<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn f32(&mut self) -> MataResult<f32> {
+        Ok(f32::from_le_bytes(self.array()?))
+    }
+}
+
+impl WeightMap {
+    pub(crate) fn parse(data: &[u8]) -> MataResult<Self> {
+        if data.len() > WEIGHT_FILE_BYTES_MAX {
             return Err(MataError::BoundExceeded {
-                name: "weight_package_bytes",
-                limit: WEIGHT_PACKAGE_BYTES_MAX,
+                name: "rwkv_weight_file_bytes",
+                limit: WEIGHT_FILE_BYTES_MAX,
             });
         }
-        if bytes.len() < WEIGHT_PACKAGE_MIN_BYTES {
-            return Err(MataError::InvalidInput(format!(
-                "weight package too short: {} bytes (minimum {})",
-                bytes.len(),
-                WEIGHT_PACKAGE_MIN_BYTES
-            )));
-        }
-        if &bytes[0..8] != WEIGHT_PACKAGE_MAGIC {
-            return Err(MataError::InvalidInput(
-                "invalid weight package magic (expected ANKIRWKV)".to_string(),
-            ));
-        }
+        let precision = if data.starts_with(MAGIC_INT8) {
+            WeightPrecision::Int8
+        } else if data.starts_with(MAGIC_F32) {
+            WeightPrecision::F32
+        } else {
+            return Err(invalid("unknown file magic"));
+        };
+        let mut cursor = Cursor { data, offset: 0 };
+        cursor.bytes(match precision {
+            WeightPrecision::F32 => MAGIC_F32.len(),
+            WeightPrecision::Int8 => MAGIC_INT8.len(),
+        })?;
 
-        let version = read_u32_le(bytes, 8)?;
-        if version != WEIGHT_PACKAGE_VERSION {
-            return Err(MataError::InvalidInput(format!(
-                "unsupported weight package version {version} (expected {WEIGHT_PACKAGE_VERSION})"
-            )));
+        let count = cursor.u32()? as usize;
+        let mut tensors = BTreeMap::new();
+        for _ in 0..count {
+            let name_len = usize::from(cursor.u16()?);
+            let name = std::str::from_utf8(cursor.bytes(name_len)?)
+                .map_err(|_| invalid("tensor name is not UTF-8"))?
+                .to_string();
+            let encoding = match precision {
+                WeightPrecision::F32 => 0,
+                WeightPrecision::Int8 => cursor.u8()?,
+            };
+            let rank = usize::from(cursor.u8()?);
+            let mut shape = Vec::with_capacity(rank);
+            let mut len = 1_usize;
+            for _ in 0..rank {
+                let dim = cursor.u32()? as usize;
+                len = len
+                    .checked_mul(dim)
+                    .ok_or_else(|| invalid(format!("tensor {name} is too large")))?;
+                shape.push(dim);
+            }
+            // Every value takes at least one byte, so a length beyond the remaining input is
+            // malformed; checking first keeps allocation bounded by the file size.
+            if len > data.len() - cursor.offset {
+                return Err(invalid(format!("tensor {name} exceeds the file")));
+            }
+            let values = match encoding {
+                0 => (0..len).map(|_| cursor.f32()).collect::<MataResult<Vec<_>>>()?,
+                1 if rank == 2 && shape[0] > 0 && shape[1] > 0 => {
+                    let scales = (0..shape[0])
+                        .map(|_| cursor.f32())
+                        .collect::<MataResult<Vec<_>>>()?;
+                    if let Some(row) = scales.iter().position(|s| !s.is_finite() || *s <= 0.0) {
+                        return Err(invalid(format!("tensor {name} row {row} has invalid scale")));
+                    }
+                    let codes = cursor.bytes(len)?;
+                    let mut values = Vec::with_capacity(len);
+                    for (index, &byte) in codes.iter().enumerate() {
+                        let code = i8::from_le_bytes([byte]);
+                        if code == i8::MIN {
+                            return Err(invalid(format!("tensor {name} has code -128")));
+                        }
+                        values.push(f32::from(code) * scales[index / shape[1]]);
+                    }
+                    values
+                }
+                other => {
+                    return Err(invalid(format!(
+                        "tensor {name} has unsupported encoding {other}"
+                    )));
+                }
+            };
+            if let Some(index) = values.iter().position(|v| !v.is_finite()) {
+                return Err(invalid(format!("tensor {name} value {index} is not finite")));
+            }
+            if tensors.insert(name.clone(), Tensor { shape, values }).is_some() {
+                return Err(invalid(format!("duplicate tensor {name}")));
+            }
         }
-
-        // Verify IEEE CRC-32 before allocating tensor buffers.
-        let body_len = bytes.len() - WEIGHT_PACKAGE_TRAILER_BYTES;
-        let expected_crc = read_u32_le(bytes, body_len)?;
-        let actual_crc = crc32_ieee(&bytes[..body_len]);
-        if expected_crc != actual_crc {
-            return Err(MataError::InvalidInput(format!(
-                "weight package CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
-            )));
+        if cursor.offset != data.len() {
+            return Err(invalid("trailing bytes after the last tensor"));
         }
-
-        let format = parse_format(read_u32_le(bytes, 12)?)?;
-        let d_model = read_u32_le(bytes, 16)? as usize;
-        let n_layer = read_u32_le(bytes, 20)? as usize;
-        let t24_rank = read_u32_le(bytes, 24)? as usize;
-        let tensor_count = read_u32_le(bytes, 28)? as usize;
-
-        validate_header_dims(d_model, n_layer, t24_rank)?;
-        if tensor_count != tensor_count_for(n_layer) {
-            return Err(MataError::InvalidInput(format!(
-                "tensor_count {tensor_count} does not match n_layer={n_layer} (expected {})",
-                tensor_count_for(n_layer)
-            )));
-        }
-
-        let payload = &bytes[WEIGHT_PACKAGE_HEADER_BYTES..body_len];
-        let model_hash = sha256_hex(bytes);
-        let package = parse_payload(payload, format, d_model, n_layer, t24_rank, model_hash)?;
-        assert_eq!(package.layers.len(), n_layer);
-        Ok(package)
+        Ok(Self { precision, tensors })
     }
 
-    pub fn to_structured_bytes(&self) -> Vec<u8> {
-        let tensor_count = tensor_count_for(self.n_layer);
-        let mut out = Vec::new();
-        out.extend_from_slice(WEIGHT_PACKAGE_MAGIC);
-        out.extend_from_slice(&WEIGHT_PACKAGE_VERSION.to_le_bytes());
-        let fmt_tag: u32 = match self.format {
-            WeightFormat::F32 => 0,
-            WeightFormat::Int8 => 1,
-            WeightFormat::T24 => 2,
-        };
-        out.extend_from_slice(&fmt_tag.to_le_bytes());
-        out.extend_from_slice(&(self.d_model as u32).to_le_bytes());
-        out.extend_from_slice(&(self.n_layer as u32).to_le_bytes());
-        out.extend_from_slice(&(self.t24_rank as u32).to_le_bytes());
-        out.extend_from_slice(&(tensor_count as u32).to_le_bytes());
+    pub(crate) fn parameter_count(&self) -> usize {
+        self.tensors.values().map(|t| t.values.len()).sum()
+    }
 
-        for layer in &self.layers {
-            encode_matrix(&layer.w_r, &mut out);
-            encode_matrix(&layer.w_k, &mut out);
-            encode_matrix(&layer.w_v, &mut out);
-            encode_matrix(&layer.w_ffn, &mut out);
+    pub(crate) fn tensor(&self, name: &str, shape: &[usize]) -> MataResult<&Tensor> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing tensor {name}")))?;
+        if tensor.shape != shape {
+            return Err(invalid(format!(
+                "tensor {name} has shape {:?}, expected {shape:?}",
+                tensor.shape
+            )));
         }
-        encode_matrix(&self.head_instant, &mut out);
-        encode_matrix(&self.head_curve, &mut out);
+        Ok(tensor)
+    }
 
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+    /// A tensor whose shape the reference does not pin (lerp tables, bonus), checked by length.
+    pub(crate) fn values(&self, name: &str, len: usize) -> MataResult<Vec<f32>> {
+        let tensor = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing tensor {name}")))?;
+        if tensor.values.len() != len {
+            return Err(invalid(format!(
+                "tensor {name} has {} values, expected {len}",
+                tensor.values.len()
+            )));
+        }
+        Ok(tensor.values.clone())
+    }
+
+    pub(crate) fn has_prefix(&self, prefix: &str) -> bool {
+        self.tensors
+            .range(prefix.to_string()..)
+            .next()
+            .is_some_and(|(name, _)| name.starts_with(prefix))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod encode {
+    //! Writers for the export format, used to build small synthetic bundles in tests.
+    use super::*;
+
+    pub(crate) fn f32_file(tensors: &BTreeMap<String, Tensor>) -> Vec<u8> {
+        let mut out = MAGIC_F32.to_vec();
+        out.extend((tensors.len() as u32).to_le_bytes());
+        for (name, tensor) in tensors {
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend(name.as_bytes());
+            out.push(tensor.shape.len() as u8);
+            for dim in &tensor.shape {
+                out.extend((*dim as u32).to_le_bytes());
+            }
+            for value in &tensor.values {
+                out.extend(value.to_le_bytes());
+            }
+        }
         out
     }
-
-    pub fn summary(&self) -> WeightSummary {
-        WeightSummary {
-            format: self.format,
-            d_model: self.d_model as u32,
-            n_layer: self.n_layer as u32,
-            t24_rank: self.t24_rank as u32,
-            tensor_count: tensor_count_for(self.n_layer),
-            model_hash: self.model_hash.clone(),
-        }
-    }
-
-    pub fn format(&self) -> WeightFormat {
-        self.format
-    }
-
-    pub fn d_model(&self) -> usize {
-        self.d_model
-    }
-
-    pub fn n_layer(&self) -> usize {
-        self.n_layer
-    }
-
-    pub fn t24_rank(&self) -> usize {
-        self.t24_rank
-    }
-
-    pub fn model_hash(&self) -> &str {
-        &self.model_hash
-    }
-
-    pub fn layers(&self) -> &[LayerWeights] {
-        &self.layers
-    }
-
-    pub fn head_instant(&self) -> &WeightMatrix {
-        &self.head_instant
-    }
-
-    pub fn head_curve(&self) -> &WeightMatrix {
-        &self.head_curve
-    }
 }
 
-/// Four `d_model x d_model` tensors per layer (receptance, key, value, channel-mix) followed
-/// by the `RWKV-Instant` and `RWKV-Curve` heads (`d_model x 2` each).
-fn tensor_count_for(n_layer: usize) -> usize {
-    n_layer * 4 + 2
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320_u32 & mask);
-        }
-    }
-    !crc
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for &b in digest.as_slice() {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
-}
-
-fn validate_header_dims(d_model: usize, n_layer: usize, t24_rank: usize) -> MataResult<()> {
-    if d_model == 0 || d_model > D_MODEL_MAX {
-        return Err(MataError::InvalidInput(format!(
-            "d_model {d_model} out of valid range 1..={D_MODEL_MAX}"
-        )));
-    }
-    if n_layer == 0 || n_layer > N_LAYER_MAX {
-        return Err(MataError::InvalidInput(format!(
-            "n_layer {n_layer} out of valid range 1..={N_LAYER_MAX}"
-        )));
-    }
-    if t24_rank > T24_RANK_MAX {
-        return Err(MataError::InvalidInput(format!(
-            "t24_rank {t24_rank} exceeds limit {T24_RANK_MAX}"
-        )));
-    }
-    Ok(())
-}
-
-fn parse_format(fmt_tag: u32) -> MataResult<WeightFormat> {
-    match fmt_tag {
-        0 => Ok(WeightFormat::F32),
-        1 => Ok(WeightFormat::Int8),
-        2 => Ok(WeightFormat::T24),
-        other => Err(MataError::InvalidInput(format!(
-            "unknown weight format tag {other}"
-        ))),
-    }
-}
-
-fn parse_payload(
-    payload: &[u8],
-    format: WeightFormat,
-    d_model: usize,
-    n_layer: usize,
-    t24_rank: usize,
-    model_hash: String,
-) -> MataResult<WeightPackage> {
-    if format == WeightFormat::T24 && t24_rank == 0 {
-        return Err(MataError::InvalidInput(
-            "t24_rank must be >= 1 for T24 weights".to_string(),
-        ));
+    #[test]
+    fn rejects_unknown_magic_and_trailing_bytes() {
+        assert!(WeightMap::parse(b"ANKIRWKV\x01\0\0\0").is_err());
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "x".to_string(),
+            Tensor {
+                shape: vec![2],
+                values: vec![1.0, 2.0],
+            },
+        );
+        let mut file = encode::f32_file(&tensors);
+        let parsed = WeightMap::parse(&file).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parsed.parameter_count(), 2);
+        file.push(0);
+        assert!(WeightMap::parse(&file).is_err());
     }
 
-    let mut cursor = 0usize;
-    let mut layers = Vec::with_capacity(n_layer);
-    for _ in 0..n_layer {
-        let w_r = decode_matrix(payload, &mut cursor, format, d_model, d_model)?;
-        let w_k = decode_matrix(payload, &mut cursor, format, d_model, d_model)?;
-        let w_v = decode_matrix(payload, &mut cursor, format, d_model, d_model)?;
-        let w_ffn = decode_matrix(payload, &mut cursor, format, d_model, d_model)?;
-        layers.push(LayerWeights {
-            w_r,
-            w_k,
-            w_v,
-            w_ffn,
-        });
+    #[test]
+    fn decodes_int8_rows_with_scales() {
+        let mut file = MAGIC_INT8.to_vec();
+        file.extend(1u32.to_le_bytes());
+        file.extend(1u16.to_le_bytes());
+        file.push(b'w');
+        file.push(1); // encoding
+        file.push(2); // rank
+        file.extend(2u32.to_le_bytes());
+        file.extend(2u32.to_le_bytes());
+        file.extend(0.5f32.to_le_bytes());
+        file.extend(0.25f32.to_le_bytes());
+        file.extend([2u8, 254u8, 4u8, 0u8]); // 2, -2, 4, 0
+        let parsed = WeightMap::parse(&file).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parsed.precision, WeightPrecision::Int8);
+        assert_eq!(parsed.tensors["w"].values, vec![1.0, -1.0, 1.0, 0.0]);
+        let last = file.len() - 1;
+        file[last] = 0x80; // -128 is reserved
+        assert!(WeightMap::parse(&file).is_err());
     }
-
-    let head_instant = decode_matrix(payload, &mut cursor, format, d_model, 2)?;
-    let head_curve = decode_matrix(payload, &mut cursor, format, d_model, 2)?;
-
-    if cursor != payload.len() {
-        return Err(MataError::InvalidInput(format!(
-            "trailing bytes in weight payload: consumed {cursor} of {} bytes",
-            payload.len()
-        )));
-    }
-
-    Ok(WeightPackage {
-        format,
-        d_model,
-        n_layer,
-        t24_rank,
-        model_hash,
-        layers,
-        head_instant,
-        head_curve,
-    })
-}
-
-fn decode_matrix(
-    payload: &[u8],
-    cursor: &mut usize,
-    format: WeightFormat,
-    expected_rows: usize,
-    expected_cols: usize,
-) -> MataResult<WeightMatrix> {
-    let rows = read_u32_le(payload, *cursor)? as usize;
-    let cols = read_u32_le(payload, *cursor + 4)? as usize;
-    *cursor += 8;
-
-    if rows != expected_rows || cols != expected_cols {
-        return Err(MataError::InvalidInput(format!(
-            "tensor shape mismatch: got ({rows}, {cols}), expected ({expected_rows}, {expected_cols})"
-        )));
-    }
-
-    let elem_count = rows
-        .checked_mul(cols)
-        .ok_or_else(|| MataError::InvalidInput("tensor element count overflow".to_string()))?;
-
-    match format {
-        WeightFormat::F32 => {
-            let data = read_f32_vec(payload, cursor, elem_count)?;
-            Ok(WeightMatrix::F32 { rows, cols, data })
-        }
-        WeightFormat::Int8 => {
-            let scale = read_f32_le(payload, *cursor)?;
-            let zero_point = read_i32_le(payload, *cursor + 4)?;
-            *cursor += 8;
-            if !scale.is_finite() || scale <= 0.0 {
-                return Err(MataError::InvalidInput(format!(
-                    "invalid Int8 scale {scale} (must be finite and > 0)"
-                )));
-            }
-            let bytes = take_slice(payload, cursor, elem_count)?;
-            let data: Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
-            Ok(WeightMatrix::Int8 {
-                rows,
-                cols,
-                scale,
-                zero_point,
-                data,
-            })
-        }
-        WeightFormat::T24 => {
-            let rank = read_u32_le(payload, *cursor)? as usize;
-            *cursor += 4;
-            if rank == 0 || rank > rows.min(cols) || rank > T24_RANK_MAX {
-                return Err(MataError::InvalidInput(format!(
-                    "invalid T24 rank {rank} for shape ({rows}, {cols})"
-                )));
-            }
-            let a = read_f32_vec(payload, cursor, rows * rank)?;
-            let b = read_f32_vec(payload, cursor, rank * cols)?;
-            Ok(WeightMatrix::T24 {
-                rows,
-                cols,
-                rank,
-                a,
-                b,
-            })
-        }
-    }
-}
-
-fn encode_matrix(mat: &WeightMatrix, out: &mut Vec<u8>) {
-    match mat {
-        WeightMatrix::F32 { rows, cols, data } => {
-            out.extend_from_slice(&(*rows as u32).to_le_bytes());
-            out.extend_from_slice(&(*cols as u32).to_le_bytes());
-            for &v in data {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        WeightMatrix::Int8 {
-            rows,
-            cols,
-            scale,
-            zero_point,
-            data,
-        } => {
-            out.extend_from_slice(&(*rows as u32).to_le_bytes());
-            out.extend_from_slice(&(*cols as u32).to_le_bytes());
-            out.extend_from_slice(&scale.to_le_bytes());
-            out.extend_from_slice(&zero_point.to_le_bytes());
-            for &q in data {
-                out.push(q as u8);
-            }
-        }
-        WeightMatrix::T24 {
-            rows,
-            cols,
-            rank,
-            a,
-            b,
-        } => {
-            out.extend_from_slice(&(*rows as u32).to_le_bytes());
-            out.extend_from_slice(&(*cols as u32).to_le_bytes());
-            out.extend_from_slice(&(*rank as u32).to_le_bytes());
-            for &v in a {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for &v in b {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> MataResult<u32> {
-    let end = offset.checked_add(4).ok_or_else(|| {
-        MataError::InvalidInput("unexpected integer overflow in weight offset".to_string())
-    })?;
-    let slice = bytes.get(offset..end).ok_or_else(|| {
-        MataError::InvalidInput(format!(
-            "truncated weight package at offset {offset} (need 4 bytes, len={})",
-            bytes.len()
-        ))
-    })?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_i32_le(bytes: &[u8], offset: usize) -> MataResult<i32> {
-    Ok(read_u32_le(bytes, offset)? as i32)
-}
-
-fn read_f32_le(bytes: &[u8], offset: usize) -> MataResult<f32> {
-    Ok(f32::from_bits(read_u32_le(bytes, offset)?))
-}
-
-fn take_slice<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> MataResult<&'a [u8]> {
-    let end = cursor
-        .checked_add(len)
-        .ok_or_else(|| MataError::InvalidInput("weight payload offset overflow".to_string()))?;
-    let slice = bytes.get(*cursor..end).ok_or_else(|| {
-        MataError::InvalidInput(format!(
-            "truncated weight payload: needed {len} bytes at offset {}, len={}",
-            *cursor,
-            bytes.len()
-        ))
-    })?;
-    *cursor = end;
-    Ok(slice)
-}
-
-fn read_f32_vec(bytes: &[u8], cursor: &mut usize, count: usize) -> MataResult<Vec<f32>> {
-    let byte_len = count
-        .checked_mul(4)
-        .ok_or_else(|| MataError::InvalidInput("f32 byte length overflow".to_string()))?;
-    let raw = take_slice(bytes, cursor, byte_len)?;
-    let mut out = Vec::with_capacity(count);
-    for chunk in raw.as_chunks::<4>().0 {
-        let val = f32::from_le_bytes(*chunk);
-        if !val.is_finite() {
-            return Err(MataError::InvalidInput(
-                "weight package contains non-finite float (NaN or Inf)".to_string(),
-            ));
-        }
-        out.push(val);
-    }
-    Ok(out)
 }

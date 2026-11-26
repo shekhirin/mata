@@ -3,40 +3,17 @@
 
 use std::ffi::{c_char, c_void};
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Tensor {
-    pub kind: u32,
-    pub rows: u32,
-    pub cols: u32,
-    pub rank: u32,
-    pub offset_a: u32,
-    pub offset_b: u32,
-    pub scale: f32,
-    pub zero_point: f32,
-}
-
+/// Mirrors `MataMetalParams` (bridge.h) and `Params` (rwkv.metal).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Params {
     pub cards: u32,
-    pub d_model: u32,
-    pub n_layer: u32,
-    pub head_tensor: u32,
-    pub has_states: u32,
-    pub basis_offset: u32,
-    pub scratch_stride: u32,
-    pub pad: u32,
-    pub stability_log_range: f32,
-    pub decay_min: f32,
-    pub decay_max: f32,
-    pub stability_retention: f32,
-    pub rms_epsilon: f32,
+    pub n_steps: u32,
+    pub steps_at: u32,
+    pub global_at: u32,
+    pub layers_at: u32,
+    pub pad: [u32; 3],
 }
-
-pub const KIND_F32: u32 = 0;
-pub const KIND_INT8: u32 = 1;
-pub const KIND_T24: u32 = 2;
 
 pub const OK: i32 = 0;
 pub const ERR_NO_DEVICE: i32 = 1;
@@ -48,28 +25,31 @@ unsafe extern "C" {
     fn mata_metal_create(
         shader_source: *const c_char,
         shader_len: usize,
-        tensors: *const Tensor,
-        tensor_count: usize,
-        fbuf: *const f32,
-        fbuf_len: usize,
-        qbuf: *const i8,
-        qbuf_len: usize,
+        weights: *const f32,
+        weights_len: usize,
+        tables: *const u32,
+        tables_len: usize,
         out_ctx: *mut *mut c_void,
         err: *mut c_char,
         err_cap: usize,
     ) -> i32;
 
-    fn mata_metal_predict(
+    fn mata_metal_query(
         ctx: *mut c_void,
         params: *const Params,
+        features: *const f32,
+        features_len: usize,
         states: *const f32,
         states_len: usize,
-        elapsed: *const f32,
+        state_index: *const u32,
+        state_index_len: usize,
         out: *mut f32,
         out_len: usize,
         err: *mut c_char,
         err_cap: usize,
     ) -> i32;
+
+    fn mata_metal_max_buffer_length(ctx: *mut c_void) -> u64;
 
     fn mata_metal_destroy(ctx: *mut c_void);
 }
@@ -90,27 +70,20 @@ fn message(buf: &[u8]) -> String {
 }
 
 impl Context {
-    pub fn create(
-        shader: &str,
-        tensors: &[Tensor],
-        fbuf: &[f32],
-        qbuf: &[i8],
-    ) -> Result<Self, BridgeError> {
+    pub fn create(shader: &str, weights: &[f32], tables: &[u32]) -> Result<Self, BridgeError> {
         let mut raw: *mut c_void = std::ptr::null_mut();
         let mut err = [0_u8; ERR_CAP];
         // SAFETY: every pointer/length pair comes from a live slice for the duration of the
-        // call; the bridge copies the data into its own buffers and only writes `raw` and at
-        // most `ERR_CAP` bytes of `err`.
+        // call; the bridge copies the data into Metal buffers before returning and writes at
+        // most `ERR_CAP` bytes (NUL-terminated) into `err`. `raw` is only written on success.
         let code = unsafe {
             mata_metal_create(
                 shader.as_ptr().cast(),
                 shader.len(),
-                tensors.as_ptr(),
-                tensors.len(),
-                fbuf.as_ptr(),
-                fbuf.len(),
-                qbuf.as_ptr(),
-                qbuf.len(),
+                weights.as_ptr(),
+                weights.len(),
+                tables.as_ptr(),
+                tables.len(),
                 &mut raw,
                 err.as_mut_ptr().cast(),
                 ERR_CAP,
@@ -127,30 +100,38 @@ impl Context {
         Ok(Self { raw })
     }
 
-    /// Runs the kernel; `states` is empty when `params.has_states == 0`.
-    pub fn predict(
+    pub fn max_buffer_bytes(&self) -> u64 {
+        // SAFETY: `self.raw` is a live context created by `mata_metal_create`.
+        unsafe { mata_metal_max_buffer_length(self.raw) }
+    }
+
+    pub fn query(
         &self,
         params: &Params,
+        features: &[f32],
         states: &[f32],
-        elapsed: &[f32],
+        state_index: &[u32],
         out: &mut [f32],
     ) -> Result<(), BridgeError> {
-        assert_eq!(elapsed.len(), params.cards as usize);
-        assert_eq!(out.len(), elapsed.len() * 3);
-        if params.has_states == 0 {
-            assert!(states.is_empty());
-        }
+        let cards = params.cards as usize;
+        assert_eq!(features.len(), cards * 92);
+        assert_eq!(state_index.len(), cards * 5);
+        assert_eq!(out.len(), cards * crate::apple::OUT_STRIDE);
         let mut err = [0_u8; ERR_CAP];
-        // SAFETY: `self.raw` is a live context created by `mata_metal_create`; slices are valid
-        // for their lengths and `out` is writable for `out.len()` floats. The bridge only reads
-        // context state and MTLCommandQueue is thread-safe, so shared access is sound.
+        // SAFETY: `self.raw` is a live context; every slice is valid for its length and `out`
+        // is writable for `out.len()` floats. The bridge reads the inputs, runs one blocking
+        // dispatch, and copies exactly `out.len()` floats back. The kernel indexes `states`
+        // only at offsets taken from `state_index`, which `apple.rs` builds in bounds.
         let code = unsafe {
-            mata_metal_predict(
+            mata_metal_query(
                 self.raw,
                 params,
+                features.as_ptr(),
+                features.len(),
                 states.as_ptr(),
                 states.len(),
-                elapsed.as_ptr(),
+                state_index.as_ptr(),
+                state_index.len(),
                 out.as_mut_ptr(),
                 out.len(),
                 err.as_mut_ptr().cast(),

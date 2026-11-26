@@ -53,51 +53,31 @@ def _col_paths(ctx: E2EContext, name: str = "col") -> tuple[Path, Path, Path]:
     return anki_db, sidecar_db, media_dir
 
 
-def _resolve_rwkv_weights(
-    ctx: E2EContext,
-    fmt: str,
-    *,
-    d_model: int = 32,
-    n_layer: int = 2,
-    t24_rank: int = 2,
-) -> Path:
-    fmt_lower = fmt.lower()
-    rwkv_dir = ctx.e2e_root / "fixtures" / "rwkv"
-    if rwkv_dir.is_dir():
-        for ext in ("*.rwkv", "*.bin", "*.weights"):
-            for candidate in sorted(rwkv_dir.glob(ext)):
-                if fmt_lower in candidate.name.lower():
-                    return candidate
+def _resolve_rwkv_weights(ctx: E2EContext, fmt: str, **_legacy: object) -> dict:
+    """Synthetic anki-rwkv export bundle for `fmt` ("F32"/"Int8"; the retired "T24" maps to
+    the Tiny family's F32 weights)."""
+    precision = "Int8" if fmt == "Int8" else "F32"
+    card_layers = 1 if fmt == "T24" else 2
+    out_dir = ctx.make_subdir(f"rwkv_bundle_c{card_layers}")
+    if not (out_dir / "manifest.json").is_file():
+        driver_client.call_json(
+            "sched-synth-bundle",
+            {"dir": str(out_dir), "seed": 2026, "card_layers": card_layers},
+            features=("scheduler-api",),
+        )
+    return {"bundle_dir": str(out_dir), "precision": precision}
 
-    out_path = ctx.temp_path(f"synth_{fmt_lower}_d{d_model}_l{n_layer}.rwkv")
-    if out_path.is_file():
-        return out_path
 
-    rng = random.Random(hash((fmt_lower, d_model, n_layer, t24_rank)) & 0xFFFFFFFF)
-    fmt_code = {"f32": 1, "int8": 2, "t24": 3}[fmt_lower]
-    tensor_len = d_model * n_layer * 4
+def _reference_bundle(name: str, precision: str = "F32") -> "dict | None":
+    """A real anki-rwkv release bundle (MATA_RWKV_REFERENCE_DIR, else ~/projects/oss/anki-rwkv)."""
+    import os
 
-    body = bytearray()
-    body.extend(b"ANKIRWKV")
-    body.extend(struct.pack("<IIIIII", 1, fmt_code, d_model, n_layer, t24_rank, tensor_len))
-
-    if fmt_code == 1:
-        for _ in range(tensor_len):
-            body.extend(struct.pack("<f", rng.uniform(-0.25, 0.25)))
-    elif fmt_code == 2:
-        scale = 0.01
-        zero_point = 0
-        body.extend(struct.pack("<fi", scale, zero_point))
-        body.extend(bytes(rng.randint(0, 255) for _ in range(tensor_len)))
-    else:
-        rank_elems = d_model * t24_rank * n_layer
-        for _ in range(rank_elems):
-            body.extend(struct.pack("<f", rng.uniform(-0.2, 0.2)))
-
-    crc = zlib.crc32(body) & 0xFFFFFFFF
-    body.extend(struct.pack("<I", crc))
-    out_path.write_bytes(bytes(body))
-    return out_path
+    root = os.environ.get("MATA_RWKV_REFERENCE_DIR") or os.path.expanduser("~/projects/oss/anki-rwkv")
+    d = Path(root) / "qt" / "aqt" / "rwkv_inference" / name
+    if not (d / "manifest.json").is_file():
+        print(f"SKIP: reference model {name} not found (set MATA_RWKV_REFERENCE_DIR)")
+        return None
+    return {"bundle_dir": str(d), "precision": precision}
 
 
 def _seed_lapis_server_via_sync(
@@ -876,7 +856,7 @@ def test_t3_08_rwkv_instant_shadow_undo(ctx: E2EContext) -> None:
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(weights_path),
+            **weights_path,
             "candidate_card_ids": [cid],
             "now_epoch_ms": BASE_CLOCK_MS,
         },
@@ -992,7 +972,7 @@ def test_t3_09_rwkv_curve_undo_rereview(ctx: E2EContext) -> None:
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(weights_path),
+            **weights_path,
             "card_id": cid,
             "rating": 2,
             "target_retention": 0.9,
@@ -1010,7 +990,7 @@ def test_t3_09_rwkv_curve_undo_rereview(ctx: E2EContext) -> None:
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(weights_path),
+            **weights_path,
             "card_id": cid,
             "rating": 4,
             "target_retention": 0.9,
@@ -1103,11 +1083,11 @@ def test_t3_10_fsrs5_review_undo_sanity(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.1",
     features=("R2.1", "R2.2", "R2.3"),
-    desc="Load T24 weights -> extract features from Collection revlog -> CPU score deterministic",
+    desc="Load Tiny bundle -> extract features from Collection revlog -> CPU score deterministic",
 )
 def test_t3_11_t24_revlog_cpu_deterministic(ctx: E2EContext) -> None:
     weights_path = _resolve_rwkv_weights(ctx, "T24")
-    loaded = _sched("sched-load-weights", {"weights_path": str(weights_path)})
+    loaded = _sched("sched-load-weights", {**weights_path})
     assert loaded is not None
 
     anki_db, sidecar_db, _ = _col_paths(ctx)
@@ -1171,7 +1151,7 @@ def test_t3_11_t24_revlog_cpu_deterministic(ctx: E2EContext) -> None:
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(weights_path),
+            **weights_path,
             "candidate_card_ids": card_ids,
             "now_epoch_ms": BASE_CLOCK_MS + 3 * DAY_MS,
         },
@@ -1181,7 +1161,7 @@ def test_t3_11_t24_revlog_cpu_deterministic(ctx: E2EContext) -> None:
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(weights_path),
+            **weights_path,
             "candidate_card_ids": card_ids,
             "now_epoch_ms": BASE_CLOCK_MS + 3 * DAY_MS,
         },
@@ -1195,7 +1175,7 @@ def test_t3_11_t24_revlog_cpu_deterministic(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.7",
     features=("R2.1", "R2.7", "R2.8"),
-    desc="Load F32/Int8/T24 -> score Collection cards on Metal GPU vs CPU within tolerance",
+    desc="Load F32/Int8/Tiny bundles -> score cards on Metal GPU vs CPU within tolerance",
 )
 def test_t3_12_metal_vs_cpu_parity_all_formats(ctx: E2EContext) -> None:
     spec = json.loads(
@@ -1209,12 +1189,12 @@ def test_t3_12_metal_vs_cpu_parity_all_formats(ctx: E2EContext) -> None:
         tol = float(spec["tolerances"][fmt])
         cpu_res = _sched(
             "sched-cpu-score",
-            {"weights_path": str(wpath), "card_ids": card_ids, "elapsed_days": elapsed_days},
+            {**wpath, "card_ids": card_ids, "elapsed_days": elapsed_days},
         )
         parity_res = _metal(
             "sched-metal-parity",
             {
-                "weights_path": str(wpath),
+                **wpath,
                 "card_ids": card_ids,
                 "elapsed_days": elapsed_days,
                 "tolerance": tol,
@@ -1270,7 +1250,7 @@ def test_t3_13_rwkv_instant_shadow_sync_delta(ctx: E2EContext) -> None:
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(weights_path),
+            **weights_path,
             "candidate_card_ids": [cid],
             "now_epoch_ms": BASE_CLOCK_MS + DAY_MS,
         },
@@ -1330,12 +1310,12 @@ def test_t3_13_rwkv_instant_shadow_sync_delta(ctx: E2EContext) -> None:
 def test_t3_14_rwkv_missing_weights_fsrs_fallback(ctx: E2EContext) -> None:
     anki_db, sidecar_db, _ = _col_paths(ctx)
     _core("core-init-open", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
-    missing_path = ctx.temp_path("does_not_exist.rwkv")
+    missing_path = {"bundle_dir": str(ctx.temp_path("does_not_exist_bundle"))}
 
     # Missing RWKV weights must fail cleanly without corrupting sidecar or SQLite.
     bad = driver_client.call_json(
         "sched-load-weights",
-        {"weights_path": str(missing_path)},
+        {**missing_path},
         features=("scheduler-api",),
         check=False,
     )
@@ -1363,7 +1343,11 @@ def test_t3_14_rwkv_missing_weights_fsrs_fallback(ctx: E2EContext) -> None:
     desc="RWKV-Curve schedules card >=10 days ahead -> search prop:ivl>=10",
 )
 def test_t3_15_rwkv_curve_search_prop_ivl(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    # Interval growth under repeated Easy is learned behaviour: random synthetic weights carry
+    # none, so this runs on the released two-head Small model (SM92).
+    weights_path = _reference_bundle("sm92")
+    if weights_path is None:
+        return
     anki_db, sidecar_db, _ = _col_paths(ctx)
     _core("core-init-open", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
     nt = _core(
@@ -1398,7 +1382,7 @@ def test_t3_15_rwkv_curve_search_prop_ivl(ctx: E2EContext) -> None:
             {
                 "anki_db_path": str(anki_db),
                 "sidecar_db_path": str(sidecar_db),
-                "weights_path": str(weights_path),
+                **weights_path,
                 "card_id": cid,
                 "rating": 4,
                 "target_retention": 0.75,
@@ -2345,7 +2329,7 @@ def test_t3_30_rwkv_instant_shadow_sync_to_peer(ctx: E2EContext) -> None:
             {
                 "anki_db_path": str(a_anki),
                 "sidecar_db_path": str(a_side),
-                "weights_path": str(weights_path),
+                **weights_path,
                 "candidate_card_ids": [cid],
                 "now_epoch_ms": BASE_CLOCK_MS + DAY_MS,
             },
@@ -2429,7 +2413,7 @@ def test_t3_31_rwkv_curve_sync_rebuild(ctx: E2EContext) -> None:
             {
                 "anki_db_path": str(a_anki),
                 "sidecar_db_path": str(a_side),
-                "weights_path": str(weights_path),
+                **weights_path,
                 "card_id": cid,
                 "rating": 3,
                 "target_retention": 0.9,
@@ -2461,7 +2445,7 @@ def test_t3_31_rwkv_curve_sync_rebuild(ctx: E2EContext) -> None:
             {
                 "anki_db_path": str(a_anki),
                 "sidecar_db_path": str(a_side),
-                "weights_path": str(weights_path),
+                **weights_path,
                 "candidate_card_ids": [cid],
                 "now_epoch_ms": BASE_CLOCK_MS + 3 * DAY_MS,
             },
@@ -2471,7 +2455,7 @@ def test_t3_31_rwkv_curve_sync_rebuild(ctx: E2EContext) -> None:
             {
                 "anki_db_path": str(b_anki),
                 "sidecar_db_path": str(b_side),
-                "weights_path": str(weights_path),
+                **weights_path,
                 "candidate_card_ids": [cid],
                 "now_epoch_ms": BASE_CLOCK_MS + 3 * DAY_MS,
             },
@@ -2581,7 +2565,7 @@ def test_t3_32_external_revlog_sync_rwkv_ingest(ctx: E2EContext) -> None:
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(weights_path),
+            **weights_path,
             "candidate_card_ids": [cid],
             "now_epoch_ms": BASE_CLOCK_MS + 3 * DAY_MS,
         },
@@ -2591,7 +2575,7 @@ def test_t3_32_external_revlog_sync_rwkv_ingest(ctx: E2EContext) -> None:
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(weights_path),
+            **weights_path,
             "candidate_card_ids": [cid],
             "now_epoch_ms": BASE_CLOCK_MS + 3 * DAY_MS,
         },

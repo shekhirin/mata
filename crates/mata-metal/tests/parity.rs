@@ -1,111 +1,128 @@
 #![cfg(target_vendor = "apple")]
+//! Metal vs CPU parity for the query forward pass, on synthetic Small/Tiny bundles at both
+//! precisions and (when a reference checkout is available) on the real SM98/SM92 models.
 
-use mata_metal::{MetalBackend, max_abs_diff};
+use std::path::PathBuf;
+
+use mata_core::{Collection, DeterministicClock, DeterministicRng, NewNote, TemplateSpec};
+use mata_metal::{METAL_CPU_TOLERANCE, MetalBackend, max_abs_diff};
+use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
-    ComputeBackend, CpuBackend, Head, MataError, StateBatch, WeightPackage, model,
+    ComputeBackend, CpuBackend, ModelBundle, QueryRow, Rating, RwkvEngine, SchedTiming,
+    SchedulerConfig, SchedulingMode, WeightPrecision, query_card, review_card,
 };
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../e2e/fixtures/rwkv");
+const T0: i64 = 1_700_000_000_000;
+const DAY: i64 = 86_400_000;
+const PROBES: [f32; 6] = [60.0, 3600.0, 86_400.0, 604_800.0, 2_592_000.0, 31_536_000.0];
 
-fn package(name: &str) -> WeightPackage {
-    let bytes = std::fs::read(format!("{FIXTURES}/synthetic_{name}.bin")).unwrap_or_default();
-    assert!(!bytes.is_empty(), "missing fixture synthetic_{name}.bin");
-    match WeightPackage::from_bytes(&bytes) {
-        Ok(p) => p,
-        Err(e) => panic!("fixture {name} failed to load: {e}"),
-    }
-}
-
-fn backends(name: &str) -> (CpuBackend, MetalBackend) {
-    let cpu = CpuBackend::new(package(name));
-    let metal = match MetalBackend::new(package(name)) {
-        Ok(m) => m,
-        Err(e) => panic!("Metal backend unavailable: {e}"),
+fn from_files(b: &mata_scheduler::synthetic::SyntheticBundle, precision: WeightPrecision) -> ModelBundle {
+    let w = match precision {
+        WeightPrecision::F32 => &b.weights_f32,
+        WeightPrecision::Int8 => &b.weights_int8,
     };
-    (cpu, metal)
+    ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, w).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn elapsed(n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| [0.0, 1e-5, 0.5, 3.0, 30.0, 10_000.0][i % 6] + i as f32 * 0.01)
-        .collect()
+/// Query rows for `cards` cards across several moments, with real recurrent history.
+fn rows(bundle: &ModelBundle, cards: usize, moments: usize) -> Vec<QueryRow> {
+    let clock = DeterministicClock::new(T0);
+    let mut col = Collection::open_in_memory(&clock).unwrap_or_else(|e| panic!("{e}"));
+    let deck = col.create_deck("Deck", &clock).unwrap_or_else(|e| panic!("{e}"));
+    let nt = col
+        .create_notetype(
+            "Basic",
+            &["Front".into(), "Back".into()],
+            &[TemplateSpec { name: "Card 1".into(), qfmt: "{{Front}}".into(), afmt: "{{Back}}".into() }],
+            &clock,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut rng = DeterministicRng::from_seed(1);
+    let mut ids = Vec::new();
+    for i in 0..cards {
+        let fields = [format!("w{i}"), format!("m{i}")];
+        let (_, added) = col
+            .add_note(
+                &NewNote { deck_id: deck.id, notetype_id: nt.id, fields: &fields, tags: &[], allow_duplicate: true },
+                &clock,
+                &mut rng,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        ids.push(added[0].id);
+    }
+    let mut engine = RwkvEngine::new(bundle).unwrap_or_else(|e| panic!("{e}"));
+    let config = SchedulerConfig::default();
+    // Leave a quarter of the cards new so cold-start (no state) rows are covered too.
+    for round in 0..3 {
+        for (i, &card) in ids.iter().enumerate().take(cards * 3 / 4) {
+            let now = T0 + DAY + round as i64 * 2 * DAY + i as i64 * 1000;
+            review_card(&mut col, &mut engine, SchedulingMode::RwkvInstant, card, Rating::ALL[(i + round) % 4], now, 2500, &config)
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+    let mut out = Vec::new();
+    for m in 0..moments {
+        let now = T0 + 8 * DAY + m as i64 * (DAY / 3);
+        let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+        for &card in &ids {
+            let (_, q) = query_card(&col, card).unwrap_or_else(|e| panic!("{e}"));
+            out.push(engine.query(&col, &q, now, &timing).unwrap_or_else(|e| panic!("{e}")));
+        }
+    }
+    out
+}
+
+fn parity(bundle: &ModelBundle, rows: &[QueryRow]) -> f32 {
+    let cpu = CpuBackend::new(bundle).unwrap_or_else(|e| panic!("{e}"));
+    let metal = MetalBackend::new(bundle).unwrap_or_else(|e| panic!("Metal unavailable: {e}"));
+    let a = cpu.score(rows).unwrap_or_else(|e| panic!("{e}"));
+    let b = metal.score(rows).unwrap_or_else(|e| panic!("{e}"));
+    let diff = max_abs_diff(&a, &b, &PROBES);
+    assert!(diff <= METAL_CPU_TOLERANCE, "Metal vs CPU {diff}");
+    // Repeated dispatches are bit-identical.
+    let again = metal.score(rows).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(b, again);
+    diff
 }
 
 #[test]
-fn zero_state_parity_all_formats_and_heads() {
-    for (name, tol) in [("f32", 1e-4_f32), ("int8", 1e-3), ("t24", 1e-3)] {
-        let (cpu, metal) = backends(name);
-        for n in [1_usize, 31, 257, 1025] {
-            let days = elapsed(n);
-            for head in [Head::Instant, Head::Curve] {
-                let c = cpu
-                    .predict(StateBatch::Zero, &days, head)
-                    .unwrap_or_default();
-                let m = metal
-                    .predict(StateBatch::Zero, &days, head)
-                    .unwrap_or_default();
-                assert_eq!(c.len(), n);
-                let diff = max_abs_diff(&c, &m);
-                assert!(diff <= tol, "{name} {head:?} n={n}: diff {diff} > {tol}");
-            }
+fn synthetic_small_and_tiny_parity_both_precisions() {
+    for layers in [2, 1] {
+        let files = synthetic_bundle(40 + layers as u64, layers);
+        for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
+            let bundle = from_files(&files, precision);
+            let rows = rows(&bundle, 24, 5);
+            let diff = parity(&bundle, &rows);
+            eprintln!("synthetic card_layers={layers} {precision:?}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
         }
     }
 }
 
 #[test]
-fn explicit_state_parity() {
-    let (cpu, metal) = backends("f32");
-    let n = 97;
-    let len = model::state_len(cpu.weights());
-    let states: Vec<f32> = (0..n * len)
-        .map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0)
-        .collect();
-    let days = elapsed(n);
-    let c = cpu
-        .predict(StateBatch::Explicit(&states), &days, Head::Instant)
-        .unwrap_or_default();
-    let m = metal
-        .predict(StateBatch::Explicit(&states), &days, Head::Instant)
-        .unwrap_or_default();
-    assert_eq!(c.len(), n);
-    assert!(max_abs_diff(&c, &m) <= 1e-4);
+fn empty_batch_and_shape_errors() {
+    let bundle = from_files(&synthetic_bundle(3, 2), WeightPrecision::F32);
+    let metal = MetalBackend::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
+    assert!(metal.score(&[]).unwrap_or_else(|e| panic!("{e}")).is_empty());
+    let mut bad = rows(&bundle, 2, 1);
+    bad[0].features.pop();
+    assert!(metal.score(&bad).is_err());
 }
 
 #[test]
-fn repeated_dispatches_are_bit_identical() {
-    let (_, metal) = backends("t24");
-    let days = elapsed(300);
-    let first = metal
-        .score_batch(&(0..300).collect::<Vec<_>>(), &days)
-        .unwrap_or_default();
-    assert_eq!(first.len(), 300);
-    for _ in 0..10 {
-        let next = metal
-            .score_batch(&(0..300).collect::<Vec<_>>(), &days)
-            .unwrap_or_default();
-        assert_eq!(next, first);
+fn real_models_parity_when_reference_available() {
+    let root = std::env::var_os("MATA_RWKV_REFERENCE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("projects/oss/anki-rwkv")));
+    let Some(dir) = root.map(|r| r.join("qt/aqt/rwkv_inference")).filter(|d| d.is_dir()) else {
+        eprintln!("SKIP: set MATA_RWKV_REFERENCE_DIR to an anki-rwkv checkout");
+        return;
+    };
+    for model in ["sm98", "sm92"] {
+        for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
+            let bundle = ModelBundle::load_dir(&dir.join(model), precision).unwrap_or_else(|e| panic!("{e}"));
+            let rows = rows(&bundle, 16, 4);
+            let diff = parity(&bundle, &rows);
+            eprintln!("{model} {precision:?}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
+        }
     }
-}
-
-#[test]
-fn rejects_invalid_batches_before_dispatch() {
-    let (_, metal) = backends("f32");
-    assert!(metal.score_batch(&[], &[]).is_ok_and(|s| s.is_empty()));
-    assert!(matches!(
-        metal.score_batch(&[1, 2], &[1.0]),
-        Err(MataError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        metal.score_batch(&[1], &[f32::NEG_INFINITY]),
-        Err(MataError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        metal.score_batch(&[1], &[-1.0]),
-        Err(MataError::InvalidInput(_))
-    ));
-    let huge = mata_scheduler::SCORE_BATCH_MAX + 1;
-    assert!(matches!(
-        metal.score_batch(&vec![0; huge], &vec![1.0; huge]),
-        Err(MataError::BoundExceeded { .. })
-    ));
 }

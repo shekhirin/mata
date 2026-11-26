@@ -22,3 +22,8 @@ mata-scheduler = { path = "../../crates/mata-scheduler", optional = true }
 mata-metal = { path = "../../crates/mata-metal", optional = true }
 prost = { version = "0.13", default-features = false, features = ["derive", "std"], optional = true }
 rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "serialize", "backup"], optional = true }
+
+# The scheduler runs real model forward passes over 10k-card batches in E2E workloads;
+# unoptimised builds are ~30x slower and exceed the harness's per-call timeout.
+[profile.dev.package."*"]
+opt-level = 3

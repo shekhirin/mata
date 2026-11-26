@@ -1,156 +1,107 @@
-use mata_scheduler::model::{self, DECAY_MAX, DECAY_MIN, RMS_NORM_EPSILON, STABILITY_RETENTION};
+use std::collections::BTreeMap;
+
 use mata_scheduler::{
-    ComputeBackend, Head, MataError, MataResult, Prediction, StateBatch, WeightMatrix,
-    WeightPackage, validate_batch, validate_states,
+    ComputeBackend, MataError, MataResult, ModelBundle, ModuleState, PROB_CLAMP,
+    QueryOutput, QueryRow, ReviewCurve, SrsModel, validate_rows,
 };
 
-use crate::ffi::{self, Context, Params, Tensor};
+use crate::ffi::{Context, ERR_BUFFER_TOO_LARGE, ERR_NO_DEVICE, Params};
 
 const SHADER_SOURCE: &str = include_str!("rwkv.metal");
+const FEATURES: usize = 92;
+const D_MODEL: usize = 64;
+/// Floats written per card: R, four button probabilities, 3 weights, 3 scales, 3 decays.
+pub(crate) const OUT_STRIDE: usize = 16;
+const ABSENT: u32 = u32::MAX;
 
 pub struct MetalBackend {
-    weights: WeightPackage,
+    model: SrsModel,
+    model_hash: String,
+    zero_features: Vec<usize>,
     context: Context,
-    basis_offset: u32,
+    params: Params,
 }
 
-/// Flattened weights in the layout `rwkv.metal` reads.
-struct Upload {
-    tensors: Vec<Tensor>,
-    fbuf: Vec<f32>,
-    qbuf: Vec<i8>,
-}
-
-fn offset(len: usize) -> MataResult<u32> {
-    u32::try_from(len).map_err(|_| MataError::BoundExceeded {
-        name: "metal_weight_elements",
-        limit: u32::MAX as usize,
-    })
-}
-
-impl Upload {
-    fn push(&mut self, matrix: &WeightMatrix) -> MataResult<()> {
-        let tensor = match matrix {
-            WeightMatrix::F32 { rows, cols, data } => {
-                let offset_a = offset(self.fbuf.len())?;
-                self.fbuf.extend_from_slice(data);
-                Tensor {
-                    kind: ffi::KIND_F32,
-                    rows: *rows as u32,
-                    cols: *cols as u32,
-                    offset_a,
-                    ..Tensor::default()
-                }
-            }
-            WeightMatrix::Int8 {
-                rows,
-                cols,
-                scale,
-                zero_point,
-                data,
-            } => {
-                let offset_a = offset(self.qbuf.len())?;
-                self.qbuf.extend_from_slice(data);
-                Tensor {
-                    kind: ffi::KIND_INT8,
-                    rows: *rows as u32,
-                    cols: *cols as u32,
-                    offset_a,
-                    scale: *scale,
-                    // Same i32 -> f32 conversion as the CPU reference.
-                    zero_point: *zero_point as f32,
-                    ..Tensor::default()
-                }
-            }
-            WeightMatrix::T24 {
-                rows,
-                cols,
-                rank,
-                a,
-                b,
-            } => {
-                let offset_a = offset(self.fbuf.len())?;
-                self.fbuf.extend_from_slice(a);
-                let offset_b = offset(self.fbuf.len())?;
-                self.fbuf.extend_from_slice(b);
-                Tensor {
-                    kind: ffi::KIND_T24,
-                    rows: *rows as u32,
-                    cols: *cols as u32,
-                    rank: *rank as u32,
-                    offset_a,
-                    offset_b,
-                    ..Tensor::default()
-                }
-            }
-        };
-        self.tensors.push(tensor);
-        Ok(())
+fn bridge_error(code: i32, message: String) -> MataError {
+    match code {
+        ERR_NO_DEVICE => MataError::NotFound(format!("Metal: {message}")),
+        ERR_BUFFER_TOO_LARGE => MataError::BoundExceeded {
+            name: "metal_buffer_bytes",
+            limit: usize::MAX,
+        },
+        _ => MataError::InvalidInput(format!("Metal error {code}: {message}")),
     }
 }
 
 impl MetalBackend {
-    pub fn new(weights: WeightPackage) -> MataResult<Self> {
-        let mut upload = Upload {
-            tensors: Vec::new(),
-            fbuf: Vec::new(),
-            qbuf: Vec::new(),
-        };
-        for layer in weights.layers() {
-            upload.push(&layer.w_r)?;
-            upload.push(&layer.w_k)?;
-            upload.push(&layer.w_v)?;
-            upload.push(&layer.w_ffn)?;
+    /// Compiles the kernel and uploads `bundle`'s weights once.
+    pub fn new(bundle: &ModelBundle) -> MataResult<Self> {
+        let model = SrsModel::new(bundle)?;
+        let flat = model.flat_layout();
+        // Table layout: [n_steps, steps (module, layer)…, global offsets…, layer offsets…].
+        let mut tables = vec![flat.steps.len() as u32];
+        let steps_at = tables.len() as u32;
+        for (module, layer) in &flat.steps {
+            tables.extend([*module, *layer]);
         }
-        upload.push(weights.head_instant())?;
-        upload.push(weights.head_curve())?;
-        let basis_offset = offset(upload.fbuf.len())?;
-        upload
-            .fbuf
-            .extend_from_slice(&model::feature_basis(weights.d_model()));
-        offset(upload.fbuf.len())?;
-        assert_eq!(upload.tensors.len(), weights.n_layer() * 4 + 2);
-
-        let context = Context::create(SHADER_SOURCE, &upload.tensors, &upload.fbuf, &upload.qbuf)
-            .map_err(bridge_error)?;
+        let global_at = tables.len() as u32;
+        tables.extend(&flat.global_offsets);
+        let layers_at = tables.len() as u32;
+        for row in &flat.layer_offsets {
+            tables.extend(row);
+        }
+        let context = Context::create(SHADER_SOURCE, &flat.values, &tables)
+            .map_err(|e| bridge_error(e.code, e.message))?;
         Ok(Self {
-            weights,
+            zero_features: model.spec().zero_features.clone(),
+            model,
+            model_hash: bundle.model_hash().to_string(),
             context,
-            basis_offset,
-        })
-    }
-
-    fn params(&self, cards: usize, head: Head, has_states: bool) -> MataResult<Params> {
-        let d = self.weights.d_model();
-        let rank = self.weights.t24_rank().max(1);
-        // Per-thread scratch: state copy, x, r, k, v, low-rank buffer (see rwkv.metal).
-        let scratch_stride = model::state_len(&self.weights) + 4 * d + rank;
-        Ok(Params {
-            cards: offset(cards)?,
-            d_model: d as u32,
-            n_layer: self.weights.n_layer() as u32,
-            head_tensor: (self.weights.n_layer() * 4 + usize::from(head == Head::Curve)) as u32,
-            has_states: u32::from(has_states),
-            basis_offset: self.basis_offset,
-            scratch_stride: offset(scratch_stride)?,
-            pad: 0,
-            stability_log_range: model::stability_log_range(),
-            decay_min: DECAY_MIN,
-            decay_max: DECAY_MAX,
-            stability_retention: STABILITY_RETENTION,
-            rms_epsilon: RMS_NORM_EPSILON,
+            params: Params {
+                cards: 0,
+                n_steps: flat.steps.len() as u32,
+                steps_at,
+                global_at,
+                layers_at,
+                pad: [0; 3],
+            },
         })
     }
 }
 
-fn bridge_error(err: ffi::BridgeError) -> MataError {
-    match err.code {
-        ffi::ERR_NO_DEVICE => MataError::NotFound(format!("Metal device: {}", err.message)),
-        ffi::ERR_BUFFER_TOO_LARGE => MataError::BoundExceeded {
-            name: "metal_buffer_bytes",
-            limit: 0,
-        },
-        code => MataError::InvalidInput(format!("Metal bridge error {code}: {}", err.message)),
+/// Distinct module states in one flat table; deck, preset and user states are shared by
+/// many cards, so each is uploaded once.
+#[derive(Default)]
+struct StateTable {
+    values: Vec<f32>,
+    /// First-layer shift bits → earlier holders `(row, stream, offset)`.
+    index: BTreeMap<Vec<u32>, Vec<(usize, usize, u32)>>,
+}
+
+impl StateTable {
+    fn offset_of(&mut self, state: &ModuleState, rows: &[QueryRow], owner: (usize, usize)) -> MataResult<u32> {
+        // Key on the first layer's shift; confirm equality with an earlier holder of it.
+        let key: Vec<u32> = state.layers[0].time.x_shift.iter().map(|v| v.to_bits()).collect();
+        let candidates = self.index.entry(key).or_default();
+        for &(row, stream, offset) in candidates.iter() {
+            if rows[row].states[stream].as_ref() == Some(state) {
+                return Ok(offset);
+            }
+        }
+        let offset = u32::try_from(self.values.len()).map_err(|_| MataError::BoundExceeded {
+            name: "metal_state_floats",
+            limit: u32::MAX as usize,
+        })?;
+        for layer in &state.layers {
+            self.values.extend(&layer.time.x_shift);
+            self.values.extend(&layer.time.matrix);
+            match &layer.channel_shift {
+                Some(shift) => self.values.extend(shift),
+                None => self.values.extend([0.0; D_MODEL]),
+            }
+        }
+        candidates.push((owner.0, owner.1, offset));
+        Ok(offset)
     }
 }
 
@@ -159,47 +110,70 @@ impl ComputeBackend for MetalBackend {
         "metal"
     }
 
-    fn weights(&self) -> &WeightPackage {
-        &self.weights
+    fn model_hash(&self) -> &str {
+        &self.model_hash
     }
 
-    fn predict(
-        &self,
-        states: StateBatch<'_>,
-        elapsed_days: &[f32],
-        head: Head,
-    ) -> MataResult<Vec<Prediction>> {
-        let cards = elapsed_days.len();
-        validate_batch(cards, elapsed_days)?;
-        validate_states(&self.weights, states, cards)?;
-        if cards == 0 {
+    fn score(&self, rows: &[QueryRow]) -> MataResult<Vec<QueryOutput>> {
+        validate_rows(&self.model, rows)?;
+        if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let (state_values, has_states) = match states {
-            StateBatch::Zero => (&[][..], false),
-            StateBatch::Explicit(values) => (values, true),
-        };
-        let params = self.params(cards, head, has_states)?;
-        let mut out = vec![0.0_f32; cards * 3];
-        self.context
-            .predict(&params, state_values, elapsed_days, &mut out)
-            .map_err(bridge_error)?;
-
-        let mut predictions = Vec::with_capacity(cards);
-        for chunk in out.as_chunks::<3>().0 {
-            let [stability_days, decay, retrievability] = *chunk;
-            // Paired read-back assertions on GPU output.
-            assert!(stability_days.is_finite() && stability_days > 0.0);
-            assert!(decay > 0.0 && decay < 1.0);
-            assert!(retrievability.is_finite());
-            assert!((0.0..=1.0).contains(&retrievability));
-            predictions.push(Prediction {
-                stability_days,
-                decay,
-                retrievability,
+        let mut features = Vec::with_capacity(rows.len() * FEATURES);
+        let mut index = Vec::with_capacity(rows.len() * 5);
+        let mut table = StateTable::default();
+        for (row_id, row) in rows.iter().enumerate() {
+            let start = features.len();
+            features.extend(&row.features);
+            for &i in &self.zero_features {
+                features[start + i] = 0.0;
+            }
+            for (stream, state) in row.states.iter().enumerate() {
+                index.push(match state {
+                    Some(state) => table.offset_of(state, rows, (row_id, stream))?,
+                    None => ABSENT,
+                });
+            }
+        }
+        let max_bytes = self.context.max_buffer_bytes();
+        let largest = [features.len(), table.values.len(), rows.len() * OUT_STRIDE]
+            .into_iter()
+            .max()
+            .unwrap_or(0) as u64
+            * 4;
+        if largest > max_bytes {
+            return Err(MataError::BoundExceeded {
+                name: "metal_buffer_bytes",
+                limit: usize::try_from(max_bytes).unwrap_or(usize::MAX),
             });
         }
-        assert_eq!(predictions.len(), cards);
-        Ok(predictions)
+        if table.values.is_empty() {
+            table.values.push(0.0);
+        }
+        let mut out = vec![0.0_f32; rows.len() * OUT_STRIDE];
+        let params = Params {
+            cards: u32::try_from(rows.len()).map_err(|_| MataError::BoundExceeded {
+                name: "score_batch_cards",
+                limit: u32::MAX as usize,
+            })?,
+            ..self.params
+        };
+        self.context
+            .query(&params, &features, &table.values, &index, &mut out)
+            .map_err(|e| bridge_error(e.code, e.message))?;
+        Ok(rows
+            .iter()
+            .zip(out.as_chunks::<OUT_STRIDE>().0)
+            .map(|(row, o)| QueryOutput {
+                card_id: row.card_id,
+                retrievability: o[0].clamp(PROB_CLAMP, 1.0 - PROB_CLAMP),
+                button_probabilities: [o[1], o[2], o[3], o[4]],
+                curve: ReviewCurve {
+                    weights: [o[5], o[6], o[7]],
+                    scales: [o[8], o[9], o[10]],
+                    decays: [o[11], o[12], o[13]],
+                },
+            })
+            .collect())
     }
 }

@@ -499,6 +499,7 @@ name = "mata-metal"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "mata-core",
  "mata-scheduler",
 ]
 
@@ -506,8 +507,10 @@ dependencies = [
 name = "mata-scheduler"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "mata-core",
  "serde",
+ "serde_json",
  "sha2",
 ]
 

@@ -1,17 +1,17 @@
-use mata_scheduler::{
-    ComputeBackend, Head, MataError, MataResult, Prediction, StateBatch, WeightPackage,
-};
+use mata_scheduler::{ComputeBackend, MataError, MataResult, ModelBundle, QueryOutput, QueryRow};
 
 /// Placeholder on targets without Metal; construction always fails.
 pub struct MetalBackend {
-    weights: WeightPackage,
+    model_hash: String,
+}
+
+fn unavailable() -> MataError {
+    MataError::NotFound("Metal GPU backend is only available on Apple targets".to_string())
 }
 
 impl MetalBackend {
-    pub fn new(_weights: WeightPackage) -> MataResult<Self> {
-        Err(MataError::NotFound(
-            "Metal GPU backend is only available on Apple targets".to_string(),
-        ))
+    pub fn new(_bundle: &ModelBundle) -> MataResult<Self> {
+        Err(unavailable())
     }
 }
 
@@ -20,18 +20,11 @@ impl ComputeBackend for MetalBackend {
         "metal"
     }
 
-    fn weights(&self) -> &WeightPackage {
-        &self.weights
+    fn model_hash(&self) -> &str {
+        &self.model_hash
     }
 
-    fn predict(
-        &self,
-        _states: StateBatch<'_>,
-        _elapsed_days: &[f32],
-        _head: Head,
-    ) -> MataResult<Vec<Prediction>> {
-        Err(MataError::NotFound(
-            "Metal GPU backend is only available on Apple targets".to_string(),
-        ))
+    fn score(&self, _rows: &[QueryRow]) -> MataResult<Vec<QueryOutput>> {
+        Err(unavailable())
     }
 }

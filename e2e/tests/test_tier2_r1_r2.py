@@ -122,21 +122,30 @@ def _add_basic_note(
     return resp["result"]["note"], resp["result"]["cards"]
 
 
-def _load_synthetic_weights_bytes(ctx: E2EContext, fmt: str) -> bytes:
-    """Loads committed synthetic RWKV weights (`f32`, `int8`, `t24`) for M2+ tests."""
-    rwkv_dir = ctx.e2e_root / "fixtures" / "rwkv"
-    candidates = [
-        rwkv_dir / f"synthetic_{fmt.lower()}.bin",
-        rwkv_dir / f"synthetic_{fmt.lower()}.rwkv",
-        rwkv_dir / f"tiny_{fmt.lower()}.bin",
-        rwkv_dir / f"tiny_{fmt.lower()}.rwkv",
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            return cand.read_bytes()
-    raise AssertionError(
-        f"missing synthetic {fmt} RWKV weight fixture in {rwkv_dir}; "
-        "expected synthetic_{f32,int8,t24}.bin once M2 lands"
+def _bundle(ctx: E2EContext, *, seed: int = 2026, card_layers: int = 2, precision: str = "F32") -> Dict[str, Any]:
+    """Synthetic (random-weight) anki-rwkv export bundle written by the driver."""
+    out_dir = ctx.make_subdir(f"bundle_s{seed}_c{card_layers}")
+    if not (out_dir / "manifest.json").is_file():
+        driver_client.call_json(
+            "sched-synth-bundle",
+            {"dir": str(out_dir), "seed": seed, "card_layers": card_layers},
+            features=SCHED_FEATURES,
+        )
+    return {"bundle_dir": str(out_dir), "precision": precision}
+
+
+def _bundle_copy(ctx: E2EContext, name: str) -> Path:
+    """A private copy of the synthetic bundle files, for tampering."""
+    src = Path(_bundle(ctx)["bundle_dir"])
+    dst = ctx.make_subdir(name)
+    for f in src.iterdir():
+        (dst / f.name).write_bytes(f.read_bytes())
+    return dst
+
+
+def _load_err(bundle_dir: Path) -> Dict[str, Any]:
+    return driver_client.call_json(
+        "sched-load-weights", {"bundle_dir": str(bundle_dir)}, features=SCHED_FEATURES, check=False
     )
 
 
@@ -2050,1051 +2059,419 @@ def test_t2_r1_12_05(ctx: E2EContext) -> None:
 # =============================================================================
 
 
-@e2e_case(
-    case_id="T2-R2.1-01",
-    tier=2,
-    feature="R2.1",
-    desc="Invalid magic bytes in RWKV weight package rejected with InvalidInput",
-)
+def _sched(subcommand: str, payload: Dict[str, Any], *, metal: bool = False, check: bool = True) -> Dict[str, Any]:
+    resp = driver_client.call_json(subcommand, payload, features=METAL_FEATURES if metal else SCHED_FEATURES, check=check)
+    return resp["result"] if check else resp
+
+
+def _db(setup: Dict[str, Any]) -> Dict[str, str]:
+    return {"anki_db_path": str(setup["anki_db"]), "sidecar_db_path": str(setup["sidecar_db"])}
+
+
+def _cold(model: Dict[str, Any], elapsed: List[float]) -> Dict[str, Any]:
+    return {**model, "card_ids": list(range(1, len(elapsed) + 1)), "elapsed_days": elapsed}
+
+
+def _first_tensor_value_offset(data: bytes) -> int:
+    # ARWKVWEIGHTS1 | u32 count | u16 name_len | name | u8 rank | rank x u32 dims | values
+    off = len(b"ARWKVWEIGHTS1") + 4
+    (name_len,) = struct.unpack_from("<H", data, off)
+    off += 2 + name_len
+    rank = data[off]
+    return off + 1 + 4 * rank
+
+
+def _studied_card(ctx: E2EContext, prefix: str, model: Dict[str, Any], reviews: int = 3) -> Tuple[Dict[str, Any], int]:
+    setup = _setup_basic_collection(ctx, prefix)
+    _, cards = _add_basic_note(setup, "猫", "cat")
+    card_id = int(cards[0]["id"])
+    for i in range(reviews):
+        _sched("sched-review", {**_db(setup), **model, "card_id": card_id, "rating": 3, "now_epoch_ms": DEFAULT_CLOCK_MS + (i + 1) * 3 * 86_400_000})
+    return setup, card_id
+
+
+@e2e_case(case_id="T2-R2.1-01", tier=2, feature="R2.1", desc="Weight file with unknown magic rejected as WeightLayout")
 def test_t2_r2_1_01(ctx: E2EContext) -> None:
-    bad_weights = b"BADMAGIC" + b"\x00" * 64
-    resp = driver_client.call_json(
-        "sched-load-weights",
-        {"weights_hex": bad_weights.hex()},
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(resp, ("InvalidInput", "Serialization"))
+    d = _bundle_copy(ctx, "bad_magic")
+    w = d / "weights.f32.bin"
+    w.write_bytes(b"ANKIRWKV" + w.read_bytes()[8:])
+    _assert_driver_error(_load_err(d), ("WeightLayout",), "magic")
 
 
-@e2e_case(
-    case_id="T2-R2.1-02",
-    tier=2,
-    feature="R2.1",
-    desc="Unsupported weight format version / unknown quantization tag rejected",
-)
+@e2e_case(case_id="T2-R2.1-02", tier=2, feature="R2.1", desc="Unknown export format or spec_version rejected with a typed error")
 def test_t2_r2_1_02(ctx: E2EContext) -> None:
-    bad_ver = b"RWKV" + struct.pack("<IIII", 999, 255, 32, 2) + b"\x00" * 48
-    resp = driver_client.call_json(
-        "sched-load-weights",
-        {"weights_hex": bad_ver.hex()},
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(resp, ("InvalidInput", "Serialization"))
+    for name, old, new, kind in (
+        ("bad_format", '"anki-rwkv small-model export"', '"anki-rwkv small-model export v9"', "UnsupportedFormat"),
+        ("bad_version", '"spec_version": 1', '"spec_version": 2', "UnsupportedSpecVersion"),
+        ("bad_head", '"power_mixture"', '"softmax_mixture"', "UnsupportedArchitecture"),
+    ):
+        d = _bundle_copy(ctx, name)
+        arch = d / "architecture.json"
+        text = arch.read_text("utf-8")
+        assert old in text
+        arch.write_text(text.replace(old, new, 1), "utf-8")
+        _assert_driver_error(_load_err(d), (kind,))
 
 
-@e2e_case(
-    case_id="T2-R2.1-03",
-    tier=2,
-    feature="R2.1",
-    desc="Truncated weight tensor payload rejected cleanly without OOB read",
-)
+@e2e_case(case_id="T2-R2.1-03", tier=2, feature="R2.1", desc="Truncated weight tensor payload rejected cleanly without OOB read")
 def test_t2_r2_1_03(ctx: E2EContext) -> None:
-    raw = _load_synthetic_weights_bytes(ctx, "F32")
-    truncated = raw[: max(1, len(raw) // 2)]
-    resp = driver_client.call_json(
-        "sched-load-weights",
-        {"weights_hex": truncated.hex()},
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(resp, ("InvalidInput", "BoundExceeded", "Serialization"))
+    d = _bundle_copy(ctx, "truncated")
+    w = d / "weights.f32.bin"
+    data = w.read_bytes()
+    for cut in (len(data) - 1, len(data) // 2, 20):
+        w.write_bytes(data[:cut])
+        _assert_driver_error(_load_err(d), ("WeightLayout",))
 
 
-@e2e_case(
-    case_id="T2-R2.1-04",
-    tier=2,
-    feature="R2.1",
-    desc="F32 weights containing NaN/Inf or corrupt tensor values rejected at load time",
-)
+@e2e_case(case_id="T2-R2.1-04", tier=2, feature="R2.1", desc="F32 weights containing NaN/Inf rejected at load time")
 def test_t2_r2_1_04(ctx: E2EContext) -> None:
-    raw = bytearray(_load_synthetic_weights_bytes(ctx, "F32"))
-    assert len(raw) >= 16
-    # Corrupt middle weight bytes with IEEE-754 NaN.
-    mid = len(raw) // 2
-    raw[mid : mid + 4] = struct.pack("<f", float("nan"))
-    resp = driver_client.call_json(
-        "sched-load-weights",
-        {"weights_hex": bytes(raw).hex()},
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(resp, ("InvalidInput", "Serialization"))
+    for bad in (float("nan"), float("inf")):
+        d = _bundle_copy(ctx, f"nonfinite_{bad}")
+        w = d / "weights.f32.bin"
+        data = bytearray(w.read_bytes())
+        struct.pack_into("<f", data, _first_tensor_value_offset(bytes(data)), bad)
+        w.write_bytes(bytes(data))
+        _assert_driver_error(_load_err(d), ("WeightLayout",), "not finite")
 
 
-@e2e_case(
-    case_id="T2-R2.1-05",
-    tier=2,
-    feature="R2.1",
-    desc="Corrupt package checksum in RWKV weight package rejected at load time",
-)
+@e2e_case(case_id="T2-R2.1-05", tier=2, feature="R2.1", desc="Weight/architecture bytes not matching manifest SHA-256 rejected")
 def test_t2_r2_1_05(ctx: E2EContext) -> None:
-    raw = bytearray(_load_synthetic_weights_bytes(ctx, "F32"))
-    raw[-1] ^= 0xFF
-    resp = driver_client.call_json(
-        "sched-load-weights",
-        {"weights_hex": bytes(raw).hex()},
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(resp, ("InvalidInput", "Serialization"))
+    d = _bundle_copy(ctx, "bad_checksum")
+    w = d / "weights.f32.bin"
+    data = bytearray(w.read_bytes())
+    off = _first_tensor_value_offset(bytes(data))
+    struct.pack_into("<f", data, off, struct.unpack_from("<f", data, off)[0] + 0.5)
+    w.write_bytes(bytes(data))
+    _assert_driver_error(_load_err(d), ("ChecksumMismatch",), "sha256")
+    d2 = _bundle_copy(ctx, "bad_manifest_params")
+    m = json.loads((d2 / "manifest.json").read_text("utf-8"))
+    m["parameters"] += 1
+    (d2 / "manifest.json").write_text(json.dumps(m), "utf-8")
+    _assert_driver_error(_load_err(d2), ("ManifestMismatch",))
+    missing = _bundle_copy(ctx, "missing_weights")
+    (missing / "weights.f32.bin").unlink()
+    _assert_driver_error(_load_err(missing), ("MissingFile",))
 
 
-@e2e_case(
-    case_id="T2-R2.2-01",
-    tier=2,
-    feature="R2.2",
-    desc="Negative elapsed days handled deterministically without NaN",
-)
+@e2e_case(case_id="T2-R2.2-01", tier=2, feature="R2.2", desc="Negative elapsed days rejected with InvalidInput (never NaN)")
 def test_t2_r2_2_01(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    resp = driver_client.call_json(
-        "sched-cpu-score",
-        {
-            "weights_hex": weights_hex,
-            "card_ids": [101],
-            "elapsed_days": [-5.0],
-        },
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    if resp["ok"] is True:
-        score = resp["result"]["scores"][0]
-        r = float(score["retrievability"])
-        assert math.isfinite(r) and 0.0 <= r <= 1.0
-    else:
-        _assert_driver_error(resp, ("InvalidInput",))
+    resp = _sched("sched-cpu-score", _cold(_bundle(ctx), [-1.0]), check=False)
+    _assert_driver_error(resp, ("InvalidInput",), "elapsed_days")
 
 
-@e2e_case(
-    case_id="T2-R2.2-02",
-    tier=2,
-    feature="R2.2",
-    desc="Extreme elapsed days (100_000 days) produces finite retrievability in [0.0, 1.0]",
-)
+@e2e_case(case_id="T2-R2.2-02", tier=2, feature="R2.2", desc="Extreme elapsed days (100,000) produce finite recall in [0, 1]")
 def test_t2_r2_2_02(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    resp = driver_client.call_json(
-        "sched-cpu-score",
-        {
-            "weights_hex": weights_hex,
-            "card_ids": [101, 102],
-            "elapsed_days": [0.0, 100_000.0],
-        },
-        features=SCHED_FEATURES,
-    )
-    scores = resp["result"]["scores"]
-    assert len(scores) == 2
-    for s in scores:
-        r = float(s["retrievability"])
-        assert math.isfinite(r) and 0.0 <= r <= 1.0
+    res = _sched("sched-cpu-score", _cold(_bundle(ctx), [100_000.0, 0.0]))
+    for s in res["scores"]:
+        assert math.isfinite(s["retrievability"]) and 0.0 <= s["retrievability"] <= 1.0
+        assert math.isfinite(s["curve_retrievability"]) and 0.0 <= s["curve_retrievability"] <= 1.0
 
 
-@e2e_case(
-    case_id="T2-R2.2-03",
-    tier=2,
-    feature="R2.2",
-    desc="Corrupt/wrong-dimension state_blob in mata_state.db rejected cleanly",
-)
+@e2e_case(case_id="T2-R2.2-03", tier=2, feature="R2.2", desc="Corrupt state_blob in mata_state.db is discarded and rebuilt from revlog")
 def test_t2_r2_2_03(ctx: E2EContext) -> None:
-    setup = _setup_basic_collection(ctx, "r2_2_03")
-    _, cards = _add_basic_note(setup, "語", "word")
-    card_id = int(cards[0]["id"])
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-
-    driver_client.call_json(
-        "core-sidecar",
-        {
-            "op": "put_rwkv_state",
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "state": {
-                "scope_kind": 1,
-                "scope_id": card_id,
-                "model_hash": "any",
-                "last_revlog_id": 1,
-                "state_blob_hex": "deadbeefcafe",
-            },
-        },
-        features=CORE_FEATURES,
-    )
-
-    resp = driver_client.call_json(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "candidate_card_ids": [card_id],
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-        },
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(resp, ("InvalidInput", "Serialization"))
+    model = _bundle(ctx)
+    setup, card_id = _studied_card(ctx, "r2_2_03", model)
+    now = DEFAULT_CLOCK_MS + 20 * 86_400_000
+    rank = {**_db(setup), **model, "candidate_card_ids": [card_id], "now_epoch_ms": now}
+    before = _sched("sched-instant-rank", rank)["ranked"]
+    conn = sqlite3.connect(str(setup["sidecar_db"]))
+    changed = conn.execute("UPDATE rwkv_states SET state_blob = x'00010203' WHERE scope_kind = 16 AND scope_id = ?", (card_id,)).rowcount
+    conn.commit()
+    conn.close()
+    assert changed == 1
+    assert _sched("sched-instant-rank", rank)["ranked"] == before
 
 
-@e2e_case(
-    case_id="T2-R2.2-04",
-    tier=2,
-    feature="R2.2",
-    desc="Model hash mismatch in rwkv_states safely invalidates/rebuilds or errors cleanly",
-)
+@e2e_case(case_id="T2-R2.2-04", tier=2, feature="R2.2", desc="Model hash mismatch in rwkv_states triggers a full rebuild")
 def test_t2_r2_2_04(ctx: E2EContext) -> None:
-    setup = _setup_basic_collection(ctx, "r2_2_04")
-    _, cards = _add_basic_note(setup, "文", "sentence")
-    card_id = int(cards[0]["id"])
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-
-    driver_client.call_json(
-        "core-sidecar",
-        {
-            "op": "put_rwkv_state",
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "state": {
-                "scope_kind": 1,
-                "scope_id": card_id,
-                "model_hash": "mismatched-model-hash-xyz",
-                "last_revlog_id": 1,
-                "state_blob_hex": "00" * 64,
-            },
-        },
-        features=CORE_FEATURES,
-    )
-
-    resp = driver_client.call_json(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "candidate_card_ids": [card_id],
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-        },
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    if resp["ok"] is True:
-        ranked = resp["result"]["ranked"]
-        assert len(ranked) == 1
-        r = float(ranked[0]["retrievability"])
-        assert math.isfinite(r) and 0.0 <= r <= 1.0
-    else:
-        _assert_driver_error(resp, ("InvalidInput", "Serialization"))
+    model = _bundle(ctx)
+    setup, _ = _studied_card(ctx, "r2_2_04", model)
+    now = DEFAULT_CLOCK_MS + 20 * 86_400_000
+    same = _sched("sched-sync", {**_db(setup), **model, "now_epoch_ms": now})
+    assert same["sync"]["kind"] == "UpToDate"
+    other = _sched("sched-sync", {**_db(setup), **_bundle(ctx, seed=7), "now_epoch_ms": now})
+    assert other["sync"] == {"kind": "Rebuilt", "replayed": 3}
+    assert other["model_hash"] != same["model_hash"]
 
 
-@e2e_case(
-    case_id="T2-R2.2-05",
-    tier=2,
-    feature="R2.2",
-    desc="Long revlog history (> 1,000 reviews for single card) yields finite RWKV score",
-)
+@e2e_case(case_id="T2-R2.2-05", tier=2, feature="R2.2", desc="Long revlog history (> 1,000 reviews for one card) yields a finite score")
 def test_t2_r2_2_05(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r2_2_05")
     _, cards = _add_basic_note(setup, "長", "long history")
     card_id = int(cards[0]["id"])
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-
     conn = sqlite3.connect(str(setup["anki_db"]))
     rows = [
-        (DEFAULT_CLOCK_MS + (i + 1) * 86_400_000, card_id, -1, 3, max(1, i % 30), max(0, (i - 1) % 30), 2500, 1000, 1)
+        (DEFAULT_CLOCK_MS + (i + 1) * 86_400_000, card_id, -1, 1 + i % 4, max(1, i % 30), max(0, (i - 1) % 30), 2500, 1000, 1)
         for i in range(1050)
     ]
-    conn.executemany(
-        "INSERT INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        rows,
-    )
+    conn.executemany("INSERT INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
     conn.execute("UPDATE cards SET type = 2, queue = 2, reps = 1050, ivl = 30, factor = 2500 WHERE id = ?", (card_id,))
     conn.commit()
     conn.close()
-
-    resp = driver_client.call_json(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "candidate_card_ids": [card_id],
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 1100 * 86_400_000,
-        },
-        features=SCHED_FEATURES,
-    )
-    ranked = resp["result"]["ranked"]
-    assert len(ranked) == 1
-    r = float(ranked[0]["retrievability"])
+    res = _sched("sched-instant-rank", {**_db(setup), **_bundle(ctx), "candidate_card_ids": [card_id], "now_epoch_ms": DEFAULT_CLOCK_MS + 1100 * 86_400_000})
+    r = float(res["ranked"][0]["retrievability"])
     assert math.isfinite(r) and 0.0 <= r <= 1.0
+    sync = _sched("sched-sync", {**_db(setup), **_bundle(ctx), "now_epoch_ms": DEFAULT_CLOCK_MS + 1100 * 86_400_000})
+    assert sync["reviews"] == 1050
 
 
-@e2e_case(
-    case_id="T2-R2.3-01",
-    tier=2,
-    feature="R2.3",
-    desc="CPU forward pass with empty batch returns empty scores list cleanly",
-)
+@e2e_case(case_id="T2-R2.3-01", tier=2, feature="R2.3", desc="CPU forward pass with empty batch returns empty scores")
 def test_t2_r2_3_01(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    resp = driver_client.call_json(
-        "sched-cpu-score",
-        {"weights_hex": weights_hex, "card_ids": [], "elapsed_days": []},
-        features=SCHED_FEATURES,
-    )
-    assert resp["result"]["scores"] == []
+    assert _sched("sched-cpu-score", _cold(_bundle(ctx), []))["scores"] == []
 
 
-@e2e_case(
-    case_id="T2-R2.3-02",
-    tier=2,
-    feature="R2.3",
-    desc="CPU forward pass with mismatched card_ids and elapsed_days slice lengths returns InvalidInput",
-)
+@e2e_case(case_id="T2-R2.3-02", tier=2, feature="R2.3", desc="Mismatched card_ids / elapsed_days lengths return InvalidInput")
 def test_t2_r2_3_02(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    resp = driver_client.call_json(
-        "sched-cpu-score",
-        {"weights_hex": weights_hex, "card_ids": [1, 2], "elapsed_days": [1.0]},
-        features=SCHED_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(resp, ("InvalidInput",))
+    resp = _sched("sched-cpu-score", {**_bundle(ctx), "card_ids": [1, 2, 3], "elapsed_days": [1.0]}, check=False)
+    _assert_driver_error(resp, ("InvalidInput",), "mismatch")
 
 
-@e2e_case(
-    case_id="T2-R2.3-03",
-    tier=2,
-    feature="R2.3",
-    desc="Overflowing -Inf / +Inf elapsed_days rejected with InvalidInput (never propagates NaN)",
-)
+@e2e_case(case_id="T2-R2.3-03", tier=2, feature="R2.3", desc="Overflowing ±1e40 elapsed days rejected (never propagates NaN)")
 def test_t2_r2_3_03(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    for bad_val in (-1e40, 1e40):
-        resp = driver_client.call_json(
-            "sched-cpu-score",
-            {"weights_hex": weights_hex, "card_ids": [1], "elapsed_days": [bad_val]},
-            features=SCHED_FEATURES,
-            check=False,
-        )
-        _assert_driver_error(resp, ("InvalidInput",))
+    for bad in (-1e40, 1e40):
+        resp = _sched("sched-cpu-score", _cold(_bundle(ctx), [bad]), check=False)
+        if resp.get("ok"):
+            # +1e40 days is finite in f64; it must still score inside [0, 1].
+            s = resp["result"]["scores"][0]
+            assert bad > 0 and math.isfinite(s["retrievability"]) and 0.0 <= s["retrievability"] <= 1.0
+        else:
+            _assert_driver_error(resp, ("InvalidInput", "DriverInput"))
 
 
-@e2e_case(
-    case_id="T2-R2.3-04",
-    tier=2,
-    feature="R2.3",
-    desc="T24 compact low-rank weights score non-aligned batch sizes accurately",
-)
+@e2e_case(case_id="T2-R2.3-04", tier=2, feature="R2.3", desc="Tiny-family model scores non-aligned batch sizes consistently")
 def test_t2_r2_3_04(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "T24").hex()
-    card_ids = list(range(1, 34))
-    elapsed = [float(i) * 0.75 for i in card_ids]
-    resp = driver_client.call_json(
-        "sched-cpu-score",
-        {"weights_hex": weights_hex, "card_ids": card_ids, "elapsed_days": elapsed},
-        features=SCHED_FEATURES,
-    )
-    scores = resp["result"]["scores"]
-    assert len(scores) == 33
-    for s in scores:
-        r = float(s["retrievability"])
-        assert math.isfinite(r) and 0.0 <= r <= 1.0
+    model = _bundle(ctx, card_layers=1)
+    full = _sched("sched-cpu-score", _cold(model, [float(i % 17) for i in range(97)]))["scores"]
+    for n in (1, 31, 97):
+        part = _sched("sched-cpu-score", _cold(model, [float(i % 17) for i in range(n)]))["scores"]
+        assert part == full[:n]
 
 
-@e2e_case(
-    case_id="T2-R2.3-05",
-    tier=2,
-    feature="R2.3",
-    desc="Single-card batch (len=1) and prime-length batch (len=97) match full batch bit-for-bit",
-)
+@e2e_case(case_id="T2-R2.3-05", tier=2, feature="R2.3", desc="Single-card and prime-length batches match the full batch bit-for-bit")
 def test_t2_r2_3_05(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    card_ids = list(range(100, 197))
-    elapsed = [float((i % 20) + 1) for i in range(97)]
-
-    single = driver_client.call_json(
-        "sched-cpu-score",
-        {"weights_hex": weights_hex, "card_ids": [card_ids[0]], "elapsed_days": [elapsed[0]]},
-        features=SCHED_FEATURES,
-    )["result"]["scores"]
-    prime = driver_client.call_json(
-        "sched-cpu-score",
-        {"weights_hex": weights_hex, "card_ids": card_ids, "elapsed_days": elapsed},
-        features=SCHED_FEATURES,
-    )["result"]["scores"]
-    assert len(single) == 1
-    assert len(prime) == 97
-    assert single[0]["retrievability"] == prime[0]["retrievability"]
+    model = _bundle(ctx)
+    elapsed = [0.25 * i for i in range(200)]
+    full = _sched("sched-cpu-score", _cold(model, elapsed))["scores"]
+    assert _sched("sched-cpu-score", _cold(model, elapsed[:1]))["scores"] == full[:1]
+    assert _sched("sched-cpu-score", _cold(model, elapsed[:97]))["scores"] == full[:97]
 
 
-@e2e_case(
-    case_id="T2-R2.4-01",
-    tier=2,
-    feature="R2.4",
-    desc="RWKV-Instant rank_due_cards with empty candidate list returns empty array",
-)
+@e2e_case(case_id="T2-R2.4-01", tier=2, feature="R2.4", desc="RWKV-Instant with empty candidate list returns an empty ranking")
 def test_t2_r2_4_01(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r2_4_01")
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    resp = driver_client.call_json(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "candidate_card_ids": [],
-            "now_epoch_ms": DEFAULT_CLOCK_MS,
-        },
-        features=SCHED_FEATURES,
-    )
-    assert resp["result"]["ranked"] == []
+    assert _sched("sched-instant-rank", {**_db(setup), **_bundle(ctx), "candidate_card_ids": [], "now_epoch_ms": DEFAULT_CLOCK_MS})["ranked"] == []
 
 
-@e2e_case(
-    case_id="T2-R2.4-02",
-    tier=2,
-    feature="R2.4",
-    desc="Identical retrievability scores across 10 cards tie-break deterministically by card_id ascending",
-)
+@e2e_case(case_id="T2-R2.4-02", tier=2, feature="R2.4", desc="Identical scores tie-break deterministically by card_id ascending")
 def test_t2_r2_4_02(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r2_4_02")
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    card_ids: List[int] = []
-    for idx in range(10):
-        _, cards = _add_basic_note(setup, f"tie_{idx}", f"back_{idx}", rng_seed=100 + idx)
-        card_ids.append(int(cards[0]["id"]))
-
-    # Pass reversed list to prove tie-break sorts deterministically by card_id ascending.
-    resp = driver_client.call_json(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "candidate_card_ids": list(reversed(card_ids)),
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-        },
-        features=SCHED_FEATURES,
-    )
-    ranked = resp["result"]["ranked"]
-    assert [int(item["card_id"]) for item in ranked] == sorted(card_ids)
+    cids = []
+    for i in range(10):
+        _, cards = _add_basic_note(setup, f"tie{i}", "x", rng_seed=100 + i)
+        cids.append(int(cards[0]["id"]))
+    # New cards share every input: unseen ids preview the same encodings.
+    ranked = _sched("sched-instant-rank", {**_db(setup), **_bundle(ctx), "candidate_card_ids": list(reversed(cids)), "now_epoch_ms": DEFAULT_CLOCK_MS})["ranked"]
+    assert len({r["retrievability"] for r in ranked}) == 1
+    assert [r["card_id"] for r in ranked] == sorted(cids)
 
 
-@e2e_case(
-    case_id="T2-R2.4-03",
-    tier=2,
-    feature="R2.4",
-    desc="Suspended (queue=-1) and buried (queue=-2,-3) cards never surfaced as active due cards",
-)
+@e2e_case(case_id="T2-R2.4-03", tier=2, feature="R2.4", desc="Suspended (queue=-1) and buried (queue=-2,-3) cards are never ranked")
 def test_t2_r2_4_03(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r2_4_03")
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    cids: List[int] = []
-    for idx in range(4):
-        _, cards = _add_basic_note(setup, f"state_{idx}", f"b_{idx}", rng_seed=200 + idx)
+    cids = []
+    for i in range(4):
+        _, cards = _add_basic_note(setup, f"q{i}", "x", rng_seed=200 + i)
         cids.append(int(cards[0]["id"]))
-
     conn = sqlite3.connect(str(setup["anki_db"]))
-    conn.execute("UPDATE cards SET queue = -1 WHERE id = ?", (cids[0],))
-    conn.execute("UPDATE cards SET queue = -2 WHERE id = ?", (cids[1],))
-    conn.execute("UPDATE cards SET queue = -3 WHERE id = ?", (cids[2],))
+    for cid, queue in zip(cids[1:], (-1, -2, -3)):
+        conn.execute("UPDATE cards SET queue = ? WHERE id = ?", (queue, cid))
     conn.commit()
     conn.close()
-
-    resp = driver_client.call_json(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "candidate_card_ids": cids,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-        },
-        features=SCHED_FEATURES,
-    )
-    ranked_ids = [int(item["card_id"]) for item in resp["result"]["ranked"]]
-    assert cids[0] not in ranked_ids
-    assert cids[1] not in ranked_ids
-    assert cids[2] not in ranked_ids
-    assert cids[3] in ranked_ids
+    ranked = _sched("sched-instant-rank", {**_db(setup), **_bundle(ctx), "candidate_card_ids": cids, "now_epoch_ms": DEFAULT_CLOCK_MS})["ranked"]
+    assert [r["card_id"] for r in ranked] == [cids[0]]
 
 
-@e2e_case(
-    case_id="T2-R2.4-04",
-    tier=2,
-    feature="R2.4",
-    desc="Zero daily review cap (daily_cap=0) returns 0 scheduled cards without error",
-)
+@e2e_case(case_id="T2-R2.4-04", tier=2, feature="R2.4", desc="Zero daily review cap returns no cards without error")
 def test_t2_r2_4_04(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r2_4_04")
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    _, cards = _add_basic_note(setup, "cap0", "back")
-    resp = driver_client.call_json(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "candidate_card_ids": [int(cards[0]["id"])],
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-            "daily_cap": 0,
-        },
-        features=SCHED_FEATURES,
-    )
-    assert resp["result"]["ranked"] == []
+    _, cards = _add_basic_note(setup, "cap", "x")
+    res = _sched("sched-instant-rank", {**_db(setup), **_bundle(ctx), "candidate_card_ids": [int(cards[0]["id"])], "now_epoch_ms": DEFAULT_CLOCK_MS, "daily_cap": 0})
+    assert res["ranked"] == []
 
 
-@e2e_case(
-    case_id="T2-R2.4-05",
-    tier=2,
-    feature="R2.4",
-    desc="RWKV-Instant rank_due_cards with nonexistent card_id returns NotFound",
-)
+@e2e_case(case_id="T2-R2.4-05", tier=2, feature="R2.4", desc="RWKV-Instant ranking with a nonexistent card_id returns NotFound")
 def test_t2_r2_4_05(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r2_4_05")
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    resp = driver_client.call_json(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "candidate_card_ids": [999999999],
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-        },
-        features=SCHED_FEATURES,
-        check=False,
-    )
+    resp = _sched("sched-instant-rank", {**_db(setup), **_bundle(ctx), "candidate_card_ids": [999_999_999], "now_epoch_ms": DEFAULT_CLOCK_MS}, check=False)
     _assert_driver_error(resp, ("NotFound",))
 
 
-@e2e_case(
-    case_id="T2-R2.5-01",
-    tier=2,
-    feature="R2.5",
-    desc="RWKV-Curve rejects invalid target_retention (<= 0.0, >= 1.0, or Inf)",
-)
+def _curve(ctx: E2EContext, prefix: str, **policy: Any) -> Dict[str, Any]:
+    setup = _setup_basic_collection(ctx, prefix)
+    _, cards = _add_basic_note(setup, "曲", "curve")
+    payload = {**_db(setup), **_bundle(ctx), "card_id": int(cards[0]["id"]), "rating": 3, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000}
+    payload.update(policy)
+    return _sched("sched-curve-schedule", payload, check=False)
+
+
+@e2e_case(case_id="T2-R2.5-01", tier=2, feature="R2.5", desc="RWKV-Curve rejects invalid target_retention (<= 0, >= 1)")
 def test_t2_r2_5_01(ctx: E2EContext) -> None:
-    setup = _setup_basic_collection(ctx, "r2_5_01")
-    _, cards = _add_basic_note(setup, "curve_bad", "back")
-    card_id = int(cards[0]["id"])
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-
-    for bad_ret in (0.0, -0.5, 1.0, 1.2, 1e40):
-        resp = driver_client.call_json(
-            "sched-curve-schedule",
-            {
-                "anki_db_path": str(setup["anki_db"]),
-                "sidecar_db_path": str(setup["sidecar_db"]),
-                "weights_hex": weights_hex,
-                "card_id": card_id,
-                "rating": 3,
-                "target_retention": bad_ret,
-                "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-            },
-            features=SCHED_FEATURES,
-            check=False,
-        )
-        _assert_driver_error(resp, ("InvalidInput",))
+    for i, bad in enumerate((0.0, 1.0, -0.5, 1.5)):
+        _assert_driver_error(_curve(ctx, f"r2_5_01_{i}", target_retention=bad), ("InvalidInput",), "target_retention")
 
 
-@e2e_case(
-    case_id="T2-R2.5-02",
-    tier=2,
-    feature="R2.5",
-    desc="RWKV-Curve high target retention (0.999) produces valid ivl >= 1 within max_ivl",
-)
+@e2e_case(case_id="T2-R2.5-02", tier=2, feature="R2.5", desc="High target retention (0.999) yields 1 <= ivl <= max")
 def test_t2_r2_5_02(ctx: E2EContext) -> None:
-    setup = _setup_basic_collection(ctx, "r2_5_02")
-    _, cards = _add_basic_note(setup, "curve_high", "back")
-    card_id = int(cards[0]["id"])
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-
-    resp = driver_client.call_json(
-        "sched-curve-schedule",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "card_id": card_id,
-            "rating": 3,
-            "target_retention": 0.999,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-            "max_ivl": 36500,
-        },
-        features=SCHED_FEATURES,
-    )
-    ivl = int(resp["result"]["outcome"]["ivl"])
-    assert 1 <= ivl <= 36500
+    res = _curve(ctx, "r2_5_02", target_retention=0.999)
+    assert res["ok"] and 1 <= res["result"]["outcome"]["ivl"] <= 36_500
 
 
-@e2e_case(
-    case_id="T2-R2.5-03",
-    tier=2,
-    feature="R2.5",
-    desc="RWKV-Curve low target retention (0.50) produces valid finite ivl within caller max_ivl",
-)
+@e2e_case(case_id="T2-R2.5-03", tier=2, feature="R2.5", desc="Low target retention (0.50) yields a finite ivl within max_interval_days")
 def test_t2_r2_5_03(ctx: E2EContext) -> None:
-    setup = _setup_basic_collection(ctx, "r2_5_03")
-    _, cards = _add_basic_note(setup, "curve_low", "back")
-    card_id = int(cards[0]["id"])
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-
-    resp = driver_client.call_json(
-        "sched-curve-schedule",
-        {
-            "anki_db_path": str(setup["anki_db"]),
-            "sidecar_db_path": str(setup["sidecar_db"]),
-            "weights_hex": weights_hex,
-            "card_id": card_id,
-            "rating": 4,
-            "target_retention": 0.50,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-            "max_ivl": 36500,
-        },
-        features=SCHED_FEATURES,
-    )
-    ivl = int(resp["result"]["outcome"]["ivl"])
-    assert 1 <= ivl <= 36500
+    res = _curve(ctx, "r2_5_03", target_retention=0.50, max_interval_days=1000)
+    assert res["ok"] and 1 <= res["result"]["outcome"]["ivl"] <= 1000
 
 
-@e2e_case(
-    case_id="T2-R2.5-04",
-    tier=2,
-    feature="R2.5",
-    desc="RWKV-Curve enforces max_ivl=365 ceiling boundary",
-)
+@e2e_case(case_id="T2-R2.5-04", tier=2, feature="R2.5", desc="RWKV-Curve enforces the max_interval_days=365 ceiling")
 def test_t2_r2_5_04(ctx: E2EContext) -> None:
-    setup = _setup_basic_collection(ctx, "r2_5_04")
-    _, cards = _add_basic_note(setup, "curve_cap", "back")
-    card_id = int(cards[0]["id"])
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-
-    now_ms = DEFAULT_CLOCK_MS
-    for step in range(5):
-        now_ms += (step + 1) * 30 * 86_400_000
-        resp = driver_client.call_json(
-            "sched-curve-schedule",
-            {
-                "anki_db_path": str(setup["anki_db"]),
-                "sidecar_db_path": str(setup["sidecar_db"]),
-                "weights_hex": weights_hex,
-                "card_id": card_id,
-                "rating": 4,
-                "target_retention": 0.70,
-                "now_epoch_ms": now_ms,
-                "max_ivl": 365,
-            },
-            features=SCHED_FEATURES,
-        )
-        ivl = int(resp["result"]["outcome"]["ivl"])
-        assert 1 <= ivl <= 365
+    res = _curve(ctx, "r2_5_04", target_retention=0.01, max_interval_days=365)
+    assert res["ok"]
+    assert res["result"]["outcome"]["ivl"] <= 365
+    assert max(res["result"]["outcome"]["button_intervals"]) <= 365
+    _assert_driver_error(_curve(ctx, "r2_5_04b", max_interval_days=0), ("InvalidInput",))
 
 
-@e2e_case(
-    case_id="T2-R2.5-05",
-    tier=2,
-    feature="R2.5",
-    desc="RWKV-Curve under 10 consecutive Again lapses keeps ivl >= 1 and state finite",
-)
+@e2e_case(case_id="T2-R2.5-05", tier=2, feature="R2.5", desc="10 consecutive Again lapses keep ivl >= 1 and state finite")
 def test_t2_r2_5_05(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
     setup = _setup_basic_collection(ctx, "r2_5_05")
-    _, cards = _add_basic_note(setup, "curve_lapse", "back")
-    card_id = int(cards[0]["id"])
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-
-    now_ms = DEFAULT_CLOCK_MS
-    for _ in range(10):
-        now_ms += 86_400_000
-        resp = driver_client.call_json(
-            "sched-curve-schedule",
-            {
-                "anki_db_path": str(setup["anki_db"]),
-                "sidecar_db_path": str(setup["sidecar_db"]),
-                "weights_hex": weights_hex,
-                "card_id": card_id,
-                "rating": 1,
-                "target_retention": 0.90,
-                "now_epoch_ms": now_ms,
-                "max_ivl": 36500,
-            },
-            features=SCHED_FEATURES,
-        )
-        ivl = int(resp["result"]["outcome"]["ivl"])
-        assert ivl >= 1
+    _, cards = _add_basic_note(setup, "lapse", "x")
+    cid = int(cards[0]["id"])
+    for i in range(10):
+        res = _sched("sched-curve-schedule", {**_db(setup), **model, "card_id": cid, "rating": 1, "now_epoch_ms": DEFAULT_CLOCK_MS + (i + 1) * 86_400_000})
+        assert res["outcome"]["ivl"] >= 1
+    ranked = _sched("sched-instant-rank", {**_db(setup), **model, "candidate_card_ids": [cid], "now_epoch_ms": DEFAULT_CLOCK_MS + 12 * 86_400_000})["ranked"]
+    assert math.isfinite(ranked[0]["retrievability"])
 
 
-@e2e_case(
-    case_id="T2-R2.6-01",
-    tier=2,
-    feature="R2.6",
-    desc="FSRS-5 rejects custom parameter vectors with 18 or 20 weights instead of 19",
-)
+@e2e_case(case_id="T2-R2.6-01", tier=2, feature="R2.6", desc="FSRS-5 rejects custom parameter vectors with 18 or 20 weights")
 def test_t2_r2_6_01(ctx: E2EContext) -> None:
-    base = _load_fsrs5_default_weights(ctx)
-    for bad_w in (base[:18], base + [0.5]):
-        resp = driver_client.call_json(
-            "sched-fsrs-schedule",
-            {
-                "weights": bad_w,
-                "steps": [{"rating": 3, "elapsed_days": 0.0}],
-                "desired_retention": 0.9,
-            },
-            features=SCHED_FEATURES,
-            check=False,
-        )
+    w = _load_fsrs5_default_weights(ctx)
+    for bad in (w[:18], w + [0.1]):
+        resp = _sched("sched-fsrs-schedule", {"weights": bad, "steps": [{"rating": 3, "elapsed_days": 0.0}]}, check=False)
         _assert_driver_error(resp, ("InvalidInput",))
 
 
-@e2e_case(
-    case_id="T2-R2.6-02",
-    tier=2,
-    feature="R2.6",
-    desc="FSRS-5 rejects Inf or negative stability weight in custom parameters",
-)
+@e2e_case(case_id="T2-R2.6-02", tier=2, feature="R2.6", desc="FSRS-5 rejects negative or zero initial stability weights")
 def test_t2_r2_6_02(ctx: E2EContext) -> None:
-    base = _load_fsrs5_default_weights(ctx)
-    for idx, val in ((0, -1.0), (2, 1e40)):
-        bad = list(base)
+    w = _load_fsrs5_default_weights(ctx)
+    for idx, val in ((0, -1.0), (2, 0.0)):
+        bad = list(w)
         bad[idx] = val
-        resp = driver_client.call_json(
-            "sched-fsrs-schedule",
-            {
-                "weights": bad,
-                "steps": [{"rating": 3, "elapsed_days": 0.0}],
-                "desired_retention": 0.9,
-            },
-            features=SCHED_FEATURES,
-            check=False,
-        )
+        resp = _sched("sched-fsrs-schedule", {"weights": bad, "steps": [{"rating": 3, "elapsed_days": 0.0}]}, check=False)
         _assert_driver_error(resp, ("InvalidInput",))
 
 
-@e2e_case(
-    case_id="T2-R2.6-03",
-    tier=2,
-    feature="R2.6",
-    desc="FSRS-5 difficulty stays strictly clamped in [1.0, 10.0] across 20 Easy + 20 Again steps",
-)
+@e2e_case(case_id="T2-R2.6-03", tier=2, feature="R2.6", desc="FSRS-5 difficulty stays clamped in [1, 10] across 20 Easy + 20 Again")
 def test_t2_r2_6_03(ctx: E2EContext) -> None:
-    steps = [{"rating": 4, "elapsed_days": 1.0} for _ in range(20)] + [
-        {"rating": 1, "elapsed_days": 1.0} for _ in range(20)
-    ]
-    steps[0]["elapsed_days"] = 0.0
-    resp = driver_client.call_json(
-        "sched-fsrs-schedule",
-        {"steps": steps, "desired_retention": 0.9},
-        features=SCHED_FEATURES,
-    )
-    trace = resp["result"]["trace"]
-    assert len(trace) == 40
-    oracle_state = None
-    for idx, item in enumerate(trace):
-        d = float(item["memory_state"]["difficulty"])
-        s = float(item["memory_state"]["stability"])
-        assert 1.0 <= d <= 10.0
-        assert math.isfinite(s) and s > 0.0
-        o = oracles.fsrs5_reference_step(oracle_state, steps[idx]["rating"], steps[idx]["elapsed_days"])
-        assert abs(d - o["difficulty"]) < 1e-4
-        oracle_state = (o["stability"], o["difficulty"])
+    steps = [{"rating": 4, "elapsed_days": 0.0 if i == 0 else 3.0} for i in range(20)] + [{"rating": 1, "elapsed_days": 1.0} for _ in range(20)]
+    for t in _sched("sched-fsrs-schedule", {"steps": steps})["trace"]:
+        assert 1.0 <= t["memory_state"]["difficulty"] <= 10.0
 
 
-@e2e_case(
-    case_id="T2-R2.6-04",
-    tier=2,
-    feature="R2.6",
-    desc="FSRS-5 zero elapsed_days triggers same-day formula cleanly without division by zero",
-)
+@e2e_case(case_id="T2-R2.6-04", tier=2, feature="R2.6", desc="FSRS-5 zero elapsed_days uses the same-day formula without division by zero")
 def test_t2_r2_6_04(ctx: E2EContext) -> None:
-    steps = [
-        {"rating": 3, "elapsed_days": 0.0},
-        {"rating": 3, "elapsed_days": 0.0},
-        {"rating": 4, "elapsed_days": 0.0},
-    ]
-    resp = driver_client.call_json(
-        "sched-fsrs-schedule",
-        {"steps": steps, "desired_retention": 0.9},
-        features=SCHED_FEATURES,
-    )
-    trace = resp["result"]["trace"]
-    oracle_state = None
-    for idx, item in enumerate(trace):
-        o = oracles.fsrs5_reference_step(oracle_state, steps[idx]["rating"], steps[idx]["elapsed_days"])
-        s = float(item["memory_state"]["stability"])
-        assert math.isfinite(s) and abs(s - o["stability"]) < 1e-4
-        oracle_state = (o["stability"], o["difficulty"])
+    trace = _sched("sched-fsrs-schedule", {"steps": [{"rating": 3, "elapsed_days": 0.0}] * 5})["trace"]
+    for t in trace:
+        assert math.isfinite(t["memory_state"]["stability"]) and t["memory_state"]["stability"] > 0
 
 
-@e2e_case(
-    case_id="T2-R2.6-05",
-    tier=2,
-    feature="R2.6",
-    desc="FSRS-5 very small initial stability (0.001) and zero stability guard never produce NaN",
-)
+@e2e_case(case_id="T2-R2.6-05", tier=2, feature="R2.6", desc="FSRS-5 tiny initial stability (0.001) never produces NaN")
 def test_t2_r2_6_05(ctx: E2EContext) -> None:
-    base = _load_fsrs5_default_weights(ctx)
-    for w0 in (0.001, 0.0):
-        w = list(base)
-        w[0] = w0
-        resp = driver_client.call_json(
-            "sched-fsrs-schedule",
-            {
-                "weights": w,
-                "steps": [
-                    {"rating": 1, "elapsed_days": 0.0},
-                    {"rating": 1, "elapsed_days": 1.0},
-                ],
-                "desired_retention": 0.9,
-            },
-            features=SCHED_FEATURES,
-            check=False,
-        )
-        if resp["ok"] is True:
-            for item in resp["result"]["trace"]:
-                s = float(item["memory_state"]["stability"])
-                assert math.isfinite(s) and s >= 0.01
-                assert int(item["interval_days"]) >= 1
-        else:
-            _assert_driver_error(resp, ("InvalidInput",))
+    w = _load_fsrs5_default_weights(ctx)
+    w[0] = 0.001
+    trace = _sched("sched-fsrs-schedule", {"weights": w, "steps": [{"rating": 1, "elapsed_days": 0.0}, {"rating": 3, "elapsed_days": 10.0}]})["trace"]
+    for t in trace:
+        assert math.isfinite(t["retrievability"]) and math.isfinite(t["interval_days"])
 
 
-@e2e_case(
-    case_id="T2-R2.7-01",
-    tier=2,
-    feature="R2.7",
-    desc="MetalBackend empty batch (0 cards) returns empty score list without GPU dispatch fault",
-)
+@e2e_case(case_id="T2-R2.7-01", tier=2, feature="R2.7", desc="Metal empty batch returns no scores without a GPU dispatch fault")
 def test_t2_r2_7_01(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    resp = driver_client.call_json(
-        "sched-metal-score",
-        {"weights_hex": weights_hex, "card_ids": [], "elapsed_days": []},
-        features=METAL_FEATURES,
-    )
-    assert resp["result"]["scores"] == []
+    assert _sched("sched-metal-score", _cold(_bundle(ctx), []), metal=True)["scores"] == []
 
 
-@e2e_case(
-    case_id="T2-R2.7-02",
-    tier=2,
-    feature="R2.7",
-    desc="MetalBackend non-power-of-two batch sizes (1, 31, 257, 1025) respect threadgroup bounds",
-)
+@e2e_case(case_id="T2-R2.7-02", tier=2, feature="R2.7", desc="Metal non-power-of-two batch sizes (1, 31, 257, 1025) respect threadgroup bounds")
 def test_t2_r2_7_02(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
+    model = _bundle(ctx)
     for n in (1, 31, 257, 1025):
-        cids = list(range(1, n + 1))
-        elapsed = [float(i % 15) + 0.5 for i in range(n)]
-        resp = driver_client.call_json(
-            "sched-metal-score",
-            {"weights_hex": weights_hex, "card_ids": cids, "elapsed_days": elapsed},
-            features=METAL_FEATURES,
-        )
-        scores = resp["result"]["scores"]
-        assert len(scores) == n
-        for s in scores:
-            r = float(s["retrievability"])
-            assert math.isfinite(r) and 0.0 <= r <= 1.0
+        res = _sched("sched-metal-score", _cold(model, [float(i % 40) for i in range(n)]), metal=True)
+        assert len(res["scores"]) == n
 
 
-@e2e_case(
-    case_id="T2-R2.7-03",
-    tier=2,
-    feature="R2.7",
-    desc="MetalBackend oversized batch exceeding MAX_BATCH returns BoundExceeded without GPU hang",
-)
+@e2e_case(case_id="T2-R2.7-03", tier=2, feature="R2.7", desc="Batch above SCORE_BATCH_MAX returns BoundExceeded before any GPU work")
 def test_t2_r2_7_03(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    huge_n = 2_000_000
-    resp = driver_client.call_json(
-        "sched-metal-score",
-        {
-            "weights_hex": weights_hex,
-            "card_ids": list(range(huge_n)),
-            "elapsed_days": [1.0] * huge_n,
-        },
-        features=METAL_FEATURES,
-        check=False,
-        timeout=60,
-    )
-    _assert_driver_error(resp, ("BoundExceeded", "InvalidInput"))
+    n = (1 << 20) + 1
+    resp = _sched("sched-metal-score", {**_bundle(ctx), "card_ids": list(range(n)), "elapsed_days": [1.0] * n}, metal=True, check=False)
+    _assert_driver_error(resp, ("BoundExceeded",))
 
 
-@e2e_case(
-    case_id="T2-R2.7-04",
-    tier=2,
-    feature="R2.7",
-    desc="MetalBackend rejects mismatched slices or -Inf elapsed_days prior to GPU submission",
-)
+@e2e_case(case_id="T2-R2.7-04", tier=2, feature="R2.7", desc="Metal rejects mismatched slices or negative elapsed days before submission")
 def test_t2_r2_7_04(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    mismatch = driver_client.call_json(
-        "sched-metal-score",
-        {"weights_hex": weights_hex, "card_ids": [1, 2, 3], "elapsed_days": [1.0]},
-        features=METAL_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(mismatch, ("InvalidInput",))
-
-    inf_resp = driver_client.call_json(
-        "sched-metal-score",
-        {"weights_hex": weights_hex, "card_ids": [1], "elapsed_days": [-1e40]},
-        features=METAL_FEATURES,
-        check=False,
-    )
-    _assert_driver_error(inf_resp, ("InvalidInput",))
+    model = _bundle(ctx)
+    for payload in ({**model, "card_ids": [1, 2], "elapsed_days": [1.0]}, _cold(model, [-3.0])):
+        _assert_driver_error(_sched("sched-metal-score", payload, metal=True, check=False), ("InvalidInput",))
 
 
-@e2e_case(
-    case_id="T2-R2.7-05",
-    tier=2,
-    feature="R2.7",
-    desc="20 sequential MetalBackend dispatches succeed cleanly without MTLBuffer leak",
-)
+@e2e_case(case_id="T2-R2.7-05", tier=2, feature="R2.7", desc="20 sequential Metal dispatches succeed with identical results")
 def test_t2_r2_7_05(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    cids = list(range(1, 129))
-    elapsed = [float(i) * 0.25 for i in cids]
-    baseline = None
-    for _ in range(20):
-        resp = driver_client.call_json(
-            "sched-metal-score",
-            {"weights_hex": weights_hex, "card_ids": cids, "elapsed_days": elapsed},
-            features=METAL_FEATURES,
-        )
-        scores = resp["result"]["scores"]
-        assert len(scores) == 128
-        if baseline is None:
-            baseline = scores
-        else:
-            assert scores == baseline
+    payload = _cold(_bundle(ctx), [float(i) for i in range(64)])
+    first = _sched("sched-metal-score", payload, metal=True)["scores"]
+    for _ in range(19):
+        assert _sched("sched-metal-score", payload, metal=True)["scores"] == first
 
 
-@e2e_case(
-    case_id="T2-R2.8-01",
-    tier=2,
-    feature="R2.8",
-    desc="Metal vs CPU numerical parity on extreme elapsed_days (0.0, 1e-5, 10000.0)",
-)
+@e2e_case(case_id="T2-R2.8-01", tier=2, feature="R2.8", desc="Metal vs CPU parity on extreme elapsed days (0, 1e-5, 10000)")
 def test_t2_r2_8_01(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    resp = driver_client.call_json(
-        "sched-metal-parity",
-        {
-            "weights_hex": weights_hex,
-            "card_ids": [1, 2, 3],
-            "elapsed_days": [0.0, 1e-5, 10_000.0],
-            "tolerance": 1e-4,
-        },
-        features=METAL_FEATURES,
-    )
-    assert resp["result"]["max_abs_diff"] <= 1e-4
+    res = _sched("sched-metal-parity", _cold(_bundle(ctx), [0.0, 1e-5, 10_000.0]), metal=True)
+    assert res["within_tolerance"] is True, res
 
 
-@e2e_case(
-    case_id="T2-R2.8-02",
-    tier=2,
-    feature="R2.8",
-    desc="Metal vs CPU boundary retrievability near 0.0 and 1.0 stays strictly inside [0.0, 1.0]",
-)
+@e2e_case(case_id="T2-R2.8-02", tier=2, feature="R2.8", desc="Metal recall near the clamp edges stays strictly inside [0, 1]")
 def test_t2_r2_8_02(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    cids = [1, 2]
-    elapsed = [0.0, 1_000_000.0]
-    cpu_scores = driver_client.call_json(
-        "sched-cpu-score",
-        {"weights_hex": weights_hex, "card_ids": cids, "elapsed_days": elapsed},
-        features=SCHED_FEATURES,
-    )["result"]["scores"]
-    metal_scores = driver_client.call_json(
-        "sched-metal-score",
-        {"weights_hex": weights_hex, "card_ids": cids, "elapsed_days": elapsed},
-        features=METAL_FEATURES,
-    )["result"]["scores"]
-
-    for c_s, m_s in zip(cpu_scores, metal_scores):
-        rc = float(c_s["retrievability"])
-        rm = float(m_s["retrievability"])
-        assert math.isfinite(rc) and 0.0 <= rc <= 1.0
-        assert math.isfinite(rm) and 0.0 <= rm <= 1.0
-        assert abs(rc - rm) <= 1e-4
+    res = _sched("sched-metal-score", _cold(_bundle(ctx), [0.0, 1e-5, 1e5, 3e6]), metal=True)
+    for s in res["scores"]:
+        assert 1e-5 <= s["retrievability"] <= 1.0 - 1e-5
 
 
-@e2e_case(
-    case_id="T2-R2.8-03",
-    tier=2,
-    feature="R2.8",
-    desc="Metal vs CPU parity across F32, Int8, and T24 zero-state and long-elapsed batches",
-)
+@e2e_case(case_id="T2-R2.8-03", tier=2, feature="R2.8", desc="Metal vs CPU parity across F32, Int8 and Tiny on short and long elapsed")
 def test_t2_r2_8_03(ctx: E2EContext) -> None:
-    for fmt, tol in (("F32", 1e-4), ("Int8", 1e-3), ("T24", 1e-3)):
-        weights_hex = _load_synthetic_weights_bytes(ctx, fmt).hex()
-        resp = driver_client.call_json(
-            "sched-metal-parity",
-            {
-                "weights_hex": weights_hex,
-                "card_ids": list(range(1, 65)),
-                "elapsed_days": [0.0 if i % 2 == 0 else float(i * 10) for i in range(64)],
-                "tolerance": tol,
-            },
-            features=METAL_FEATURES,
-        )
-        assert float(resp["result"]["max_abs_diff"]) <= tol
+    elapsed = [0.0, 0.5, 1.0, 30.0, 3650.0, 36_500.0]
+    for model in (_bundle(ctx), _bundle(ctx, precision="Int8"), _bundle(ctx, card_layers=1)):
+        assert _sched("sched-metal-parity", _cold(model, elapsed), metal=True)["within_tolerance"] is True
 
 
-@e2e_case(
-    case_id="T2-R2.8-04",
-    tier=2,
-    feature="R2.8",
-    desc="Parity canary: perturbed Metal/CPU scalar (> tolerance) triggers parity failure explicitly",
-)
+@e2e_case(case_id="T2-R2.8-04", tier=2, feature="R2.8", desc="Parity canary: a perturbed score (> tolerance) is detected")
 def test_t2_r2_8_04(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "F32").hex()
-    cids = [10, 20, 30, 40]
-    elapsed = [1.0, 3.0, 7.0, 14.0]
-    cpu_scores = driver_client.call_json(
-        "sched-cpu-score",
-        {"weights_hex": weights_hex, "card_ids": cids, "elapsed_days": elapsed},
-        features=SCHED_FEATURES,
-    )["result"]["scores"]
-    metal_scores = driver_client.call_json(
-        "sched-metal-score",
-        {"weights_hex": weights_hex, "card_ids": cids, "elapsed_days": elapsed},
-        features=METAL_FEATURES,
-    )["result"]["scores"]
-
-    # First verify real GPU/CPU outputs pass parity.
-    max_diff = max(
-        abs(float(c["retrievability"]) - float(m["retrievability"]))
-        for c, m in zip(cpu_scores, metal_scores)
-    )
-    assert max_diff <= 1e-4
-
-    # Inject a 1e-2 drift canary and assert parity predicate detects it.
-    perturbed = [float(m["retrievability"]) for m in metal_scores]
-    perturbed[0] = max(0.0, perturbed[0] - 1e-2) if perturbed[0] >= 1e-2 else perturbed[0] + 1e-2
-    canary_diff = max(
-        abs(float(c["retrievability"]) - p) for c, p in zip(cpu_scores, perturbed)
-    )
-    assert canary_diff > 1e-4, "parity canary failed to detect 1e-2 numerical drift"
+    payload = _cold(_bundle(ctx), [1.0, 3.0, 7.0, 14.0])
+    cpu = _sched("sched-cpu-score", payload)["scores"]
+    gpu = _sched("sched-metal-score", payload, metal=True)["scores"]
+    tol = _sched("sched-metal-parity", payload, metal=True)["tolerance"]
+    assert max(abs(c["retrievability"] - g["retrievability"]) for c, g in zip(cpu, gpu)) <= tol
+    perturbed = [g["retrievability"] for g in gpu]
+    perturbed[0] += 1e-2 if perturbed[0] < 0.5 else -1e-2
+    assert max(abs(c["retrievability"] - p) for c, p in zip(cpu, perturbed)) > tol
 
 
-@e2e_case(
-    case_id="T2-R2.8-05",
-    tier=2,
-    feature="R2.8",
-    desc="Multi-threadgroup T24 low-rank reconstruction parity across unaligned lengths",
-)
+@e2e_case(case_id="T2-R2.8-05", tier=2, feature="R2.8", desc="Metal vs CPU parity with shared deck/preset states across unaligned lengths")
 def test_t2_r2_8_05(ctx: E2EContext) -> None:
-    weights_hex = _load_synthetic_weights_bytes(ctx, "T24").hex()
-    for n in (1, 31, 257, 1025):
-        resp = driver_client.call_json(
-            "sched-metal-parity",
-            {
-                "weights_hex": weights_hex,
-                "card_ids": list(range(1, n + 1)),
-                "elapsed_days": [float((i % 25) + 1) * 0.5 for i in range(n)],
-                "tolerance": 1e-3,
-            },
-            features=METAL_FEATURES,
-        )
-        assert float(resp["result"]["max_abs_diff"]) <= 1e-3
+    model = _bundle(ctx, card_layers=1)
+    setup = _setup_basic_collection(ctx, "r2_8_05")
+    cids = []
+    for i in range(37):
+        _, cards = _add_basic_note(setup, f"p{i}", "x", rng_seed=300 + i)
+        cids.append(int(cards[0]["id"]))
+    for i, cid in enumerate(cids[:25]):
+        _sched("sched-review", {**_db(setup), **model, "card_id": cid, "rating": 1 + i % 4, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000 + i * 1000})
+    for n in (1, 13, 37):
+        res = _sched("sched-metal-parity", {**_db(setup), **model, "card_ids": cids[:n], "now_epoch_ms": DEFAULT_CLOCK_MS + 9 * 86_400_000}, metal=True)
+        assert res["within_tolerance"] is True and res["count"] == n

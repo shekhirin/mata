@@ -5,12 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
-import random
-import sqlite3
-import struct
-import zlib
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from e2e.lib import driver_client, oracles
 from e2e.lib.runner import E2EContext, e2e_case
@@ -21,60 +18,34 @@ METAL_FEATURES = ("scheduler-api", "metal-api")
 DEFAULT_CLOCK_MS = 1_700_000_000_000
 
 
-def _load_rwkv_spec(ctx: E2EContext) -> Dict[str, Any]:
-    return json.loads((ctx.e2e_root / "fixtures" / "rwkv" / "rwkv_spec_vectors.json").read_text("utf-8"))
-
-
 def _load_fsrs_vectors(ctx: E2EContext) -> Dict[str, Any]:
     return json.loads((ctx.e2e_root / "fixtures" / "rwkv" / "fsrs5_vectors.json").read_text("utf-8"))
 
 
-def _build_synthetic_rwkv_package(
-    fmt: str,
-    *,
-    d_model: int = 32,
-    n_layer: int = 2,
-    t24_rank: int = 2,
-    seed: int = 2026,
-) -> bytes:
-    """Builds a deterministic synthetic JSchoreels/anki-rwkv binary weight package."""
-    fmt_tag = {"F32": 0, "Int8": 1, "T24": 2}[fmt]
-    rng = random.Random(seed)
-    tensor_count = n_layer * 4 + 2
-    tensor_buf = bytearray()
-
-    for idx in range(tensor_count):
-        rows = d_model
-        cols = d_model if idx < n_layer * 4 else 2
-        if fmt == "F32":
-            vals = [rng.uniform(-0.25, 0.25) for _ in range(rows * cols)]
-            tensor_buf.extend(struct.pack("<II", rows, cols))
-            tensor_buf.extend(struct.pack(f"<{len(vals)}f", *vals))
-        elif fmt == "Int8":
-            scale = 0.01 + (idx % 5) * 0.002
-            zp = 0
-            qvals = [rng.randint(-120, 120) for _ in range(rows * cols)]
-            tensor_buf.extend(struct.pack("<IIfi", rows, cols, scale, zp))
-            tensor_buf.extend(struct.pack(f"<{len(qvals)}b", *qvals))
-        else:
-            rank = max(1, min(t24_rank, min(rows, cols)))
-            a_vals = [rng.uniform(-0.2, 0.2) for _ in range(rows * rank)]
-            b_vals = [rng.uniform(-0.2, 0.2) for _ in range(rank * cols)]
-            tensor_buf.extend(struct.pack("<III", rows, cols, rank))
-            tensor_buf.extend(struct.pack(f"<{len(a_vals)}f", *a_vals))
-            tensor_buf.extend(struct.pack(f"<{len(b_vals)}f", *b_vals))
-
-    header = struct.pack("<8sIIII", b"ANKIRWKV", 1, fmt_tag, d_model, n_layer)
-    meta = struct.pack("<II", t24_rank, tensor_count)
-    body = header + meta + bytes(tensor_buf)
-    crc = zlib.crc32(body) & 0xFFFFFFFF
-    return body + struct.pack("<I", crc)
+def _bundle(ctx: E2EContext, *, seed: int = 2026, card_layers: int = 2, precision: str = "F32") -> Dict[str, Any]:
+    """Synthetic (random-weight) anki-rwkv export bundle written by the driver."""
+    out_dir = ctx.make_subdir(f"bundle_s{seed}_c{card_layers}")
+    if not (out_dir / "manifest.json").is_file():
+        _call_sched("sched-synth-bundle", {"dir": str(out_dir), "seed": seed, "card_layers": card_layers})
+    return {"bundle_dir": str(out_dir), "precision": precision}
 
 
-def _write_weights(ctx: E2EContext, fmt: str, *, name: str = "weights", d_model: int = 32, n_layer: int = 2, t24_rank: int = 2, seed: int = 2026) -> Path:
-    path = ctx.temp_path(f"{name}_{fmt.lower()}.bin")
-    path.write_bytes(_build_synthetic_rwkv_package(fmt, d_model=d_model, n_layer=n_layer, t24_rank=t24_rank, seed=seed))
-    return path
+def _reference_model(name: str, precision: str = "F32") -> Optional[Dict[str, Any]]:
+    """A real release bundle from an anki-rwkv checkout (MATA_RWKV_REFERENCE_DIR, else
+    ~/projects/oss/anki-rwkv); None when unavailable so the case can skip."""
+    root = os.environ.get("MATA_RWKV_REFERENCE_DIR") or os.path.expanduser("~/projects/oss/anki-rwkv")
+    d = Path(root) / "qt" / "aqt" / "rwkv_inference" / name
+    if not (d / "manifest.json").is_file():
+        print(f"SKIP: reference model {name} not found (set MATA_RWKV_REFERENCE_DIR)")
+        return None
+    return {"bundle_dir": str(d), "precision": precision}
+
+
+def _call_sched_err(subcommand: str, payload: Dict[str, Any], *, metal: bool = False) -> Dict[str, Any]:
+    feats = METAL_FEATURES if metal else SCHED_FEATURES
+    res = driver_client.call_json(subcommand, payload, features=feats, check=False)
+    assert res["ok"] is False, f"expected {subcommand} to fail, got {res!r}"
+    return res
 
 
 def _call_core(subcommand: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -157,61 +128,86 @@ def _seed_collection_with_cards(
     return anki_db, sidecar_db, card_ids
 
 
+def _db(anki_db: Path, sidecar_db: Path) -> Dict[str, str]:
+    return {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)}
+
+
+def _review(anki_db: Path, sidecar_db: Path, model: Dict[str, Any], card_id: int, rating: int, now_ms: int, *, mode: str = "RwkvCurve", **policy: Any) -> Dict[str, Any]:
+    payload = {**_db(anki_db, sidecar_db), **model, "card_id": card_id, "rating": rating, "now_epoch_ms": now_ms, "mode": mode, "duration_ms": 3000}
+    payload.update(policy)
+    return _call_sched("sched-review", payload)
+
+
+def _rank(anki_db: Path, sidecar_db: Path, model: Dict[str, Any], cids: List[int], now_ms: int, **extra: Any) -> Dict[str, Any]:
+    payload = {**_db(anki_db, sidecar_db), **model, "candidate_card_ids": cids, "now_epoch_ms": now_ms}
+    payload.update(extra)
+    return _call_sched("sched-instant-rank", payload, metal=extra.get("backend") == "metal")
+
+
+def _assert_prob(value: float) -> None:
+    assert math.isfinite(value) and 0.0 <= value <= 1.0, value
+
+
 # ---------------------------------------------------------------------------
-# R2.1 JSchoreels/anki-rwkv weight loader
+# R2.1 JSchoreels/anki-rwkv export bundle loader
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R2.1-01", 1, "R2.1", "Load synthetic F32 JSchoreels/anki-rwkv weight package")
-def test_r2_1_load_f32_weights(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    res = _call_sched("sched-load-weights", {"weights_path": str(w_path)})
-    assert res["format"] == "F32"
-    assert res["d_model"] == 32
-    assert res["n_layer"] == 2
+@e2e_case("T1-R2.1-01", 1, "R2.1", "Load an anki-rwkv small-model export bundle (weights.f32.bin)")
+def test_r2_1_load_f32_bundle(ctx: E2EContext) -> None:
+    res = _call_sched("sched-load-weights", _bundle(ctx))
+    assert res["precision"] == "F32"
+    assert res["architecture"] == "w64"
+    assert res["module_layers"] == [2, 4, 1, 3, 3]
+    assert res["parameters"] > 300_000
 
 
-@e2e_case("T1-R2.1-02", 1, "R2.1", "Load synthetic Int8 weight package with scale/zero-point")
-def test_r2_1_load_int8_weights(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "Int8")
-    res = _call_sched("sched-load-weights", {"weights_path": str(w_path)})
-    assert res["format"] == "Int8"
-    assert res["d_model"] == 32
-    assert res["n_layer"] == 2
+@e2e_case("T1-R2.1-02", 1, "R2.1", "Load the per-row Int8 weight file of the same bundle")
+def test_r2_1_load_int8_bundle(ctx: E2EContext) -> None:
+    f32 = _call_sched("sched-load-weights", _bundle(ctx))
+    int8 = _call_sched("sched-load-weights", _bundle(ctx, precision="Int8"))
+    assert int8["precision"] == "Int8"
+    assert int8["parameters"] == f32["parameters"]
+    assert int8["module_layers"] == f32["module_layers"]
+    assert int8["model_hash"] != f32["model_hash"]
 
 
-@e2e_case("T1-R2.1-03", 1, "R2.1", "Load synthetic T24 rank-2/rank-4 compact weight package")
-def test_r2_1_load_t24_weights(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "T24", t24_rank=4)
-    res = _call_sched("sched-load-weights", {"weights_path": str(w_path)})
-    assert res["format"] == "T24"
-    assert res["d_model"] == 32
+@e2e_case("T1-R2.1-03", 1, "R2.1", "Load a Tiny-family bundle (one card layer)")
+def test_r2_1_load_tiny_bundle(ctx: E2EContext) -> None:
+    res = _call_sched("sched-load-weights", _bundle(ctx, card_layers=1))
+    assert res["architecture"] == "w64-c1"
+    assert res["module_layers"] == [1, 4, 1, 3, 3]
 
 
-@e2e_case("T1-R2.1-04", 1, "R2.1", "Weight package metadata & model hash determinism")
-def test_r2_1_weight_model_hash_determinism(ctx: E2EContext) -> None:
-    raw_hex = _build_synthetic_rwkv_package("F32", seed=99).hex()
-    r1 = _call_sched("sched-load-weights", {"weights_hex": raw_hex})
-    r2 = _call_sched("sched-load-weights", {"weights_hex": raw_hex})
+@e2e_case("T1-R2.1-04", 1, "R2.1", "Model hash is the weight file SHA-256 and deterministic")
+def test_r2_1_model_hash_determinism(ctx: E2EContext) -> None:
+    model = _bundle(ctx, seed=99)
+    r1 = _call_sched("sched-load-weights", model)
+    r2 = _call_sched("sched-load-weights", model)
     assert r1 == r2
-    assert r1["model_hash"]
+    weights = Path(model["bundle_dir"]) / "weights.f32.bin"
+    assert r1["model_hash"] == hashlib.sha256(weights.read_bytes()).hexdigest()
+    other = _call_sched("sched-load-weights", _bundle(ctx, seed=100))
+    assert other["model_hash"] != r1["model_hash"]
 
 
-@e2e_case("T1-R2.1-05", 1, "R2.1", "Load Tiny/Small/Big synthetic dimension configs")
-def test_r2_1_load_tiny_small_big_configs(ctx: E2EContext) -> None:
-    spec = _load_rwkv_spec(ctx)
-    for cfg in spec["model_configs"]:
-        w_path = _write_weights(
-            ctx,
-            "F32",
-            name=cfg["name"],
-            d_model=cfg["d_model"],
-            n_layer=cfg["n_layer"],
-            t24_rank=cfg["t24_rank"],
-        )
-        res = _call_sched("sched-load-weights", {"weights_path": str(w_path)})
-        assert res["d_model"] == cfg["d_model"]
-        assert res["n_layer"] == cfg["n_layer"]
+@e2e_case("T1-R2.1-05", 1, "R2.1", "Real Small/Tiny release bundles load; the Big model is rejected")
+def test_r2_1_release_bundles(ctx: E2EContext) -> None:
+    sm98 = _reference_model("sm98")
+    if sm98 is None:
+        return
+    for name, layers in (("sm98", [2, 4, 1, 3, 3]), ("sm92", [2, 4, 1, 3, 3]), ("sm101", [1, 4, 1, 3, 3]), ("sm106", [1, 4, 1, 3, 3])):
+        for precision in ("F32", "Int8"):
+            model = _reference_model(name, precision)
+            assert model is not None
+            res = _call_sched("sched-load-weights", model)
+            assert res["module_layers"] == layers
+            manifest = json.loads((Path(model["bundle_dir"]) / "manifest.json").read_text("utf-8"))
+            assert res["parameters"] == manifest["parameters"]
+    big = _reference_model("sm99")
+    if big is not None:
+        err = _call_sched_err("sched-load-weights", big)
+        assert err["error_kind"] == "UnsupportedArchitecture"
 
 
 # ---------------------------------------------------------------------------
@@ -219,199 +215,121 @@ def test_r2_1_load_tiny_small_big_configs(ctx: E2EContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R2.2-01", 1, "R2.2", "Encode RWKV input feature vector (IL, FIL, G, SR, AT)")
-def test_r2_2_encode_input_features_from_history(ctx: E2EContext) -> None:
-    spec = _load_rwkv_spec(ctx)
-    hist = spec["sample_review_histories"][0]
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.2-01", 1, "R2.2", "92-value feature vector built from the card's revlog history")
+def test_r2_2_features_from_history(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    cid = cids[0]
-    t_ms = DEFAULT_CLOCK_MS
-    for idx, ev in enumerate(hist["events"]):
-        t_ms += int(max(1.0, ev["il"]) * 86_400_000)
-        _call_sched(
-            "sched-curve-schedule",
-            {
-                "anki_db_path": str(anki_db),
-                "sidecar_db_path": str(sidecar_db),
-                "weights_path": str(w_path),
-                "card_id": cid,
-                "rating": ev["grade"],
-                "target_retention": 0.9,
-                "now_epoch_ms": t_ms,
-            },
-        )
-    ranked = _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": [cid],
-            "now_epoch_ms": t_ms + 86_400_000,
-        },
-    )
-    assert len(ranked["ranked"]) == 1
-    r = ranked["ranked"][0]["retrievability"]
-    assert math.isfinite(r) and 0.0 <= r <= 1.0
+    t = DEFAULT_CLOCK_MS
+    for idx, grade in enumerate((3, 3, 4, 1)):
+        t += (idx + 1) * 86_400_000
+        _review(anki_db, sidecar_db, model, cids[0], grade, t)
+    res = _call_sched("sched-sync", {**_db(anki_db, sidecar_db), **model, "now_epoch_ms": t + 86_400_000, "card_ids": cids})
+    card = res["cards"][0]
+    assert len(card["features"]) == 92 and all(math.isfinite(v) for v in card["features"])
+    assert card["has_state"] is True and card["elapsed_days"] == 1
+    assert res["reviews"] == 4
 
 
-@e2e_case("T1-R2.2-02", 1, "R2.2", "Scope embeddings (global/deck/notetype) applied deterministically")
-def test_r2_2_scope_embeddings_deterministic(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    anki_a, sc_a, cids_a = _seed_collection_with_cards(ctx, 1, deck_name="ScopeDeckAlpha")
-    anki_b, sc_b, cids_b = _seed_collection_with_cards(ctx, 1, deck_name="ScopeDeckBeta::Sub")
-    # Distinct scope_ids in different collections/decks yield deterministic reproducible scores.
-    r_a1 = _call_sched("sched-instant-rank", {"anki_db_path": str(anki_a), "sidecar_db_path": str(sc_a), "weights_path": str(w_path), "candidate_card_ids": cids_a, "now_epoch_ms": DEFAULT_CLOCK_MS + 5 * 86_400_000})
-    r_a2 = _call_sched("sched-instant-rank", {"anki_db_path": str(anki_a), "sidecar_db_path": str(sc_a), "weights_path": str(w_path), "candidate_card_ids": cids_a, "now_epoch_ms": DEFAULT_CLOCK_MS + 5 * 86_400_000})
-    r_b = _call_sched("sched-instant-rank", {"anki_db_path": str(anki_b), "sidecar_db_path": str(sc_b), "weights_path": str(w_path), "candidate_card_ids": cids_b, "now_epoch_ms": DEFAULT_CLOCK_MS + 5 * 86_400_000})
-    assert r_a1["ranked"] == r_a2["ranked"]
-    assert 0.0 <= r_b["ranked"][0]["retrievability"] <= 1.0
+@e2e_case("T1-R2.2-02", 1, "R2.2", "Deck/note/preset id encodings make features scope-specific and deterministic")
+def test_r2_2_scope_encodings(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
+    a_db, a_sc, a_ids = _seed_collection_with_cards(ctx, 2, deck_name="ScopeDeckAlpha")
+    now = DEFAULT_CLOCK_MS + 5 * 86_400_000
+    r1 = _call_sched("sched-sync", {**_db(a_db, a_sc), **model, "now_epoch_ms": now, "card_ids": a_ids})
+    r2 = _call_sched("sched-sync", {**_db(a_db, a_sc), **model, "now_epoch_ms": now, "card_ids": a_ids})
+    assert r1["cards"] == r2["cards"]
+    # Same deck/preset, different card and note: the id-encoding block (inputs 24..63) differs.
+    f0, f1 = r1["cards"][0]["features"], r1["cards"][1]["features"]
+    assert f0[24:48] != f1[24:48]
+    assert f0[48:64] == f1[48:64]
 
 
-@e2e_case("T1-R2.2-03", 1, "R2.2", "Persist & resume RWKV recurrent state via SidecarStore")
-def test_r2_2_persist_and_resume_sidecar_state(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.2-03", 1, "R2.2", "Persist & resume RWKV state via SidecarStore without replay")
+def test_r2_2_persist_and_resume(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    cid = cids[0]
     for step in range(4):
-        _call_sched(
-            "sched-curve-schedule",
-            {
-                "anki_db_path": str(anki_db),
-                "sidecar_db_path": str(sidecar_db),
-                "weights_path": str(w_path),
-                "card_id": cid,
-                "rating": 3,
-                "target_retention": 0.9,
-                "now_epoch_ms": DEFAULT_CLOCK_MS + (step + 1) * 86_400_000,
-            },
-        )
-    sc_state = _call_core("core-sidecar", {"op": "get_rwkv_state", "anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db), "scope_kind": 2, "scope_id": cid})
-    assert sc_state["found"] is True
-    assert len(sc_state["state_blob_hex"]) > 0
-    r_resumed = _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": [cid],
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 6 * 86_400_000,
-        },
-    )
-    assert math.isfinite(r_resumed["ranked"][0]["retrievability"])
+        _review(anki_db, sidecar_db, model, cids[0], 3, DEFAULT_CLOCK_MS + (step + 1) * 86_400_000)
+    state = _call_core("core-sidecar", {"op": "get_rwkv_state", **_db(anki_db, sidecar_db), "scope_kind": 16, "scope_id": cids[0]})
+    assert state["found"] is True and len(state["state_blob_hex"]) > 0
+    res = _call_sched("sched-sync", {**_db(anki_db, sidecar_db), **model, "now_epoch_ms": DEFAULT_CLOCK_MS + 6 * 86_400_000})
+    assert res["sync"] == {"kind": "UpToDate", "replayed": 0}
+    assert res["reviews"] == 4
 
 
-@e2e_case("T1-R2.2-04", 1, "R2.2", "First-review (FIL initialization) cold-start state handling")
-def test_r2_2_cold_start_first_review(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.2-04", 1, "R2.2", "Cold-start card (no history) scores from empty stream states")
+def test_r2_2_cold_start(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    ranked = _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": cids,
-            "now_epoch_ms": DEFAULT_CLOCK_MS,
-        },
-    )
-    r = ranked["ranked"][0]["retrievability"]
-    assert math.isfinite(r) and 0.0 <= r <= 1.0
+    sync = _call_sched("sched-sync", {**_db(anki_db, sidecar_db), **model, "now_epoch_ms": DEFAULT_CLOCK_MS, "card_ids": cids})
+    assert sync["cards"][0]["has_state"] is False and sync["cards"][0]["elapsed_days"] is None
+    ranked = _rank(anki_db, sidecar_db, model, cids, DEFAULT_CLOCK_MS)
+    _assert_prob(ranked["ranked"][0]["retrievability"])
 
 
-@e2e_case("T1-R2.2-05", 1, "R2.2", "Batch feature extraction for 100 cards from revlog")
-def test_r2_2_batch_100_cards_revlog(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.2-05", 1, "R2.2", "Replay 100 cards' revlog and score them in one batch")
+def test_r2_2_batch_100_cards(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 100, with_revlog=True)
-    ranked = _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": cids,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 120 * 86_400_000,
-        },
-    )
+    ranked = _rank(anki_db, sidecar_db, model, cids, DEFAULT_CLOCK_MS + 120 * 86_400_000)
     assert len(ranked["ranked"]) == 100
-    assert all(0.0 <= item["retrievability"] <= 1.0 for item in ranked["ranked"])
+    for item in ranked["ranked"]:
+        _assert_prob(item["retrievability"])
 
 
 # ---------------------------------------------------------------------------
-# R2.3 Pure-Rust CPU RWKV forward pass
+# R2.3 Pure-Rust CPU forward pass
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R2.3-01", 1, "R2.3", "Pure-Rust CPU forward pass with F32 weights")
-def test_r2_3_cpu_forward_f32(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    res = _call_sched(
-        "sched-cpu-score",
-        {
-            "weights_path": str(w_path),
-            "card_ids": list(range(1, 11)),
-            "elapsed_days": [float(i) for i in range(1, 11)],
-        },
-    )
-    assert res["backend"] == "cpu"
+def _cold(model: Dict[str, Any], n: int = 10) -> Dict[str, Any]:
+    return {**model, "card_ids": list(range(1, n + 1)), "elapsed_days": [float(i) for i in range(1, n + 1)]}
+
+
+@e2e_case("T1-R2.3-01", 1, "R2.3", "CPU forward pass with F32 weights (instant + curve heads)")
+def test_r2_3_cpu_f32(ctx: E2EContext) -> None:
+    res = _call_sched("sched-cpu-score", _cold(_bundle(ctx)))
+    assert res["backend"] == "cpu" and len(res["scores"]) == 10
+    for s in res["scores"]:
+        _assert_prob(s["retrievability"])
+        _assert_prob(s["curve_retrievability"])
+        assert abs(sum(s["button_probabilities"]) - 1.0) < 1e-5
+
+
+@e2e_case("T1-R2.3-02", 1, "R2.3", "CPU forward pass with Int8 weights")
+def test_r2_3_cpu_int8(ctx: E2EContext) -> None:
+    res = _call_sched("sched-cpu-score", _cold(_bundle(ctx, precision="Int8")))
     assert len(res["scores"]) == 10
-    assert all(math.isfinite(s["retrievability"]) and 0.0 <= s["retrievability"] <= 1.0 for s in res["scores"])
+    for s in res["scores"]:
+        _assert_prob(s["retrievability"])
 
 
-@e2e_case("T1-R2.3-02", 1, "R2.3", "Pure-Rust CPU forward pass with Int8 weights")
-def test_r2_3_cpu_forward_int8(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "Int8")
-    res = _call_sched(
-        "sched-cpu-score",
-        {
-            "weights_path": str(w_path),
-            "card_ids": list(range(1, 11)),
-            "elapsed_days": [float(i) for i in range(1, 11)],
-        },
-    )
+@e2e_case("T1-R2.3-03", 1, "R2.3", "CPU forward pass with a Tiny-family model")
+def test_r2_3_cpu_tiny(ctx: E2EContext) -> None:
+    res = _call_sched("sched-cpu-score", _cold(_bundle(ctx, card_layers=1)))
     assert len(res["scores"]) == 10
-    assert all(0.0 <= s["retrievability"] <= 1.0 for s in res["scores"])
+    for s in res["scores"]:
+        _assert_prob(s["retrievability"])
 
 
-@e2e_case("T1-R2.3-03", 1, "R2.3", "Pure-Rust CPU forward pass with T24 weights")
-def test_r2_3_cpu_forward_t24(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "T24", t24_rank=4)
-    res = _call_sched(
-        "sched-cpu-score",
-        {
-            "weights_path": str(w_path),
-            "card_ids": list(range(1, 11)),
-            "elapsed_days": [float(i) for i in range(1, 11)],
-        },
-    )
-    assert len(res["scores"]) == 10
-    assert all(0.0 <= s["retrievability"] <= 1.0 for s in res["scores"])
+@e2e_case("T1-R2.3-04", 1, "R2.3", "Trained SM98: recall after a Good answer falls as time passes")
+def test_r2_3_trained_recall_decays(ctx: E2EContext) -> None:
+    model = _reference_model("sm98")
+    if model is None:
+        return
+    anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
+    _review(anki_db, sidecar_db, model, cids[0], 3, DEFAULT_CLOCK_MS + 86_400_000, mode="RwkvInstant")
+    rs = [
+        _rank(anki_db, sidecar_db, model, cids, DEFAULT_CLOCK_MS + (1 + d) * 86_400_000)["ranked"][0]["retrievability"]
+        for d in (1, 7, 30)
+    ]
+    assert rs[0] >= rs[1] >= rs[2], rs
 
 
-@e2e_case("T1-R2.3-04", 1, "R2.3", "CPU time-mixing + channel-mixing recurrent step monotonicity")
-def test_r2_3_cpu_elapsed_monotonicity(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    res = _call_sched(
-        "sched-cpu-score",
-        {
-            "weights_path": str(w_path),
-            "card_ids": [101, 101, 101],
-            "elapsed_days": [1.0, 7.0, 30.0],
-        },
-    )
-    r1, r7, r30 = [s["retrievability"] for s in res["scores"]]
-    assert r1 >= r7 >= r30
-
-
-@e2e_case("T1-R2.3-05", 1, "R2.3", "Deterministic replay across independent CPU backend instances")
-def test_r2_3_cpu_deterministic_replay(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32", seed=555)
-    payload = {"weights_path": str(w_path), "card_ids": [1, 2, 3, 4, 5], "elapsed_days": [0.5, 2.0, 5.0, 14.0, 45.0]}
-    run1 = _call_sched("sched-cpu-score", payload)
-    run2 = _call_sched("sched-cpu-score", payload)
-    assert run1["scores"] == run2["scores"]
+@e2e_case("T1-R2.3-05", 1, "R2.3", "Deterministic results across independent CPU runs")
+def test_r2_3_cpu_deterministic(ctx: E2EContext) -> None:
+    payload = {**_bundle(ctx, seed=555), "card_ids": [1, 2, 3, 4, 5], "elapsed_days": [0.5, 2.0, 5.0, 14.0, 45.0]}
+    assert _call_sched("sched-cpu-score", payload)["scores"] == _call_sched("sched-cpu-score", payload)["scores"]
 
 
 # ---------------------------------------------------------------------------
@@ -419,133 +337,62 @@ def test_r2_3_cpu_deterministic_replay(ctx: E2EContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R2.4-01", 1, "R2.4", "RwkvInstantScheduler is SchedulingMode::default()")
-def test_r2_4_instant_is_default_mode(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.4-01", 1, "R2.4", "RWKV-Instant is SchedulingMode::default()")
+def test_r2_4_instant_is_default(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 3)
-    res = _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": cids,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 10 * 86_400_000,
-        },
-    )
-    assert res["mode"] == "RwkvInstant"
+    res = _rank(anki_db, sidecar_db, _bundle(ctx), cids, DEFAULT_CLOCK_MS + 10 * 86_400_000)
+    assert res["mode"] == "RwkvInstant" and res["default_mode"] == "RwkvInstant"
 
 
 @e2e_case("T1-R2.4-02", 1, "R2.4", "Lowest-R dynamic queue ranking across mixed cards")
-def test_r2_4_lowest_r_dynamic_ranking(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+def test_r2_4_lowest_r_ranking(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 20)
-    res = _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": cids,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 30 * 86_400_000,
-        },
-    )
-    ranked = res["ranked"]
+    ranked = _rank(anki_db, sidecar_db, _bundle(ctx), cids, DEFAULT_CLOCK_MS + 30 * 86_400_000)["ranked"]
     assert len(ranked) == 20
-    for i in range(len(ranked) - 1):
-        assert ranked[i]["retrievability"] <= ranked[i + 1]["retrievability"]
+    for a, b in zip(ranked, ranked[1:]):
+        assert (a["retrievability"], a["card_id"]) <= (b["retrievability"], b["card_id"])
 
 
-@e2e_case("T1-R2.4-03", 1, "R2.4", "Shadow FSRS cards.due/cards.ivl sync-hygiene update")
-def test_r2_4_shadow_fsrs_sync_hygiene(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.4-03", 1, "R2.4", "Instant answer writes shadow FSRS cards.due/cards.ivl")
+def test_r2_4_shadow_fsrs(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    cid = cids[0]
-    _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": [cid],
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-        },
-    )
-    # Shadow FSRS interval/due via FsrsScheduler + commit_review updates cards.due/cards.ivl.
+    res = _review(anki_db, sidecar_db, model, cids[0], 3, DEFAULT_CLOCK_MS + 86_400_000, mode="RwkvInstant")
     fsrs = _call_sched("sched-fsrs-schedule", {"steps": [{"rating": 3, "elapsed_days": 0.0}]})
-    ivl = int(round(fsrs["trace"][0]["interval_days"]))
-    _call_core(
-        "core-review-undo",
-        {
-            "op": "commit_review",
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "review": {
-                "card_id": cid,
-                "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-                "ease": 3,
-                "rev_type": 0,
-                "time_ms": 1500,
-                "next_card_type": 2,
-                "next_queue": 2,
-                "next_due": 1 + ivl,
-                "next_ivl": ivl,
-                "next_factor": 2500,
-                "next_reps": 1,
-                "next_lapses": 0,
-                "next_left": 0,
-            },
-            "rwkv_state": None,
-        },
-    )
+    expected_ivl = int(round(fsrs["trace"][0]["interval_days"]))
+    assert res["outcome"]["ivl"] == expected_ivl
     conn = oracles.open_sqlite_readonly(anki_db)
     try:
-        queue, due, db_ivl = conn.execute("SELECT queue, due, ivl FROM cards WHERE id = ?", (cid,)).fetchone()
+        queue, due, db_ivl = conn.execute("SELECT queue, due, ivl FROM cards WHERE id = ?", (cids[0],)).fetchone()
     finally:
         conn.close()
-    assert queue == 2 and db_ivl >= 1 and due >= 1
+    assert queue == 2 and db_ivl == expected_ivl and due == res["today"] + expected_ivl
 
 
 @e2e_case("T1-R2.4-04", 1, "R2.4", "RWKV-Instant daily review cap triage")
-def test_r2_4_daily_cap_triage(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+def test_r2_4_daily_cap(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 50)
-    capped = _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": cids,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 60 * 86_400_000,
-            "daily_cap": 10,
-        },
-    )
-    full = _call_sched(
-        "sched-instant-rank",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "candidate_card_ids": cids,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 60 * 86_400_000,
-        },
-    )
-    assert len(capped["ranked"]) == 10
-    assert capped["ranked"] == full["ranked"][:10]
+    now = DEFAULT_CLOCK_MS + 60 * 86_400_000
+    capped = _rank(anki_db, sidecar_db, model, cids, now, daily_cap=10)
+    full = _rank(anki_db, sidecar_db, model, cids, now)
+    assert len(capped["ranked"]) == 10 and capped["ranked"] == full["ranked"][:10]
 
 
-@e2e_case("T1-R2.4-05", 1, "R2.4", "Re-ranking updates dynamically as clock advances")
-def test_r2_4_reranking_as_clock_advances(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.4-05", 1, "R2.4", "Scores move as the clock advances (falling R on a trained model)")
+def test_r2_4_reranking_clock(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 10)
     t1 = DEFAULT_CLOCK_MS + 15 * 86_400_000
     t2 = t1 + 3 * 86_400_000
-    r1 = _call_sched("sched-instant-rank", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db), "weights_path": str(w_path), "candidate_card_ids": cids, "now_epoch_ms": t1})
-    r2 = _call_sched("sched-instant-rank", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db), "weights_path": str(w_path), "candidate_card_ids": cids, "now_epoch_ms": t2})
-    avg_r1 = sum(x["retrievability"] for x in r1["ranked"]) / len(r1["ranked"])
-    avg_r2 = sum(x["retrievability"] for x in r2["ranked"]) / len(r2["ranked"])
-    assert avg_r2 <= avg_r1
+    r1 = {x["card_id"]: x["retrievability"] for x in _rank(anki_db, sidecar_db, model, cids, t1)["ranked"]}
+    r2 = {x["card_id"]: x["retrievability"] for x in _rank(anki_db, sidecar_db, model, cids, t2)["ranked"]}
+    assert r1 != r2
+    trained = _reference_model("sm98")
+    if trained is not None:
+        a1 = [x["retrievability"] for x in _rank(anki_db, sidecar_db, trained, cids, t1)["ranked"]]
+        a2 = [x["retrievability"] for x in _rank(anki_db, sidecar_db, trained, cids, t2)["ranked"]]
+        assert sum(a2) / len(a2) <= sum(a1) / len(a1)
 
 
 # ---------------------------------------------------------------------------
@@ -553,114 +400,62 @@ def test_r2_4_reranking_as_clock_advances(ctx: E2EContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R2.5-01", 1, "R2.5", "RwkvCurveScheduler mode & two-head curve evaluation")
-def test_r2_5_curve_mode_and_evaluation(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.5-01", 1, "R2.5", "RWKV-Curve answer schedules from the power-mixture curve head")
+def test_r2_5_curve_mode(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    res = _call_sched(
-        "sched-curve-schedule",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "card_id": cids[0],
-            "rating": 3,
-            "target_retention": 0.9,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-        },
-    )
+    res = _call_sched("sched-curve-schedule", {**_db(anki_db, sidecar_db), **_bundle(ctx), "card_id": cids[0], "rating": 3, "target_retention": 0.9, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000})
     assert res["mode"] == "RwkvCurve"
-    assert res["outcome"]["ivl"] >= 1
+    assert res["outcome"]["ivl"] >= 1 and len(res["outcome"]["button_intervals"]) == 4
 
 
-@e2e_case("T1-R2.5-02", 1, "R2.5", "Target retention (0.90 vs 0.80) changes ivl monotonically")
-def test_r2_5_target_retention_monotonicity(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    a_db, a_sc, a_cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    b_db = ctx.temp_path("collection_b.anki2")
-    b_sc = ctx.temp_path("mata_state_b.db")
+@e2e_case("T1-R2.5-02", 1, "R2.5", "Lower target retention never shortens the interval")
+def test_r2_5_target_retention(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
+    a_db, a_sc, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
+    b_db, b_sc = ctx.temp_path("collection_b.anki2"), ctx.temp_path("mata_state_b.db")
     b_db.write_bytes(a_db.read_bytes())
     b_sc.write_bytes(a_sc.read_bytes())
-
-    r90 = _call_sched("sched-curve-schedule", {"anki_db_path": str(a_db), "sidecar_db_path": str(a_sc), "weights_path": str(w_path), "card_id": a_cids[0], "rating": 3, "target_retention": 0.90, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000})
-    r80 = _call_sched("sched-curve-schedule", {"anki_db_path": str(b_db), "sidecar_db_path": str(b_sc), "weights_path": str(w_path), "card_id": a_cids[0], "rating": 3, "target_retention": 0.80, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000})
+    now = DEFAULT_CLOCK_MS + 86_400_000
+    r90 = _review(a_db, a_sc, model, cids[0], 3, now, target_retention=0.90)
+    r80 = _review(b_db, b_sc, model, cids[0], 3, now, target_retention=0.80)
     assert r90["outcome"]["ivl"] <= r80["outcome"]["ivl"]
 
 
-@e2e_case("T1-R2.5-03", 1, "R2.5", "cards.due and cards.ivl computed from curve target retention")
-def test_r2_5_cards_due_and_ivl_updated(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.5-03", 1, "R2.5", "cards.due and cards.ivl written from the curve interval")
+def test_r2_5_due_and_ivl(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    now_ms = DEFAULT_CLOCK_MS + 2 * 86_400_000
-    res = _call_sched(
-        "sched-curve-schedule",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "card_id": cids[0],
-            "rating": 3,
-            "target_retention": 0.9,
-            "now_epoch_ms": now_ms,
-        },
-    )
+    res = _review(anki_db, sidecar_db, _bundle(ctx), cids[0], 3, DEFAULT_CLOCK_MS + 2 * 86_400_000)
     ivl = res["outcome"]["ivl"]
-    assert ivl >= 1
     conn = oracles.open_sqlite_readonly(anki_db)
     try:
-        crt = conn.execute("SELECT crt FROM col WHERE id = 1").fetchone()[0]
         due, db_ivl = conn.execute("SELECT due, ivl FROM cards WHERE id = ?", (cids[0],)).fetchone()
     finally:
         conn.close()
-    today_day = ((now_ms // 1000) - crt) // 86_400
-    assert db_ivl == ivl
-    assert due == today_day + ivl
+    assert db_ivl == ivl >= 1 and due == res["today"] + ivl
 
 
-@e2e_case("T1-R2.5-04", 1, "R2.5", "Rating ordering (Again <= Hard <= Good <= Easy)")
+@e2e_case("T1-R2.5-04", 1, "R2.5", "Button intervals ordered (Again <= Hard <= Good <= Easy)")
 def test_r2_5_rating_ordering(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+    model = _bundle(ctx)
     base_db, base_sc, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
     ivls = []
     for rating in (1, 2, 3, 4):
-        c_db = ctx.temp_path(f"col_r{rating}.anki2")
-        c_sc = ctx.temp_path(f"sc_r{rating}.db")
+        c_db, c_sc = ctx.temp_path(f"col_r{rating}.anki2"), ctx.temp_path(f"sc_r{rating}.db")
         c_db.write_bytes(base_db.read_bytes())
         c_sc.write_bytes(base_sc.read_bytes())
-        out = _call_sched(
-            "sched-curve-schedule",
-            {
-                "anki_db_path": str(c_db),
-                "sidecar_db_path": str(c_sc),
-                "weights_path": str(w_path),
-                "card_id": cids[0],
-                "rating": rating,
-                "target_retention": 0.9,
-                "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-            },
-        )
+        out = _review(c_db, c_sc, model, cids[0], rating, DEFAULT_CLOCK_MS + 86_400_000)
         ivls.append(out["outcome"]["ivl"])
-    assert ivls[0] <= ivls[1] <= ivls[2] <= ivls[3]
+        assert out["outcome"]["button_intervals"][rating - 1] == out["outcome"]["ivl"]
+    assert ivls == sorted(ivls)
 
 
-@e2e_case("T1-R2.5-05", 1, "R2.5", "RWKV-Curve persists updated recurrent state to SidecarStore")
-def test_r2_5_curve_persists_sidecar_state(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
+@e2e_case("T1-R2.5-05", 1, "R2.5", "RWKV-Curve persists every stream's state to SidecarStore")
+def test_r2_5_persists_state(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    _call_sched(
-        "sched-curve-schedule",
-        {
-            "anki_db_path": str(anki_db),
-            "sidecar_db_path": str(sidecar_db),
-            "weights_path": str(w_path),
-            "card_id": cids[0],
-            "rating": 3,
-            "target_retention": 0.9,
-            "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000,
-        },
-    )
+    _review(anki_db, sidecar_db, _bundle(ctx), cids[0], 3, DEFAULT_CLOCK_MS + 86_400_000)
     sc = oracles.assert_sidecar_isolated(anki_db, sidecar_db)
-    assert sc["rwkv_states"] >= 1
+    # card, deck, note, preset and the collection-wide record.
+    assert sc["rwkv_states"] >= 5
 
 
 # ---------------------------------------------------------------------------
@@ -671,68 +466,55 @@ def test_r2_5_curve_persists_sidecar_state(ctx: E2EContext) -> None:
 @e2e_case("T1-R2.6-01", 1, "R2.6", "FSRS-5 default 19 parameters match upstream vector")
 def test_r2_6_fsrs5_default_weights(ctx: E2EContext) -> None:
     vectors = _load_fsrs_vectors(ctx)
-    res = _call_sched("sched-fsrs-schedule", {"steps": []})
-    actual = res["default_weights"]
+    actual = _call_sched("sched-fsrs-schedule", {"steps": []})["default_weights"]
     assert len(actual) == 19
     for a, b in zip(actual, vectors["default_weights"]):
         assert abs(a - b) < 1e-5
 
 
 @e2e_case("T1-R2.6-02", 1, "R2.6", "FSRS-5 initial stability S0(G) & difficulty D0(G)")
-def test_r2_6_fsrs5_init_s0_d0(ctx: E2EContext) -> None:
+def test_r2_6_fsrs5_init(ctx: E2EContext) -> None:
     vectors = _load_fsrs_vectors(ctx)
     tol = vectors["tolerance"]
     for rating_str, expected in vectors["init_by_rating"].items():
-        res = _call_sched("sched-fsrs-schedule", {"steps": [{"rating": int(rating_str), "elapsed_days": 0.0}]})
-        step = res["trace"][0]
-        ms = step["memory_state"]
-        assert abs(ms["stability"] - expected["stability"]) <= tol
-        assert abs(ms["difficulty"] - expected["difficulty"]) <= tol
+        step = _call_sched("sched-fsrs-schedule", {"steps": [{"rating": int(rating_str), "elapsed_days": 0.0}]})["trace"][0]
+        assert abs(step["memory_state"]["stability"] - expected["stability"]) <= tol
+        assert abs(step["memory_state"]["difficulty"] - expected["difficulty"]) <= tol
         assert abs(step["interval_days"] - expected["interval_days"]) <= tol
 
 
 @e2e_case("T1-R2.6-03", 1, "R2.6", "FSRS-5 power-law forgetting curve R(t, S)")
-def test_r2_6_fsrs5_forgetting_curve_identity(ctx: E2EContext) -> None:
+def test_r2_6_fsrs5_curve(ctx: E2EContext) -> None:
     vectors = _load_fsrs_vectors(ctx)
-    ident = vectors["forgetting_curve_identity"]
-    # Step 1 with Good gives stability ~3.173; querying after elapsed == stability gives R == 0.90.
     s0 = vectors["default_weights"][2]
-    res = _call_sched(
-        "sched-fsrs-schedule",
-        {
-            "steps": [
-                {"rating": 3, "elapsed_days": 0.0},
-                {"rating": 3, "elapsed_days": s0},
-            ]
-        },
-    )
-    assert abs(res["trace"][1]["retrievability"] - ident["expected_retrievability"]) <= vectors["tolerance"]
+    res = _call_sched("sched-fsrs-schedule", {"steps": [{"rating": 3, "elapsed_days": 0.0}, {"rating": 3, "elapsed_days": s0}]})
+    assert abs(res["trace"][1]["retrievability"] - vectors["forgetting_curve_identity"]["expected_retrievability"]) <= vectors["tolerance"]
 
 
 @e2e_case("T1-R2.6-04", 1, "R2.6", "FSRS-5 recall (G >= 2) & lapse (G = 1) stability update")
-def test_r2_6_fsrs5_recall_and_lapse_sequence(ctx: E2EContext) -> None:
+def test_r2_6_fsrs5_sequence(ctx: E2EContext) -> None:
     vectors = _load_fsrs_vectors(ctx)
     tol = vectors["tolerance"]
-    steps_in = [{"rating": s["rating"], "elapsed_days": s["elapsed_days"]} for s in vectors["review_sequence"][:4]]
-    res = _call_sched("sched-fsrs-schedule", {"steps": steps_in})
-    for actual, expected in zip(res["trace"], vectors["review_sequence"][:4]):
-        ms = actual["memory_state"]
-        assert abs(ms["stability"] - expected["expected_stability"]) <= tol
-        assert abs(ms["difficulty"] - expected["expected_difficulty"]) <= tol
+    steps = [{"rating": s["rating"], "elapsed_days": s["elapsed_days"]} for s in vectors["review_sequence"][:4]]
+    for actual, expected in zip(_call_sched("sched-fsrs-schedule", {"steps": steps})["trace"], vectors["review_sequence"][:4]):
+        assert abs(actual["memory_state"]["stability"] - expected["expected_stability"]) <= tol
+        assert abs(actual["memory_state"]["difficulty"] - expected["expected_difficulty"]) <= tol
         assert abs(actual["retrievability"] - expected["expected_retrievability"]) <= tol
         assert abs(actual["interval_days"] - expected["expected_interval_days"]) <= tol
 
 
-@e2e_case("T1-R2.6-05", 1, "R2.6", "FSRS-5 same-day review (t = 0) equation")
-def test_r2_6_fsrs5_same_day_equation(ctx: E2EContext) -> None:
+@e2e_case("T1-R2.6-05", 1, "R2.6", "FSRS-5 same-day review (t = 0) equation and FSRS-mode answer")
+def test_r2_6_fsrs5_same_day(ctx: E2EContext) -> None:
     vectors = _load_fsrs_vectors(ctx)
     tol = vectors["tolerance"]
-    steps_in = [{"rating": s["rating"], "elapsed_days": s["elapsed_days"]} for s in vectors["review_sequence"]]
-    res = _call_sched("sched-fsrs-schedule", {"steps": steps_in})
-    last_actual = res["trace"][-1]
-    last_expected = vectors["review_sequence"][-1]
-    assert abs(last_actual["memory_state"]["stability"] - last_expected["expected_stability"]) <= tol
-    assert abs(last_actual["interval_days"] - last_expected["expected_interval_days"]) <= tol
+    steps = [{"rating": s["rating"], "elapsed_days": s["elapsed_days"]} for s in vectors["review_sequence"]]
+    last = _call_sched("sched-fsrs-schedule", {"steps": steps})["trace"][-1]
+    expected = vectors["review_sequence"][-1]
+    assert abs(last["memory_state"]["stability"] - expected["expected_stability"]) <= tol
+    assert abs(last["interval_days"] - expected["expected_interval_days"]) <= tol
+    anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
+    res = _call_sched("sched-review", {**_db(anki_db, sidecar_db), "mode": "Fsrs", "card_id": cids[0], "rating": 3, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000})
+    assert res["mode"] == "Fsrs" and res["outcome"]["ivl"] >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -740,109 +522,90 @@ def test_r2_6_fsrs5_same_day_equation(ctx: E2EContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R2.7-01", 1, "R2.7", "Runtime .metal shader compilation (MTLDevice::makeLibraryWithSource)")
-def test_r2_7_metal_runtime_shader_compilation(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    res = _call_sched(
-        "sched-metal-score",
-        {"weights_path": str(w_path), "card_ids": [1, 2, 3, 4], "elapsed_days": [1.0, 2.0, 3.0, 4.0]},
-        metal=True,
-    )
-    assert res["backend"] == "metal"
-    assert len(res["scores"]) == 4
+@e2e_case("T1-R2.7-01", 1, "R2.7", "Runtime .metal shader compilation (newLibraryWithSource:)")
+def test_r2_7_metal_compiles(ctx: E2EContext) -> None:
+    res = _call_sched("sched-metal-score", _cold(_bundle(ctx), 4), metal=True)
+    assert res["backend"] == "metal" and len(res["scores"]) == 4
 
 
-@e2e_case("T1-R2.7-02", 1, "R2.7", "MTLStorageModeShared buffer upload & batch scoring (F32)")
-def test_r2_7_metal_batch_f32(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    cids = list(range(1, 257))
-    elapsed = [float((i % 30) + 1) for i in cids]
-    res = _call_sched("sched-metal-score", {"weights_path": str(w_path), "card_ids": cids, "elapsed_days": elapsed}, metal=True)
+@e2e_case("T1-R2.7-02", 1, "R2.7", "Shared-storage buffers & batch scoring (F32)")
+def test_r2_7_metal_f32(ctx: E2EContext) -> None:
+    res = _call_sched("sched-metal-score", _cold(_bundle(ctx), 256), metal=True)
     assert len(res["scores"]) == 256
-    assert all(math.isfinite(s["retrievability"]) and 0.0 <= s["retrievability"] <= 1.0 for s in res["scores"])
+    for s in res["scores"]:
+        _assert_prob(s["retrievability"])
 
 
-@e2e_case("T1-R2.7-03", 1, "R2.7", "MetalBackend batch scoring with Int8 weights")
-def test_r2_7_metal_batch_int8(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "Int8")
-    cids = list(range(1, 257))
-    elapsed = [float((i % 20) + 1) for i in cids]
-    res = _call_sched("sched-metal-score", {"weights_path": str(w_path), "card_ids": cids, "elapsed_days": elapsed}, metal=True)
+@e2e_case("T1-R2.7-03", 1, "R2.7", "Metal batch scoring with Int8 weights")
+def test_r2_7_metal_int8(ctx: E2EContext) -> None:
+    res = _call_sched("sched-metal-score", _cold(_bundle(ctx, precision="Int8"), 256), metal=True)
     assert len(res["scores"]) == 256
-    assert all(math.isfinite(s["retrievability"]) and 0.0 <= s["retrievability"] <= 1.0 for s in res["scores"])
+    for s in res["scores"]:
+        _assert_prob(s["retrievability"])
 
 
-@e2e_case("T1-R2.7-04", 1, "R2.7", "MetalBackend batch scoring with T24 weights")
-def test_r2_7_metal_batch_t24(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "T24", t24_rank=4)
-    cids = list(range(1, 257))
-    elapsed = [float((i % 15) + 1) for i in cids]
-    res = _call_sched("sched-metal-score", {"weights_path": str(w_path), "card_ids": cids, "elapsed_days": elapsed}, metal=True)
-    assert len(res["scores"]) == 256
-    assert all(math.isfinite(s["retrievability"]) and 0.0 <= s["retrievability"] <= 1.0 for s in res["scores"])
+@e2e_case("T1-R2.7-04", 1, "R2.7", "Metal ranks a collection with recurrent history (RWKV-Instant backend)")
+def test_r2_7_metal_collection(ctx: E2EContext) -> None:
+    model = _bundle(ctx)
+    anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 40)
+    now = DEFAULT_CLOCK_MS + 50 * 86_400_000
+    gpu = _rank(anki_db, sidecar_db, model, cids, now, backend="metal")
+    cpu = _rank(anki_db, sidecar_db, model, cids, now)
+    assert gpu["backend"] == "metal" and len(gpu["ranked"]) == 40
+    cpu_r = {x["card_id"]: x["retrievability"] for x in cpu["ranked"]}
+    for item in gpu["ranked"]:
+        assert abs(item["retrievability"] - cpu_r[item["card_id"]]) <= 1e-5
 
 
 @e2e_case("T1-R2.7-05", 1, "R2.7", "Large 10,000-card RWKV-Instant GPU scoring batch")
-def test_r2_7_metal_10k_batch(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    cids = list(range(1, 10_001))
-    elapsed = [float((i % 60) + 1) * 0.5 for i in cids]
-    res = _call_sched("sched-metal-score", {"weights_path": str(w_path), "card_ids": cids, "elapsed_days": elapsed}, metal=True)
+def test_r2_7_metal_10k(ctx: E2EContext) -> None:
+    payload = {**_bundle(ctx), "card_ids": list(range(1, 10_001)), "elapsed_days": [float((i % 60) + 1) * 0.5 for i in range(1, 10_001)]}
+    res = _call_sched("sched-metal-score", payload, metal=True)
     assert len(res["scores"]) == 10_000
-    assert all(math.isfinite(s["retrievability"]) and 0.0 <= s["retrievability"] <= 1.0 for s in res["scores"])
+    for s in res["scores"]:
+        _assert_prob(s["retrievability"])
 
 
 # ---------------------------------------------------------------------------
-# R2.8 Metal vs CPU numerical parity tests
+# R2.8 Metal vs CPU numerical parity
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R2.8-01", 1, "R2.8", "Metal vs CPU parity - RWKV-Instant + F32 (1,000 cards)")
-def test_r2_8_parity_instant_f32(ctx: E2EContext) -> None:
-    tol = _load_rwkv_spec(ctx)["tolerances"]["F32"]
-    w_path = _write_weights(ctx, "F32")
-    cids = list(range(1, 1001))
-    elapsed = [float((i % 50) + 1) for i in cids]
-    res = _call_sched("sched-metal-parity", {"weights_path": str(w_path), "card_ids": cids, "elapsed_days": elapsed, "mode": "instant"}, metal=True)
-    assert res["max_abs_diff"] <= tol
+def _parity(payload: Dict[str, Any]) -> Dict[str, Any]:
+    res = _call_sched("sched-metal-parity", payload, metal=True)
+    assert res["within_tolerance"] is True, res
+    assert res["tolerance"] <= 1e-5
+    return res
 
 
-@e2e_case("T1-R2.8-02", 1, "R2.8", "Metal vs CPU parity - RWKV-Instant + Int8 (1,000 cards)")
-def test_r2_8_parity_instant_int8(ctx: E2EContext) -> None:
-    tol = _load_rwkv_spec(ctx)["tolerances"]["Int8"]
-    w_path = _write_weights(ctx, "Int8")
-    cids = list(range(1, 1001))
-    elapsed = [float((i % 50) + 1) for i in cids]
-    res = _call_sched("sched-metal-parity", {"weights_path": str(w_path), "card_ids": cids, "elapsed_days": elapsed, "mode": "instant"}, metal=True)
-    assert res["max_abs_diff"] <= tol
+@e2e_case("T1-R2.8-01", 1, "R2.8", "Metal vs CPU parity - F32 (1,000 cold cards)")
+def test_r2_8_parity_f32(ctx: E2EContext) -> None:
+    assert _parity(_cold(_bundle(ctx), 1000))["count"] == 1000
 
 
-@e2e_case("T1-R2.8-03", 1, "R2.8", "Metal vs CPU parity - RWKV-Instant + T24 (1,000 cards)")
-def test_r2_8_parity_instant_t24(ctx: E2EContext) -> None:
-    tol = _load_rwkv_spec(ctx)["tolerances"]["T24"]
-    w_path = _write_weights(ctx, "T24", t24_rank=4)
-    cids = list(range(1, 1001))
-    elapsed = [float((i % 50) + 1) for i in cids]
-    res = _call_sched("sched-metal-parity", {"weights_path": str(w_path), "card_ids": cids, "elapsed_days": elapsed, "mode": "instant"}, metal=True)
-    assert res["max_abs_diff"] <= tol
+@e2e_case("T1-R2.8-02", 1, "R2.8", "Metal vs CPU parity - Int8 (1,000 cold cards)")
+def test_r2_8_parity_int8(ctx: E2EContext) -> None:
+    _parity(_cold(_bundle(ctx, precision="Int8"), 1000))
 
 
-@e2e_case("T1-R2.8-04", 1, "R2.8", "Metal vs CPU parity - RWKV-Curve across F32/Int8/T24")
-def test_r2_8_parity_curve_all_formats(ctx: E2EContext) -> None:
-    tols = _load_rwkv_spec(ctx)["tolerances"]
-    cids = list(range(1, 257))
-    elapsed = [float((i % 30) + 1) for i in cids]
-    for fmt in ("F32", "Int8", "T24"):
-        w_path = _write_weights(ctx, fmt, name=f"curve_{fmt}", t24_rank=4)
-        res = _call_sched("sched-metal-parity", {"weights_path": str(w_path), "card_ids": cids, "elapsed_days": elapsed, "mode": "curve"}, metal=True)
-        assert res["max_abs_diff"] <= tols[fmt]
+@e2e_case("T1-R2.8-03", 1, "R2.8", "Metal vs CPU parity - Tiny family")
+def test_r2_8_parity_tiny(ctx: E2EContext) -> None:
+    _parity(_cold(_bundle(ctx, card_layers=1), 500))
+
+
+@e2e_case("T1-R2.8-04", 1, "R2.8", "Metal vs CPU parity with recurrent state (instant + curve heads)")
+def test_r2_8_parity_with_state(ctx: E2EContext) -> None:
+    anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 60)
+    for precision in ("F32", "Int8"):
+        _parity({**_db(anki_db, sidecar_db), **_bundle(ctx, precision=precision), "card_ids": cids, "now_epoch_ms": DEFAULT_CLOCK_MS + 70 * 86_400_000})
+    trained = _reference_model("sm92")
+    if trained is not None:
+        _parity({**_db(anki_db, sidecar_db), **trained, "card_ids": cids, "now_epoch_ms": DEFAULT_CLOCK_MS + 70 * 86_400_000})
 
 
 @e2e_case("T1-R2.8-05", 1, "R2.8", "MetalBackend determinism across repeated dispatches")
-def test_r2_8_metal_determinism_repeated(ctx: E2EContext) -> None:
-    w_path = _write_weights(ctx, "F32")
-    payload = {"weights_path": str(w_path), "card_ids": list(range(1, 1001)), "elapsed_days": [float((i % 40) + 1) for i in range(1, 1001)]}
+def test_r2_8_metal_determinism(ctx: E2EContext) -> None:
+    payload = _cold(_bundle(ctx), 1000)
     first = _call_sched("sched-metal-score", payload, metal=True)["scores"]
-    for _ in range(4):
-        nxt = _call_sched("sched-metal-score", payload, metal=True)["scores"]
-        assert nxt == first
+    for _ in range(3):
+        assert _call_sched("sched-metal-score", payload, metal=True)["scores"] == first

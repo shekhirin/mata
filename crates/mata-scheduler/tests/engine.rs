@@ -1,0 +1,225 @@
+//! Bundle validation, cache/replay consistency and scheduling semantics on synthetic
+//! bundles (random weights in the real export format).
+
+use mata_core::{Collection, DeterministicClock, DeterministicRng, NewNote, TemplateSpec};
+use mata_scheduler::synthetic::synthetic_bundle;
+use mata_scheduler::{
+    BundleErrorKind, ComputeBackend, CpuBackend, ModelBundle, Rating, RwkvEngine, SchedTiming,
+    SchedulerConfig, SchedulingMode, SyncOutcome, WeightPrecision, canonical_history,
+    query_card, rank_instant, review_card,
+};
+
+const T0: i64 = 1_700_000_000_000;
+const DAY: i64 = 86_400_000;
+
+fn bundle(seed: u64, card_layers: usize, precision: WeightPrecision) -> ModelBundle {
+    let b = synthetic_bundle(seed, card_layers);
+    let weights = match precision {
+        WeightPrecision::F32 => &b.weights_f32,
+        WeightPrecision::Int8 => &b.weights_int8,
+    };
+    ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, weights)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn collection(cards: usize) -> (Collection, Vec<i64>) {
+    let clock = DeterministicClock::new(T0);
+    let mut col = Collection::open_in_memory(&clock).unwrap_or_else(|e| panic!("{e}"));
+    let deck = col.create_deck("Japanese", &clock).unwrap_or_else(|e| panic!("{e}"));
+    let nt = col
+        .create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".into(),
+                qfmt: "{{Front}}".into(),
+                afmt: "{{Back}}".into(),
+            }],
+            &clock,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut rng = DeterministicRng::from_seed(7);
+    let mut ids = Vec::new();
+    for i in 0..cards {
+        let fields = [format!("word {i}"), format!("meaning {i}")];
+        let (_, added) = col
+            .add_note(
+                &NewNote {
+                    deck_id: deck.id,
+                    notetype_id: nt.id,
+                    fields: &fields,
+                    tags: &[],
+                    allow_duplicate: true,
+                },
+                &DeterministicClock::new(T0 + i as i64),
+                &mut rng,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        ids.push(added[0].id);
+    }
+    (col, ids)
+}
+
+fn config() -> SchedulerConfig {
+    SchedulerConfig::default()
+}
+
+/// Answers every card on a few days with varied buttons.
+fn study(col: &mut Collection, engine: &mut RwkvEngine, cards: &[i64], mode: SchedulingMode) {
+    for day in 0..4 {
+        for (i, &card) in cards.iter().enumerate() {
+            let rating = Rating::ALL[(i + day) % 4];
+            let now = T0 + DAY + day as i64 * 3 * DAY + i as i64 * 60_000;
+            review_card(col, engine, mode, card, rating, now, 3_000 + i as i64 * 10, &config())
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+#[test]
+fn synthetic_bundles_load_at_both_precisions_and_families() {
+    for layers in [1, 2] {
+        for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
+            let b = bundle(11, layers, precision);
+            let s = b.summary();
+            assert_eq!(s.precision, precision);
+            assert_eq!(s.module_layers, [layers, 4, 1, 3, 3]);
+            assert_eq!(s.model_hash.len(), 64);
+        }
+    }
+}
+
+#[test]
+fn bundle_validation_errors_are_typed() {
+    let b = synthetic_bundle(3, 2);
+    let load = |arch: &[u8], manifest: &[u8], weights: &[u8]| {
+        ModelBundle::from_parts(arch, manifest, weights).err().map(|e| e.kind)
+    };
+    let mut tampered = b.weights_f32.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert_eq!(load(&b.architecture_json, &b.manifest_json, &tampered), Some(BundleErrorKind::ChecksumMismatch));
+    let reformat = String::from_utf8_lossy(&b.architecture_json)
+        .replace("anki-rwkv small-model export", "ANKIRWKV");
+    assert_eq!(load(reformat.as_bytes(), &b.manifest_json, &b.weights_f32), Some(BundleErrorKind::UnsupportedFormat));
+    let version = String::from_utf8_lossy(&b.architecture_json).replace("\"spec_version\": 1", "\"spec_version\": 2");
+    assert_eq!(load(version.as_bytes(), &b.manifest_json, &b.weights_f32), Some(BundleErrorKind::UnsupportedSpecVersion));
+    let curve = String::from_utf8_lossy(&b.architecture_json).replace("power_mixture", "softmax_mixture");
+    assert_eq!(load(curve.as_bytes(), &b.manifest_json, &b.weights_f32), Some(BundleErrorKind::UnsupportedArchitecture));
+    assert_eq!(load(b"{", &b.manifest_json, &b.weights_f32), Some(BundleErrorKind::Malformed));
+    assert_eq!(load(&b.architecture_json, &b.manifest_json, b"T24!"), Some(BundleErrorKind::WeightLayout));
+    let other = synthetic_bundle(4, 2);
+    assert_eq!(load(&b.architecture_json, &b.manifest_json, &other.weights_f32), Some(BundleErrorKind::ChecksumMismatch));
+}
+
+#[test]
+fn cached_state_equals_full_replay_and_survives_reopen() {
+    let b = bundle(21, 2, WeightPrecision::F32);
+    let (mut col, cards) = collection(6);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvCurve);
+    let now = T0 + 20 * DAY;
+    let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+
+    // A fresh engine resumes from the sidecar cache without replaying anything...
+    let mut cached = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(cached.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::UpToDate);
+    // ...and predicts bit-identically to a from-scratch replay of the history.
+    let mut replayed = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    let rows = canonical_history(&col).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rows.len(), 4 * cards.len());
+    replayed.replay(&rows, &timing).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(cached.cursor(), replayed.cursor());
+    for &card in &cards {
+        let (_, q) = query_card(&col, card).unwrap_or_else(|e| panic!("{e}"));
+        let a = cached.query(&col, &q, now, &timing).unwrap_or_else(|e| panic!("{e}"));
+        let r = replayed.query(&col, &q, now, &timing).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(a, r, "card {card}");
+    }
+}
+
+#[test]
+fn undo_and_model_change_trigger_rebuild() {
+    let b = bundle(5, 1, WeightPrecision::F32);
+    let (mut col, cards) = collection(3);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    let timing = SchedTiming::for_collection(&col, T0 + 30 * DAY, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+    col.undo_last_review().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::Rebuilt(11));
+    assert_eq!(engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::UpToDate);
+
+    let other = bundle(6, 1, WeightPrecision::F32);
+    let mut switched = RwkvEngine::new(&other).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(switched.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::Rebuilt(11));
+}
+
+#[test]
+fn instant_ranks_lowest_recall_first_and_curve_orders_buttons() {
+    let b = bundle(9, 2, WeightPrecision::F32);
+    let backend = CpuBackend::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    let (mut col, cards) = collection(8);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards[..5], SchedulingMode::RwkvCurve);
+    let ranked = rank_instant(&col, &mut engine, &backend, &cards, T0 + 25 * DAY, &config())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ranked.len(), cards.len());
+    assert!(ranked.windows(2).all(|w| w[0].retrievability <= w[1].retrievability));
+    assert!(ranked.iter().all(|s| (1e-5..=1.0 - 1e-5).contains(&s.retrievability)));
+    assert_eq!(backend.name(), "cpu");
+
+    let outcome = review_card(&mut col, &mut engine, SchedulingMode::RwkvCurve, cards[6], Rating::Good, T0 + 26 * DAY, 4_000, &config())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let buttons = outcome.button_intervals.unwrap_or([0; 4]);
+    assert!(buttons.windows(2).all(|w| w[0] <= w[1]), "{buttons:?}");
+    assert_eq!(i64::from(buttons[2]), outcome.ivl);
+    assert!(outcome.ivl >= 1);
+}
+
+#[test]
+fn int8_tracks_f32_closely() {
+    let f = CpuBackend::new(&bundle(13, 2, WeightPrecision::F32)).unwrap_or_else(|e| panic!("{e}"));
+    let q = CpuBackend::new(&bundle(13, 2, WeightPrecision::Int8)).unwrap_or_else(|e| panic!("{e}"));
+    let b = bundle(13, 2, WeightPrecision::F32);
+    let (mut col, cards) = collection(4);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    let timing = SchedTiming::for_collection(&col, T0 + 15 * DAY, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+    let rows: Vec<_> = cards
+        .iter()
+        .map(|&c| {
+            let (_, qc) = query_card(&col, c).unwrap_or_else(|e| panic!("{e}"));
+            engine.query(&col, &qc, T0 + 15 * DAY, &timing).unwrap_or_else(|e| panic!("{e}"))
+        })
+        .collect();
+    let a = f.score(&rows).unwrap_or_else(|e| panic!("{e}"));
+    let b = q.score(&rows).unwrap_or_else(|e| panic!("{e}"));
+    for (x, y) in a.iter().zip(&b) {
+        assert!((x.retrievability - y.retrievability).abs() < 0.05, "{x:?} vs {y:?}");
+    }
+}
+
+#[test]
+fn corrupt_cache_records_heal_by_rebuilding() {
+    use mata_scheduler::{RWKV_SCOPE_CARD, RWKV_SCOPE_GLOBAL};
+    let b = bundle(31, 2, WeightPrecision::F32);
+    let backend = CpuBackend::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    let (mut col, cards) = collection(3);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    let now = T0 + 20 * DAY;
+    let expected = rank_instant(&col, &mut engine, &backend, &cards, now, &config()).unwrap_or_else(|e| panic!("{e}"));
+
+    for (kind, id) in [(RWKV_SCOPE_CARD, cards[1]), (RWKV_SCOPE_GLOBAL, 0)] {
+        let mut record = col
+            .sidecar()
+            .get_rwkv_state(kind, id)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("record {kind}/{id} missing"));
+        record.state_blob = b"garbage".to_vec();
+        col.sidecar().put_rwkv_state(&record).unwrap_or_else(|e| panic!("{e}"));
+        let mut fresh = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+        let ranked = rank_instant(&col, &mut fresh, &backend, &cards, now, &config()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(ranked, expected, "after corrupting {kind}/{id}");
+    }
+}
