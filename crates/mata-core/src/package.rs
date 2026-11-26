@@ -20,7 +20,11 @@ use crate::schema11::{
     NotetypeRows, deck_config_from_schema11, deck_config_to_schema11, deck_from_schema11,
     deck_to_schema11, notetype_from_schema11, notetype_to_schema11,
 };
+use crate::import_merge::merge_package_objects;
 use crate::sync_support::extract_changes_since_usn;
+use crate::sync_support::{
+    SyncDeckConfigRow, SyncDeckRow, SyncFieldRow, SyncNotetypeRow, SyncTemplateRow,
+};
 use crate::sync_support::export_sqlite_bytes;
 
 pub const PACKAGE_SQLITE_BYTES_MAX: usize = 256 * 1024 * 1024;
@@ -532,109 +536,89 @@ fn merge_v18_database(
     let mod_ms = clock.now_epoch_ms();
     let tx = dst.anki_connection_mut().unchecked_transaction()?;
 
-    {
-        let mut stmt = src.prepare("SELECT id, name, mtime_secs, usn, config FROM deck_config")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, name, mtime_secs, config) = row?;
-            tx.execute(
-                "INSERT OR REPLACE INTO deck_config (id, name, mtime_secs, usn, config)
-                 VALUES (?1, ?2, ?3, -1, ?4)",
-                (id, name, mtime_secs, config),
-            )?;
+    let (remap, merged) = {
+        let deck_configs = src
+            .prepare("SELECT id, name, mtime_secs, usn, config FROM deck_config")?
+            .query_map([], |r| {
+                Ok(SyncDeckConfigRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    mtime_secs: r.get(2)?,
+                    usn: r.get(3)?,
+                    config: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let decks = src
+            .prepare("SELECT id, name, mtime_secs, usn, common, kind FROM decks")?
+            .query_map([], |r| {
+                Ok(SyncDeckRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    mtime_secs: r.get(2)?,
+                    usn: r.get(3)?,
+                    common: r.get(4)?,
+                    kind: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut fields: BTreeMap<i64, Vec<SyncFieldRow>> = BTreeMap::new();
+        for row in src
+            .prepare("SELECT ntid, ord, name, config FROM fields ORDER BY ntid, ord")?
+            .query_map([], |r| {
+                Ok(SyncFieldRow {
+                    ntid: r.get(0)?,
+                    ord: r.get(1)?,
+                    name: r.get(2)?,
+                    config: r.get(3)?,
+                })
+            })?
+        {
+            let row = row?;
+            fields.entry(row.ntid).or_default().push(row);
         }
-    }
-
-    {
-        let mut stmt = src.prepare("SELECT id, name, mtime_secs, common, kind FROM decks")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, Vec<u8>>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, name, mtime_secs, common, kind) = row?;
-            tx.execute(
-                "INSERT OR REPLACE INTO decks (id, name, mtime_secs, usn, common, kind)
-                 VALUES (?1, ?2, ?3, -1, ?4, ?5)",
-                (id, name, mtime_secs, common, kind),
-            )?;
-            decks_imported += 1;
+        let mut templates: BTreeMap<i64, Vec<SyncTemplateRow>> = BTreeMap::new();
+        for row in src
+            .prepare(
+                "SELECT ntid, ord, name, mtime_secs, usn, config FROM templates ORDER BY ntid, ord",
+            )?
+            .query_map([], |r| {
+                Ok(SyncTemplateRow {
+                    ntid: r.get(0)?,
+                    ord: r.get(1)?,
+                    name: r.get(2)?,
+                    mtime_secs: r.get(3)?,
+                    usn: r.get(4)?,
+                    config: r.get(5)?,
+                })
+            })?
+        {
+            let row = row?;
+            templates.entry(row.ntid).or_default().push(row);
         }
-    }
-
-    {
-        let mut stmt = src.prepare("SELECT id, name, mtime_secs, config FROM notetypes")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, name, mtime_secs, config) = row?;
-            tx.execute(
-                "INSERT OR REPLACE INTO notetypes (id, name, mtime_secs, usn, config)
-                 VALUES (?1, ?2, ?3, -1, ?4)",
-                (id, name, mtime_secs, config),
-            )?;
-            notetypes_imported += 1;
-        }
-    }
-
-    {
-        let mut stmt = src.prepare("SELECT ntid, ord, name, config FROM fields")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (ntid, ord, name, config) = row?;
-            tx.execute(
-                "INSERT OR REPLACE INTO fields (ntid, ord, name, config) VALUES (?1, ?2, ?3, ?4)",
-                (ntid, ord, name, config),
-            )?;
-        }
-    }
-
-    {
-        let mut stmt =
-            src.prepare("SELECT ntid, ord, name, mtime_secs, config FROM templates")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Vec<u8>>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (ntid, ord, name, mtime_secs, config) = row?;
-            tx.execute(
-                "INSERT OR REPLACE INTO templates (ntid, ord, name, mtime_secs, usn, config)
-                 VALUES (?1, ?2, ?3, ?4, -1, ?5)",
-                (ntid, ord, name, mtime_secs, config),
-            )?;
-        }
-    }
+        let notetypes = src
+            .prepare("SELECT id, name, mtime_secs, usn, config FROM notetypes")?
+            .query_map([], |r| {
+                Ok(SyncNotetypeRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    mtime_secs: r.get(2)?,
+                    usn: r.get(3)?,
+                    config: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|notetype| NotetypeRows {
+                fields: fields.remove(&notetype.id).unwrap_or_default(),
+                templates: templates.remove(&notetype.id).unwrap_or_default(),
+                notetype,
+            })
+            .collect();
+        merge_package_objects(&tx, &deck_configs, decks, notetypes, clock)?
+    };
+    decks_imported += merged.decks;
+    notetypes_imported += merged.notetypes;
 
     {
         let mut stmt = src.prepare("SELECT key, mtime_secs, val FROM config")?;
@@ -694,6 +678,7 @@ fn merge_v18_database(
         for row in rows {
             let (id, guid, mid, mod_secs, tags, flds, _sfld, _csum, flags, data) = row?;
             // Recomputed rather than trusted: the source may predate a sort-field change.
+            let mid = remap.notetype(mid);
             let fields: Vec<&str> = flds.split(ANKI_FIELD_SEPARATOR).collect();
             let keys = derive_note_keys(&tx, mid, &fields)?;
             let (normalized_sfld, normalized_csum) = (keys.sort_field, keys.checksum);
@@ -752,7 +737,11 @@ fn merge_v18_database(
             })
         })?;
         for row in rows {
-            let card = row?;
+            let mut card = row?;
+            card.deck_id = remap.deck(card.deck_id);
+            if card.odid != 0 {
+                card.odid = remap.deck(card.odid);
+            }
             validate_card_state(&card)?;
             tx.execute(
                 "INSERT OR REPLACE INTO cards
@@ -861,56 +850,21 @@ fn merge_v11_database(
     let mod_ms = clock.now_epoch_ms();
     let tx = dst.anki_connection_mut().unchecked_transaction()?;
 
-    for val in dconf_json.values() {
-        let row = deck_config_from_schema11(val)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO deck_config (id, name, mtime_secs, usn, config)
-             VALUES (?1, ?2, ?3, -1, ?4)",
-            (row.id, &row.name, row.mtime_secs, &row.config),
-        )?;
-    }
-
-    for val in decks_json.values() {
-        let row = deck_from_schema11(val)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO decks (id, name, mtime_secs, usn, common, kind)
-             VALUES (?1, ?2, ?3, -1, ?4, ?5)",
-            (row.id, &row.name, row.mtime_secs, &row.common, &row.kind),
-        )?;
-        decks_imported += 1;
-    }
-
-    for val in models_json.values() {
-        let rows = notetype_from_schema11(val)?;
-        let nt = &rows.notetype;
-        if rows.fields.is_empty() {
-            return Err(MataError::InvalidInput(format!("model {} has zero fields", nt.id)));
-        }
-        if rows.templates.is_empty() {
-            return Err(MataError::InvalidInput(format!("model {} has zero templates", nt.id)));
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO notetypes (id, name, mtime_secs, usn, config)
-             VALUES (?1, ?2, ?3, -1, ?4)",
-            (nt.id, &nt.name, nt.mtime_secs, &nt.config),
-        )?;
-        tx.execute("DELETE FROM fields WHERE ntid = ?1", [nt.id])?;
-        tx.execute("DELETE FROM templates WHERE ntid = ?1", [nt.id])?;
-        for field in &rows.fields {
-            tx.execute(
-                "INSERT INTO fields (ntid, ord, name, config) VALUES (?1, ?2, ?3, ?4)",
-                (field.ntid, field.ord, &field.name, &field.config),
-            )?;
-        }
-        for template in &rows.templates {
-            tx.execute(
-                "INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config)
-                 VALUES (?1, ?2, ?3, ?4, -1, ?5)",
-                (template.ntid, template.ord, &template.name, template.mtime_secs, &template.config),
-            )?;
-        }
-        notetypes_imported += 1;
-    }
+    let deck_configs = dconf_json
+        .values()
+        .map(deck_config_from_schema11)
+        .collect::<MataResult<Vec<_>>>()?;
+    let decks = decks_json
+        .values()
+        .map(deck_from_schema11)
+        .collect::<MataResult<Vec<_>>>()?;
+    let notetypes = models_json
+        .values()
+        .map(notetype_from_schema11)
+        .collect::<MataResult<Vec<_>>>()?;
+    let (remap, merged) = merge_package_objects(&tx, &deck_configs, decks, notetypes, clock)?;
+    decks_imported += merged.decks;
+    notetypes_imported += merged.notetypes;
 
     if let Some(tags_map) = tags_json.as_object() {
         for tag in tags_map.keys() {
@@ -941,6 +895,7 @@ fn merge_v11_database(
         })?;
         for row in rows {
             let (id, guid, mid, mod_secs, tags, flds, _raw_sfld, flags, data) = row?;
+            let mid = remap.notetype(mid);
             let fields: Vec<&str> = flds.split(ANKI_FIELD_SEPARATOR).collect();
             let keys = derive_note_keys(&tx, mid, &fields)?;
             let (sfld, csum) = (keys.sort_field, keys.checksum);
@@ -988,7 +943,11 @@ fn merge_v11_database(
             })
         })?;
         for row in rows {
-            let card = row?;
+            let mut card = row?;
+            card.deck_id = remap.deck(card.deck_id);
+            if card.odid != 0 {
+                card.odid = remap.deck(card.odid);
+            }
             validate_card_state(&card)?;
             tx.execute(
                 "INSERT OR REPLACE INTO cards
@@ -1624,6 +1583,7 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+    use crate::collection::{NewNote, NotetypeRecord, TemplateSpec};
     use crate::collection::compute_field_checksum;
     use crate::schema_proto::{
         DeckCommon, DeckKind, FieldConfig, NormalDeck, decode_deck_common, decode_deck_kind,
@@ -1871,5 +1831,159 @@ mod tests {
         assert!(decoded_field.plain_text);
         Ok(())
     }
-}
 
+    fn tpl(name: &str, qfmt: &str, afmt: &str) -> TemplateSpec {
+        TemplateSpec {
+            name: name.to_string(),
+            qfmt: qfmt.to_string(),
+            afmt: afmt.to_string(),
+        }
+    }
+
+    /// A one-note package whose notetype is named `nt_name` with `fields`, in deck `deck`.
+    fn one_note_package(
+        clock: &mut DeterministicClock,
+        nt_name: &str,
+        fields: &[&str],
+        deck: &str,
+        front: &str,
+    ) -> MataResult<(Vec<u8>, i64)> {
+        let mut src = Collection::open_in_memory(clock)?;
+        let names: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+        let nt = src.create_notetype(
+            nt_name,
+            &names,
+            &[tpl("Card 1", &format!("{{{{{}}}}}", fields[0]), "{{FrontSide}}")],
+            clock,
+        )?;
+        let deck = src.create_deck(deck, clock)?;
+        let mut values: Vec<String> = vec![String::new(); fields.len()];
+        values[0] = front.to_string();
+        src.add_note(
+            &NewNote {
+                deck_id: deck.id,
+                notetype_id: nt.id,
+                fields: &values,
+                tags: &[],
+                allow_duplicate: false,
+            },
+            clock,
+            &mut DeterministicRng::from_seed(7),
+        )?;
+        clock.advance_ms(10_000);
+        Ok((export_apkg_bytes(&src, &InMemoryMediaStore::new(), PackageFormat::Anki21b)?, nt.id))
+    }
+
+    fn notetype_named(col: &Collection, name: &str) -> MataResult<Option<NotetypeRecord>> {
+        Ok(col.list_notetypes()?.into_iter().find(|nt| nt.name == name))
+    }
+
+    #[test]
+    fn import_renames_notetype_whose_name_clashes_with_a_different_id() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut dst = Collection::open_in_memory(&clock)?;
+        dst.add_stock_notetypes(&clock)?;
+        let stock = notetype_named(&dst, "Basic")?
+            .ok_or_else(|| MataError::NotFound("stock Basic".to_string()))?;
+
+        clock.advance_ms(1_000);
+        let (bytes, src_ntid) =
+            one_note_package(&mut clock, "Basic", &["Word", "Meaning", "Extra"], "Vocab", "猫")?;
+        assert_ne!(src_ntid, stock.id);
+        let report = import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
+        assert_eq!(report.notes_imported, 1);
+
+        // The stock notetype survives untouched; the import is added as "Basic+".
+        let basic = notetype_named(&dst, "Basic")?
+            .ok_or_else(|| MataError::NotFound("Basic".to_string()))?;
+        assert_eq!((basic.id, basic.fields.clone()), (stock.id, stock.fields.clone()));
+        let added = notetype_named(&dst, "Basic+")?
+            .ok_or_else(|| MataError::NotFound("Basic+".to_string()))?;
+        assert_eq!(added.id, src_ntid);
+        assert_eq!(added.fields, vec!["Word", "Meaning", "Extra"]);
+        let note_ids = dst.find_notes("猫", &clock)?;
+        let note = dst
+            .get_note(note_ids[0])?
+            .ok_or_else(|| MataError::NotFound("note".to_string()))?;
+        assert_eq!(note.notetype_id, src_ntid);
+        dst.sanity_check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn import_duplicates_same_id_with_different_schema_and_reuses_the_duplicate()
+    -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let (bytes, src_ntid) =
+            one_note_package(&mut clock, "Vocab", &["Word", "Meaning"], "Default", "犬")?;
+        let mut dst = Collection::open_in_memory(&clock)?;
+        import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
+
+        // The local copy's schema diverges (a field renamed), so the same id no longer
+        // has an equal schema: re-importing must not overwrite the local notetype.
+        dst.anki_connection_mut().execute(
+            "UPDATE fields SET name = 'Gloss' WHERE ntid = ?1 AND ord = 1",
+            [src_ntid],
+        )?;
+        let report = import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
+        assert_eq!(report.notes_imported, 1);
+        let local = notetype_named(&dst, "Vocab")?
+            .ok_or_else(|| MataError::NotFound("Vocab".to_string()))?;
+        assert_eq!(local.id, src_ntid);
+        assert_eq!(local.fields, vec!["Word", "Gloss"]);
+        let dup = notetype_named(&dst, "Vocab+")?
+            .ok_or_else(|| MataError::NotFound("Vocab+".to_string()))?;
+        assert_ne!(dup.id, src_ntid);
+        assert_eq!(dup.fields, vec!["Word", "Meaning"]);
+        let note = dst
+            .get_note(dst.find_notes("犬", &clock)?[0])?
+            .ok_or_else(|| MataError::NotFound("note".to_string()))?;
+        assert_eq!(note.notetype_id, dup.id, "incoming notes follow the duplicate");
+
+        // A third import of the same original reuses the duplicate instead of adding
+        // "Vocab++".
+        import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
+        assert!(notetype_named(&dst, "Vocab++")?.is_none());
+        dst.sanity_check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn import_merges_decks_by_name_and_renames_kind_clashes() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut dst = Collection::open_in_memory(&clock)?;
+        let local = dst.create_deck("Japanese::Vocab", &clock)?;
+        clock.advance_ms(1_000);
+        let (bytes, _) =
+            one_note_package(&mut clock, "Vocab", &["Word", "Meaning"], "Japanese::Vocab", "魚")?;
+        import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
+
+        let decks = dst.list_decks()?;
+        assert_eq!(
+            decks.iter().filter(|d| d.name == "Japanese::Vocab").count(),
+            1,
+            "same-named deck is merged, not duplicated: {decks:?}"
+        );
+        let note_id = dst.find_notes("魚", &clock)?[0];
+        let cards = dst.list_cards_for_note(note_id)?;
+        assert_eq!(cards[0].deck_id, local.id, "cards land in the existing deck");
+
+        // A filtered local deck with the incoming name forces a renamed import.
+        let filtered = encode_deck_kind(&DeckKind {
+            kind: Some(deck_kind::Kind::Filtered(Default::default())),
+        });
+        let mut dst2 = Collection::open_in_memory(&clock)?;
+        let f = dst2.create_deck("Japanese", &clock)?;
+        dst2.anki_connection_mut()
+            .execute("UPDATE decks SET kind = ?1 WHERE id = ?2", (&filtered, f.id))?;
+        import_apkg_bytes(&bytes, &mut dst2, &mut InMemoryMediaStore::new(), &clock)?;
+        let names: Vec<String> = dst2.list_decks()?.into_iter().map(|d| d.name).collect();
+        assert!(names.contains(&"Japanese".to_string()));
+        assert!(
+            names.iter().any(|n| n.starts_with("Japanese ") && n.ends_with("::Vocab")),
+            "child follows its renamed parent: {names:?}"
+        );
+        dst2.sanity_check()?;
+        Ok(())
+    }
+}
