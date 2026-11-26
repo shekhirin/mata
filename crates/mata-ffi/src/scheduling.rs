@@ -866,19 +866,23 @@ pub(crate) fn build_queue(
     let chain = |deck: i64| -> &[i64] { tree.chains.get(&deck).map_or(&[], Vec::as_slice) };
     let now_secs = now_ms.div_euclid(1000);
 
+    // Upstream v3 presents intraday learning due *now* first, then the main queue,
+    // and only shows cards within the learn-ahead window once the main queue is empty
+    // (`CardQueues::iter`); otherwise a card answered at a 10m step would jump ahead
+    // of every waiting review and new card.
     let mut intraday: Vec<&CardRow> = cards
         .iter()
         .filter(|c| c.queue == QUEUE_LEARNING && c.due <= now_secs + learn_ahead)
         .collect();
     intraday.sort_by_key(|c| (c.due, c.id));
-    let mut out: Vec<QueuedCard> = intraday
-        .iter()
-        .map(|c| QueuedCard {
-            card_id: c.id,
-            kind: QueueKind::Learning,
-            retrievability: None,
-        })
-        .collect();
+    let (intraday_now, intraday_ahead): (Vec<&CardRow>, Vec<&CardRow>) =
+        intraday.into_iter().partition(|c| c.due <= now_secs);
+    let learning = |c: &&CardRow| QueuedCard {
+        card_id: c.id,
+        kind: QueueKind::Learning,
+        retrievability: None,
+    };
+    let mut out: Vec<QueuedCard> = intraday_now.iter().map(learning).collect();
 
     let mut interday: Vec<&CardRow> = cards
         .iter()
@@ -963,6 +967,7 @@ pub(crate) fn build_queue(
             });
         }
     }
+    out.extend(intraday_ahead.iter().map(learning));
     Ok(out)
 }
 

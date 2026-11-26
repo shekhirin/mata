@@ -237,6 +237,41 @@ async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
 }
 
 #[tokio::test]
+async fn learn_ahead_cards_wait_behind_new_and_due_cards() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("learn-ahead");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let first = col.add_note(basic(1, basic_id, "一", "one")).await?.card_ids[0];
+    let second = col.add_note(basic(1, basic_id, "二", "two")).await?.card_ids[0];
+    let third = col.add_note(basic(1, basic_id, "三", "three")).await?.card_ids[0];
+    let session = col.review_session(1, SchedulerKind::Fsrs).await?;
+
+    // Good on a new card moves it to the 10m step: inside the 20m learn-ahead window,
+    // but not due yet, so the other new cards come first (upstream intraday_ahead).
+    session.answer(first, Rating::Good, 1_000).await?;
+    let order: Vec<(i64, QueueKind)> = session
+        .queue(10)
+        .await?
+        .iter()
+        .map(|q| (q.card_id, q.kind))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (second, QueueKind::New),
+            (third, QueueKind::New),
+            (first, QueueKind::Learning),
+        ]
+    );
+
+    // Once the step is due it goes ahead of the main queue (upstream intraday_now).
+    clock.advance_ms(10 * MINUTE_MS);
+    let queue = session.queue(10).await?;
+    assert_eq!((queue[0].card_id, queue[0].kind), (first, QueueKind::Learning));
+    Ok(())
+}
+
+#[tokio::test]
 async fn daily_limits_follow_deck_options() -> Result<(), MataFfiError> {
     let dir = TempDir::new("limits");
     let (col, _) = open(&dir)?;
