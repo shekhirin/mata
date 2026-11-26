@@ -1,0 +1,176 @@
+import Foundation
+import Observation
+
+/// What the editor works on: an existing note, or a new one of a chosen notetype/deck.
+public enum NoteEditorTarget: Sendable, Hashable {
+    case existing(NoteID)
+    case new(notetypeID: NotetypeID?, deckID: DeckID?)
+}
+
+/// Creates a note; injected because adding notes is not part of `MataCoreClient`
+/// (the macOS/iOS apps call the core directly so duplicate handling stays explicit).
+public typealias NoteAdder = @Sendable (
+    _ notetypeID: NotetypeID, _ deckID: DeckID, _ fields: [String], _ tags: [String]
+) async throws -> NoteID
+
+public struct EditableField: Sendable, Hashable, Identifiable {
+    public var name: String
+    public var value: String
+    public var id: String { name }
+
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+}
+
+@MainActor
+@Observable
+public final class NoteEditorViewModel {
+    public enum Phase: Sendable, Hashable {
+        case loading
+        case editing
+        case saving
+        case saved(NoteID)
+        case failed(String)
+    }
+
+    public private(set) var phase: Phase = .loading
+    public var fields: [EditableField] = []
+    /// Space-separated, as Anki's tag editor.
+    public var tagsText = ""
+    public private(set) var notetypes: [Notetype] = []
+    public private(set) var decks: [DeckSummary] = []
+    public var lastError: String?
+
+    public private(set) var notetypeID: NotetypeID?
+    public var deckID: DeckID?
+
+    public let target: NoteEditorTarget
+    private let client: any MataCoreClient
+    private let adder: NoteAdder?
+    private var originalTags: [String] = []
+    private var originalFields: [String] = []
+
+    public init(target: NoteEditorTarget, client: any MataCoreClient, adder: NoteAdder? = nil) {
+        self.target = target
+        self.client = client
+        self.adder = adder
+        if case .new(let notetypeID, let deckID) = target {
+            self.notetypeID = notetypeID
+            self.deckID = deckID
+        }
+    }
+
+    public var isNew: Bool {
+        if case .new = target { return true }
+        return false
+    }
+
+    public var currentNotetype: Notetype? {
+        notetypes.first { $0.id == notetypeID }
+    }
+
+    /// Anki refuses notes whose first field is empty (it is the duplicate key).
+    public var canSave: Bool {
+        guard phase == .editing, let first = fields.first else { return false }
+        if isNew, adder == nil || deckID == nil { return false }
+        return !first.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var hasChanges: Bool {
+        fields.map(\.value) != originalFields || Self.parseTags(tagsText) != originalTags
+    }
+
+    public func load() async {
+        phase = .loading
+        do {
+            notetypes = try await client.notetypes()
+            switch target {
+            case .existing(let id):
+                let note = try await client.note(id: id)
+                guard let notetype = notetypes.first(where: { $0.id == note.notetypeID }) else {
+                    throw MataCoreError.notFound("notetype \(note.notetypeID)")
+                }
+                notetypeID = notetype.id
+                fields = zip(notetype.fields, note.fields + Array(repeating: "", count: max(0, notetype.fields.count - note.fields.count)))
+                    .map { EditableField(name: $0, value: $1) }
+                originalTags = note.tags
+                tagsText = note.tags.joined(separator: " ")
+            case .new:
+                decks = try await client.decks()
+                if notetypeID == nil || currentNotetype == nil {
+                    notetypeID = (notetypes.first { $0.name == "Basic" } ?? notetypes.first)?.id
+                }
+                if deckID == nil || !decks.contains(where: { $0.id == deckID }) {
+                    deckID = decks.first?.id
+                }
+                resetFieldsForNotetype()
+                originalTags = []
+            }
+            originalFields = fields.map(\.value)
+            phase = .editing
+        } catch {
+            phase = .failed(String(describing: error))
+        }
+    }
+
+    /// Switching notetype only makes sense for a new note; field values carry over by name.
+    public func selectNotetype(_ id: NotetypeID) {
+        guard isNew, id != notetypeID else { return }
+        notetypeID = id
+        resetFieldsForNotetype()
+    }
+
+    private func resetFieldsForNotetype() {
+        let previous = Dictionary(fields.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
+        fields = (currentNotetype?.fields ?? []).map { EditableField(name: $0, value: previous[$0] ?? "") }
+    }
+
+    public func save() async {
+        guard canSave else { return }
+        phase = .saving
+        let values = fields.map(\.value)
+        let tags = Self.parseTags(tagsText)
+        do {
+            switch target {
+            case .existing(let id):
+                if values != originalFields {
+                    try await client.updateNoteFields(
+                        noteID: id,
+                        fields: Dictionary(fields.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
+                    )
+                }
+                let added = tags.filter { !originalTags.contains($0) }
+                let removed = originalTags.filter { !tags.contains($0) }
+                if !added.isEmpty { try await client.addTags(noteIDs: [id], tags: added) }
+                if !removed.isEmpty { try await client.removeTags(noteIDs: [id], tags: removed) }
+                originalFields = values
+                originalTags = tags
+                phase = .saved(id)
+            case .new:
+                guard let adder, let notetypeID, let deckID else { throw MataCoreError.invalidInput("no deck or notetype") }
+                let id = try await adder(notetypeID, deckID, values, tags)
+                phase = .saved(id)
+            }
+            lastError = nil
+        } catch {
+            lastError = String(describing: error)
+            phase = .editing
+        }
+    }
+
+    /// Prepares a blank form for the next note, keeping notetype, deck and tags (Anki's
+    /// "add" dialog behaves the same so a mining session needs no re-selection).
+    public func startAnother() {
+        guard isNew else { return }
+        fields = fields.map { EditableField(name: $0.name, value: "") }
+        originalFields = fields.map(\.value)
+        phase = .editing
+    }
+
+    static func parseTags(_ text: String) -> [String] {
+        var seen = Set<String>()
+        return text.split(whereSeparator: \.isWhitespace).map(String.init).filter { seen.insert($0).inserted }
+    }
+}

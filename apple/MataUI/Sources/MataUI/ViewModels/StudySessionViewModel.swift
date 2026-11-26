@@ -106,6 +106,13 @@ public final class StudySessionViewModel {
         }
     }
 
+    /// Re-renders after the note behind the shown card was edited. The card was not
+    /// answered, so the queue still yields it first.
+    public func reloadCurrent() async {
+        guard phase.card != nil else { return }
+        await loadNext()
+    }
+
     private func loadNext() async {
         phase = .loading
         do {

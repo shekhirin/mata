@@ -67,11 +67,19 @@ public struct StudyView: View {
     @State private var audio: AudioPlaybackController
     var registry: CardRendererRegistry
     var client: any MataCoreClient
+    /// Held strongly here because the view model only keeps a weak reference.
+    @State private var feedback: (any StudyFeedback)?
     @Environment(\.mataTheme) private var theme
 
-    public init(deckID: DeckID, client: any MataCoreClient, registry: CardRendererRegistry = CardRendererRegistry()) {
+    public init(
+        deckID: DeckID,
+        client: any MataCoreClient,
+        registry: CardRendererRegistry = CardRendererRegistry(),
+        feedback: (any StudyFeedback)? = nil
+    ) {
         self._model = State(initialValue: StudySessionViewModel(deckID: deckID, client: client))
         self._audio = State(initialValue: AudioPlaybackController(client: client))
+        self._feedback = State(initialValue: feedback)
         self.registry = registry
         self.client = client
     }
@@ -86,7 +94,43 @@ public struct StudyView: View {
         }
         .background(theme.palette.background)
         .environment(audio)
-        .task { await model.start() }
+        .toolbar {
+            ToolbarItem {
+                Button {
+                    Task { await model.undo() }
+                } label: {
+                    Label("Undo", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(!model.canUndo)
+                .accessibilityIdentifier("study.undo")
+            }
+            ToolbarItem {
+                Button {
+                    Task { await model.handle(.edit) }
+                } label: {
+                    Label("Edit", systemImage: "pencil")
+                }
+                .disabled(model.phase.card == nil)
+                .accessibilityIdentifier("study.edit")
+            }
+        }
+        .sheet(item: Binding(
+            get: { model.editingNoteID.map(EditingNote.init) },
+            set: { model.editingNoteID = $0?.id }
+        )) { editing in
+            NavigationStack {
+                NoteEditorView(
+                    model: NoteEditorViewModel(target: .existing(editing.id), client: client)
+                ) { saved in
+                    model.editingNoteID = nil
+                    if saved != nil { Task { await model.reloadCurrent() } }
+                }
+            }
+        }
+        .task {
+            model.feedback = feedback
+            await model.start()
+        }
         .focusable()
         .focusEffectDisabled()
         .onKeyPress { press in
@@ -154,6 +198,10 @@ public struct StudyView: View {
             Task { await model.handle(command) }
         }
     }
+}
+
+private struct EditingNote: Identifiable {
+    var id: NoteID
 }
 
 // MARK: - Browser
