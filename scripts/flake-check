@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# scripts/flake-check: run `nix flake check --offline` on the tracked source tree.
+#
+# Nix opens git flakes through libgit2, which rejects repositories carrying
+# `extensions.relativeworktrees` — and jj sets that as soon as any secondary
+# workspace exists (we use them routinely for parallel work). Checking a
+# `path:` snapshot of exactly the tracked files sidesteps git entirely and
+# still matches what a git-flake evaluation would see (tracked files only).
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+snapshot="$root/output/check/flake-src"
+rm -rf "$snapshot"
+mkdir -p "$snapshot"
+
+if [ -d .jj ]; then
+  jj file list --no-pager | tar -cf - -T - | tar -xf - -C "$snapshot"
+else
+  git ls-files -z | tar --null -cf - -T - | tar -xf - -C "$snapshot"
+fi
+
+exec nix flake check --offline "path:$snapshot" "$@"

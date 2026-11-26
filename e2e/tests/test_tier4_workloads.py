@@ -1246,7 +1246,7 @@ def test_t4_10_complete_release_gate(ctx: E2EContext) -> None:
     assert (check_logs_dir / "sim-64.log").is_file()
     assert (check_logs_dir / "canaries.log").is_file()
 
-    rc_nix, nix_out, nix_err, _ = process.run_cli(["nix", "flake", "check", "--offline"], timeout=600.0)
+    rc_nix, nix_out, nix_err, _ = process.run_cli([str(process.REPO_ROOT / "scripts" / "flake-check")], timeout=600.0)
     assert rc_nix == 0, f"nix flake check --offline failed:\n{nix_out}\n{nix_err}"
 
     rc_jj, jj_out, jj_err, _ = process.run_cli(["jj", "status"], timeout=30.0)

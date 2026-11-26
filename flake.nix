@@ -98,8 +98,35 @@
           pkgs = import nixpkgs { inherit system; };
         in
         {
-          tidy-check-script = pkgs.runCommand "mata-check-script-syntax" { } ''
-            ${pkgs.bash}/bin/bash -n ${./scripts/check}
+          # Offline-safe: these need only bash/coreutils/grep from the store, never the
+          # crates.io registry (Rust builds and tests run in `scripts/check --full`).
+          # `runCommandCC` reuses the dev shell's stdenv; `runCommand`'s stdenvNoCC
+          # would need a bootstrap that is not in the store offline.
+          scripts-syntax = pkgs.runCommandCC "mata-scripts-syntax" { } ''
+            for script in ${./scripts/check} ${./scripts/flake-check} ${./scripts/build-xcframework.sh} ${./e2e/run}; do
+              ${pkgs.bash}/bin/bash -n "$script"
+            done
+            touch $out
+          '';
+
+          # AGENTS.md crate-boundary and safety invariants, checked from the manifests
+          # alone so they hold even where the Rust toolchain is unavailable.
+          workspace-invariants = pkgs.runCommandCC "mata-workspace-invariants"
+            {
+              nativeBuildInputs = [ pkgs.gnugrep ];
+            } ''
+            set -euo pipefail
+            root=${./.}
+            grep -q 'unsafe_code = "forbid"' "$root/Cargo.toml"
+            for crate in mata-core mata-sync mata-ankiconnect mata-scheduler; do
+              manifest="$root/crates/$crate/Cargo.toml"
+              if grep -v '^[[:space:]]*#' "$manifest" | grep -E '^(mata-ffi|mata-metal|objc2|uniffi)\b'; then
+                echo "crate boundary leak in crates/$crate/Cargo.toml" >&2
+                exit 1
+              fi
+            done
+            # Lockfile present and committed: every check runs with --locked.
+            test -s "$root/Cargo.lock"
             touch $out
           '';
         });

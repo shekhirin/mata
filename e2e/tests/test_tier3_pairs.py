@@ -3297,5 +3297,5 @@ def test_t3_48_full_gate_seeds64_canaries_flake(ctx: E2EContext) -> None:
         "expected M4 multi-device sync DST integration in crates/mata-sim/src"
     )
 
-    rc_nix, nix_out, nix_err, _ = process.run_cli(["nix", "flake", "check", "--offline"], timeout=600.0)
+    rc_nix, nix_out, nix_err, _ = process.run_cli([str(process.REPO_ROOT / "scripts" / "flake-check")], timeout=600.0)
     assert rc_nix == 0, f"nix flake check --offline failed:\n{nix_out}\n{nix_err}"

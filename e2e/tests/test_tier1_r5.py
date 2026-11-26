@@ -187,7 +187,7 @@ def test_r5_3_scripts_check_full(ctx: E2EContext) -> None:
 
 @e2e_case("T1-R5.3-04", 1, "R5.3", "nix flake check passes offline")
 def test_r5_3_nix_flake_check_offline(ctx: E2EContext) -> None:
-    rc, out, err, _ = process.run_cli(["nix", "flake", "check", "--offline"], timeout=600.0)
+    rc, out, err, _ = process.run_cli([str(process.REPO_ROOT / "scripts" / "flake-check")], timeout=600.0)
     assert rc == 0, f"nix flake check --offline failed:\n{out}\n{err}"
 
 

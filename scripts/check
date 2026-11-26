@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# scripts/check: compact PASS/FAIL check gate for Mata.
-#   scripts/check          incremental gate (cargo check, --tidy, mata-sim --seeds 8 --canaries)
-#   scripts/check --full   release gate (clippy -D warnings, --seeds 64, --canaries, nix flake check)
-# Options: --seeds N, --no-sim, --plan, --full
+# scripts/check: compact PASS/FAIL check gate for Mata (one line per step, GREEN/RED last).
+#   scripts/check          incremental gate: cargo check (touched crates + dependents), tidy,
+#                          mata-sim --seeds 8 + canaries, Metal parity / Swift tests when
+#                          shader or Apple files changed
+#   scripts/check --full   release gate: workspace check + clippy -D warnings + tests, tidy,
+#                          --seeds 64, canaries, mata-fuzz --replay, Metal parity, Swift tests
+#                          (when Apple/FFI changed), nix flake check, stray-artifact jj status
+# Options: --seeds N, --no-sim, --plan, --full. Logs: output/check/<step>.log
+# Touched files = jj changes not yet on trunk() (`trunk()..@`); without jj, everything.
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -27,7 +32,7 @@ while [ $# -gt 0 ]; do
       fi
       ;;
     -h|--help)
-      sed -n '2,5p' "$0"
+      sed -n '2,10p' "$0"
       exit 0
       ;;
     *)
@@ -39,22 +44,82 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$seeds" ]; then
-  if [ "$full" -eq 1 ]; then
-    seeds=64
-  else
-    seeds=8
+  if [ "$full" -eq 1 ]; then seeds=64; else seeds=8; fi
+fi
+
+is_darwin=0
+[ "$(uname -s)" = "Darwin" ] && is_darwin=1
+
+# --- What changed --------------------------------------------------------------------
+# Only trust jj when this directory is the root of a jj workspace (a scratch copy nested
+# inside the repo, as the E2E failure-contract test builds, must not see the outer repo).
+touched=""
+touched_known=0
+if command -v jj >/dev/null 2>&1 && [ "$(jj root 2>/dev/null)" = "$root" ]; then
+  if touched=$(jj diff --name-only -r 'trunk()..@' 2>/dev/null); then
+    touched_known=1
   fi
 fi
 
-if [ "$plan" -eq 1 ]; then
-  echo "PLAN  cargo-check (workspace --all-targets --profile fast)"
-  if [ "$full" -eq 1 ]; then
-    echo "PLAN  clippy      (workspace --all-targets -D warnings)"
+touches() { # touches <path-prefix>...: did anything under these prefixes change?
+  [ "$touched_known" -eq 0 ] && return 0
+  local prefix
+  for prefix in "$@"; do
+    if printf '%s\n' "$touched" | grep -q "^${prefix}"; then return 0; fi
+  done
+  return 1
+}
+
+# Packages to `cargo check` incrementally: touched crates plus their workspace dependents.
+# Anything outside crates/ (manifests, lockfile, toolchain) means the whole workspace.
+check_scope=(--workspace)
+if [ "$full" -eq 0 ] && [ "$touched_known" -eq 1 ] \
+  && ! printf '%s\n' "$touched" | grep -qE '^(Cargo\.(toml|lock)|rust-toolchain|\.cargo/)'; then
+  crates=$(printf '%s\n' "$touched" | sed -n 's#^crates/\([^/]*\)/.*#\1#p' | sort -u)
+  pkgs=""
+  for c in $crates; do
+    [ -f "crates/$c/Cargo.toml" ] || continue
+    deps=$(cargo tree --offline -e normal,dev -i "$c" --prefix none --format '{p}' 2>/dev/null \
+      | awk '{print $1}' | grep '^mata-' | sort -u)
+    pkgs="$pkgs $c $deps"
+  done
+  pkgs=$(printf '%s\n' $pkgs | sort -u | tr '\n' ' ')
+  if [ -n "${pkgs// /}" ]; then
+    check_scope=()
+    for p in $pkgs; do check_scope+=(-p "$p"); done
   fi
-  echo "PLAN  tidy        (mata-sim --tidy)"
+fi
+
+run_metal=0
+if [ "$is_darwin" -eq 1 ] && { [ "$full" -eq 1 ] || touches crates/mata-metal/ crates/mata-scheduler/; }; then
+  run_metal=1
+fi
+run_swift_ui=0
+run_swift_ffi=0
+if [ "$is_darwin" -eq 1 ] && [ -d apple ]; then
+  touches apple/MataUI/ && run_swift_ui=1
+  touches apple/MataCoreFFI/ crates/mata-ffi/ scripts/build-xcframework.sh && run_swift_ffi=1
+fi
+
+if [ "$plan" -eq 1 ]; then
+  echo "PLAN  cargo-check  (${check_scope[*]} --all-targets --profile fast)"
+  if [ "$full" -eq 1 ]; then
+    echo "PLAN  clippy       (workspace --all-targets -D warnings)"
+    echo "PLAN  test         (cargo test --workspace)"
+  fi
+  echo "PLAN  tidy         (mata-sim --tidy)"
   if [ "$no_sim" -eq 0 ]; then
-    echo "PLAN  sim         (mata-sim --seeds $seeds)"
-    echo "PLAN  canaries    (mata-sim --canaries)"
+    echo "PLAN  sim          (mata-sim --seeds $seeds)"
+    echo "PLAN  canaries     (mata-sim --canaries)"
+  fi
+  [ "$full" -eq 1 ] && echo "PLAN  fuzz-replay  (mata-fuzz --replay)"
+  if [ "$run_metal" -eq 1 ]; then echo "PLAN  metal-parity (Metal vs CPU)"
+  elif [ "$full" -eq 1 ]; then echo "PLAN  metal-parity (skipped: no Metal on this host)"; fi
+  [ "$run_swift_ui" -eq 1 ] && echo "PLAN  swift-mataui (swift test apple/MataUI)"
+  [ "$run_swift_ffi" -eq 1 ] && echo "PLAN  swift-ffi    (xcframework + swift test apple/MataCoreFFI)"
+  if [ "$full" -eq 1 ]; then
+    echo "PLAN  nix-flake    (scripts/flake-check: nix flake check --offline on tracked files)"
+    echo "PLAN  jj-status    (no stray DB/package artifacts)"
   fi
   exit 0
 fi
@@ -62,6 +127,7 @@ fi
 mkdir -p output/check
 export CARGO_TERM_COLOR=never
 failed=0
+target_dir="${CARGO_TARGET_DIR:-target}"
 
 run_step() {
   local name="$1"
@@ -69,35 +135,93 @@ run_step() {
   local log="output/check/${name}.log"
   local t0=$SECONDS
   if "$@" >"$log" 2>&1; then
-    local dt=$((SECONDS - t0))
-    printf 'PASS  %-14s (%ds)\n' "$name" "$dt"
+    printf 'PASS  %-14s (%ds)\n' "$name" "$((SECONDS - t0))"
   else
-    local dt=$((SECONDS - t0))
-    printf 'FAIL  %-14s (%ds) -> %s\n' "$name" "$dt" "$log"
+    printf 'FAIL  %-14s (%ds) -> %s\n' "$name" "$((SECONDS - t0))" "$log"
     tail -n 20 "$log" | sed 's/^/      | /'
     failed=1
   fi
 }
 
-locked_flag=()
-if [ -f Cargo.lock ]; then
-  locked_flag=(--locked)
-fi
+skip_step() {
+  printf 'SKIP  %-14s %s\n' "$1" "$2"
+}
 
-run_step cargo-check cargo check "${locked_flag[@]}" --workspace --all-targets --profile fast
+locked_flag=()
+[ -f Cargo.lock ] && locked_flag=(--locked)
+
+# Host Xcode tools in a clean environment (the Nix shell's SDK variables break them);
+# prefers the flake's wrapper.
+xcode() {
+  if command -v xcode-run >/dev/null 2>&1; then
+    xcode-run "$@"
+  else
+    env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+      DEVELOPER_DIR="${MATA_XCODE_DIR:-/Applications/Xcode.app/Contents/Developer}" "$@"
+  fi
+}
+
+swift_test() { (cd "$1" && xcode swift test); }
+ffi_swift_test() { bash scripts/build-xcframework.sh && swift_test apple/MataCoreFFI; }
+
+# Stray artifacts the repo must never carry (AGENTS.md: personal collections and harness
+# state stay in ignored output/).
+jj_status_clean() {
+  local status
+  status=$(jj status) || return 1
+  printf '%s\n' "$status"
+  if printf '%s\n' "$status" | grep -E '^[A?M] ' \
+    | grep -E '\.(db|sqlite|apkg|colpkg)$|(^| )\.agents/|e2e/driver/target'; then
+    echo "stray artifacts in the working copy (see above)"
+    return 1
+  fi
+}
+
+run_step cargo-check cargo check ${locked_flag[@]+"${locked_flag[@]}"} "${check_scope[@]}" --all-targets --profile fast
 
 if [ "$full" -eq 1 ]; then
-  run_step clippy cargo clippy "${locked_flag[@]}" --workspace --all-targets -- -D warnings
+  run_step clippy cargo clippy ${locked_flag[@]+"${locked_flag[@]}"} --workspace --all-targets --profile fast -- -D warnings
+  run_step test cargo test ${locked_flag[@]+"${locked_flag[@]}"} --workspace --profile fast
 fi
 
-run_step build-sim cargo build "${locked_flag[@]}" --profile fast -p mata-sim
+run_step build-sim cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fast -p mata-sim
 
-sim_bin="target/fast/mata-sim"
+sim_bin="$target_dir/fast/mata-sim"
 if [ -x "$sim_bin" ]; then
   run_step tidy "$sim_bin" --tidy
   if [ "$no_sim" -eq 0 ]; then
     run_step "sim-${seeds}" "$sim_bin" --seeds "$seeds"
     run_step canaries "$sim_bin" --canaries
+  fi
+fi
+
+if [ "$full" -eq 1 ]; then
+  run_step build-fuzz cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fast -p mata-fuzz
+  fuzz_bin="$target_dir/fast/mata-fuzz"
+  [ -x "$fuzz_bin" ] && run_step fuzz-replay "$fuzz_bin" --replay
+fi
+
+if [ "$run_metal" -eq 1 ]; then
+  run_step metal-parity cargo test ${locked_flag[@]+"${locked_flag[@]}"} --profile fast -p mata-metal --test parity
+elif [ "$full" -eq 1 ]; then
+  skip_step metal-parity "(no Metal on this host; CPU parity runs in test and fuzz-replay)"
+fi
+
+[ "$run_swift_ui" -eq 1 ] && run_step swift-mataui swift_test apple/MataUI
+[ "$run_swift_ffi" -eq 1 ] && run_step swift-ffi ffi_swift_test
+
+if [ "$full" -eq 1 ]; then
+  if ! command -v nix >/dev/null 2>&1; then
+    skip_step nix-flake "(nix not installed)"
+  else
+    # Via a path: snapshot of tracked files: Nix cannot open git repos carrying
+    # jj's `extensions.relativeworktrees` (set whenever a secondary workspace exists).
+    run_step nix-flake scripts/flake-check
+  fi
+  if [ "$touched_known" -eq 1 ]; then
+    run_step jj-status jj_status_clean
+  else
+    skip_step jj-status "(not a jj workspace root)"
   fi
 fi
 
