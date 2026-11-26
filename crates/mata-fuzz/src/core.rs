@@ -634,7 +634,7 @@ pub fn schema11_golden() -> SuiteResult {
             .ok_or_else(|| format!("golden schema11.{kind}"))?;
         objects.extend(map.values().map(|v| (kind, v)));
     }
-    let (mut fixed, mut rejected, mut known) = (0u64, 0u64, 0u64);
+    let (mut fixed, mut rejected) = (0u64, 0u64);
     for (kind, original) in objects {
         for m in 0..SCHEMA11_MUTATIONS_PER_OBJECT {
             let case = format!("schema11 {kind} mutation {m}");
@@ -642,7 +642,6 @@ pub fn schema11_golden() -> SuiteResult {
             let stable = guard(&case, || schema11_fixed_point(kind, &mutated))?;
             match stable {
                 Ok(true) => fixed += 1,
-                Ok(false) if kind == "decks" && name_has_control_chars(&mutated) => known += 1,
                 Ok(false) => {
                     return Err(format!(
                         "{case}: decode/encode did not converge for {mutated}"
@@ -653,31 +652,12 @@ pub fn schema11_golden() -> SuiteResult {
             cases += 1;
         }
     }
-    let known_note = if known > 0 {
-        format!("; KNOWN ISSUE x{known}: {KNOWN_DECK_NAME_ISSUE}")
-    } else {
-        String::new()
-    };
     pass(
         cases,
         format!(
-            "upstream objects exact; mutations {fixed} stable, {rejected} rejected{known_note}"
+            "upstream objects exact; mutations {fixed} stable, {rejected} rejected"
         ),
     )
-}
-
-/// Upstream strips ASCII control characters from every deck-name component
-/// (`rslib/src/decks/name.rs` `normalized_deck_name_component`); Mata`s
-/// `native_deck_name` does not, so a name holding `\x1f` decodes into a corrupt
-/// hierarchy that re-encodes differently. Tracked as a mata-core bug, counted rather
-/// than failed so the gate still catches every other drift.
-const KNOWN_DECK_NAME_ISSUE: &str =
-    "deck names with ASCII control chars are not normalized (mata-core native_deck_name)";
-
-fn name_has_control_chars(value: &Value) -> bool {
-    value["name"]
-        .as_str()
-        .is_some_and(|n| n.chars().any(|c| c.is_ascii_control()))
 }
 
 /// Decodes, re-encodes and decodes again: once Mata accepts an object, its own encoding

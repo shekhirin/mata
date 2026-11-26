@@ -39,6 +39,7 @@ pub use schema::{
 pub use schema11::{
     DECK_NAME_SEPARATOR, NotetypeRows, deck_config_from_schema11, deck_config_to_schema11,
     deck_from_schema11, deck_to_schema11, human_deck_name, native_deck_name,
+    normalize_native_deck_name,
     notetype_from_schema11, notetype_to_schema11,
 };
 pub use search::{SEARCH_DEPTH_MAX, SEARCH_REGEX_SIZE_LIMIT, SEARCH_TOKENS_MAX, find_cards, find_notes};

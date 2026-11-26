@@ -34,17 +34,42 @@ pub const DECK_NAME_SEPARATOR: char = '\x1f';
 pub const HUMAN_DECK_NAME_SEPARATOR: &str = "::";
 
 /// Converts a `::`-separated deck name to the `\x1f`-separated form Schema v18
-/// stores, trimming each component the way upstream normalizes them (an empty
-/// component becomes `blank`, as in upstream).
+/// stores, normalizing each component as upstream does (`decks/name.rs`).
+///
+/// Stripping ASCII control characters matters for correctness, not just tidiness:
+/// a stray `\x1f` inside a component would otherwise become a hierarchy separator
+/// and the name would not round-trip.
 pub fn native_deck_name(human: &str) -> String {
     human
         .split(HUMAN_DECK_NAME_SEPARATOR)
-        .map(|component| {
-            let trimmed = component.trim_matches(|c: char| c.is_whitespace() || c == ':');
-            if trimmed.is_empty() { "blank" } else { trimmed }
-        })
+        .map(normalized_deck_name_component)
         .collect::<Vec<_>>()
         .join(&DECK_NAME_SEPARATOR.to_string())
+}
+
+/// Re-normalizes an already `\x1f`-separated name, component by component.
+/// Upstream applies this whenever a deck is added or updated, so names arriving
+/// over sync or from packages converge on the same stored form.
+pub fn normalize_native_deck_name(native: &str) -> String {
+    native
+        .split(DECK_NAME_SEPARATOR)
+        .map(normalized_deck_name_component)
+        .collect::<Vec<_>>()
+        .join(&DECK_NAME_SEPARATOR.to_string())
+}
+
+fn normalized_deck_name_component(component: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let cleaned: String = component
+        .nfc()
+        .filter(|c| !c.is_ascii_control())
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == ':');
+    if trimmed.is_empty() {
+        "blank".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn human_deck_name(native: &str) -> String {
@@ -1123,6 +1148,42 @@ pub fn deck_config_from_schema11(value: &Value) -> MataResult<SyncDeckConfigRow>
 mod tests {
     use super::*;
     use crate::schema_proto::{default_deck_common_bytes, default_deck_kind_bytes};
+
+    // Cases mirror upstream's `decks/name.rs` `from_human` and `normalize` tests.
+    #[test]
+    fn native_deck_name_matches_upstream_normalization() {
+        assert_eq!(native_deck_name("foo"), "foo");
+        assert_eq!(native_deck_name("foo::bar"), "foo\x1fbar");
+        assert_eq!(native_deck_name("foo::::baz"), "foo\x1fblank\x1fbaz");
+        assert_eq!(native_deck_name("fo\x1fo::ba\nr"), "foo\x1fbar");
+        assert_eq!(native_deck_name("fo\u{a}o\x1fbar"), "foobar");
+        assert_eq!(native_deck_name("foo:::bar"), "foo\x1fbar");
+        assert_eq!(native_deck_name("foo:::bar:baz: "), "foo\x1fbar:baz");
+        // NFC: a decomposed "é" is stored composed.
+        assert_eq!(native_deck_name("cafe\u{301}"), "caf\u{e9}");
+    }
+
+    #[test]
+    fn normalize_native_deck_name_matches_upstream() {
+        assert_eq!(normalize_native_deck_name("foo\x1fbar"), "foo\x1fbar");
+        assert_eq!(normalize_native_deck_name("fo\x1fo::ba\nr"), "fo\x1fo::bar");
+        assert_eq!(normalize_native_deck_name("fo\u{a}obar"), "foobar");
+    }
+
+    #[test]
+    fn deck_name_with_control_chars_round_trips_through_schema11() -> MataResult<()> {
+        let json = serde_json::json!({
+            "id": 1_700_000_000_123i64, "name": "Jap\x1fanese::Vo\tcab", "mod": 1, "usn": 0,
+            "lrnToday": [0, 0], "revToday": [0, 0], "newToday": [0, 0], "timeToday": [0, 0],
+            "collapsed": false, "browserCollapsed": false, "desc": "", "dyn": 0, "conf": 1,
+            "extendNew": 0, "extendRev": 0
+        });
+        let row = deck_from_schema11(&json)?;
+        assert_eq!(row.name, "Japanese\x1fVocab");
+        let again = deck_from_schema11(&deck_to_schema11(&row)?)?;
+        assert_eq!(again, row);
+        Ok(())
+    }
 
     fn basic_rows() -> NotetypeRows {
         let mut cfg = NotetypeConfig::default_preset();
