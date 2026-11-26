@@ -1,0 +1,414 @@
+import Foundation
+import MataCore
+import MataUI
+
+/// `MataCoreClient` backed by the Rust core.
+///
+/// The Rust side owns the collection on its own worker thread, so this actor only keeps
+/// UI-level state: the scheduler choice, sync settings and the open study session.
+public actor MataCoreFFIClient: MataCoreClient {
+    public let collection: MataCollection
+    private let transport: any SyncHttpTransport
+    /// RWKV-Instant is Mata's default once a model is installed; FSRS before that, since
+    /// RWKV schedulers cannot run without one.
+    public private(set) var scheduler: SchedulerKind = .fsrs
+    private var syncSettings: SyncSettings?
+    private var session: (deck: DeckID, kind: SchedulerKind, session: ReviewSession)?
+    private var notetypeCache: [NotetypeID: NotetypeInfo] = [:]
+
+    public init(collection: MataCollection, transport: any SyncHttpTransport = URLSessionSyncTransport()) {
+        self.collection = collection
+        self.transport = transport
+    }
+
+    /// Opens (or creates) the collection in `directory` and reports the device time zone.
+    public static func open(directory: URL, timeZone: TimeZone = .current) async throws -> MataCoreFFIClient {
+        let collection = try MataCollection.open(directory: directory)
+        let client = MataCoreFFIClient(collection: collection)
+        try await client.setTimeZone(timeZone)
+        return client
+    }
+
+    // MARK: Configuration
+
+    /// Anki's day starts at the collection's rollover hour in this zone.
+    public func setTimeZone(_ timeZone: TimeZone) async throws {
+        try await mapped { try await collection.setUtcOffset(secondsEast: Int32(timeZone.secondsFromGMT())) }
+    }
+
+    /// Installs an anki-rwkv bundle and switches to RWKV-Instant.
+    @discardableResult
+    public func loadModel(bundle: URL, precision: ModelPrecision = .int8) async throws -> ModelInfo {
+        let info = try await mapped {
+            try await collection.loadModel(bundleDir: bundle.path(percentEncoded: false), precision: precision)
+        }
+        scheduler = .rwkvInstant
+        session = nil
+        return info
+    }
+
+    public func setScheduler(_ kind: SchedulerKind) {
+        scheduler = kind
+        session = nil
+    }
+
+    /// Logs in and remembers the host key (persist it, e.g. in the Keychain, via `hostKey`).
+    public func login(endpoint: URL, username: String, password: String, syncMedia: Bool = true) async throws {
+        let key = try await mapped {
+            try await syncLogin(
+                endpoint: endpoint.absoluteString, username: username, password: password, transport: transport
+            )
+        }
+        syncSettings = SyncSettings(endpoint: endpoint.absoluteString, hostKey: key, syncMedia: syncMedia)
+    }
+
+    public func configureSync(endpoint: URL, hostKey: String, syncMedia: Bool = true) {
+        syncSettings = SyncSettings(endpoint: endpoint.absoluteString, hostKey: hostKey, syncMedia: syncMedia)
+    }
+
+    public var hostKey: String? { syncSettings?.hostKey }
+
+    // MARK: Decks & notetypes
+
+    public func decks() async throws -> [DeckSummary] {
+        try await mapped { try await collection.decks() }.map(DeckSummary.init)
+    }
+
+    public func createDeck(named name: String) async throws -> DeckSummary {
+        let id = try await mapped { try await collection.createDeck(name: name) }
+        guard let deck = try await decks().first(where: { $0.id == id }) else {
+            throw MataCoreError.notFound("deck \(name)")
+        }
+        return deck
+    }
+
+    public func notetypes() async throws -> [Notetype] {
+        try await loadNotetypes().values.sorted { $0.name < $1.name }.map { Notetype(info: $0, css: "") }
+    }
+
+    private func loadNotetypes() async throws -> [NotetypeID: NotetypeInfo] {
+        let all = try await mapped { try await collection.notetypes() }
+        notetypeCache = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        return notetypeCache
+    }
+
+    private func notetype(_ id: NotetypeID) async throws -> NotetypeInfo {
+        if let cached = notetypeCache[id] { return cached }
+        guard let info = try await loadNotetypes()[id] else { throw MataCoreError.notFound("notetype \(id)") }
+        return info
+    }
+
+    // MARK: Study
+
+    private func studySession(for deck: DeckID) async throws -> ReviewSession {
+        if let current = session, current.deck == deck, current.kind == scheduler {
+            return current.session
+        }
+        let kind = scheduler
+        let new = try await mapped { try await collection.reviewSession(deckId: deck, scheduler: kind) }
+        session = (deck, kind, new)
+        return new
+    }
+
+    public func nextCard(in deckID: DeckID) async throws -> StudyCard? {
+        let study = try await studySession(for: deckID)
+        guard let next = try await mapped({ try await study.queue(limit: 1) }).first else { return nil }
+        let rendered = try await mapped { try await collection.renderCard(cardId: next.cardId) }
+        guard let card = try await mapped({ try await collection.card(cardId: next.cardId) }) else {
+            throw MataCoreError.notFound("card \(next.cardId)")
+        }
+        let preview = try await mapped { try await study.preview(cardId: next.cardId) }
+        let info = try await notetype(rendered.notetypeId)
+        return StudyCard(
+            id: card.id,
+            noteID: card.noteId,
+            deckID: card.deckId,
+            ord: Int(card.ordinal),
+            notetype: Notetype(info: info, css: rendered.css),
+            fields: rendered.fields.map(\.value),
+            tags: rendered.tags,
+            questionHTML: rendered.questionHtml,
+            answerHTML: rendered.answerHtml,
+            nextIntervals: [
+                .again: IntervalLabel.format(seconds: preview.againSecs),
+                .hard: IntervalLabel.format(seconds: preview.hardSecs),
+                .good: IntervalLabel.format(seconds: preview.goodSecs),
+                .easy: IntervalLabel.format(seconds: preview.easySecs),
+            ]
+        )
+    }
+
+    public func answer(card cardID: CardID, rating: MataUI.Rating, timeTakenMs: Int64) async throws -> AnswerOutcome {
+        let study: ReviewSession
+        if let current = session {
+            study = current.session
+        } else {
+            guard let card = try await mapped({ try await collection.card(cardId: cardID) }) else {
+                throw MataCoreError.notFound("card \(cardID)")
+            }
+            study = try await studySession(for: card.deckId)
+        }
+        let ms = UInt32(clamping: max(0, timeTakenMs))
+        let result = try await mapped {
+            try await study.answer(cardId: cardID, rating: MataCore.Rating(rating), answerTimeMs: ms)
+        }
+        // Anki's revlog convention: days for review cards, negative seconds for steps.
+        let interval = result.queue == .review ? result.intervalSecs / 86_400 : -result.intervalSecs
+        return AnswerOutcome(revlogID: result.revlogId, cardID: cardID, rating: rating, interval: interval)
+    }
+
+    public func undoLastReview() async throws -> UndoOutcome {
+        // Undo is collection-wide (LIFO); any session can perform it.
+        let study: ReviewSession
+        if let current = session {
+            study = current.session
+        } else {
+            study = try await studySession(for: 1)
+        }
+        do {
+            let undo = try await study.undo()
+            return UndoOutcome(restoredCardID: undo.card.id, removedRevlogID: undo.removedRevlogId)
+        } catch MataFfiError.NotFound {
+            throw MataCoreError.nothingToUndo
+        } catch {
+            throw MataCoreError(error)
+        }
+    }
+
+    // MARK: Browser & notes
+
+    public func findCards(query: String) async throws -> [CardID] {
+        try await mapped { try await collection.findCards(query: query) }
+    }
+
+    public func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow] {
+        let deckNames = Dictionary(uniqueKeysWithValues: try await decks().map { ($0.id, $0.name) })
+        var rows: [BrowserRow] = []
+        rows.reserveCapacity(cardIDs.count)
+        for id in cardIDs {
+            guard let card = try await mapped({ try await collection.card(cardId: id) }),
+                  let note = try await mapped({ try await collection.note(noteId: card.noteId) })
+            else { continue }
+            let info = try await notetype(note.notetypeId)
+            rows.append(BrowserRow(
+                id: card.id,
+                noteID: note.id,
+                deckName: deckNames[card.deckId] ?? "",
+                notetypeName: info.name,
+                sortField: AnkiFieldText.plainText(note.fields.first ?? ""),
+                due: card.due,
+                interval: card.intervalDays,
+                tags: note.tags
+            ))
+        }
+        return rows
+    }
+
+    public func note(id: NoteID) async throws -> Note {
+        guard let note = try await mapped({ try await collection.note(noteId: id) }) else {
+            throw MataCoreError.notFound("note \(id)")
+        }
+        return Note(id: note.id, notetypeID: note.notetypeId, fields: note.fields, tags: note.tags)
+    }
+
+    public func updateNoteFields(noteID: NoteID, fields: [String: String]) async throws {
+        let current = try await note(id: noteID)
+        let names = try await notetype(current.notetypeID).fields
+        let unknown = Set(fields.keys).subtracting(names)
+        guard unknown.isEmpty else {
+            throw MataCoreError.invalidInput("unknown fields: \(unknown.sorted().joined(separator: ", "))")
+        }
+        let ordered = names.enumerated().map { index, name in fields[name] ?? current.fields[index] }
+        _ = try await mapped { try await collection.updateNoteFields(noteId: noteID, fields: ordered) }
+    }
+
+    public func addTags(noteIDs: [NoteID], tags: [String]) async throws {
+        try await mapped { try await collection.addTags(noteIds: noteIDs, tags: tags) }
+    }
+
+    public func removeTags(noteIDs: [NoteID], tags: [String]) async throws {
+        try await mapped { try await collection.removeTags(noteIds: noteIDs, tags: tags) }
+    }
+
+    public func mediaData(named filename: String) async throws -> Data? {
+        try await mapped { try await collection.media(filename: filename) }
+    }
+
+    // MARK: Sync
+
+    public nonisolated func sync() -> AsyncThrowingStream<MataUI.SyncProgress, Error> {
+        stream { client, settings, listener, cancel in
+            try await client.collection.sync(
+                settings: settings, transport: client.transport, listener: listener, cancellation: cancel
+            )
+        }
+    }
+
+    public nonisolated func fullSync(_ direction: MataUI.FullSyncDirection) -> AsyncThrowingStream<MataUI.SyncProgress, Error> {
+        let ffiDirection: MataCore.FullSyncDirection = direction == .upload ? .upload : .download
+        return stream { client, settings, listener, cancel in
+            try await client.collection.fullSync(
+                settings: settings,
+                direction: ffiDirection,
+                transport: client.transport,
+                listener: listener,
+                cancellation: cancel
+            )
+        }
+    }
+
+    private nonisolated func stream(
+        _ run: @escaping @Sendable (MataCoreFFIClient, SyncSettings, ProgressRelay, SyncCancellation) async throws -> SyncReport
+    ) -> AsyncThrowingStream<MataUI.SyncProgress, Error> {
+        AsyncThrowingStream { continuation in
+            let cancel = SyncCancellation()
+            let relay = ProgressRelay(continuation)
+            let task = Task {
+                do {
+                    guard let settings = await self.syncSettings else {
+                        throw MataCoreError.sync("not logged in: call login or configureSync first")
+                    }
+                    continuation.yield(.connecting)
+                    let report = try await run(self, settings, relay, cancel)
+                    await self.invalidateAfterSync()
+                    continuation.yield(.finished(SyncOutcome(report.collection)))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: MataCoreError(error))
+                }
+            }
+            continuation.onTermination = { _ in
+                cancel.cancel()
+                task.cancel()
+            }
+        }
+    }
+
+    private func invalidateAfterSync() {
+        notetypeCache = [:]
+        session = nil
+    }
+
+    // MARK: Errors
+
+    private func mapped<T: Sendable>(_ body: () async throws -> T) async throws -> T {
+        do {
+            return try await body()
+        } catch {
+            throw MataCoreError(error)
+        }
+    }
+}
+
+/// Forwards Rust's progress (on the collection worker thread) into the stream.
+final class ProgressRelay: SyncProgressListener, Sendable {
+    private let continuation: AsyncThrowingStream<MataUI.SyncProgress, Error>.Continuation
+
+    init(_ continuation: AsyncThrowingStream<MataUI.SyncProgress, Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func onProgress(progress: MataCore.SyncProgress) {
+        switch progress.stage {
+        case .connecting, .finished:
+            break
+        case .changes, .fullUpload, .fullDownload:
+            continuation.yield(.collection(
+                sentChunks: Int(progress.chunksSent), receivedChunks: Int(progress.chunksReceived)
+            ))
+        case .media:
+            continuation.yield(.media(transferred: Int(progress.completed), total: Int(progress.total ?? 0)))
+        }
+    }
+}
+
+// MARK: - Mapping
+
+extension DeckSummary {
+    init(_ deck: DeckInfo) {
+        self.init(
+            id: deck.id,
+            name: deck.name,
+            newCount: Int(deck.newCount),
+            learnCount: Int(deck.learnCount),
+            reviewCount: Int(deck.reviewCount)
+        )
+    }
+}
+
+extension Notetype {
+    init(info: NotetypeInfo, css: String) {
+        self.init(
+            id: info.id,
+            name: info.name,
+            fields: info.fields,
+            templates: info.templates.map {
+                TemplateSpec(name: $0.name, qfmt: $0.questionFormat, afmt: $0.answerFormat)
+            },
+            css: css
+        )
+    }
+}
+
+extension MataCore.Rating {
+    init(_ rating: MataUI.Rating) {
+        switch rating {
+        case .again: self = .again
+        case .hard: self = .hard
+        case .good: self = .good
+        case .easy: self = .easy
+        }
+    }
+}
+
+extension SyncOutcome {
+    init(_ outcome: CollectionSyncOutcome) {
+        switch outcome {
+        case .noChanges: self = .noChanges
+        case .synced, .fullSynced: self = .synced
+        case .fullSyncRequired: self = .fullSyncRequired
+        }
+    }
+}
+
+extension MataCoreError {
+    init(_ error: Error) {
+        if let error = error as? MataCoreError {
+            self = error
+            return
+        }
+        guard let ffi = error as? MataFfiError else {
+            self = .storage(String(describing: error))
+            return
+        }
+        switch ffi {
+        case .NotFound(let message): self = .notFound(message)
+        case .InvalidInput(let message), .Duplicate(let message): self = .invalidInput(message)
+        case .BoundExceeded(let message): self = .boundExceeded(name: message, limit: 0)
+        case .Template(let message), .Storage(let message), .Io(let message): self = .storage(message)
+        case .Unavailable(let message), .Unsupported(let message), .Network(let message),
+             .Auth(let message), .Sync(let message), .Cancelled(let message):
+            self = .sync(message)
+        }
+    }
+}
+
+/// Short interval labels as Anki shows them on answer buttons ("10m", "4d", "1.5mo").
+enum IntervalLabel {
+    static func format(seconds: Int64) -> String {
+        let s = Double(seconds)
+        switch s {
+        case ..<60: return "\(max(seconds, 1))s"
+        case ..<3_600: return "\(Int((s / 60).rounded()))m"
+        case ..<86_400: return "\(Int((s / 3_600).rounded()))h"
+        case ..<(30 * 86_400): return "\(Int((s / 86_400).rounded()))d"
+        case ..<(365 * 86_400): return trimmed(s / (30 * 86_400)) + "mo"
+        default: return trimmed(s / (365 * 86_400)) + "y"
+        }
+    }
+
+    private static func trimmed(_ value: Double) -> String {
+        let rounded = (value * 10).rounded() / 10
+        return rounded == rounded.rounded() ? "\(Int(rounded))" : "\(rounded)"
+    }
+}
