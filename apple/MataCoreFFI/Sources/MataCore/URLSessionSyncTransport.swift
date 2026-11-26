@@ -31,9 +31,27 @@ public final class URLSessionSyncTransport: SyncHttpTransport, Sendable {
             result.set(data: data, response: response, error: error)
             done.signal()
         }
+        task.delegate = RefuseRedirects.shared
         task.resume()
         done.wait()
         return try result.httpResponse()
+    }
+}
+
+/// Sync must see redirects, not follow them. AnkiWeb answers `meta` with 308 Permanent
+/// Redirect whose `Location` is the account's new sync *base* URL; the Rust client switches
+/// to it for the rest of the sync, as upstream Anki does. Following it here would re-POST
+/// the request to that bare base URL, which the server rejects (405).
+private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = RefuseRedirects()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        nil
     }
 }
 

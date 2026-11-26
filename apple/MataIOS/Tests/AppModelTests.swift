@@ -140,6 +140,24 @@ import Testing
         try store.delete(account: "https://a")
     }
 
+    @MainActor
+    @Test func movedSyncEndpointCarriesTheHostKey() throws {
+        let store = KeychainStore(service: "com.shekhirin.mata.tests.\(UUID().uuidString)")
+        let defaults = UserDefaults(suiteName: "mata-tests-\(UUID().uuidString)")!
+        let entry = try #require(URL(string: "https://sync.ankiweb.net/"))
+        let home = try #require(URL(string: "https://sync7.ankiweb.net/"))
+        try store.write("hkey", account: entry.absoluteString)
+        defer { try? store.delete(account: home.absoluteString) }
+
+        #expect(try AppModel.moveSyncAccount(from: entry, to: entry, keychain: store, defaults: defaults) == false)
+        #expect(try AppModel.moveSyncAccount(from: entry, to: home, keychain: store, defaults: defaults))
+        #expect(try store.read(account: home.absoluteString) == "hkey")
+        #expect(try store.read(account: entry.absoluteString) == nil)
+        #expect(defaults.url(forKey: "syncEndpoint") == home)
+        // Nothing to move without a stored key.
+        #expect(try AppModel.moveSyncAccount(from: entry, to: home, keychain: store, defaults: defaults) == false)
+    }
+
     @Test func modelLocatorRequiresManifest() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "models-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

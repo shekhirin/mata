@@ -45,6 +45,9 @@ final class AppModel {
     private let models: ModelLocator
 
     private static let endpointKey = "syncEndpoint"
+    /// AnkiWeb's sync entry point, upstream Anki's default. AnkiWeb then redirects each
+    /// account to its own sync host, which `adoptMovedSyncEndpoint` persists.
+    nonisolated static let ankiWebSyncEndpoint = "https://sync.ankiweb.net/"
 
     init(
         configuration: LaunchConfiguration,
@@ -70,7 +73,10 @@ final class AppModel {
         do {
             let client = try await MataCoreFFIClient.open(directory: configuration.collectionDirectory)
             state = .ready(client)
-            sync = SyncCoordinator(client: client) { [weak self] in self?.collectionChanged() }
+            sync = SyncCoordinator(client: client) { [weak self] in
+                await self?.adoptMovedSyncEndpoint()
+                self?.collectionChanged()
+            }
             await applyScheduler(schedulerChoice, client: client)
             await restoreSyncAccount(client: client)
             if let fixture = configuration.fixturePackage {
@@ -201,6 +207,26 @@ final class AppModel {
         configuration.defaults.set(endpoint, forKey: Self.endpointKey)
         syncEndpoint = endpoint
         isLoggedIn = true
+    }
+
+    /// AnkiWeb moves an account to its sync host by answering `meta` with a redirect; the
+    /// core follows it and reports the new endpoint. Keep using it from now on, moving the
+    /// host key with it (the Keychain entry is keyed by endpoint).
+    func adoptMovedSyncEndpoint() async {
+        guard let client, let current = syncEndpoint, let moved = await client.syncEndpoint else { return }
+        if (try? Self.moveSyncAccount(from: current, to: moved, keychain: keychain, defaults: configuration.defaults)) == true {
+            syncEndpoint = moved
+        }
+    }
+
+    /// Returns whether the account moved. On failure the old endpoint stays; the next sync is
+    /// simply redirected again.
+    static func moveSyncAccount(from current: URL, to moved: URL, keychain: KeychainStore, defaults: UserDefaults) throws -> Bool {
+        guard moved != current, let key = try keychain.read(account: current.absoluteString) else { return false }
+        try keychain.write(key, account: moved.absoluteString)
+        try? keychain.delete(account: current.absoluteString)
+        defaults.set(moved, forKey: endpointKey)
+        return true
     }
 
     func logout() {

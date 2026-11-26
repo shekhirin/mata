@@ -41,6 +41,9 @@ final class AppModel {
 
     let preferences: Preferences
     private let keychain: KeychainStore
+    /// AnkiWeb's sync entry point, upstream Anki's default. AnkiWeb then redirects each
+    /// account to its own sync host, which `adoptMovedSyncEndpoint` persists.
+    nonisolated static let ankiWebSyncEndpoint = "https://sync.ankiweb.net/"
     private(set) var launchState: LaunchState = .loading
     private(set) var client: MataCoreFFIClient?
     private(set) var collection: MataCollection?
@@ -310,9 +313,34 @@ final class AppModel {
                 }
             }
         } catch {
-            syncPhase = .failed(String(describing: error))
+            syncPhase = .failed(Self.describe(error))
         }
+        await adoptMovedSyncEndpoint()
         await refresh()
+    }
+
+    /// AnkiWeb moves an account to its sync host by redirecting `meta`; the core follows it
+    /// and reports the new endpoint. Keep using it (the host key is keyed by username, so it
+    /// stays where it is).
+    func adoptMovedSyncEndpoint() async {
+        guard let client, let moved = await client.syncEndpoint,
+              moved.absoluteString != preferences.syncEndpoint
+        else { return }
+        preferences.syncEndpoint = moved.absoluteString
+    }
+
+    /// A user-facing sentence for a failed operation (no enum dumps).
+    static func describe(_ error: Error) -> String {
+        switch error as? MataCoreError {
+        case .sync(let message), .storage(let message), .notFound(let message), .invalidInput(let message):
+            message
+        case .boundExceeded(let name, let limit):
+            "\(name) exceeds \(limit)"
+        case .nothingToUndo:
+            "Nothing to undo"
+        case nil:
+            error.localizedDescription
+        }
     }
 }
 

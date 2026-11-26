@@ -57,7 +57,7 @@ struct SyncSettingsView: View {
                 Toggle("Sync media", isOn: $preferences.syncMedia)
                 Button("Log Out") { model.logOut() }
             } else {
-                TextField("Server URL", text: $endpoint, prompt: Text("https://sync.example.com/"))
+                TextField("Server URL", text: $endpoint, prompt: Text(AppModel.ankiWebSyncEndpoint))
                 TextField("Username", text: $username)
                 SecureField("Password", text: $password)
                 Button("Log In") { Task { await logIn() } }
@@ -69,7 +69,8 @@ struct SyncSettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear {
-            endpoint = model.preferences.syncEndpoint
+            // Upstream Anki's default; self-hosted servers replace it.
+            endpoint = model.preferences.syncEndpoint.isEmpty ? AppModel.ankiWebSyncEndpoint : model.preferences.syncEndpoint
             username = model.preferences.syncUsername
         }
     }
@@ -82,7 +83,7 @@ struct SyncSettingsView: View {
             password = ""
             message = "Logged in. The host key is stored in your Keychain."
         } catch {
-            message = String(describing: error)
+            message = AppModel.describe(error)
         }
     }
 }

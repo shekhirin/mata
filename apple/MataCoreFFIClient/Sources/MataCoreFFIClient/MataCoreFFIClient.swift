@@ -68,6 +68,16 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     public var hostKey: String? { syncSettings?.hostKey }
 
+    /// The endpoint syncs currently use. It changes when the server moves the account to
+    /// another sync host (AnkiWeb's 308 on `meta`): persist it after each sync, together
+    /// with the host key, so later launches go straight there.
+    public var syncEndpoint: URL? { syncSettings.flatMap { URL(string: $0.endpoint) } }
+
+    private func adoptEndpoint(_ endpoint: String) {
+        guard let settings = syncSettings else { return }
+        syncSettings = SyncSettings(endpoint: endpoint, hostKey: settings.hostKey, syncMedia: settings.syncMedia)
+    }
+
     // MARK: Decks & notetypes
 
     public func decks() async throws -> [DeckSummary] {
@@ -270,6 +280,9 @@ public actor MataCoreFFIClient: MataCoreClient {
                     }
                     continuation.yield(.connecting)
                     let report = try await run(self, settings, relay, cancel)
+                    if let moved = report.newEndpoint {
+                        await self.adoptEndpoint(moved)
+                    }
                     await self.invalidateAfterSync()
                     continuation.yield(.finished(SyncOutcome(report.collection)))
                     continuation.finish()

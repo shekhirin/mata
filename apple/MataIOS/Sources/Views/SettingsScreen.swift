@@ -55,7 +55,8 @@ struct SettingsScreen: View {
 
 private struct SyncAccountView: View {
     @Environment(AppModel.self) private var app
-    @State private var server = ""
+    // Upstream Anki's default; self-hosted servers replace it.
+    @State private var server = AppModel.ankiWebSyncEndpoint
     @State private var username = ""
     @State private var password = ""
     @State private var isWorking = false
@@ -71,7 +72,7 @@ private struct SyncAccountView: View {
                 .disabled(app.sync?.isRunning ?? true)
             Button("Log Out", role: .destructive) { app.logout() }
         } else {
-            TextField("https://sync.example.com", text: $server)
+            TextField("Server", text: $server, prompt: Text(AppModel.ankiWebSyncEndpoint))
                 .textContentType(.URL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)

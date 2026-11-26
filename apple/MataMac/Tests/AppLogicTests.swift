@@ -93,6 +93,13 @@ import MataUI
         #expect(model.windowRequest?.target == .addNote)
     }
 
+    @Test func errorsAreDescribedAsSentences() {
+        #expect(AppModel.describe(MataCoreError.sync("Server answered 405 Not Allowed")) == "Server answered 405 Not Allowed")
+        #expect(AppModel.describe(MataCoreError.nothingToUndo) == "Nothing to undo")
+        #expect(!AppModel.describe(MataCoreError.storage("disk full")).contains("storage("))
+        #expect(AppModel.ankiWebSyncEndpoint == "https://sync.ankiweb.net/")
+    }
+
     @Test func modelsMatchSchedulingModes() {
         #expect(ModelCatalog.modelName(for: .rwkvInstant) == "sm98")
         #expect(ModelCatalog.modelName(for: .rwkvCurve) == "sm92")
