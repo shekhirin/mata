@@ -69,6 +69,9 @@
             xcodeRun
             (xcodeTool "swift")
             (xcodeTool "xcodebuild")
+            # App projects are generated from checked-in project.yml files so the
+            # .xcodeproj never needs merging.
+            pkgs.xcodegen
           ];
         in
         {
