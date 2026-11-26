@@ -1,0 +1,40 @@
+import Foundation
+
+/// Where the collection lives and how the app was launched.
+///
+/// UI tests launch with `MATA_UITEST=1`, which moves the collection to a throwaway
+/// directory (wiped at launch) and may hand in a package to import, so tests never touch
+/// a real collection and never drive the system Files picker.
+struct LaunchConfiguration {
+    var collectionDirectory: URL
+    var isUITest: Bool
+    /// `.apkg` bytes to import at launch (UI tests only).
+    var fixturePackage: Data?
+    var defaults: UserDefaults
+
+    static func current(processInfo: ProcessInfo = .processInfo) throws -> LaunchConfiguration {
+        let env = processInfo.environment
+        let fileManager = FileManager.default
+        if env["MATA_UITEST"] == "1" {
+            let dir = fileManager.temporaryDirectory.appending(path: "MataUITest", directoryHint: .isDirectory)
+            try? fileManager.removeItem(at: dir)
+            try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            let fixture = env["MATA_UITEST_IMPORT_B64"].flatMap { Data(base64Encoded: $0) }
+            let suite = "dev.mata.ios.uitest"
+            let defaults = UserDefaults(suiteName: suite) ?? .standard
+            defaults.removePersistentDomain(forName: suite)
+            return LaunchConfiguration(
+                collectionDirectory: dir.appending(path: "collection", directoryHint: .isDirectory),
+                isUITest: true,
+                fixturePackage: fixture,
+                defaults: defaults
+            )
+        }
+        let support = try fileManager.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        )
+        let dir = support.appending(path: "Mata/collection", directoryHint: .isDirectory)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        return LaunchConfiguration(collectionDirectory: dir, isUITest: false, fixturePackage: nil, defaults: .standard)
+    }
+}

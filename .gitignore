@@ -11,3 +11,7 @@ apple/**/.swiftpm/
 apple/MataCoreFFI/Sources/MataCore/Generated/
 __pycache__/
 *.pyc
+
+# Generated from apple/*/project.yml by xcodegen
+apple/**/*.xcodeproj/
+apple/MataIOS/Sources/Info.plist

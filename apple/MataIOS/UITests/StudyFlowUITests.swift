@@ -1,0 +1,83 @@
+import XCTest
+
+/// End-to-end on a simulator against the real Rust core: import → study → answer →
+/// undo → browse. The package is handed in through the launch environment so the test
+/// does not depend on the system Files picker.
+@MainActor
+final class StudyFlowUITests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        let bundle = Bundle(for: StudyFlowUITests.self)
+        let fixture = try XCTUnwrap(bundle.url(forResource: "uitest-basic", withExtension: "apkg"))
+        app = XCUIApplication()
+        app.launchEnvironment["MATA_UITEST"] = "1"
+        app.launchEnvironment["MATA_UITEST_IMPORT_B64"] = try Data(contentsOf: fixture).base64EncodedString()
+        app.launch()
+    }
+
+    func testImportStudyAnswerUndoBrowse() throws {
+        // Import result alert.
+        let alert = app.alerts["Import complete"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 30), "import did not complete")
+        XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS '3 notes'")).firstMatch.exists)
+        alert.buttons["OK"].tap()
+        snapshot("01-decks")
+
+        // Open the imported deck.
+        let deck = app.buttons["deck.iOS UI Test"]
+        XCTAssertTrue(deck.waitForExistence(timeout: 10))
+        deck.tap()
+
+        // Question → answer.
+        let show = app.buttons["Show Answer"]
+        XCTAssertTrue(show.waitForExistence(timeout: 15))
+        let firstQuestion = try XCTUnwrap(currentCardText())
+        snapshot("02-question")
+        show.tap()
+
+        // Easy graduates the new card straight to review, so the next card is another
+        // note whatever the learn-ahead window is.
+        let easy = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Easy'")).firstMatch
+        XCTAssertTrue(easy.waitForExistence(timeout: 10))
+        snapshot("03-answer")
+        easy.tap()
+
+        // The next card is a different note.
+        XCTAssertTrue(show.waitForExistence(timeout: 10))
+        let secondQuestion = try XCTUnwrap(currentCardText())
+        XCTAssertNotEqual(firstQuestion, secondQuestion)
+
+        // Undo brings the first card back.
+        let undo = app.buttons["study.undo"]
+        XCTAssertTrue(undo.isEnabled)
+        undo.tap()
+        XCTAssertTrue(app.staticTexts[firstQuestion].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts[secondQuestion].exists)
+        XCTAssertFalse(app.buttons["study.undo"].isEnabled)
+
+        // Browser lists the imported notes.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.tabBars.buttons["Browse"].tap()
+        XCTAssertTrue(app.staticTexts["山"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["猫"].exists)
+        XCTAssertTrue(app.staticTexts["犬"].exists)
+        snapshot("04-browse")
+    }
+
+    /// The question side of the fixture is one CJK character from the Front field.
+    private func currentCardText() -> String? {
+        for candidate in ["猫", "犬", "山"] where app.staticTexts[candidate].waitForExistence(timeout: 2) {
+            return candidate
+        }
+        return nil
+    }
+
+    private func snapshot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}
