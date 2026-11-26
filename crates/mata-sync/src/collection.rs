@@ -470,7 +470,7 @@ fn chunk_envelope_bytes() -> SyncResult<usize> {
 }
 
 fn strip_graves(sqlite_bytes: &[u8]) -> SyncResult<Vec<u8>> {
-    let mut conn = rusqlite::Connection::open_in_memory()?;
+    let mut conn = mata_core::open_anki_in_memory()?;
     conn.deserialize_read_exact(
         rusqlite::MAIN_DB,
         std::io::Cursor::new(sqlite_bytes),

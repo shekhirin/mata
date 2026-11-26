@@ -3,26 +3,24 @@ use std::io::{Cursor, Read, Write};
 
 use prost::Message;
 use rusqlite::Connection;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha1::{Digest, Sha1};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 use crate::collection::{
     ANKI_FIELD_SEPARATOR, CardRecord, Collection, compute_field_checksum, parse_anki_tags,
-    strip_html_for_checksum, validate_card_state,
+    read_sort_field, strip_html_for_checksum, validate_card_state,
 };
 use crate::error::{MataError, MataResult};
 use crate::media::{MediaStore, validate_media_filename};
 use crate::platform::Clock;
 use crate::schema::sanity_check_conn;
-use crate::schema_proto::{
-    DeckCommon, DeckConfigProto, DeckKind, FieldConfig, NormalDeck, NotetypeConfig,
-    TemplateConfig, deck_kind, decode_deck_common, decode_deck_config, decode_deck_kind,
-    decode_field_config, decode_notetype_config, decode_template_config, encode_deck_common,
-    encode_deck_config, encode_deck_kind, encode_field_config, encode_notetype_config,
-    encode_template_config,
+use crate::schema11::{
+    NotetypeRows, deck_config_from_schema11, deck_config_to_schema11, deck_from_schema11,
+    deck_to_schema11, notetype_from_schema11, notetype_to_schema11,
 };
+use crate::sync_support::extract_changes_since_usn;
 use crate::sync_support::export_sqlite_bytes;
 
 pub const PACKAGE_SQLITE_BYTES_MAX: usize = 256 * 1024 * 1024;
@@ -125,7 +123,7 @@ pub fn import_apkg_bytes(
         ));
     }
 
-    let mut src_conn = Connection::open_in_memory()?;
+    let mut src_conn = crate::schema::open_anki_in_memory()?;
     src_conn.deserialize_read_exact(
         rusqlite::MAIN_DB,
         Cursor::new(&sqlite_bytes),
@@ -687,7 +685,7 @@ fn merge_v18_database(
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
+                read_sort_field(r, 6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, i64>(8)?,
                 r.get::<_, String>(9)?,
@@ -866,243 +864,54 @@ fn merge_v11_database(
     let mod_ms = clock.now_epoch_ms();
     let tx = dst.anki_connection_mut().unchecked_transaction()?;
 
-    for (id_str, val) in &dconf_json {
-        let id: i64 = id_str.parse().map_err(|_| {
-            MataError::InvalidInput(format!("invalid dconf id '{id_str}' in v11 package"))
-        })?;
-        let name = val
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("Default");
-        let mtime_secs = val
-            .get("mod")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(|| clock.now_epoch_secs());
-        let proto = DeckConfigProto {
-            new_per_day: val
-                .pointer("/new/perDay")
-                .and_then(Value::as_u64)
-                .unwrap_or(20) as u32,
-            reviews_per_day: val
-                .pointer("/rev/perDay")
-                .and_then(Value::as_u64)
-                .unwrap_or(200) as u32,
-            max_taken: val.get("maxTaken").and_then(Value::as_u64).unwrap_or(60) as u32,
-            autoplay: val.get("autoplay").and_then(Value::as_bool).unwrap_or(true),
-            replayq: val.get("replayq").and_then(Value::as_bool).unwrap_or(true),
-            ..DeckConfigProto::default()
-        };
+    for val in dconf_json.values() {
+        let row = deck_config_from_schema11(val)?;
         tx.execute(
             "INSERT OR REPLACE INTO deck_config (id, name, mtime_secs, usn, config)
              VALUES (?1, ?2, ?3, -1, ?4)",
-            (id, name, mtime_secs, encode_deck_config(&proto)),
+            (row.id, &row.name, row.mtime_secs, &row.config),
         )?;
     }
 
-    for (id_str, val) in &decks_json {
-        let id: i64 = id_str.parse().map_err(|_| {
-            MataError::InvalidInput(format!("invalid deck id '{id_str}' in v11 package"))
-        })?;
-        let name = val
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| MataError::InvalidInput(format!("deck {id} missing name")))?;
-        let mtime_secs = val
-            .get("mod")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(|| clock.now_epoch_secs());
-        let common = DeckCommon {
-            study_collapsed: val.get("collapsed").and_then(Value::as_bool).unwrap_or(false),
-            browser_collapsed: val
-                .get("browserCollapsed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            last_deck_id: id,
-            description: val
-                .get("desc")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            markdown_description: false,
-        };
-        let conf_id = val.get("conf").and_then(Value::as_i64).unwrap_or(1);
-        let is_dyn = val.get("dyn").and_then(Value::as_i64).unwrap_or(0) != 0;
-        let kind = if is_dyn {
-            DeckKind {
-                kind: Some(deck_kind::Kind::Filtered(
-                    crate::schema_proto::FilteredDeck {
-                        reschedule: val.get("resched").and_then(Value::as_bool).unwrap_or(true),
-                        delays: Vec::new(),
-                    },
-                )),
-            }
-        } else {
-            DeckKind {
-                kind: Some(deck_kind::Kind::Normal(NormalDeck {
-                    config_id: conf_id,
-                    extend_new: val.get("extendNew").and_then(Value::as_u64).unwrap_or(0) as u32,
-                    extend_review: val.get("extendRev").and_then(Value::as_u64).unwrap_or(0) as u32,
-                })),
-            }
-        };
+    for val in decks_json.values() {
+        let row = deck_from_schema11(val)?;
         tx.execute(
             "INSERT OR REPLACE INTO decks (id, name, mtime_secs, usn, common, kind)
              VALUES (?1, ?2, ?3, -1, ?4, ?5)",
-            (
-                id,
-                name,
-                mtime_secs,
-                encode_deck_common(&common),
-                encode_deck_kind(&kind),
-            ),
+            (row.id, &row.name, row.mtime_secs, &row.common, &row.kind),
         )?;
         decks_imported += 1;
     }
 
-    for (id_str, val) in &models_json {
-        let id: i64 = id_str.parse().map_err(|_| {
-            MataError::InvalidInput(format!("invalid model id '{id_str}' in v11 package"))
-        })?;
-        let name = val
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| MataError::InvalidInput(format!("model {id} missing name")))?;
-        let mtime_secs = val
-            .get("mod")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(|| clock.now_epoch_secs());
-
-        let nt_cfg = NotetypeConfig {
-            kind: val.get("type").and_then(Value::as_i64).unwrap_or(0) as i32,
-            sort_field_idx: val.get("sortf").and_then(Value::as_u64).unwrap_or(0) as u32,
-            css: val
-                .get("css")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            latex_pre: val
-                .get("latexPre")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            latex_post: val
-                .get("latexPost")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            latex_svg: val
-                .get("latexsvg")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            reqs: Vec::new(),
-        };
+    for val in models_json.values() {
+        let rows = notetype_from_schema11(val)?;
+        let nt = &rows.notetype;
+        if rows.fields.is_empty() {
+            return Err(MataError::InvalidInput(format!("model {} has zero fields", nt.id)));
+        }
+        if rows.templates.is_empty() {
+            return Err(MataError::InvalidInput(format!("model {} has zero templates", nt.id)));
+        }
         tx.execute(
             "INSERT OR REPLACE INTO notetypes (id, name, mtime_secs, usn, config)
              VALUES (?1, ?2, ?3, -1, ?4)",
-            (id, name, mtime_secs, encode_notetype_config(&nt_cfg)),
+            (nt.id, &nt.name, nt.mtime_secs, &nt.config),
         )?;
-
-        let flds = val
-            .get("flds")
-            .and_then(Value::as_array)
-            .ok_or_else(|| MataError::InvalidInput(format!("model {id} missing flds array")))?;
-        if flds.is_empty() {
-            return Err(MataError::InvalidInput(format!(
-                "model {id} has zero fields"
-            )));
-        }
-        for (idx, fld) in flds.iter().enumerate() {
-            let ord = fld.get("ord").and_then(Value::as_i64).unwrap_or(idx as i64);
-            let fname = fld
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| MataError::InvalidInput(format!("model {id} field missing name")))?;
-            let fcfg = FieldConfig {
-                sticky: fld.get("sticky").and_then(Value::as_bool).unwrap_or(false),
-                rtl: fld.get("rtl").and_then(Value::as_bool).unwrap_or(false),
-                font_name: fld
-                    .get("font")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Arial")
-                    .to_string(),
-                font_size: fld.get("size").and_then(Value::as_u64).unwrap_or(20) as u32,
-                description: fld
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                plain_text: fld
-                    .get("plainText")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                collapsed: fld
-                    .get("collapsed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                exclude_from_search: fld
-                    .get("excludeFromSearch")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            };
+        tx.execute("DELETE FROM fields WHERE ntid = ?1", [nt.id])?;
+        tx.execute("DELETE FROM templates WHERE ntid = ?1", [nt.id])?;
+        for field in &rows.fields {
             tx.execute(
-                "INSERT OR REPLACE INTO fields (ntid, ord, name, config) VALUES (?1, ?2, ?3, ?4)",
-                (id, ord, fname, encode_field_config(&fcfg)),
+                "INSERT INTO fields (ntid, ord, name, config) VALUES (?1, ?2, ?3, ?4)",
+                (field.ntid, field.ord, &field.name, &field.config),
             )?;
         }
-
-        let tmpls = val
-            .get("tmpls")
-            .and_then(Value::as_array)
-            .ok_or_else(|| MataError::InvalidInput(format!("model {id} missing tmpls array")))?;
-        if tmpls.is_empty() {
-            return Err(MataError::InvalidInput(format!(
-                "model {id} has zero templates"
-            )));
-        }
-        for (idx, tpl) in tmpls.iter().enumerate() {
-            let ord = tpl.get("ord").and_then(Value::as_i64).unwrap_or(idx as i64);
-            let tname = tpl
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    MataError::InvalidInput(format!("model {id} template missing name"))
-                })?;
-            let tcfg = TemplateConfig {
-                q_format: tpl
-                    .get("qfmt")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                a_format: tpl
-                    .get("afmt")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                q_format_browser: tpl
-                    .get("bqfmt")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                a_format_browser: tpl
-                    .get("bafmt")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                target_deck_id: tpl.get("did").and_then(Value::as_i64).unwrap_or(0),
-                browser_font_name: tpl
-                    .get("bfont")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                browser_font_size: tpl.get("bsize").and_then(Value::as_u64).unwrap_or(0) as u32,
-            };
+        for template in &rows.templates {
             tx.execute(
-                "INSERT OR REPLACE INTO templates (ntid, ord, name, mtime_secs, usn, config)
+                "INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config)
                  VALUES (?1, ?2, ?3, ?4, -1, ?5)",
-                (id, ord, tname, mtime_secs, encode_template_config(&tcfg)),
+                (template.ntid, template.ord, &template.name, template.mtime_secs, &template.config),
             )?;
         }
-
         notetypes_imported += 1;
     }
 
@@ -1329,168 +1138,24 @@ fn build_v11_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
         "#,
     )?;
 
+    // Every row regardless of usn: a legacy package carries the whole collection.
+    let all = extract_changes_since_usn(col, -1)?;
     let mut dconf_map = Map::new();
-    {
-        let mut stmt = src.prepare("SELECT id, name, mtime_secs, config FROM deck_config ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, name, mtime_secs, blob) = row?;
-            let cfg = decode_deck_config(&blob)?;
-            dconf_map.insert(
-                id.to_string(),
-                json!({
-                    "id": id,
-                    "name": name,
-                    "mod": mtime_secs,
-                    "usn": -1,
-                    "maxTaken": cfg.max_taken,
-                    "autoplay": cfg.autoplay,
-                    "replayq": cfg.replayq,
-                    "new": { "perDay": cfg.new_per_day },
-                    "rev": { "perDay": cfg.reviews_per_day },
-                }),
-            );
-        }
+    for row in &all.deck_config {
+        dconf_map.insert(row.id.to_string(), deck_config_to_schema11(row)?);
     }
-
     let mut decks_map = Map::new();
-    {
-        let mut stmt =
-            src.prepare("SELECT id, name, mtime_secs, common, kind FROM decks ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, Vec<u8>>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, name, mtime_secs, common_blob, kind_blob) = row?;
-            let common = decode_deck_common(&common_blob)?;
-            let kind = decode_deck_kind(&kind_blob)?;
-            let (is_dyn, conf_id) = match kind.kind {
-                Some(deck_kind::Kind::Filtered(_)) => (1i64, 1i64),
-                Some(deck_kind::Kind::Normal(n)) => (0i64, n.config_id),
-                None => (0i64, 1i64),
-            };
-            decks_map.insert(
-                id.to_string(),
-                json!({
-                    "id": id,
-                    "name": name,
-                    "mod": mtime_secs,
-                    "usn": -1,
-                    "conf": conf_id,
-                    "dyn": is_dyn,
-                    "collapsed": common.study_collapsed,
-                    "browserCollapsed": common.browser_collapsed,
-                    "desc": common.description,
-                }),
-            );
-        }
+    for row in &all.decks {
+        decks_map.insert(row.id.to_string(), deck_to_schema11(row)?);
     }
-
     let mut models_map = Map::new();
-    {
-        let mut stmt = src.prepare("SELECT id, name, mtime_secs, config FROM notetypes ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, name, mtime_secs, cfg_blob) = row?;
-            let nt_cfg = decode_notetype_config(&cfg_blob)?;
-
-            let mut f_stmt =
-                src.prepare("SELECT ord, name, config FROM fields WHERE ntid = ?1 ORDER BY ord ASC")?;
-            let f_rows = f_stmt.query_map([id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            })?;
-            let mut flds_json = Vec::new();
-            for f in f_rows {
-                let (ord, fname, fblob) = f?;
-                let fcfg = decode_field_config(&fblob)?;
-                let font_name = if fcfg.font_name.is_empty() {
-                    "Arial"
-                } else {
-                    fcfg.font_name.as_str()
-                };
-                let font_size = if fcfg.font_size == 0 {
-                    20
-                } else {
-                    fcfg.font_size
-                };
-                flds_json.push(json!({
-                    "name": fname,
-                    "ord": ord,
-                    "sticky": fcfg.sticky,
-                    "rtl": fcfg.rtl,
-                    "font": font_name,
-                    "size": font_size,
-                    "description": fcfg.description,
-                    "plainText": fcfg.plain_text,
-                    "collapsed": fcfg.collapsed,
-                    "excludeFromSearch": fcfg.exclude_from_search,
-                }));
-            }
-
-            let mut t_stmt =
-                src.prepare("SELECT ord, name, config FROM templates WHERE ntid = ?1 ORDER BY ord ASC")?;
-            let t_rows = t_stmt.query_map([id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            })?;
-            let mut tmpls_json = Vec::new();
-            for t in t_rows {
-                let (ord, tname, tblob) = t?;
-                let (tcfg, _) = decode_template_config(&tname, &tblob)?;
-                tmpls_json.push(json!({
-                    "name": tname,
-                    "ord": ord,
-                    "qfmt": tcfg.q_format,
-                    "afmt": tcfg.a_format,
-                    "bqfmt": tcfg.q_format_browser,
-                    "bafmt": tcfg.a_format_browser,
-                }));
-            }
-
-            models_map.insert(
-                id.to_string(),
-                json!({
-                    "id": id,
-                    "name": name,
-                    "mod": mtime_secs,
-                    "usn": -1,
-                    "type": nt_cfg.kind,
-                    "sortf": nt_cfg.sort_field_idx,
-                    "css": nt_cfg.css,
-                    "latexPre": nt_cfg.latex_pre,
-                    "latexPost": nt_cfg.latex_post,
-                    "flds": flds_json,
-                    "tmpls": tmpls_json,
-                }),
-            );
-        }
+    for nt in &all.notetypes {
+        let rows = NotetypeRows {
+            notetype: nt.clone(),
+            fields: all.fields.iter().filter(|f| f.ntid == nt.id).cloned().collect(),
+            templates: all.templates.iter().filter(|t| t.ntid == nt.id).cloned().collect(),
+        };
+        models_map.insert(nt.id.to_string(), notetype_to_schema11(&rows)?);
     }
 
     let (crt, mod_ms, scm, ls): (i64, i64, i64, i64) = src.query_row(
@@ -1525,7 +1190,7 @@ fn build_v11_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
                 r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
+                read_sort_field(r, 7)?,
                 r.get::<_, i64>(8)?,
                 r.get::<_, i64>(9)?,
                 r.get::<_, String>(10)?,
@@ -1962,6 +1627,11 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+    use crate::schema_proto::{
+        DeckCommon, DeckKind, FieldConfig, NormalDeck, decode_deck_common, decode_deck_kind,
+        decode_field_config, deck_kind, encode_deck_common, encode_deck_kind,
+        encode_field_config,
+    };
     use crate::media::InMemoryMediaStore;
     use crate::platform::{DeterministicClock, DeterministicRng};
 
@@ -2134,13 +1804,18 @@ mod tests {
         let custom_common = DeckCommon {
             study_collapsed: true,
             browser_collapsed: false,
-            last_deck_id: deck.id,
-            description: "Deck description preserved".to_string(),
-            markdown_description: false,
+            ..DeckCommon::default()
+        };
+        let custom_kind = DeckKind {
+            kind: Some(deck_kind::Kind::Normal(NormalDeck {
+                config_id: 1,
+                description: "Deck description preserved".to_string(),
+                ..NormalDeck::default()
+            })),
         };
         src.anki_connection().execute(
-            "UPDATE decks SET common = ?1 WHERE id = ?2",
-            (encode_deck_common(&custom_common), deck.id),
+            "UPDATE decks SET common = ?1, kind = ?2 WHERE id = ?3",
+            (encode_deck_common(&custom_common), encode_deck_kind(&custom_kind), deck.id),
         )?;
 
         let nt = src.create_notetype(
@@ -2160,8 +1835,7 @@ mod tests {
             font_size: 28,
             description: "Main expression".to_string(),
             plain_text: true,
-            collapsed: false,
-            exclude_from_search: false,
+            ..FieldConfig::default()
         };
         src.anki_connection().execute(
             "UPDATE fields SET config = ?1 WHERE ntid = ?2 AND ord = 0",
@@ -2175,14 +1849,16 @@ mod tests {
         let mut dst_media = InMemoryMediaStore::new();
         import_apkg_bytes(&pkg, &mut dst, &mut dst_media, &clock)?;
 
-        let common_blob: Vec<u8> = dst.anki_connection().query_row(
-            "SELECT common FROM decks WHERE id = ?1",
+        let (common_blob, kind_blob): (Vec<u8>, Vec<u8>) = dst.anki_connection().query_row(
+            "SELECT common, kind FROM decks WHERE id = ?1",
             [deck.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let decoded_common = decode_deck_common(&common_blob)?;
-        assert_eq!(decoded_common.description, "Deck description preserved");
-        assert!(decoded_common.study_collapsed);
+        assert!(decode_deck_common(&common_blob)?.study_collapsed);
+        let Some(deck_kind::Kind::Normal(normal)) = decode_deck_kind(&kind_blob)?.kind else {
+            panic!("imported deck must stay a normal deck");
+        };
+        assert_eq!(normal.description, "Deck description preserved");
 
         let field_blob: Vec<u8> = dst.anki_connection().query_row(
             "SELECT config FROM fields WHERE ntid = ?1 AND ord = 0",

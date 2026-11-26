@@ -7,6 +7,7 @@ use crate::collection::{ANKI_FIELD_SEPARATOR, Collection, parse_anki_tags, strip
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
 use crate::schema_proto::{deck_kind, decode_deck_kind};
+use crate::schema11::human_deck_name;
 
 pub const SEARCH_DEPTH_MAX: usize = 32;
 pub const SEARCH_TOKENS_MAX: usize = 512;
@@ -333,7 +334,7 @@ fn load_snapshot(
             decks.insert(
                 id,
                 DeckSnap {
-                    name_lower: name.to_lowercase(),
+                    name_lower: human_deck_name(&name).to_lowercase(),
                     is_filtered,
                 },
             );

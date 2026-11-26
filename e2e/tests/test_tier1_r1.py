@@ -694,24 +694,24 @@ def test_r1_4_empty_media_entries(ctx: E2EContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R1.5-01", 1, "R1.5", "Fresh collection creates exact 12 STRICT tables")
-def test_r1_5_exact_12_strict_tables(ctx: E2EContext) -> None:
+@e2e_case("T1-R1.5-01", 1, "R1.5", "Fresh collection creates upstream's exact 12 tables (unicase names, not STRICT)")
+def test_r1_5_exact_12_upstream_tables(ctx: E2EContext) -> None:
     anki_db, sidecar_db, _ = _paths(ctx)
     _call_core(
         "core-init-open",
         {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db), "clock_ms": DEFAULT_CLOCK_MS},
     )
-    oracles.assert_schema_v18_pure(anki_db, check_indexes=False, check_strict=True)
+    oracles.assert_schema_v18_pure(anki_db, check_indexes=False, check_ddl=True)
 
 
-@e2e_case("T1-R1.5-02", 1, "R1.5", "Fresh collection creates exact 7 indexes")
-def test_r1_5_exact_7_indexes(ctx: E2EContext) -> None:
+@e2e_case("T1-R1.5-02", 1, "R1.5", "Fresh collection creates upstream's exact 16 indexes")
+def test_r1_5_exact_upstream_indexes(ctx: E2EContext) -> None:
     anki_db, sidecar_db, _ = _paths(ctx)
     _call_core(
         "core-init-open",
         {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db), "clock_ms": DEFAULT_CLOCK_MS},
     )
-    oracles.assert_schema_v18_pure(anki_db, check_indexes=True, check_strict=True)
+    oracles.assert_schema_v18_pure(anki_db, check_indexes=True, check_ddl=True)
 
 
 @e2e_case("T1-R1.5-03", 1, "R1.5", "Default col row (id=1, ver=18) seeded")
@@ -1401,7 +1401,7 @@ def test_r1_10_undo_checkpoints_in_sidecar_only(ctx: E2EContext) -> None:
 def test_r1_10_mata_meta_persistence(ctx: E2EContext) -> None:
     anki_db, sidecar_db, _ = _paths(ctx)
     _call_core("core-init-open", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
-    conn = sqlite3.connect(str(sidecar_db))
+    conn = oracles.connect_anki(str(sidecar_db))
     try:
         conn.execute("INSERT INTO mata_meta (key, val) VALUES ('scheduler_mode', 'rwkv_instant')")
         conn.commit()
@@ -1656,7 +1656,7 @@ def test_r1_12_state_and_property_filters(ctx: E2EContext) -> None:
     _commit_review(anki_db, sidecar_db, card_id=c_due[0]["id"], now_epoch_ms=DEFAULT_CLOCK_MS + 1000, ease=3, rev_type=1, time_ms=1000, next_card_type=2, next_queue=2, next_due=0, next_ivl=15, next_factor=2500, next_reps=3, next_lapses=1, next_left=0)
     _commit_review(anki_db, sidecar_db, card_id=c_susp[0]["id"], now_epoch_ms=DEFAULT_CLOCK_MS + 1000, ease=3, rev_type=0, time_ms=100, next_card_type=0, next_queue=-1, next_due=1, next_ivl=0, next_factor=0, next_reps=0, next_lapses=0, next_left=0)
 
-    conn = sqlite3.connect(str(anki_db))
+    conn = oracles.connect_anki(str(anki_db))
     try:
         conn.execute("UPDATE cards SET flags = 1 WHERE id = ?", (c_due[0]["id"],))
         conn.commit()

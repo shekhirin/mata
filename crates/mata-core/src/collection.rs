@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -7,12 +7,99 @@ use sha1::{Digest, Sha1};
 
 use crate::error::{MataError, MataResult};
 use crate::platform::{Clock, DeterministicClock, IdGenerator, MonotonicIdGenerator, Rng};
-use crate::schema::{init_schema_v18, sanity_check_conn};
+use crate::schema::{init_schema_v18, open_anki_file, open_anki_in_memory, sanity_check_conn};
+use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 use crate::schema_proto::{
-    decode_template_config, default_deck_common_bytes, default_deck_kind_bytes,
-    default_field_config_bytes, default_notetype_config_bytes, encode_template_spec,
+    CARD_REQUIREMENT_ALL, CARD_REQUIREMENT_ANY, CARD_REQUIREMENT_NONE, CardRequirement,
+    FieldConfig, NotetypeConfig, OriginalStockKind, decode_template_config,
+    default_deck_common_bytes, default_deck_kind_bytes, encode_field_config,
+    encode_notetype_config, encode_template_spec,
 };
+use crate::template::{RenderContext, render_template};
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
+
+/// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
+/// clients use to decide which cards a note generates. A field set satisfies a
+/// template when rendering its question with only those fields filled shows any
+/// field content; filters such as `type:` and `cloze:` count as references.
+pub fn card_requirements(fields: &[String], templates: &[TemplateSpec]) -> Vec<CardRequirement> {
+    // A private-use character no real field contains marks filled fields in the output.
+    const MARKER: &str = "\u{E000}";
+    let renders = |qfmt: &str, filled: &BTreeSet<usize>| -> Option<bool> {
+        let values: BTreeMap<String, String> = fields
+            .iter()
+            .enumerate()
+            .map(|(ord, name)| {
+                let value = if filled.contains(&ord) { MARKER } else { "" };
+                (name.clone(), value.to_string())
+            })
+            .collect();
+        let ctx = RenderContext {
+            fields: &values,
+            front_side: None,
+            cloze_ordinal: None,
+            reveal_cloze: false,
+        };
+        render_template(qfmt, &ctx).ok().map(|out| out.contains(MARKER))
+    };
+    templates
+        .iter()
+        .enumerate()
+        .map(|(card_ord, template)| {
+            let card_ord = card_ord as u32;
+            let none = CardRequirement {
+                card_ord,
+                kind: CARD_REQUIREMENT_NONE,
+                field_ords: Vec::new(),
+            };
+            let all: BTreeSet<usize> = (0..fields.len()).collect();
+            let Some(renders_all) = renders(&template.qfmt, &all) else {
+                return none;
+            };
+            let any: Vec<u32> = (0..fields.len())
+                .filter(|ord| renders(&template.qfmt, &BTreeSet::from([*ord])) == Some(true))
+                .map(|ord| ord as u32)
+                .collect();
+            if !any.is_empty() {
+                return CardRequirement {
+                    card_ord,
+                    kind: CARD_REQUIREMENT_ANY,
+                    field_ords: any,
+                };
+            }
+            // Fields the question cannot render without.
+            let required: Vec<u32> = (0..fields.len())
+                .filter(|ord| {
+                    let mut without = all.clone();
+                    without.remove(ord);
+                    renders(&template.qfmt, &without) != Some(true)
+                })
+                .map(|ord| ord as u32)
+                .collect();
+            if !required.is_empty() && renders_all {
+                CardRequirement {
+                    card_ord,
+                    kind: CARD_REQUIREMENT_ALL,
+                    field_ords: required,
+                }
+            } else {
+                none
+            }
+        })
+        .collect()
+}
+
+/// Reads `notes.sfld`. Upstream declares it `integer` so numeric sort fields sort
+/// numerically, which means SQLite stores them as INTEGER or REAL, not TEXT.
+pub fn read_sort_field(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
+    use rusqlite::types::ValueRef;
+    Ok(match row.get_ref(idx)? {
+        ValueRef::Integer(n) => n.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Text(t) | ValueRef::Blob(t) => String::from_utf8_lossy(t).into_owned(),
+        ValueRef::Null => String::new(),
+    })
+}
 
 /// Anki's standard unit separator (`\x1f`) joining note fields in `notes.flds`.
 pub const ANKI_FIELD_SEPARATOR: char = '\x1f';
@@ -29,6 +116,7 @@ pub const CARD_FACTOR_MIN: i64 = 1300;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeckRecord {
     pub id: i64,
+    /// `::`-separated, as users see it; storage uses the native `\x1f` form.
     pub name: String,
     pub mtime_secs: i64,
     pub usn: i64,
@@ -191,7 +279,7 @@ pub struct Collection {
 
 impl Collection {
     pub fn open_in_memory(clock: &dyn Clock) -> MataResult<Self> {
-        let anki_conn = Connection::open_in_memory()?;
+        let anki_conn = open_anki_in_memory()?;
         init_schema_v18(&anki_conn, clock.now_epoch_secs(), clock.now_epoch_ms())?;
         let sidecar = SidecarStore::open_in_memory()?;
         let mut col = Self {
@@ -209,7 +297,7 @@ impl Collection {
         sidecar_db_path: &Path,
         clock: &dyn Clock,
     ) -> MataResult<Self> {
-        let anki_conn = Connection::open(anki_db_path)?;
+        let anki_conn = open_anki_file(anki_db_path)?;
         init_schema_v18(&anki_conn, clock.now_epoch_secs(), clock.now_epoch_ms())?;
         let sidecar = SidecarStore::open_file(sidecar_db_path)?;
         let mut col = Self {
@@ -310,7 +398,7 @@ impl Collection {
             self.anki_conn.execute(
                 "INSERT INTO decks (id, name, mtime_secs, usn, common, kind)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (id, &current_path, mtime_secs, usn, common, kind),
+                (id, native_deck_name(&current_path), mtime_secs, usn, common, kind),
             )?;
 
             last_deck = Some(DeckRecord {
@@ -332,7 +420,7 @@ impl Collection {
                 |row| {
                     Ok(DeckRecord {
                         id: row.get(0)?,
-                        name: row.get(1)?,
+                        name: human_deck_name(&row.get::<_, String>(1)?),
                         mtime_secs: row.get(2)?,
                         usn: row.get(3)?,
                     })
@@ -342,16 +430,18 @@ impl Collection {
             .map_err(MataError::Storage)
     }
 
+    /// Looks a deck up by its `::`-separated name. `decks.name` is declared
+    /// `COLLATE unicase`, so the comparison is Unicode case-insensitive, as in Anki.
     pub fn get_deck_by_name(&self, name: &str) -> MataResult<Option<DeckRecord>> {
-        let trimmed = name.trim();
+        let native = native_deck_name(name.trim());
         self.anki_conn
             .query_row(
-                "SELECT id, name, mtime_secs, usn FROM decks WHERE LOWER(name) = LOWER(?1) LIMIT 1",
-                [trimmed],
+                "SELECT id, name, mtime_secs, usn FROM decks WHERE name = ?1 LIMIT 1",
+                [native],
                 |row| {
                     Ok(DeckRecord {
                         id: row.get(0)?,
-                        name: row.get(1)?,
+                        name: human_deck_name(&row.get::<_, String>(1)?),
                         mtime_secs: row.get(2)?,
                         usn: row.get(3)?,
                     })
@@ -368,7 +458,7 @@ impl Collection {
         let rows = stmt.query_map([], |row| {
             Ok(DeckRecord {
                 id: row.get(0)?,
-                name: row.get(1)?,
+                name: human_deck_name(&row.get::<_, String>(1)?),
                 mtime_secs: row.get(2)?,
                 usn: row.get(3)?,
             })
@@ -395,11 +485,12 @@ impl Collection {
             afmt: afmt.to_string(),
         };
         let front_back = ["Front".to_string(), "Back".to_string()];
-        let stock: [(&str, Vec<String>, Vec<TemplateSpec>); 5] = [
+        let stock: [(&str, Vec<String>, Vec<TemplateSpec>, OriginalStockKind); 5] = [
             (
                 "Basic",
                 front_back.to_vec(),
                 vec![tpl("Card 1", "{{Front}}", BASIC_ANSWER)],
+                OriginalStockKind::Basic,
             ),
             (
                 "Basic (and reversed card)",
@@ -408,6 +499,7 @@ impl Collection {
                     tpl("Card 1", "{{Front}}", BASIC_ANSWER),
                     tpl("Card 2", "{{Back}}", REVERSE_ANSWER),
                 ],
+                OriginalStockKind::BasicAndReversed,
             ),
             (
                 "Basic (optional reversed card)",
@@ -424,6 +516,7 @@ impl Collection {
                         REVERSE_ANSWER,
                     ),
                 ],
+                OriginalStockKind::BasicOptionalReversed,
             ),
             (
                 "Basic (type in the answer)",
@@ -433,6 +526,7 @@ impl Collection {
                     "{{Front}}\n\n{{type:Back}}",
                     "{{Front}}\n\n<hr id=answer>\n\n{{type:Back}}",
                 )],
+                OriginalStockKind::BasicTyping,
             ),
             (
                 "Cloze",
@@ -442,12 +536,29 @@ impl Collection {
                     "{{cloze:Text}}",
                     "{{cloze:Text}}<br>\n{{Back Extra}}",
                 )],
+                OriginalStockKind::Cloze,
             ),
         ];
 
         let mut created = Vec::with_capacity(stock.len());
-        for (name, fields, templates) in &stock {
-            created.push(self.create_notetype(name, fields, templates, clock)?);
+        for (name, fields, templates, kind) in &stock {
+            let record = self.create_notetype_with_stock_kind(name, fields, templates, *kind, clock)?;
+            if *kind == OriginalStockKind::Cloze {
+                // Upstream tags the cloze fields (`ClozeField::Text` = 0, `BackExtra` = 1)
+                // so they can be recognised after renames, and protects Text.
+                for (ord, prevent_deletion) in [(0u32, true), (1u32, false)] {
+                    let config = FieldConfig {
+                        tag: Some(ord),
+                        prevent_deletion,
+                        ..FieldConfig::default_preset()
+                    };
+                    self.anki_conn.execute(
+                        "UPDATE fields SET config = ?1 WHERE ntid = ?2 AND ord = ?3",
+                        (encode_field_config(&config), record.id, ord),
+                    )?;
+                }
+            }
+            created.push(record);
         }
         Ok(created)
     }
@@ -457,6 +568,17 @@ impl Collection {
         name: &str,
         fields: &[String],
         templates: &[TemplateSpec],
+        clock: &dyn Clock,
+    ) -> MataResult<NotetypeRecord> {
+        self.create_notetype_with_stock_kind(name, fields, templates, OriginalStockKind::Unknown, clock)
+    }
+
+    fn create_notetype_with_stock_kind(
+        &mut self,
+        name: &str,
+        fields: &[String],
+        templates: &[TemplateSpec],
+        stock_kind: OriginalStockKind,
         clock: &dyn Clock,
     ) -> MataResult<NotetypeRecord> {
         let trimmed = name.trim();
@@ -495,8 +617,16 @@ impl Collection {
         let id = self.id_gen.next_id(clock);
         let mtime_secs = clock.now_epoch_secs();
         let usn = -1i64;
-        let nt_config = default_notetype_config_bytes(is_cloze);
-        let field_config = default_field_config_bytes();
+        let mut cfg = if is_cloze {
+            NotetypeConfig::cloze_preset()
+        } else {
+            NotetypeConfig::default_preset()
+        };
+        cfg.original_stock_kind = stock_kind as i32;
+        let field_names: Vec<String> = fields.iter().map(|f| f.trim().to_string()).collect();
+        cfg.reqs = card_requirements(&field_names, templates);
+        let nt_config = encode_notetype_config(&cfg);
+        let field_config = encode_field_config(&FieldConfig::default_preset());
 
         let tx = self.anki_conn.unchecked_transaction()?;
         tx.execute(
@@ -695,14 +825,14 @@ impl Collection {
                 check_children,
                 check_all_models,
             } => {
-                let target_deck_name = match deck_name {
+                let target_deck_name = native_deck_name(&match deck_name {
                     Some(name) => name.trim().to_string(),
                     None => self
                         .get_deck(input.deck_id)?
                         .ok_or_else(|| MataError::NotFound(format!("deck {}", input.deck_id)))?
                         .name,
-                };
-                let child_prefix = format!("{target_deck_name}::");
+                });
+                let child_prefix = format!("{target_deck_name}{DECK_NAME_SEPARATOR}");
 
                 let count: i64 = match (*check_children, *check_all_models) {
                     (false, false) => self.anki_conn.query_row(
@@ -929,7 +1059,7 @@ impl Collection {
                         .split(ANKI_FIELD_SEPARATOR)
                         .map(str::to_string)
                         .collect(),
-                    sort_field: row.get(7)?,
+                    sort_field: read_sort_field(row, 7)?,
                     checksum: row.get(8)?,
                 }))
             }

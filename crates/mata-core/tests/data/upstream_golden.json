@@ -1,0 +1,1332 @@
+{
+  "schema11": {
+    "dconf": {
+      "1": {
+        "answerAction": 0,
+        "autoplay": true,
+        "buryInterdayLearning": false,
+        "desiredRetention": 0.9,
+        "dyn": false,
+        "easyDaysPercentages": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "fsrsParams5": [],
+        "fsrsParams6": [],
+        "fsrsWeights": [],
+        "id": 1,
+        "ignoreRevlogsBeforeDate": "",
+        "interdayLearningMix": 0,
+        "lapse": {
+          "delays": [
+            10.0
+          ],
+          "leechAction": 1,
+          "leechFails": 8,
+          "minInt": 1,
+          "mult": 0.0
+        },
+        "maxTaken": 60,
+        "mod": 0,
+        "name": "Default",
+        "new": {
+          "bury": false,
+          "delays": [
+            1.0,
+            10.0
+          ],
+          "initialFactor": 2500,
+          "ints": [
+            1,
+            4,
+            0
+          ],
+          "order": 1,
+          "perDay": 20
+        },
+        "newGatherPriority": 0,
+        "newMix": 0,
+        "newPerDayMinimum": 0,
+        "newSortOrder": 0,
+        "questionAction": 0,
+        "replayq": true,
+        "rev": {
+          "bury": false,
+          "ease4": 1.3,
+          "hardFactor": 1.2,
+          "ivlFct": 1.0,
+          "maxIvl": 36500,
+          "perDay": 200
+        },
+        "reviewOrder": 0,
+        "secondsToShowAnswer": 0.0,
+        "secondsToShowQuestion": 0.0,
+        "sm2Retention": 0.9,
+        "stopTimerOnAnswer": false,
+        "timer": 0,
+        "usn": 0,
+        "waitForAudio": true,
+        "weightSearch": ""
+      },
+      "2": {
+        "answerAction": 0,
+        "autoplay": true,
+        "buryInterdayLearning": false,
+        "desiredRetention": 0.85,
+        "dyn": false,
+        "easyDaysPercentages": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          0.5,
+          0.0
+        ],
+        "fsrsParams5": [
+          0.4,
+          0.6
+        ],
+        "fsrsParams6": [],
+        "fsrsWeights": [],
+        "id": 2,
+        "ignoreRevlogsBeforeDate": "",
+        "interdayLearningMix": 0,
+        "lapse": {
+          "delays": [
+            10.0
+          ],
+          "leechAction": 1,
+          "leechFails": 8,
+          "minInt": 1,
+          "mult": 0.0
+        },
+        "maxTaken": 60,
+        "mod": 1700000000,
+        "name": "Tuned",
+        "new": {
+          "bury": false,
+          "delays": [
+            1.0,
+            10.0,
+            60.0
+          ],
+          "initialFactor": 2500,
+          "ints": [
+            1,
+            4,
+            0
+          ],
+          "order": 1,
+          "perDay": 35
+        },
+        "newGatherPriority": 0,
+        "newMix": 0,
+        "newPerDayMinimum": 0,
+        "newSortOrder": 0,
+        "questionAction": 0,
+        "replayq": true,
+        "rev": {
+          "bury": false,
+          "ease4": 1.3,
+          "hardFactor": 1.2,
+          "ivlFct": 1.0,
+          "maxIvl": 36500,
+          "perDay": 200
+        },
+        "reviewOrder": 0,
+        "secondsToShowAnswer": 0.0,
+        "secondsToShowQuestion": 0.0,
+        "sm2Retention": 0.9,
+        "stopTimerOnAnswer": false,
+        "timer": 0,
+        "usn": 0,
+        "waitForAudio": true,
+        "weightSearch": ""
+      }
+    },
+    "decks": {
+      "1": {
+        "browserCollapsed": true,
+        "collapsed": true,
+        "conf": 1,
+        "desc": "",
+        "desiredRetention": null,
+        "dyn": 0,
+        "extendNew": 0,
+        "extendRev": 0,
+        "id": 1,
+        "lrnToday": [
+          0,
+          0
+        ],
+        "mod": 0,
+        "name": "Default",
+        "newLimit": null,
+        "newLimitToday": null,
+        "newToday": [
+          0,
+          0
+        ],
+        "revToday": [
+          0,
+          0
+        ],
+        "reviewLimit": null,
+        "reviewLimitToday": null,
+        "timeToday": [
+          0,
+          0
+        ],
+        "usn": 0
+      },
+      "1795721097651": {
+        "browserCollapsed": true,
+        "collapsed": true,
+        "conf": 1,
+        "desc": "",
+        "desiredRetention": null,
+        "dyn": 0,
+        "extendNew": 0,
+        "extendRev": 0,
+        "id": 1795721097651,
+        "lrnToday": [
+          0,
+          0
+        ],
+        "mod": 1795721097,
+        "name": "Japanese",
+        "newLimit": null,
+        "newLimitToday": null,
+        "newToday": [
+          0,
+          0
+        ],
+        "revToday": [
+          0,
+          0
+        ],
+        "reviewLimit": null,
+        "reviewLimitToday": null,
+        "timeToday": [
+          0,
+          0
+        ],
+        "usn": -1
+      },
+      "1795721097652": {
+        "browserCollapsed": true,
+        "collapsed": true,
+        "conf": 1,
+        "desc": "",
+        "desiredRetention": null,
+        "dyn": 0,
+        "extendNew": 0,
+        "extendRev": 0,
+        "id": 1795721097652,
+        "lrnToday": [
+          0,
+          0
+        ],
+        "mod": 1795721097,
+        "name": "Japanese::Vocab",
+        "newLimit": null,
+        "newLimitToday": null,
+        "newToday": [
+          0,
+          0
+        ],
+        "revToday": [
+          0,
+          0
+        ],
+        "reviewLimit": null,
+        "reviewLimitToday": null,
+        "timeToday": [
+          0,
+          0
+        ],
+        "usn": -1
+      },
+      "1795721097653": {
+        "browserCollapsed": true,
+        "collapsed": true,
+        "delays": null,
+        "desc": "",
+        "dyn": 1,
+        "id": 1795721097653,
+        "lrnToday": [
+          0,
+          0
+        ],
+        "mod": 1795721097,
+        "name": "Filtered Deck 1",
+        "newToday": [
+          0,
+          0
+        ],
+        "previewAgainSecs": 60,
+        "previewDelay": 0,
+        "previewGoodSecs": 0,
+        "previewHardSecs": 600,
+        "resched": true,
+        "revToday": [
+          0,
+          0
+        ],
+        "separate": true,
+        "terms": [
+          [
+            "",
+            100,
+            1
+          ],
+          [
+            "",
+            20,
+            6
+          ]
+        ],
+        "timeToday": [
+          0,
+          0
+        ],
+        "usn": -1
+      }
+    },
+    "models": {
+      "1795721097651": {
+        "css": ".card {\n    font-family: arial;\n    font-size: 20px;\n    line-height: 1.5;\n    text-align: center;\n    color: black;\n    background-color: white;\n}\n",
+        "did": null,
+        "flds": [
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 7356858436998414046,
+            "name": "Front",
+            "ord": 0,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": -5534301870568582338,
+            "name": "Back",
+            "ord": 1,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          }
+        ],
+        "id": 1795721097651,
+        "latexPost": "\\end{document}",
+        "latexPre": "\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n",
+        "latexsvg": false,
+        "mod": 0,
+        "name": "Basic",
+        "originalStockKind": 1,
+        "req": [
+          [
+            0,
+            "any",
+            [
+              0
+            ]
+          ]
+        ],
+        "sortf": 0,
+        "tmpls": [
+          {
+            "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}",
+            "bafmt": "",
+            "bfont": "",
+            "bqfmt": "",
+            "bsize": 0,
+            "did": null,
+            "id": 3653910946807886459,
+            "name": "Card 1",
+            "ord": 0,
+            "qfmt": "{{Front}}"
+          }
+        ],
+        "type": 0,
+        "usn": 0
+      },
+      "1795721097652": {
+        "css": ".card {\n    font-family: arial;\n    font-size: 20px;\n    line-height: 1.5;\n    text-align: center;\n    color: black;\n    background-color: white;\n}\n",
+        "did": null,
+        "flds": [
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 4013466141269708077,
+            "name": "Front",
+            "ord": 0,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 8661660653328946085,
+            "name": "Back",
+            "ord": 1,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          }
+        ],
+        "id": 1795721097652,
+        "latexPost": "\\end{document}",
+        "latexPre": "\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n",
+        "latexsvg": false,
+        "mod": 0,
+        "name": "Basic (and reversed card)",
+        "originalStockKind": 2,
+        "req": [
+          [
+            0,
+            "any",
+            [
+              0
+            ]
+          ],
+          [
+            1,
+            "any",
+            [
+              1
+            ]
+          ]
+        ],
+        "sortf": 0,
+        "tmpls": [
+          {
+            "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}",
+            "bafmt": "",
+            "bfont": "",
+            "bqfmt": "",
+            "bsize": 0,
+            "did": null,
+            "id": 4180860840817854654,
+            "name": "Card 1",
+            "ord": 0,
+            "qfmt": "{{Front}}"
+          },
+          {
+            "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{Front}}",
+            "bafmt": "",
+            "bfont": "",
+            "bqfmt": "",
+            "bsize": 0,
+            "did": null,
+            "id": 6005506915932368858,
+            "name": "Card 2",
+            "ord": 1,
+            "qfmt": "{{Back}}"
+          }
+        ],
+        "type": 0,
+        "usn": 0
+      },
+      "1795721097653": {
+        "css": ".card {\n    font-family: arial;\n    font-size: 20px;\n    line-height: 1.5;\n    text-align: center;\n    color: black;\n    background-color: white;\n}\n",
+        "did": null,
+        "flds": [
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 2771948772383999558,
+            "name": "Front",
+            "ord": 0,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": -7674569765003351179,
+            "name": "Back",
+            "ord": 1,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 835173813205618813,
+            "name": "Add Reverse",
+            "ord": 2,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          }
+        ],
+        "id": 1795721097653,
+        "latexPost": "\\end{document}",
+        "latexPre": "\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n",
+        "latexsvg": false,
+        "mod": 0,
+        "name": "Basic (optional reversed card)",
+        "originalStockKind": 3,
+        "req": [
+          [
+            0,
+            "any",
+            [
+              0
+            ]
+          ],
+          [
+            1,
+            "all",
+            [
+              1,
+              2
+            ]
+          ]
+        ],
+        "sortf": 0,
+        "tmpls": [
+          {
+            "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}",
+            "bafmt": "",
+            "bfont": "",
+            "bqfmt": "",
+            "bsize": 0,
+            "did": null,
+            "id": 6653973006644247720,
+            "name": "Card 1",
+            "ord": 0,
+            "qfmt": "{{Front}}"
+          },
+          {
+            "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{Front}}",
+            "bafmt": "",
+            "bfont": "",
+            "bqfmt": "",
+            "bsize": 0,
+            "did": null,
+            "id": 5382010063930218629,
+            "name": "Card 2",
+            "ord": 1,
+            "qfmt": "{{#Add Reverse}}{{Back}}{{/Add Reverse}}"
+          }
+        ],
+        "type": 0,
+        "usn": 0
+      },
+      "1795721097654": {
+        "css": ".card {\n    font-family: arial;\n    font-size: 20px;\n    line-height: 1.5;\n    text-align: center;\n    color: black;\n    background-color: white;\n}\n",
+        "did": null,
+        "flds": [
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 6288354640082182139,
+            "name": "Front",
+            "ord": 0,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 5642248239147121963,
+            "name": "Back",
+            "ord": 1,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": null
+          }
+        ],
+        "id": 1795721097654,
+        "latexPost": "\\end{document}",
+        "latexPre": "\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n",
+        "latexsvg": false,
+        "mod": 0,
+        "name": "Basic (type in the answer)",
+        "originalStockKind": 4,
+        "req": [
+          [
+            0,
+            "any",
+            [
+              0,
+              1
+            ]
+          ]
+        ],
+        "sortf": 0,
+        "tmpls": [
+          {
+            "afmt": "{{Front}}\n\n<hr id=answer>\n\n{{type:Back}}",
+            "bafmt": "",
+            "bfont": "",
+            "bqfmt": "",
+            "bsize": 0,
+            "did": null,
+            "id": -2070623965509210077,
+            "name": "Card 1",
+            "ord": 0,
+            "qfmt": "{{Front}}\n\n{{type:Back}}"
+          }
+        ],
+        "type": 0,
+        "usn": 0
+      },
+      "1795721097655": {
+        "css": ".card {\n    font-family: arial;\n    font-size: 20px;\n    line-height: 1.5;\n    text-align: center;\n    color: black;\n    background-color: white;\n}\n.cloze {\n    font-weight: bold;\n    color: blue;\n}\n.nightMode .cloze {\n    color: lightblue;\n}\n",
+        "did": null,
+        "flds": [
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": -7618618931378764210,
+            "name": "Text",
+            "ord": 0,
+            "plainText": false,
+            "preventDeletion": true,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": 0
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": -8316930259267232937,
+            "name": "Back Extra",
+            "ord": 1,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": 1
+          }
+        ],
+        "id": 1795721097655,
+        "latexPost": "\\end{document}",
+        "latexPre": "\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n",
+        "latexsvg": false,
+        "mod": 0,
+        "name": "Cloze",
+        "originalStockKind": 5,
+        "req": [
+          [
+            0,
+            "any",
+            [
+              0
+            ]
+          ]
+        ],
+        "sortf": 0,
+        "tmpls": [
+          {
+            "afmt": "{{cloze:Text}}<br>\n{{Back Extra}}",
+            "bafmt": "",
+            "bfont": "",
+            "bqfmt": "",
+            "bsize": 0,
+            "did": null,
+            "id": -2625558068329743913,
+            "name": "Cloze",
+            "ord": 0,
+            "qfmt": "{{cloze:Text}}"
+          }
+        ],
+        "type": 1,
+        "usn": 0
+      },
+      "1795721097656": {
+        "css": "#image-occlusion-canvas {\n    --inactive-shape-color: #ffeba2;\n    --active-shape-color: #ff8e8e;\n    --inactive-shape-border: 1px #212121;\n    --active-shape-border: 1px #212121;\n    --highlight-shape-color: #ff8e8e00;\n    --highlight-shape-border: 1px #ff8e8e;\n}\n\n.card {\n    font-family: arial;\n    font-size: 20px;\n    text-align: center;\n    color: black;\n    background-color: white;\n}\n",
+        "did": null,
+        "flds": [
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": -4269555452589800660,
+            "name": "Occlusion",
+            "ord": 0,
+            "plainText": false,
+            "preventDeletion": true,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": 0
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 6675968719792512026,
+            "name": "Image",
+            "ord": 1,
+            "plainText": false,
+            "preventDeletion": true,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": 1
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": -4529634798860306497,
+            "name": "Header",
+            "ord": 2,
+            "plainText": false,
+            "preventDeletion": true,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": 2
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 9179755821062385402,
+            "name": "Back Extra",
+            "ord": 3,
+            "plainText": false,
+            "preventDeletion": true,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": 3
+          },
+          {
+            "collapsed": false,
+            "description": "",
+            "excludeFromSearch": false,
+            "font": "Arial",
+            "id": 3733677431191280568,
+            "name": "Comments",
+            "ord": 4,
+            "plainText": false,
+            "preventDeletion": false,
+            "rtl": false,
+            "size": 20,
+            "sticky": false,
+            "tag": 4
+          }
+        ],
+        "id": 1795721097656,
+        "latexPost": "\\end{document}",
+        "latexPre": "\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n",
+        "latexsvg": false,
+        "mod": 0,
+        "name": "Image Occlusion",
+        "originalStockKind": 6,
+        "req": [
+          [
+            0,
+            "any",
+            [
+              0,
+              1,
+              2
+            ]
+          ]
+        ],
+        "sortf": 0,
+        "tmpls": [
+          {
+            "afmt": "{{#Header}}<div>{{Header}}</div>{{/Header}}\n<div style=\"display: none\">{{cloze:Occlusion}}</div>\n<div id=\"err\"></div>\n<div id=\"image-occlusion-container\">\n    {{Image}}\n    <canvas id=\"image-occlusion-canvas\"></canvas>\n</div>\n<script>\ntry {\n    anki.imageOcclusion.setup();\n} catch (exc) {\n    document.getElementById(\"err\").innerHTML = `Error loading image occlusion. Is your Anki version up to date?<br><br>${exc}`;\n}\n</script>\n\n<div><button id=\"toggle\">Toggle Masks</button></div>\n{{#Back Extra}}<div>{{Back Extra}}</div>{{/Back Extra}}\n",
+            "bafmt": "",
+            "bfont": "",
+            "bqfmt": "",
+            "bsize": 0,
+            "did": null,
+            "id": -3988086302759061310,
+            "name": "Image Occlusion",
+            "ord": 0,
+            "qfmt": "{{#Header}}<div>{{Header}}</div>{{/Header}}\n<div style=\"display: none\">{{cloze:Occlusion}}</div>\n<div id=\"err\"></div>\n<div id=\"image-occlusion-container\">\n    {{Image}}\n    <canvas id=\"image-occlusion-canvas\"></canvas>\n</div>\n<script>\ntry {\n    anki.imageOcclusion.setup();\n} catch (exc) {\n    document.getElementById(\"err\").innerHTML = `Error loading image occlusion. Is your Anki version up to date?<br><br>${exc}`;\n}\n</script>\n"
+          }
+        ],
+        "type": 1,
+        "usn": 0
+      }
+    }
+  },
+  "upstream_rev": "19099f89f66505867de94b24068d8031f13436ef",
+  "v18": {
+    "col": [
+      {
+        "conf": "",
+        "dconf": "",
+        "decks": "",
+        "models": "",
+        "tags": "",
+        "ver": 18
+      }
+    ],
+    "config": [
+      {
+        "key": "activeDecks",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "5b315d"
+      },
+      {
+        "key": "addToCur",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "74727565"
+      },
+      {
+        "key": "collapseTime",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "31323030"
+      },
+      {
+        "key": "creationOffset",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "30"
+      },
+      {
+        "key": "curDeck",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "31"
+      },
+      {
+        "key": "curModel",
+        "mtime_secs": 1795721097,
+        "usn": -1,
+        "val": "31373935373231303937363531"
+      },
+      {
+        "key": "dayLearnFirst",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "66616c7365"
+      },
+      {
+        "key": "dueCounts",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "74727565"
+      },
+      {
+        "key": "estTimes",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "74727565"
+      },
+      {
+        "key": "newSpread",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "30"
+      },
+      {
+        "key": "nextPos",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "31"
+      },
+      {
+        "key": "sched2021",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "74727565"
+      },
+      {
+        "key": "schedVer",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "32"
+      },
+      {
+        "key": "sortBackwards",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "66616c7365"
+      },
+      {
+        "key": "sortType",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "226e6f7465466c6422"
+      },
+      {
+        "key": "timeLim",
+        "mtime_secs": 0,
+        "usn": 0,
+        "val": "30"
+      }
+    ],
+    "ddl": [
+      {
+        "name": "idx_cards_odid",
+        "sql": "CREATE INDEX idx_cards_odid ON cards (odid)\nWHERE odid != 0",
+        "type": "index"
+      },
+      {
+        "name": "idx_decks_name",
+        "sql": "CREATE UNIQUE INDEX idx_decks_name ON decks (name)",
+        "type": "index"
+      },
+      {
+        "name": "idx_fields_name_ntid",
+        "sql": "CREATE UNIQUE INDEX idx_fields_name_ntid ON fields (name, ntid)",
+        "type": "index"
+      },
+      {
+        "name": "idx_graves_pending",
+        "sql": "CREATE INDEX idx_graves_pending ON graves (usn)",
+        "type": "index"
+      },
+      {
+        "name": "idx_notes_mid",
+        "sql": "CREATE INDEX idx_notes_mid ON notes (mid)",
+        "type": "index"
+      },
+      {
+        "name": "idx_notetypes_name",
+        "sql": "CREATE UNIQUE INDEX idx_notetypes_name ON notetypes (name)",
+        "type": "index"
+      },
+      {
+        "name": "idx_notetypes_usn",
+        "sql": "CREATE INDEX idx_notetypes_usn ON notetypes (usn)",
+        "type": "index"
+      },
+      {
+        "name": "idx_templates_name_ntid",
+        "sql": "CREATE UNIQUE INDEX idx_templates_name_ntid ON templates (name, ntid)",
+        "type": "index"
+      },
+      {
+        "name": "idx_templates_usn",
+        "sql": "CREATE INDEX idx_templates_usn ON templates (usn)",
+        "type": "index"
+      },
+      {
+        "name": "ix_cards_nid",
+        "sql": "CREATE INDEX ix_cards_nid ON cards (nid)",
+        "type": "index"
+      },
+      {
+        "name": "ix_cards_sched",
+        "sql": "CREATE INDEX ix_cards_sched ON cards (did, queue, due)",
+        "type": "index"
+      },
+      {
+        "name": "ix_cards_usn",
+        "sql": "CREATE INDEX ix_cards_usn ON cards (usn)",
+        "type": "index"
+      },
+      {
+        "name": "ix_notes_csum",
+        "sql": "CREATE INDEX ix_notes_csum ON notes (csum)",
+        "type": "index"
+      },
+      {
+        "name": "ix_notes_usn",
+        "sql": "CREATE INDEX ix_notes_usn ON notes (usn)",
+        "type": "index"
+      },
+      {
+        "name": "ix_revlog_cid",
+        "sql": "CREATE INDEX ix_revlog_cid ON revlog (cid)",
+        "type": "index"
+      },
+      {
+        "name": "ix_revlog_usn",
+        "sql": "CREATE INDEX ix_revlog_usn ON revlog (usn)",
+        "type": "index"
+      },
+      {
+        "name": "cards",
+        "sql": "CREATE TABLE cards (\n  id integer PRIMARY KEY,\n  nid integer NOT NULL,\n  did integer NOT NULL,\n  ord integer NOT NULL,\n  mod integer NOT NULL,\n  usn integer NOT NULL,\n  type integer NOT NULL,\n  queue integer NOT NULL,\n  due integer NOT NULL,\n  ivl integer NOT NULL,\n  factor integer NOT NULL,\n  reps integer NOT NULL,\n  lapses integer NOT NULL,\n  left integer NOT NULL,\n  odue integer NOT NULL,\n  odid integer NOT NULL,\n  flags integer NOT NULL,\n  data text NOT NULL\n)",
+        "type": "table"
+      },
+      {
+        "name": "col",
+        "sql": "CREATE TABLE col (\n  id integer PRIMARY KEY,\n  crt integer NOT NULL,\n  mod integer NOT NULL,\n  scm integer NOT NULL,\n  ver integer NOT NULL,\n  dty integer NOT NULL,\n  usn integer NOT NULL,\n  ls integer NOT NULL,\n  conf text NOT NULL,\n  models text NOT NULL,\n  decks text NOT NULL,\n  dconf text NOT NULL,\n  tags text NOT NULL\n)",
+        "type": "table"
+      },
+      {
+        "name": "config",
+        "sql": "CREATE TABLE config (\n  KEY text NOT NULL PRIMARY KEY,\n  usn integer NOT NULL,\n  mtime_secs integer NOT NULL,\n  val blob NOT NULL\n) without rowid",
+        "type": "table"
+      },
+      {
+        "name": "deck_config",
+        "sql": "CREATE TABLE deck_config (\n  id integer PRIMARY KEY NOT NULL,\n  name text NOT NULL COLLATE unicase,\n  mtime_secs integer NOT NULL,\n  usn integer NOT NULL,\n  config blob NOT NULL\n)",
+        "type": "table"
+      },
+      {
+        "name": "decks",
+        "sql": "CREATE TABLE decks (\n  id integer PRIMARY KEY NOT NULL,\n  name text NOT NULL COLLATE unicase,\n  mtime_secs integer NOT NULL,\n  usn integer NOT NULL,\n  common blob NOT NULL,\n  kind blob NOT NULL\n)",
+        "type": "table"
+      },
+      {
+        "name": "fields",
+        "sql": "CREATE TABLE fields (\n  ntid integer NOT NULL,\n  ord integer NOT NULL,\n  name text NOT NULL COLLATE unicase,\n  config blob NOT NULL,\n  PRIMARY KEY (ntid, ord)\n) without rowid",
+        "type": "table"
+      },
+      {
+        "name": "graves",
+        "sql": "CREATE TABLE graves (\n  oid integer NOT NULL,\n  type integer NOT NULL,\n  usn integer NOT NULL,\n  PRIMARY KEY (oid, type)\n) WITHOUT ROWID",
+        "type": "table"
+      },
+      {
+        "name": "notes",
+        "sql": "CREATE TABLE notes (\n  id integer PRIMARY KEY,\n  guid text NOT NULL,\n  mid integer NOT NULL,\n  mod integer NOT NULL,\n  usn integer NOT NULL,\n  tags text NOT NULL,\n  flds text NOT NULL,\n  -- The use of type integer for sfld is deliberate, because it means that integer values in this\n  -- field will sort numerically.\n  sfld integer NOT NULL,\n  csum integer NOT NULL,\n  flags integer NOT NULL,\n  data text NOT NULL\n)",
+        "type": "table"
+      },
+      {
+        "name": "notetypes",
+        "sql": "CREATE TABLE notetypes (\n  id integer NOT NULL PRIMARY KEY,\n  name text NOT NULL COLLATE unicase,\n  mtime_secs integer NOT NULL,\n  usn integer NOT NULL,\n  config blob NOT NULL\n)",
+        "type": "table"
+      },
+      {
+        "name": "revlog",
+        "sql": "CREATE TABLE revlog (\n  id integer PRIMARY KEY,\n  cid integer NOT NULL,\n  usn integer NOT NULL,\n  ease integer NOT NULL,\n  ivl integer NOT NULL,\n  lastIvl integer NOT NULL,\n  factor integer NOT NULL,\n  time integer NOT NULL,\n  type integer NOT NULL\n)",
+        "type": "table"
+      },
+      {
+        "name": "tags",
+        "sql": "CREATE TABLE tags (\n  tag text NOT NULL PRIMARY KEY COLLATE unicase,\n  usn integer NOT NULL,\n  collapsed boolean NOT NULL,\n  config blob NULL\n) without rowid",
+        "type": "table"
+      },
+      {
+        "name": "templates",
+        "sql": "CREATE TABLE templates (\n  ntid integer NOT NULL,\n  ord integer NOT NULL,\n  name text NOT NULL COLLATE unicase,\n  mtime_secs integer NOT NULL,\n  usn integer NOT NULL,\n  config blob NOT NULL,\n  PRIMARY KEY (ntid, ord)\n) without rowid",
+        "type": "table"
+      }
+    ],
+    "deck_config": [
+      {
+        "config": "0a080000803f00002041120400002041221c0000803f0000803f0000803f0000803f0000803f0000803f0000803f481450c8015d00002040656666a63f6d9a99993f7d0000803f8001949d02880101900101980104a80101b00108c0013cad026666663fc5026666663fe00201",
+        "id": 1,
+        "mtime_secs": 0,
+        "name": "Default",
+        "usn": 0
+      },
+      {
+        "config": "0a0c0000803f0000204100007042120400002041221c0000803f0000803f0000803f0000803f0000803f0000003f000000002a08cdcccc3e9a99193f482350c8015d00002040656666a63f6d9a99993f7d0000803f8001949d02880101900101980104a80101b00108c0013cad029a99593fc5026666663fe00201",
+        "id": 2,
+        "mtime_secs": 1700000000,
+        "name": "Tuned",
+        "usn": 0
+      }
+    ],
+    "decks": [
+      {
+        "common": "08011001",
+        "id": 1,
+        "kind": "0a020801",
+        "mtime_secs": 0,
+        "name": "Default",
+        "usn": 0
+      },
+      {
+        "common": "08011001",
+        "id": 1795721097651,
+        "kind": "0a020801",
+        "mtime_secs": 1795721097,
+        "name": "Japanese",
+        "usn": -1
+      },
+      {
+        "common": "08011001",
+        "id": 1795721097652,
+        "kind": "0a020801",
+        "mtime_secs": 1795721097,
+        "name": "Japanese\u001fVocab",
+        "usn": -1
+      },
+      {
+        "common": "08011001",
+        "id": 1795721097653,
+        "kind": "1213080112041064180112041014180628d804383c",
+        "mtime_secs": 1795721097,
+        "name": "Filtered Deck 1",
+        "usn": -1
+      }
+    ],
+    "fields": [
+      {
+        "config": "1a05417269616c201448defd80c1d2f8b38c66",
+        "name": "Front",
+        "ntid": 1795721097651,
+        "ord": 0
+      },
+      {
+        "config": "1a05417269616c201448bea6ebe7d4b88d99b301",
+        "name": "Back",
+        "ntid": 1795721097651,
+        "ord": 1
+      },
+      {
+        "config": "1a05417269616c201448ad9ac1a38fc6acd937",
+        "name": "Front",
+        "ntid": 1795721097652,
+        "ord": 0
+      },
+      {
+        "config": "1a05417269616c201448a5a799b590cf999a78",
+        "name": "Back",
+        "ntid": 1795721097652,
+        "ord": 1
+      },
+      {
+        "config": "1a05417269616c201448c68c9dcc8d97fcbb26",
+        "name": "Front",
+        "ntid": 1795721097653,
+        "ord": 0
+      },
+      {
+        "config": "1a05417269616c201448f5d696c8ddee9cbf9501",
+        "name": "Back",
+        "ntid": 1795721097653,
+        "ord": 1
+      },
+      {
+        "config": "1a05417269616c201448fda0d1ee87c5c8cb0b",
+        "name": "Add Reverse",
+        "ntid": 1795721097653,
+        "ord": 2
+      },
+      {
+        "config": "1a05417269616c201448fbbf9cfea5a7aea257",
+        "name": "Front",
+        "ntid": 1795721097654,
+        "ord": 0
+      },
+      {
+        "config": "1a05417269616c201448abfabfe792dcd2a64e",
+        "name": "Back",
+        "ntid": 1795721097654,
+        "ord": 1
+      },
+      {
+        "config": "1a05417269616c201448ce8ce9a0a7cecea2960150005801",
+        "name": "Text",
+        "ntid": 1795721097655,
+        "ord": 0
+      },
+      {
+        "config": "1a05417269616c201448d7b6b795e8ff94ca8c015001",
+        "name": "Back Extra",
+        "ntid": 1795721097655,
+        "ord": 1
+      },
+      {
+        "config": "1a05417269616c201448ac86b6dcfdbddfdfc40150005801",
+        "name": "Occlusion",
+        "ntid": 1795721097656,
+        "ord": 0
+      },
+      {
+        "config": "1a05417269616c2014489ab8e8d6e0c5f3d25c50015801",
+        "name": "Image",
+        "ntid": 1795721097656,
+        "ord": 1
+      },
+      {
+        "config": "1a05417269616c201448bfefbb9de4a4e091c10150025801",
+        "name": "Header",
+        "ntid": 1795721097656,
+        "ord": 2
+      },
+      {
+        "config": "1a05417269616c201448faddfdb986e9c2b27f50035801",
+        "name": "Back Extra",
+        "ntid": 1795721097656,
+        "ord": 3
+      },
+      {
+        "config": "1a05417269616c201448b8b7b280f8faabe8335004",
+        "name": "Comments",
+        "ntid": 1795721097656,
+        "ord": 4
+      }
+    ],
+    "notetypes": [
+      {
+        "config": "1a94012e63617264207b0a20202020666f6e742d66616d696c793a20617269616c3b0a20202020666f6e742d73697a653a20323070783b0a202020206c696e652d6865696768743a20312e353b0a20202020746578742d616c69676e3a2063656e7465723b0a20202020636f6c6f723a20626c61636b3b0a202020206261636b67726f756e642d636f6c6f723a2077686974653b0a7d0a2ab2015c646f63756d656e74636c6173735b313270745d7b61727469636c657d0a5c7370656369616c7b706170657273697a653d33696e2c35696e7d0a5c7573657061636b6167655b757466385d7b696e707574656e637d0a5c7573657061636b6167657b616d7373796d622c616d736d6174687d0a5c706167657374796c657b656d7074797d0a5c7365746c656e6774687b5c706172696e64656e747d7b30696e7d0a5c626567696e7b646f63756d656e747d0a320e5c656e647b646f63756d656e747d420510011a01004801",
+        "id": 1795721097651,
+        "mtime_secs": 0,
+        "name": "Basic",
+        "usn": 0
+      },
+      {
+        "config": "1a94012e63617264207b0a20202020666f6e742d66616d696c793a20617269616c3b0a20202020666f6e742d73697a653a20323070783b0a202020206c696e652d6865696768743a20312e353b0a20202020746578742d616c69676e3a2063656e7465723b0a20202020636f6c6f723a20626c61636b3b0a202020206261636b67726f756e642d636f6c6f723a2077686974653b0a7d0a2ab2015c646f63756d656e74636c6173735b313270745d7b61727469636c657d0a5c7370656369616c7b706170657273697a653d33696e2c35696e7d0a5c7573657061636b6167655b757466385d7b696e707574656e637d0a5c7573657061636b6167657b616d7373796d622c616d736d6174687d0a5c706167657374796c657b656d7074797d0a5c7365746c656e6774687b5c706172696e64656e747d7b30696e7d0a5c626567696e7b646f63756d656e747d0a320e5c656e647b646f63756d656e747d420510011a01004207080110011a01014802",
+        "id": 1795721097652,
+        "mtime_secs": 0,
+        "name": "Basic (and reversed card)",
+        "usn": 0
+      },
+      {
+        "config": "1a94012e63617264207b0a20202020666f6e742d66616d696c793a20617269616c3b0a20202020666f6e742d73697a653a20323070783b0a202020206c696e652d6865696768743a20312e353b0a20202020746578742d616c69676e3a2063656e7465723b0a20202020636f6c6f723a20626c61636b3b0a202020206261636b67726f756e642d636f6c6f723a2077686974653b0a7d0a2ab2015c646f63756d656e74636c6173735b313270745d7b61727469636c657d0a5c7370656369616c7b706170657273697a653d33696e2c35696e7d0a5c7573657061636b6167655b757466385d7b696e707574656e637d0a5c7573657061636b6167657b616d7373796d622c616d736d6174687d0a5c706167657374796c657b656d7074797d0a5c7365746c656e6774687b5c706172696e64656e747d7b30696e7d0a5c626567696e7b646f63756d656e747d0a320e5c656e647b646f63756d656e747d420510011a01004208080110021a0201024803",
+        "id": 1795721097653,
+        "mtime_secs": 0,
+        "name": "Basic (optional reversed card)",
+        "usn": 0
+      },
+      {
+        "config": "1a94012e63617264207b0a20202020666f6e742d66616d696c793a20617269616c3b0a20202020666f6e742d73697a653a20323070783b0a202020206c696e652d6865696768743a20312e353b0a20202020746578742d616c69676e3a2063656e7465723b0a20202020636f6c6f723a20626c61636b3b0a202020206261636b67726f756e642d636f6c6f723a2077686974653b0a7d0a2ab2015c646f63756d656e74636c6173735b313270745d7b61727469636c657d0a5c7370656369616c7b706170657273697a653d33696e2c35696e7d0a5c7573657061636b6167655b757466385d7b696e707574656e637d0a5c7573657061636b6167657b616d7373796d622c616d736d6174687d0a5c706167657374796c657b656d7074797d0a5c7365746c656e6774687b5c706172696e64656e747d7b30696e7d0a5c626567696e7b646f63756d656e747d0a320e5c656e647b646f63756d656e747d420610011a0200014804",
+        "id": 1795721097654,
+        "mtime_secs": 0,
+        "name": "Basic (type in the answer)",
+        "usn": 0
+      },
+      {
+        "config": "08011af3012e63617264207b0a20202020666f6e742d66616d696c793a20617269616c3b0a20202020666f6e742d73697a653a20323070783b0a202020206c696e652d6865696768743a20312e353b0a20202020746578742d616c69676e3a2063656e7465723b0a20202020636f6c6f723a20626c61636b3b0a202020206261636b67726f756e642d636f6c6f723a2077686974653b0a7d0a2e636c6f7a65207b0a20202020666f6e742d7765696768743a20626f6c643b0a20202020636f6c6f723a20626c75653b0a7d0a2e6e696768744d6f6465202e636c6f7a65207b0a20202020636f6c6f723a206c69676874626c75653b0a7d0a2ab2015c646f63756d656e74636c6173735b313270745d7b61727469636c657d0a5c7370656369616c7b706170657273697a653d33696e2c35696e7d0a5c7573657061636b6167655b757466385d7b696e707574656e637d0a5c7573657061636b6167657b616d7373796d622c616d736d6174687d0a5c706167657374796c657b656d7074797d0a5c7365746c656e6774687b5c706172696e64656e747d7b30696e7d0a5c626567696e7b646f63756d656e747d0a320e5c656e647b646f63756d656e747d420510011a01004805",
+        "id": 1795721097655,
+        "mtime_secs": 0,
+        "name": "Cloze",
+        "usn": 0
+      },
+      {
+        "config": "08011a880323696d6167652d6f63636c7573696f6e2d63616e766173207b0a202020202d2d696e6163746976652d73686170652d636f6c6f723a20236666656261323b0a202020202d2d6163746976652d73686170652d636f6c6f723a20236666386538653b0a202020202d2d696e6163746976652d73686170652d626f726465723a2031707820233231323132313b0a202020202d2d6163746976652d73686170652d626f726465723a2031707820233231323132313b0a202020202d2d686967686c696768742d73686170652d636f6c6f723a202366663865386530303b0a202020202d2d686967686c696768742d73686170652d626f726465723a2031707820236666386538653b0a7d0a0a2e63617264207b0a20202020666f6e742d66616d696c793a20617269616c3b0a20202020666f6e742d73697a653a20323070783b0a20202020746578742d616c69676e3a2063656e7465723b0a20202020636f6c6f723a20626c61636b3b0a202020206261636b67726f756e642d636f6c6f723a2077686974653b0a7d0a2ab2015c646f63756d656e74636c6173735b313270745d7b61727469636c657d0a5c7370656369616c7b706170657273697a653d33696e2c35696e7d0a5c7573657061636b6167655b757466385d7b696e707574656e637d0a5c7573657061636b6167657b616d7373796d622c616d736d6174687d0a5c706167657374796c657b656d7074797d0a5c7365746c656e6774687b5c706172696e64656e747d7b30696e7d0a5c626567696e7b646f63756d656e747d0a320e5c656e647b646f63756d656e747d420710011a030001024806",
+        "id": 1795721097656,
+        "mtime_secs": 0,
+        "name": "Image Occlusion",
+        "usn": 0
+      }
+    ],
+    "templates": [
+      {
+        "config": "0a097b7b46726f6e747d7d12277b7b46726f6e74536964657d7d0a0a3c68722069643d616e737765723e0a0a7b7b4261636b7d7d40fbe494cbd994d3da32",
+        "mtime_secs": 0,
+        "name": "Card 1",
+        "ntid": 1795721097651,
+        "ord": 0,
+        "usn": 0
+      },
+      {
+        "config": "0a097b7b46726f6e747d7d12277b7b46726f6e74536964657d7d0a0a3c68722069643d616e737765723e0a0a7b7b4261636b7d7d40be91a8c289d9d9823a",
+        "mtime_secs": 0,
+        "name": "Card 1",
+        "ntid": 1795721097652,
+        "ord": 0,
+        "usn": 0
+      },
+      {
+        "config": "0a087b7b4261636b7d7d12287b7b46726f6e74536964657d7d0a0a3c68722069643d616e737765723e0a0a7b7b46726f6e747d7d40dadfb3a28b97f6ab53",
+        "mtime_secs": 0,
+        "name": "Card 2",
+        "ntid": 1795721097652,
+        "ord": 1,
+        "usn": 0
+      },
+      {
+        "config": "0a097b7b46726f6e747d7d12277b7b46726f6e74536964657d7d0a0a3c68722069643d616e737765723e0a0a7b7b4261636b7d7d40a8f9c5f09fa6eaab5c",
+        "mtime_secs": 0,
+        "name": "Card 1",
+        "ntid": 1795721097653,
+        "ord": 0,
+        "usn": 0
+      },
+      {
+        "config": "0a287b7b2341646420526576657273657d7d7b7b4261636b7d7d7b7b2f41646420526576657273657d7d12287b7b46726f6e74536964657d7d0a0a3c68722069643d616e737765723e0a0a7b7b46726f6e747d7d4085b18db1b5b4afd84a",
+        "mtime_secs": 0,
+        "name": "Card 2",
+        "ntid": 1795721097653,
+        "ord": 1,
+        "usn": 0
+      },
+      {
+        "config": "0a187b7b46726f6e747d7d0a0a7b7b747970653a4261636b7d7d12287b7b46726f6e747d7d0a0a3c68722069643d616e737765723e0a0a7b7b747970653a4261636b7d7d40a3e0a6c395cfeaa1e301",
+        "mtime_secs": 0,
+        "name": "Card 1",
+        "ntid": 1795721097654,
+        "ord": 0,
+        "usn": 0
+      },
+      {
+        "config": "0a0e7b7b636c6f7a653a546578747d7d12217b7b636c6f7a653a546578747d7d3c62723e0a7b7b4261636b2045787472617d7d40d7f3ad80909b89c8db01",
+        "mtime_secs": 0,
+        "name": "Cloze",
+        "ntid": 1795721097655,
+        "ord": 0,
+        "usn": 0
+      },
+      {
+        "config": "0aae037b7b234865616465727d7d3c6469763e7b7b4865616465727d7d3c2f6469763e7b7b2f4865616465727d7d0a3c646976207374796c653d22646973706c61793a206e6f6e65223e7b7b636c6f7a653a4f63636c7573696f6e7d7d3c2f6469763e0a3c6469762069643d22657272223e3c2f6469763e0a3c6469762069643d22696d6167652d6f63636c7573696f6e2d636f6e7461696e6572223e0a202020207b7b496d6167657d7d0a202020203c63616e7661732069643d22696d6167652d6f63636c7573696f6e2d63616e766173223e3c2f63616e7661733e0a3c2f6469763e0a3c7363726970743e0a747279207b0a20202020616e6b692e696d6167654f63636c7573696f6e2e736574757028293b0a7d206361746368202865786329207b0a20202020646f63756d656e742e676574456c656d656e7442794964282265727222292e696e6e657248544d4c203d20604572726f72206c6f6164696e6720696d616765206f63636c7573696f6e2e20497320796f757220416e6b692076657273696f6e20757020746f20646174653f3c62723e3c62723e247b6578637d603b0a7d0a3c2f7363726970743e0a129c047b7b234865616465727d7d3c6469763e7b7b4865616465727d7d3c2f6469763e7b7b2f4865616465727d7d0a3c646976207374796c653d22646973706c61793a206e6f6e65223e7b7b636c6f7a653a4f63636c7573696f6e7d7d3c2f6469763e0a3c6469762069643d22657272223e3c2f6469763e0a3c6469762069643d22696d6167652d6f63636c7573696f6e2d636f6e7461696e6572223e0a202020207b7b496d6167657d7d0a202020203c63616e7661732069643d22696d6167652d6f63636c7573696f6e2d63616e766173223e3c2f63616e7661733e0a3c2f6469763e0a3c7363726970743e0a747279207b0a20202020616e6b692e696d6167654f63636c7573696f6e2e736574757028293b0a7d206361746368202865786329207b0a20202020646f63756d656e742e676574456c656d656e7442794964282265727222292e696e6e657248544d4c203d20604572726f72206c6f6164696e6720696d616765206f63636c7573696f6e2e20497320796f757220416e6b692076657273696f6e20757020746f20646174653f3c62723e3c62723e247b6578637d603b0a7d0a3c2f7363726970743e0a0a3c6469763e3c627574746f6e2069643d22746f67676c65223e546f67676c65204d61736b733c2f627574746f6e3e3c2f6469763e0a7b7b234261636b2045787472617d7d3c6469763e7b7b4261636b2045787472617d7d3c2f6469763e7b7b2f4261636b2045787472617d7d0a40c2f1c7f3b294ded3c801",
+        "mtime_secs": 0,
+        "name": "Image Occlusion",
+        "ntid": 1795721097656,
+        "ord": 0,
+        "usn": 0
+      }
+    ]
+  }
+}

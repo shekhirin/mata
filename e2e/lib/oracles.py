@@ -83,7 +83,18 @@ SCHEMA_V18_TABLES: Dict[str, Tuple[str, ...]] = {
     "templates": ("ntid", "ord", "name", "mtime_secs", "usn", "config"),
 }
 
+# Upstream Anki's Schema v18 index set: schema 11's `ix_*` indexes plus the `idx_*`
+# indexes its schema 15 and 18 upgrades add. Every real Anki collection has exactly these.
 SCHEMA_V18_INDEXES: Tuple[str, ...] = (
+    "idx_cards_odid",
+    "idx_decks_name",
+    "idx_fields_name_ntid",
+    "idx_graves_pending",
+    "idx_notes_mid",
+    "idx_notetypes_name",
+    "idx_notetypes_usn",
+    "idx_templates_name_ntid",
+    "idx_templates_usn",
     "ix_cards_nid",
     "ix_cards_sched",
     "ix_cards_usn",
@@ -92,6 +103,34 @@ SCHEMA_V18_INDEXES: Tuple[str, ...] = (
     "ix_revlog_cid",
     "ix_revlog_usn",
 )
+
+# Name columns upstream declares `COLLATE unicase`.
+UNICASE_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("deck_config", "name"),
+    ("decks", "name"),
+    ("fields", "name"),
+    ("notetypes", "name"),
+    ("tags", "tag"),
+    ("templates", "name"),
+)
+
+
+def unicase_collation(a: str, b: str) -> int:
+    """Approximates upstream's `UniCase` ordering (Unicode case-insensitive)."""
+    fa, fb = a.casefold(), b.casefold()
+    return (fa > fb) - (fa < fb)
+
+
+def register_anki_collations(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """Anki declares name columns `COLLATE unicase`; SQLite refuses to touch their
+    indexes on a connection that has not registered it."""
+    conn.create_collation("unicase", unicase_collation)
+    return conn
+
+
+def connect_anki(path: Any, **kwargs: Any) -> sqlite3.Connection:
+    return register_anki_collations(sqlite3.connect(path, **kwargs))
+
 
 SIDECAR_TABLES: Tuple[str, ...] = (
     "mata_meta",
@@ -137,7 +176,7 @@ def open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
     resolved = db_path.resolve()
     if not resolved.is_file():
         raise OracleAssertionError(f"SQLite file does not exist: {resolved}")
-    return sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    return connect_anki(f"file:{resolved}?mode=ro", uri=True)
 
 
 def assert_schema_v18_pure(
@@ -145,7 +184,7 @@ def assert_schema_v18_pure(
     *,
     require_defaults: bool = False,
     check_indexes: bool = True,
-    check_strict: bool = True,
+    check_ddl: bool = True,
 ) -> Dict[str, Any]:
     """Independently inspects SQLite DB and asserts strict Anki Schema v18 purity."""
     conn = open_sqlite_readonly(db_path)
@@ -163,17 +202,27 @@ def assert_schema_v18_pure(
                 f"Schema v18 table mismatch in {db_path}: extra={extra}, missing={missing}"
             )
 
-        if check_strict:
-            for tbl_name, ddl in tables_rows:
-                if not ddl or "STRICT" not in ddl.upper():
+        if check_ddl:
+            ddl_by_table = {name: (sql or "") for name, sql in tables_rows}
+            for tbl_name, ddl in ddl_by_table.items():
+                # Upstream never declares STRICT; official clients built against older
+                # SQLite versions cannot open STRICT tables.
+                if re.search(r"\)\s*(WITHOUT\s+ROWID\s*,\s*)?STRICT", ddl, re.IGNORECASE):
                     raise OracleAssertionError(
-                        f"Table `{tbl_name}` in {db_path} is not declared STRICT: {ddl!r}"
+                        f"Table `{tbl_name}` in {db_path} is declared STRICT, unlike upstream: {ddl!r}"
+                    )
+            for tbl_name, column in UNICASE_COLUMNS:
+                ddl = ddl_by_table.get(tbl_name, "")
+                if not re.search(rf"\b{column}\b[^,]*COLLATE\s+unicase", ddl, re.IGNORECASE):
+                    raise OracleAssertionError(
+                        f"`{tbl_name}.{column}` in {db_path} lacks upstream's COLLATE unicase: {ddl!r}"
                     )
 
         for tbl_name, expected_cols in SCHEMA_V18_TABLES.items():
             info_rows = conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()
+            # SQLite identifiers are case-insensitive; upstream declares `config.KEY`.
             actual_cols = tuple(r[1] for r in info_rows)
-            if actual_cols != expected_cols:
+            if tuple(c.lower() for c in actual_cols) != tuple(c.lower() for c in expected_cols):
                 raise OracleAssertionError(
                     f"Column mismatch on `{tbl_name}` in {db_path}: "
                     f"actual={actual_cols}, expected={expected_cols}"

@@ -1683,7 +1683,7 @@ def test_t2_r4_7_02(ctx: E2EContext) -> None:
         client = _new_sync_client(srv, username="alice")
         polluted = ctx.temp_path("polluted_upload.sqlite")
         fixtures.build_schema_v18_sqlite_bytes(polluted, seed=4702)
-        conn = sqlite3.connect(str(polluted))
+        conn = oracles.connect_anki(str(polluted))
         conn.execute("CREATE TABLE mata_illegal (id INTEGER PRIMARY KEY) STRICT")
         conn.commit()
         conn.close()

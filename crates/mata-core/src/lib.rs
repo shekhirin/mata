@@ -4,6 +4,7 @@ pub mod media;
 pub mod package;
 pub mod platform;
 pub mod schema;
+pub mod schema11;
 pub mod schema_proto;
 pub mod search;
 pub mod sidecar;
@@ -26,7 +27,15 @@ pub use package::{
     PackageMetadata, ZSTD_MAGIC, export_apkg_bytes, import_apkg_bytes,
 };
 pub use platform::{Clock, DeterministicClock, DeterministicRng, IdGenerator, Rng};
-pub use schema::{ANKI_SCHEMA_V18_TABLES, ANKI_SCHEMA_VERSION, sanity_check_conn, verify_schema_v18};
+pub use schema::{
+    ANKI_SCHEMA_V18_INDEXES, ANKI_SCHEMA_V18_TABLES, ANKI_SCHEMA_VERSION, open_anki_file,
+    open_anki_in_memory, register_anki_collations, sanity_check_conn, verify_schema_v18,
+};
+pub use schema11::{
+    DECK_NAME_SEPARATOR, NotetypeRows, deck_config_from_schema11, deck_config_to_schema11,
+    deck_from_schema11, deck_to_schema11, human_deck_name, native_deck_name,
+    notetype_from_schema11, notetype_to_schema11,
+};
 pub use search::{SEARCH_DEPTH_MAX, SEARCH_REGEX_SIZE_LIMIT, SEARCH_TOKENS_MAX, find_cards, find_notes};
 pub use sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore, UndoCheckpoint};
 pub use sync_support::{

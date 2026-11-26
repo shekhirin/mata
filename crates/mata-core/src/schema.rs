@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::Connection;
+use unicase::UniCase;
 
 use crate::error::{MataError, MataResult};
 use crate::schema_proto::{
@@ -27,8 +28,19 @@ pub const ANKI_SCHEMA_V18_TABLES: &[&str] = &[
     "templates",
 ];
 
-/// Exact set of explicit non-autoindex indexes permitted in Anki Schema v18.
+/// Exact set of explicit (non-autoindex) indexes in an upstream Anki Schema v18 database:
+/// schema 11's seven `ix_*` indexes plus the `idx_*` indexes added by the 15 and 18
+/// upgrades. A real Anki collection has all sixteen, so anything else is pollution.
 pub const ANKI_SCHEMA_V18_INDEXES: &[&str] = &[
+    "idx_cards_odid",
+    "idx_decks_name",
+    "idx_fields_name_ntid",
+    "idx_graves_pending",
+    "idx_notes_mid",
+    "idx_notetypes_name",
+    "idx_notetypes_usn",
+    "idx_templates_name_ntid",
+    "idx_templates_usn",
     "ix_cards_nid",
     "ix_cards_sched",
     "ix_cards_usn",
@@ -37,6 +49,34 @@ pub const ANKI_SCHEMA_V18_INDEXES: &[&str] = &[
     "ix_revlog_cid",
     "ix_revlog_usn",
 ];
+
+/// Upstream's collation for deck, notetype, field, template and tag names. Anki
+/// declares those columns `COLLATE unicase`, so SQLite refuses to touch their
+/// indexes on any connection that has not registered it.
+pub const UNICASE_COLLATION: &str = "unicase";
+
+/// Registers the SQL collations an upstream Anki database requires. Every
+/// connection that opens or receives Anki Schema v18 bytes must call this first.
+pub fn register_anki_collations(conn: &Connection) -> MataResult<()> {
+    conn.create_collation(UNICASE_COLLATION, |a: &str, b: &str| {
+        UniCase::new(a).cmp(&UniCase::new(b))
+    })?;
+    Ok(())
+}
+
+/// Opens an in-memory SQLite connection ready for Anki Schema v18 data.
+pub fn open_anki_in_memory() -> MataResult<Connection> {
+    let conn = Connection::open_in_memory()?;
+    register_anki_collations(&conn)?;
+    Ok(conn)
+}
+
+/// Opens (or creates) an on-disk SQLite connection ready for Anki Schema v18 data.
+pub fn open_anki_file(path: &std::path::Path) -> MataResult<Connection> {
+    let conn = Connection::open(path)?;
+    register_anki_collations(&conn)?;
+    Ok(conn)
+}
 
 fn expected_columns_for_table(table: &str) -> Option<&'static [&'static str]> {
     match table {
@@ -66,134 +106,71 @@ fn expected_columns_for_table(table: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Upstream's Schema v18 layout, statement for statement: `schema11.sql` followed by
+/// the 14, 15, 17 and 18 upgrade scripts, which is how Anki itself creates a new
+/// collection. Official clients open these bytes directly after a full sync.
 const SCHEMA_V18_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS col (
-    id              INTEGER PRIMARY KEY,
-    crt             INTEGER NOT NULL,
-    mod             INTEGER NOT NULL,
-    scm             INTEGER NOT NULL,
-    ver             INTEGER NOT NULL,
-    dty             INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    ls              INTEGER NOT NULL,
-    conf            TEXT NOT NULL,
-    models          TEXT NOT NULL,
-    decks           TEXT NOT NULL,
-    dconf           TEXT NOT NULL,
-    tags            TEXT NOT NULL
-) STRICT;
-
+  id integer PRIMARY KEY,
+  crt integer NOT NULL,
+  mod integer NOT NULL,
+  scm integer NOT NULL,
+  ver integer NOT NULL,
+  dty integer NOT NULL,
+  usn integer NOT NULL,
+  ls integer NOT NULL,
+  conf text NOT NULL,
+  models text NOT NULL,
+  decks text NOT NULL,
+  dconf text NOT NULL,
+  tags text NOT NULL
+);
 CREATE TABLE IF NOT EXISTS notes (
-    id              INTEGER PRIMARY KEY,
-    guid            TEXT NOT NULL,
-    mid             INTEGER NOT NULL,
-    mod             INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    tags            TEXT NOT NULL,
-    flds            TEXT NOT NULL,
-    sfld            TEXT NOT NULL,
-    csum            INTEGER NOT NULL,
-    flags           INTEGER NOT NULL,
-    data            TEXT NOT NULL
-) STRICT;
-
+  id integer PRIMARY KEY,
+  guid text NOT NULL,
+  mid integer NOT NULL,
+  mod integer NOT NULL,
+  usn integer NOT NULL,
+  tags text NOT NULL,
+  flds text NOT NULL,
+  -- The use of type integer for sfld is deliberate, because it means that integer values in this
+  -- field will sort numerically.
+  sfld integer NOT NULL,
+  csum integer NOT NULL,
+  flags integer NOT NULL,
+  data text NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cards (
-    id              INTEGER PRIMARY KEY,
-    nid             INTEGER NOT NULL,
-    did             INTEGER NOT NULL,
-    ord             INTEGER NOT NULL,
-    mod             INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    type            INTEGER NOT NULL,
-    queue           INTEGER NOT NULL,
-    due             INTEGER NOT NULL,
-    ivl             INTEGER NOT NULL,
-    factor          INTEGER NOT NULL,
-    reps            INTEGER NOT NULL,
-    lapses          INTEGER NOT NULL,
-    left            INTEGER NOT NULL,
-    odue            INTEGER NOT NULL,
-    odid            INTEGER NOT NULL,
-    flags           INTEGER NOT NULL,
-    data            TEXT NOT NULL
-) STRICT;
-
+  id integer PRIMARY KEY,
+  nid integer NOT NULL,
+  did integer NOT NULL,
+  ord integer NOT NULL,
+  mod integer NOT NULL,
+  usn integer NOT NULL,
+  type integer NOT NULL,
+  queue integer NOT NULL,
+  due integer NOT NULL,
+  ivl integer NOT NULL,
+  factor integer NOT NULL,
+  reps integer NOT NULL,
+  lapses integer NOT NULL,
+  left integer NOT NULL,
+  odue integer NOT NULL,
+  odid integer NOT NULL,
+  flags integer NOT NULL,
+  data text NOT NULL
+);
 CREATE TABLE IF NOT EXISTS revlog (
-    id              INTEGER PRIMARY KEY,
-    cid             INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    ease            INTEGER NOT NULL,
-    ivl             INTEGER NOT NULL,
-    lastIvl         INTEGER NOT NULL,
-    factor          INTEGER NOT NULL,
-    time            INTEGER NOT NULL,
-    type            INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS graves (
-    oid             INTEGER NOT NULL,
-    type            INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    PRIMARY KEY (oid, type)
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS config (
-    key             TEXT NOT NULL PRIMARY KEY,
-    usn             INTEGER NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    val             BLOB NOT NULL
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS deck_config (
-    id              INTEGER PRIMARY KEY,
-    name            TEXT NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    config          BLOB NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS decks (
-    id              INTEGER PRIMARY KEY,
-    name            TEXT NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    common          BLOB NOT NULL,
-    kind            BLOB NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS notetypes (
-    id              INTEGER PRIMARY KEY,
-    name            TEXT NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    config          BLOB NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS fields (
-    ntid            INTEGER NOT NULL,
-    ord             INTEGER NOT NULL,
-    name            TEXT NOT NULL,
-    config          BLOB NOT NULL,
-    PRIMARY KEY (ntid, ord)
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS templates (
-    ntid            INTEGER NOT NULL,
-    ord             INTEGER NOT NULL,
-    name            TEXT NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    config          BLOB NOT NULL,
-    PRIMARY KEY (ntid, ord)
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS tags (
-    tag             TEXT NOT NULL PRIMARY KEY,
-    usn             INTEGER NOT NULL,
-    collapsed       INTEGER NOT NULL,
-    config          BLOB
-) WITHOUT ROWID, STRICT;
-
+  id integer PRIMARY KEY,
+  cid integer NOT NULL,
+  usn integer NOT NULL,
+  ease integer NOT NULL,
+  ivl integer NOT NULL,
+  lastIvl integer NOT NULL,
+  factor integer NOT NULL,
+  time integer NOT NULL,
+  type integer NOT NULL
+);
 CREATE INDEX IF NOT EXISTS ix_notes_usn ON notes (usn);
 CREATE INDEX IF NOT EXISTS ix_cards_usn ON cards (usn);
 CREATE INDEX IF NOT EXISTS ix_revlog_usn ON revlog (usn);
@@ -201,7 +178,95 @@ CREATE INDEX IF NOT EXISTS ix_cards_nid ON cards (nid);
 CREATE INDEX IF NOT EXISTS ix_cards_sched ON cards (did, queue, due);
 CREATE INDEX IF NOT EXISTS ix_revlog_cid ON revlog (cid);
 CREATE INDEX IF NOT EXISTS ix_notes_csum ON notes (csum);
+CREATE TABLE IF NOT EXISTS deck_config (
+  id integer PRIMARY KEY NOT NULL,
+  name text NOT NULL COLLATE unicase,
+  mtime_secs integer NOT NULL,
+  usn integer NOT NULL,
+  config blob NOT NULL
+);
+CREATE TABLE IF NOT EXISTS config (
+  KEY text NOT NULL PRIMARY KEY,
+  usn integer NOT NULL,
+  mtime_secs integer NOT NULL,
+  val blob NOT NULL
+) without rowid;
+CREATE TABLE IF NOT EXISTS fields (
+  ntid integer NOT NULL,
+  ord integer NOT NULL,
+  name text NOT NULL COLLATE unicase,
+  config blob NOT NULL,
+  PRIMARY KEY (ntid, ord)
+) without rowid;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_fields_name_ntid ON fields (name, ntid);
+CREATE TABLE IF NOT EXISTS templates (
+  ntid integer NOT NULL,
+  ord integer NOT NULL,
+  name text NOT NULL COLLATE unicase,
+  mtime_secs integer NOT NULL,
+  usn integer NOT NULL,
+  config blob NOT NULL,
+  PRIMARY KEY (ntid, ord)
+) without rowid;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_templates_name_ntid ON templates (name, ntid);
+CREATE INDEX IF NOT EXISTS idx_templates_usn ON templates (usn);
+CREATE TABLE IF NOT EXISTS notetypes (
+  id integer NOT NULL PRIMARY KEY,
+  name text NOT NULL COLLATE unicase,
+  mtime_secs integer NOT NULL,
+  usn integer NOT NULL,
+  config blob NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notetypes_name ON notetypes (name);
+CREATE INDEX IF NOT EXISTS idx_notetypes_usn ON notetypes (usn);
+CREATE TABLE IF NOT EXISTS decks (
+  id integer PRIMARY KEY NOT NULL,
+  name text NOT NULL COLLATE unicase,
+  mtime_secs integer NOT NULL,
+  usn integer NOT NULL,
+  common blob NOT NULL,
+  kind blob NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_decks_name ON decks (name);
+CREATE INDEX IF NOT EXISTS idx_notes_mid ON notes (mid);
+CREATE INDEX IF NOT EXISTS idx_cards_odid ON cards (odid)
+WHERE odid != 0;
+CREATE TABLE IF NOT EXISTS tags (
+  tag text NOT NULL PRIMARY KEY COLLATE unicase,
+  usn integer NOT NULL,
+  collapsed boolean NOT NULL,
+  config blob NULL
+) without rowid;
+CREATE TABLE IF NOT EXISTS graves (
+  oid integer NOT NULL,
+  type integer NOT NULL,
+  usn integer NOT NULL,
+  PRIMARY KEY (oid, type)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_graves_pending ON graves (usn);
 "#;
+
+/// Upstream `schema11_config_as_string()` as it lands in the config table: one JSON
+/// value per key. `creationOffset` is null, as upstream writes for server-side
+/// collections, because Mata has no wall-clock timezone in deterministic code.
+const DEFAULT_CONFIG: &[(&str, &str)] = &[
+    ("activeDecks", "[1]"),
+    ("addToCur", "true"),
+    ("collapseTime", "1200"),
+    ("creationOffset", "null"),
+    ("curDeck", "1"),
+    ("curModel", "null"),
+    ("dayLearnFirst", "false"),
+    ("dueCounts", "true"),
+    ("estTimes", "true"),
+    ("newSpread", "0"),
+    ("nextPos", "1"),
+    ("sched2021", "true"),
+    ("schedVer", "2"),
+    ("sortBackwards", "false"),
+    ("sortType", "\"noteFld\""),
+    ("timeLim", "0"),
+];
 
 pub fn init_schema_v18(conn: &Connection, created_epoch_secs: i64, now_epoch_ms: i64) -> MataResult<()> {
     assert!(created_epoch_secs >= 0, "created_epoch_secs must be non-negative");
@@ -214,9 +279,17 @@ pub fn init_schema_v18(conn: &Connection, created_epoch_secs: i64, now_epoch_ms:
     if existing_col_rows == 0 {
         conn.execute(
             "INSERT INTO col (id, crt, mod, scm, ver, dty, usn, ls, conf, models, decks, dconf, tags)
-             VALUES (1, ?1, ?2, ?3, ?4, 0, 0, 0, '{}', '{}', '{}', '{}', '{}')",
+             VALUES (1, ?1, ?2, ?3, ?4, 0, 0, 0, '', '', '', '', '')",
             (created_epoch_secs, now_epoch_ms, now_epoch_ms, ANKI_SCHEMA_VERSION),
         )?;
+        // Upstream moves `col.conf` into the config table during the schema 14
+        // upgrade (usn 0, mtime 0) and blanks the legacy JSON columns.
+        for (key, val) in DEFAULT_CONFIG {
+            conn.execute(
+                "INSERT INTO config (KEY, usn, mtime_secs, val) VALUES (?1, 0, 0, ?2)",
+                (key, val.as_bytes()),
+            )?;
+        }
     }
 
     let existing_dconf_rows: i64 =
@@ -224,8 +297,8 @@ pub fn init_schema_v18(conn: &Connection, created_epoch_secs: i64, now_epoch_ms:
     if existing_dconf_rows == 0 {
         conn.execute(
             "INSERT INTO deck_config (id, name, mtime_secs, usn, config)
-             VALUES (1, 'Default', ?1, 0, ?2)",
-            (created_epoch_secs, default_deck_config_bytes()),
+             VALUES (1, 'Default', 0, 0, ?1)",
+            [default_deck_config_bytes()],
         )?;
     }
 
@@ -234,12 +307,8 @@ pub fn init_schema_v18(conn: &Connection, created_epoch_secs: i64, now_epoch_ms:
     if existing_deck_rows == 0 {
         conn.execute(
             "INSERT INTO decks (id, name, mtime_secs, usn, common, kind)
-             VALUES (1, 'Default', ?1, 0, ?2, ?3)",
-            (
-                created_epoch_secs,
-                default_deck_common_bytes(),
-                default_deck_kind_bytes(1),
-            ),
+             VALUES (1, 'Default', 0, 0, ?1, ?2)",
+            (default_deck_common_bytes(), default_deck_kind_bytes(1)),
         )?;
     }
 
@@ -292,7 +361,13 @@ pub fn verify_schema_v18(conn: &Connection) -> MataResult<()> {
             actual_cols.push(col_name?);
         }
         let actual_refs: Vec<&str> = actual_cols.iter().map(String::as_str).collect();
-        if actual_refs.as_slice() != expected_cols {
+        // SQLite identifiers are case-insensitive and upstream declares `config.KEY`.
+        let same_columns = actual_refs.len() == expected_cols.len()
+            && actual_refs
+                .iter()
+                .zip(expected_cols)
+                .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected));
+        if !same_columns {
             return Err(MataError::SchemaViolation(format!(
                 "Anki Schema v18 column mismatch for table '{table}': actual={actual_refs:?}, expected={expected_cols:?}"
             )));
@@ -434,13 +509,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verify_schema_v18_validates_columns_and_all_seven_indexes() -> MataResult<()> {
-        let conn = Connection::open_in_memory()?;
+    fn verify_schema_v18_validates_columns_and_all_upstream_indexes() -> MataResult<()> {
+        let conn = open_anki_in_memory()?;
         init_schema_v18(&conn, 1_700_000_000, 1_700_000_000_000)?;
         verify_schema_v18(&conn)?;
 
         // Extra column on an Anki table must fail Schema v18 check
-        let extra_col_conn = Connection::open_in_memory()?;
+        let extra_col_conn = open_anki_in_memory()?;
         init_schema_v18(&extra_col_conn, 1_700_000_000, 1_700_000_000_000)?;
         extra_col_conn.execute_batch("ALTER TABLE notes ADD COLUMN mata_extra TEXT NOT NULL DEFAULT '';")?;
         assert!(matches!(
@@ -449,20 +524,21 @@ mod tests {
         ));
 
         // Missing column on an Anki table must fail Schema v18 check
-        let missing_col_conn = Connection::open_in_memory()?;
+        let missing_col_conn = open_anki_in_memory()?;
         init_schema_v18(&missing_col_conn, 1_700_000_000, 1_700_000_000_000)?;
         missing_col_conn.execute_batch(
             "DROP TABLE graves;
-             CREATE TABLE graves (oid INTEGER NOT NULL, type INTEGER NOT NULL, PRIMARY KEY (oid, type)) WITHOUT ROWID, STRICT;",
+             CREATE TABLE graves (oid INTEGER NOT NULL, type INTEGER NOT NULL, PRIMARY KEY (oid, type)) WITHOUT ROWID;
+             CREATE INDEX idx_graves_pending ON graves (oid);",
         )?;
         assert!(matches!(
             verify_schema_v18(&missing_col_conn),
             Err(MataError::SchemaViolation(msg)) if msg.contains("column mismatch")
         ));
 
-        // Missing any of the 7 Schema v18 indexes must fail Schema v18 check
+        // Missing any upstream Schema v18 index must fail the check
         for idx in ANKI_SCHEMA_V18_INDEXES {
-            let missing_idx_conn = Connection::open_in_memory()?;
+            let missing_idx_conn = open_anki_in_memory()?;
             init_schema_v18(&missing_idx_conn, 1_700_000_000, 1_700_000_000_000)?;
             missing_idx_conn.execute_batch(&format!("DROP INDEX {idx};"))?;
             assert!(
@@ -475,7 +551,7 @@ mod tests {
         }
 
         // Extra custom index must also fail Schema v18 check
-        let extra_idx_conn = Connection::open_in_memory()?;
+        let extra_idx_conn = open_anki_in_memory()?;
         init_schema_v18(&extra_idx_conn, 1_700_000_000, 1_700_000_000_000)?;
         extra_idx_conn.execute_batch("CREATE INDEX ix_mata_illegal ON notes (mid);")?;
         assert!(matches!(

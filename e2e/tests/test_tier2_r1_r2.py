@@ -797,7 +797,7 @@ def test_t2_r1_4_05(ctx: E2EContext) -> None:
 )
 def test_t2_r1_5_01(ctx: E2EContext) -> None:
     anki_db, _, _ = _init_collection(ctx, "r1_5_01")
-    conn = sqlite3.connect(str(anki_db))
+    conn = oracles.connect_anki(str(anki_db))
     conn.execute("CREATE TABLE mata_x (id INTEGER PRIMARY KEY) STRICT")
     conn.commit()
     conn.close()
@@ -819,7 +819,7 @@ def test_t2_r1_5_01(ctx: E2EContext) -> None:
 )
 def test_t2_r1_5_02(ctx: E2EContext) -> None:
     anki_db, _, _ = _init_collection(ctx, "r1_5_02")
-    conn = sqlite3.connect(str(anki_db))
+    conn = oracles.connect_anki(str(anki_db))
     conn.execute("DROP TABLE revlog")
     conn.commit()
     conn.close()
@@ -842,7 +842,7 @@ def test_t2_r1_5_02(ctx: E2EContext) -> None:
 def test_t2_r1_5_03(ctx: E2EContext) -> None:
     for bad_ver in (17, 19):
         anki_db, _, _ = _init_collection(ctx, f"r1_5_03_{bad_ver}")
-        conn = sqlite3.connect(str(anki_db))
+        conn = oracles.connect_anki(str(anki_db))
         conn.execute("UPDATE col SET ver = ?", (bad_ver,))
         conn.commit()
         conn.close()
@@ -864,7 +864,7 @@ def test_t2_r1_5_03(ctx: E2EContext) -> None:
 )
 def test_t2_r1_5_04(ctx: E2EContext) -> None:
     anki_db_0, _, _ = _init_collection(ctx, "r1_5_04_zero")
-    conn = sqlite3.connect(str(anki_db_0))
+    conn = oracles.connect_anki(str(anki_db_0))
     conn.execute("DELETE FROM col")
     conn.commit()
     conn.close()
@@ -877,7 +877,7 @@ def test_t2_r1_5_04(ctx: E2EContext) -> None:
     _assert_driver_error(resp0, ("SchemaViolation",))
 
     anki_db_2, _, _ = _init_collection(ctx, "r1_5_04_two")
-    conn = sqlite3.connect(str(anki_db_2))
+    conn = oracles.connect_anki(str(anki_db_2))
     conn.execute(
         "INSERT INTO col (id, crt, mod, scm, ver, dty, usn, ls, conf, models, decks, dconf, tags) "
         "VALUES (2, 1700000000, 1700000000000, 1700000000000, 18, 0, 0, 0, '{}', '{}', '{}', '{}', '{}')"
@@ -901,7 +901,7 @@ def test_t2_r1_5_04(ctx: E2EContext) -> None:
 )
 def test_t2_r1_5_05(ctx: E2EContext) -> None:
     anki_col, _, _ = _init_collection(ctx, "r1_5_05_col")
-    conn = sqlite3.connect(str(anki_col))
+    conn = oracles.connect_anki(str(anki_col))
     conn.execute("ALTER TABLE cards ADD COLUMN mata_extra INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
@@ -914,7 +914,7 @@ def test_t2_r1_5_05(ctx: E2EContext) -> None:
     _assert_driver_error(resp_col, ("SchemaViolation",))
 
     anki_idx, _, _ = _init_collection(ctx, "r1_5_05_idx")
-    conn = sqlite3.connect(str(anki_idx))
+    conn = oracles.connect_anki(str(anki_idx))
     conn.execute("DROP INDEX ix_notes_csum")
     conn.commit()
     conn.close()
@@ -985,7 +985,7 @@ def test_t2_r1_6_02(ctx: E2EContext) -> None:
 )
 def test_t2_r1_6_03(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r1_6_03")
-    conn = sqlite3.connect(str(setup["anki_db"]))
+    conn = oracles.connect_anki(str(setup["anki_db"]))
     conn.execute(
         "INSERT INTO cards "
         "(id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data) "
@@ -1015,7 +1015,7 @@ def test_t2_r1_6_03(ctx: E2EContext) -> None:
 def test_t2_r1_6_04(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r1_6_04")
     note, _ = _add_basic_note(setup, "鳥", "bird")
-    conn = sqlite3.connect(str(setup["anki_db"]))
+    conn = oracles.connect_anki(str(setup["anki_db"]))
     conn.execute(
         "INSERT INTO cards "
         "(id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data) "
@@ -1403,7 +1403,7 @@ def test_t2_r1_8_04(ctx: E2EContext) -> None:
 )
 def test_t2_r1_8_05(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r1_8_05")
-    conn = sqlite3.connect(str(setup["anki_db"]))
+    conn = oracles.connect_anki(str(setup["anki_db"]))
     conn.execute("UPDATE templates SET config = X'FFFFFFFFFFFFFFFFFFFFFF01' WHERE ntid = ?", (setup["notetype_id"],))
     conn.commit()
     conn.close()
@@ -1746,7 +1746,7 @@ def test_t2_r1_10_05(ctx: E2EContext) -> None:
         features=CORE_FEATURES,
     )
 
-    sc = sqlite3.connect(str(setup["sidecar_db"]))
+    sc = oracles.connect_anki(str(setup["sidecar_db"]))
     sc.execute("UPDATE undo_checkpoints SET snapshot_json = '{corrupt_json'")
     sc.commit()
     sc.close()
@@ -2199,7 +2199,7 @@ def test_t2_r2_2_05(ctx: E2EContext) -> None:
     setup = _setup_basic_collection(ctx, "r2_2_05")
     _, cards = _add_basic_note(setup, "長", "long history")
     card_id = int(cards[0]["id"])
-    conn = sqlite3.connect(str(setup["anki_db"]))
+    conn = oracles.connect_anki(str(setup["anki_db"]))
     rows = [
         (DEFAULT_CLOCK_MS + (i + 1) * 86_400_000, card_id, -1, 1 + i % 4, max(1, i % 30), max(0, (i - 1) % 30), 2500, 1000, 1)
         for i in range(1050)
@@ -2282,7 +2282,7 @@ def test_t2_r2_4_03(ctx: E2EContext) -> None:
     for i in range(4):
         _, cards = _add_basic_note(setup, f"q{i}", "x", rng_seed=200 + i)
         cids.append(int(cards[0]["id"]))
-    conn = sqlite3.connect(str(setup["anki_db"]))
+    conn = oracles.connect_anki(str(setup["anki_db"]))
     for cid, queue in zip(cids[1:], (-1, -2, -3)):
         conn.execute("UPDATE cards SET queue = ? WHERE id = ?", (queue, cid))
     conn.commit()

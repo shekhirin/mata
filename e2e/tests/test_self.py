@@ -185,7 +185,7 @@ def test_oracle_violation_detection_and_sidecar_isolation(ctx: E2EContext) -> No
     # Extra Mata table must be caught.
     polluted_db = ctx.temp_path("polluted.sqlite")
     polluted_db.write_bytes(base_db.read_bytes())
-    conn = sqlite3.connect(str(polluted_db))
+    conn = oracles.connect_anki(str(polluted_db))
     conn.execute("CREATE TABLE mata_leak (id INTEGER PRIMARY KEY) STRICT")
     conn.commit()
     conn.close()
@@ -198,7 +198,7 @@ def test_oracle_violation_detection_and_sidecar_isolation(ctx: E2EContext) -> No
     # Wrong col.ver must be caught.
     bad_ver_db = ctx.temp_path("bad_ver.sqlite")
     bad_ver_db.write_bytes(base_db.read_bytes())
-    conn = sqlite3.connect(str(bad_ver_db))
+    conn = oracles.connect_anki(str(bad_ver_db))
     conn.execute("UPDATE col SET ver = 17")
     conn.commit()
     conn.close()
@@ -210,7 +210,7 @@ def test_oracle_violation_detection_and_sidecar_isolation(ctx: E2EContext) -> No
 
     # Valid sidecar isolation check.
     sidecar_db = ctx.temp_path("mata_state.db")
-    sc = sqlite3.connect(str(sidecar_db))
+    sc = oracles.connect_anki(str(sidecar_db))
     sc.executescript(
         """
         CREATE TABLE mata_meta (key TEXT NOT NULL PRIMARY KEY, val TEXT NOT NULL) WITHOUT ROWID, STRICT;

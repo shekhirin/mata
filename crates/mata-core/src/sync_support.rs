@@ -3,13 +3,15 @@ use std::io::Cursor;
 use std::time::Duration;
 
 use rusqlite::backup::Backup;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
-use crate::collection::{CardRecord, Collection, card_from_row, validate_card_state};
+use crate::collection::{
+    CardRecord, Collection, card_from_row, read_sort_field, validate_card_state,
+};
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
-use crate::schema::{sanity_check_conn, verify_schema_v18};
+use crate::schema::{open_anki_in_memory, sanity_check_conn, verify_schema_v18};
 
 /// Maximum uncompressed Sync v11 chunk payload size (4 MiB).
 pub const SYNC_CHUNK_BYTES_MAX: usize = 4 * 1024 * 1024;
@@ -458,7 +460,7 @@ pub fn extract_chunk(
                 usn: r.get(4)?,
                 tags: r.get(5)?,
                 flds: r.get(6)?,
-                sfld: r.get(7)?,
+                sfld: read_sort_field(r, 7)?,
                 csum: r.get(8)?,
                 flags: r.get(9)?,
                 data: r.get(10)?,
@@ -984,7 +986,7 @@ pub fn replace_from_sqlite_bytes(col: &mut Collection, sqlite_bytes: &[u8]) -> M
         ));
     }
 
-    let mut mem_src = Connection::open_in_memory()?;
+    let mut mem_src = open_anki_in_memory()?;
     mem_src.deserialize_read_exact(
         rusqlite::MAIN_DB,
         Cursor::new(sqlite_bytes),

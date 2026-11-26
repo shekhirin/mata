@@ -32,7 +32,7 @@ mata-scheduler = { path = "crates/mata-scheduler" }
 mata-sync = { path = "crates/mata-sync" }
 mata-ankiconnect = { path = "crates/mata-ankiconnect" }
 
-rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "serialize", "backup"] }
+rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "serialize", "backup", "collation"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false }
@@ -40,6 +40,7 @@ zip = { version = "9.0", default-features = false, features = ["deflate-flate2-z
 zstd = { version = "0.13", default-features = false }
 prost = { version = "0.13", default-features = false, features = ["derive", "std"] }
 sha1 = { version = "0.10", default-features = false, features = ["std"] }
+unicase = { version = "2.9", default-features = false }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 md-5 = { version = "0.10", default-features = false, features = ["std"] }

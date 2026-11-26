@@ -12,147 +12,147 @@ import struct
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import zipfile
 
-from e2e.lib.oracles import ANKI_SCHEMA_VERSION, compute_anki_csum
+from e2e.lib.oracles import ANKI_SCHEMA_VERSION, compute_anki_csum, connect_anki
 
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 ZSTD_MAX_RAW_BLOCK = 128 * 1024  # RFC 8878 Section 3.1.1.2
 
+# Upstream Anki's Schema v18 layout: schema11.sql plus the 14/15/17/18 upgrade
+# scripts, which is how Anki itself creates a collection.
 SCHEMA_V18_DDL = """
-CREATE TABLE IF NOT EXISTS col (
-    id              INTEGER PRIMARY KEY,
-    crt             INTEGER NOT NULL,
-    mod             INTEGER NOT NULL,
-    scm             INTEGER NOT NULL,
-    ver             INTEGER NOT NULL,
-    dty             INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    ls              INTEGER NOT NULL,
-    conf            TEXT NOT NULL,
-    models          TEXT NOT NULL,
-    decks           TEXT NOT NULL,
-    dconf           TEXT NOT NULL,
-    tags            TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS notes (
-    id              INTEGER PRIMARY KEY,
-    guid            TEXT NOT NULL,
-    mid             INTEGER NOT NULL,
-    mod             INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    tags            TEXT NOT NULL,
-    flds            TEXT NOT NULL,
-    sfld            TEXT NOT NULL,
-    csum            INTEGER NOT NULL,
-    flags           INTEGER NOT NULL,
-    data            TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS cards (
-    id              INTEGER PRIMARY KEY,
-    nid             INTEGER NOT NULL,
-    did             INTEGER NOT NULL,
-    ord             INTEGER NOT NULL,
-    mod             INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    type            INTEGER NOT NULL,
-    queue           INTEGER NOT NULL,
-    due             INTEGER NOT NULL,
-    ivl             INTEGER NOT NULL,
-    factor          INTEGER NOT NULL,
-    reps            INTEGER NOT NULL,
-    lapses          INTEGER NOT NULL,
-    left            INTEGER NOT NULL,
-    odue            INTEGER NOT NULL,
-    odid            INTEGER NOT NULL,
-    flags           INTEGER NOT NULL,
-    data            TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS revlog (
-    id              INTEGER PRIMARY KEY,
-    cid             INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    ease            INTEGER NOT NULL,
-    ivl             INTEGER NOT NULL,
-    lastIvl         INTEGER NOT NULL,
-    factor          INTEGER NOT NULL,
-    time            INTEGER NOT NULL,
-    type            INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS graves (
-    oid             INTEGER NOT NULL,
-    type            INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    PRIMARY KEY (oid, type)
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS config (
-    key             TEXT NOT NULL PRIMARY KEY,
-    usn             INTEGER NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    val             BLOB NOT NULL
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS deck_config (
-    id              INTEGER PRIMARY KEY,
-    name            TEXT NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    config          BLOB NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS decks (
-    id              INTEGER PRIMARY KEY,
-    name            TEXT NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    common          BLOB NOT NULL,
-    kind            BLOB NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS notetypes (
-    id              INTEGER PRIMARY KEY,
-    name            TEXT NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    config          BLOB NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS fields (
-    ntid            INTEGER NOT NULL,
-    ord             INTEGER NOT NULL,
-    name            TEXT NOT NULL,
-    config          BLOB NOT NULL,
-    PRIMARY KEY (ntid, ord)
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS templates (
-    ntid            INTEGER NOT NULL,
-    ord             INTEGER NOT NULL,
-    name            TEXT NOT NULL,
-    mtime_secs      INTEGER NOT NULL,
-    usn             INTEGER NOT NULL,
-    config          BLOB NOT NULL,
-    PRIMARY KEY (ntid, ord)
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS tags (
-    tag             TEXT NOT NULL PRIMARY KEY,
-    usn             INTEGER NOT NULL,
-    collapsed       INTEGER NOT NULL,
-    config          BLOB
-) WITHOUT ROWID, STRICT;
-
-CREATE INDEX IF NOT EXISTS ix_notes_usn ON notes (usn);
-CREATE INDEX IF NOT EXISTS ix_cards_usn ON cards (usn);
-CREATE INDEX IF NOT EXISTS ix_revlog_usn ON revlog (usn);
-CREATE INDEX IF NOT EXISTS ix_cards_nid ON cards (nid);
-CREATE INDEX IF NOT EXISTS ix_cards_sched ON cards (did, queue, due);
-CREATE INDEX IF NOT EXISTS ix_revlog_cid ON revlog (cid);
-CREATE INDEX IF NOT EXISTS ix_notes_csum ON notes (csum);
+CREATE TABLE col (
+  id integer PRIMARY KEY,
+  crt integer NOT NULL,
+  mod integer NOT NULL,
+  scm integer NOT NULL,
+  ver integer NOT NULL,
+  dty integer NOT NULL,
+  usn integer NOT NULL,
+  ls integer NOT NULL,
+  conf text NOT NULL,
+  models text NOT NULL,
+  decks text NOT NULL,
+  dconf text NOT NULL,
+  tags text NOT NULL
+);
+CREATE TABLE notes (
+  id integer PRIMARY KEY,
+  guid text NOT NULL,
+  mid integer NOT NULL,
+  mod integer NOT NULL,
+  usn integer NOT NULL,
+  tags text NOT NULL,
+  flds text NOT NULL,
+  sfld integer NOT NULL,
+  csum integer NOT NULL,
+  flags integer NOT NULL,
+  data text NOT NULL
+);
+CREATE TABLE cards (
+  id integer PRIMARY KEY,
+  nid integer NOT NULL,
+  did integer NOT NULL,
+  ord integer NOT NULL,
+  mod integer NOT NULL,
+  usn integer NOT NULL,
+  type integer NOT NULL,
+  queue integer NOT NULL,
+  due integer NOT NULL,
+  ivl integer NOT NULL,
+  factor integer NOT NULL,
+  reps integer NOT NULL,
+  lapses integer NOT NULL,
+  left integer NOT NULL,
+  odue integer NOT NULL,
+  odid integer NOT NULL,
+  flags integer NOT NULL,
+  data text NOT NULL
+);
+CREATE TABLE revlog (
+  id integer PRIMARY KEY,
+  cid integer NOT NULL,
+  usn integer NOT NULL,
+  ease integer NOT NULL,
+  ivl integer NOT NULL,
+  lastIvl integer NOT NULL,
+  factor integer NOT NULL,
+  time integer NOT NULL,
+  type integer NOT NULL
+);
+CREATE INDEX ix_notes_usn ON notes (usn);
+CREATE INDEX ix_cards_usn ON cards (usn);
+CREATE INDEX ix_revlog_usn ON revlog (usn);
+CREATE INDEX ix_cards_nid ON cards (nid);
+CREATE INDEX ix_cards_sched ON cards (did, queue, due);
+CREATE INDEX ix_revlog_cid ON revlog (cid);
+CREATE INDEX ix_notes_csum ON notes (csum);
+CREATE TABLE deck_config (
+  id integer PRIMARY KEY NOT NULL,
+  name text NOT NULL COLLATE unicase,
+  mtime_secs integer NOT NULL,
+  usn integer NOT NULL,
+  config blob NOT NULL
+);
+CREATE TABLE config (
+  KEY text NOT NULL PRIMARY KEY,
+  usn integer NOT NULL,
+  mtime_secs integer NOT NULL,
+  val blob NOT NULL
+) without rowid;
+CREATE TABLE fields (
+  ntid integer NOT NULL,
+  ord integer NOT NULL,
+  name text NOT NULL COLLATE unicase,
+  config blob NOT NULL,
+  PRIMARY KEY (ntid, ord)
+) without rowid;
+CREATE UNIQUE INDEX idx_fields_name_ntid ON fields (name, ntid);
+CREATE TABLE templates (
+  ntid integer NOT NULL,
+  ord integer NOT NULL,
+  name text NOT NULL COLLATE unicase,
+  mtime_secs integer NOT NULL,
+  usn integer NOT NULL,
+  config blob NOT NULL,
+  PRIMARY KEY (ntid, ord)
+) without rowid;
+CREATE UNIQUE INDEX idx_templates_name_ntid ON templates (name, ntid);
+CREATE INDEX idx_templates_usn ON templates (usn);
+CREATE TABLE notetypes (
+  id integer NOT NULL PRIMARY KEY,
+  name text NOT NULL COLLATE unicase,
+  mtime_secs integer NOT NULL,
+  usn integer NOT NULL,
+  config blob NOT NULL
+);
+CREATE UNIQUE INDEX idx_notetypes_name ON notetypes (name);
+CREATE INDEX idx_notetypes_usn ON notetypes (usn);
+CREATE TABLE decks (
+  id integer PRIMARY KEY NOT NULL,
+  name text NOT NULL COLLATE unicase,
+  mtime_secs integer NOT NULL,
+  usn integer NOT NULL,
+  common blob NOT NULL,
+  kind blob NOT NULL
+);
+CREATE UNIQUE INDEX idx_decks_name ON decks (name);
+CREATE INDEX idx_notes_mid ON notes (mid);
+CREATE INDEX idx_cards_odid ON cards (odid)
+WHERE odid != 0;
+CREATE TABLE tags (
+  tag text NOT NULL PRIMARY KEY COLLATE unicase,
+  usn integer NOT NULL,
+  collapsed boolean NOT NULL,
+  config blob NULL
+) without rowid;
+CREATE TABLE graves (
+  oid integer NOT NULL,
+  type integer NOT NULL,
+  usn integer NOT NULL,
+  PRIMARY KEY (oid, type)
+) WITHOUT ROWID;
+CREATE INDEX idx_graves_pending ON graves (usn);
 """
 
 _BASE91_CHARS = (
@@ -224,6 +224,24 @@ def decode_varint(buf: bytes, offset: int = 0) -> Tuple[int, int]:
 def _encode_proto_bytes_field(field_num: int, payload: bytes) -> bytes:
     tag = encode_varint((field_num << 3) | 2)
     return tag + encode_varint(len(payload)) + payload
+
+
+def _encode_proto_string_field(field_num: int, value: str) -> bytes:
+    return _encode_proto_bytes_field(field_num, value.encode("utf-8")) if value else b""
+
+
+def encode_template_config(qfmt: str, afmt: str) -> bytes:
+    """`Notetype.Template.Config` with q_format (1) and a_format (2)."""
+    return _encode_proto_string_field(1, qfmt) + _encode_proto_string_field(2, afmt)
+
+
+# `Deck.KindContainer { normal: Normal { config_id: 1 } }`.
+NORMAL_DECK_KIND_DEFAULT_CONF = b"\x0a\x02\x08\x01"
+
+
+def native_deck_name(human: str) -> str:
+    """Schema v18 stores deck names with \x1f between components."""
+    return "\x1f".join(part.strip() or "blank" for part in human.split("::"))
 
 
 def encode_package_metadata(version: int = 3, extra_bytes: bytes = b"") -> bytes:
@@ -568,12 +586,12 @@ def build_schema_v18_sqlite_bytes(
     else:
         note_specs = list(notes)
 
-    conn = sqlite3.connect(str(db_path))
+    conn = connect_anki(str(db_path))
     try:
         conn.executescript(SCHEMA_V18_DDL)
         conn.execute(
             "INSERT INTO col (id, crt, mod, scm, ver, dty, usn, ls, conf, models, decks, dconf, tags) "
-            "VALUES (1, ?, ?, ?, ?, 0, 0, 0, '{}', '{}', '{}', '{}', '{}')",
+            "VALUES (1, ?, ?, ?, ?, 0, 0, 0, '', '', '', '', '')",
             (clock_secs, clock_ms, clock_ms, ANKI_SCHEMA_VERSION),
         )
         conn.execute(
@@ -581,9 +599,10 @@ def build_schema_v18_sqlite_bytes(
             (clock_secs,),
         )
         for did, dname in deck_list:
+            # Native names separate components with \x1f; an empty kind container is invalid.
             conn.execute(
-                "INSERT INTO decks (id, name, mtime_secs, usn, common, kind) VALUES (?, ?, ?, 0, X'', X'')",
-                (did, dname, clock_secs),
+                "INSERT INTO decks (id, name, mtime_secs, usn, common, kind) VALUES (?, ?, ?, 0, X'', ?)",
+                (did, native_deck_name(dname), clock_secs, NORMAL_DECK_KIND_DEFAULT_CONF),
             )
 
         nt_map: Dict[int, Dict[str, Any]] = {}
@@ -600,7 +619,7 @@ def build_schema_v18_sqlite_bytes(
                     (ntid, ord_idx, fname),
                 )
             for ord_idx, tpl in enumerate(nt["templates"]):
-                tpl_blob = json.dumps(tpl, sort_keys=True).encode("utf-8")
+                tpl_blob = encode_template_config(tpl.get("qfmt", ""), tpl.get("afmt", ""))
                 conn.execute(
                     "INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config) "
                     "VALUES (?, ?, ?, ?, 0, ?)",
