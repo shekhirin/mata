@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::time::Duration;
 
 use rusqlite::backup::Backup;
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::collection::{
@@ -614,6 +614,11 @@ pub fn apply_graves(col: &mut Collection, graves: &GraveBatch) -> MataResult<()>
     Ok(())
 }
 
+/// Merges a peer's unchunked changes with upstream's rules: an incoming object
+/// replaces the stored one unless the stored copy is newer; a newer notetype
+/// whose field or template count differs means the peers diverged in schema,
+/// which only a full sync can resolve; names that collide with a different
+/// object get `+` appended (the name columns are unique); tags are only added.
 pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataResult<()> {
     let tx = col.anki_connection_mut().unchecked_transaction()?;
 
@@ -625,7 +630,7 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
                 |r| r.get(0),
             )
             .optional()?;
-        if existing_mtime.is_none_or(|m| dc.mtime_secs >= m) {
+        if existing_mtime.is_none_or(|m| m <= dc.mtime_secs) {
             tx.execute(
                 "INSERT OR REPLACE INTO deck_config (id, name, mtime_secs, usn, config)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -640,24 +645,21 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
                 r.get(0)
             })
             .optional()?;
-        if existing_mtime.is_none_or(|m| deck.mtime_secs >= m) {
+        if existing_mtime.is_none_or(|m| m <= deck.mtime_secs) {
+            let name = unique_name(&tx, "decks", deck.id, &deck.name)?;
             tx.execute(
                 "INSERT OR REPLACE INTO decks (id, name, mtime_secs, usn, common, kind)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (
-                    deck.id,
-                    &deck.name,
-                    deck.mtime_secs,
-                    deck.usn,
-                    &deck.common,
-                    &deck.kind,
-                ),
+                (deck.id, &name, deck.mtime_secs, deck.usn, &deck.common, &deck.kind),
             )?;
         }
     }
 
-    let mut accepted_ntids = BTreeSet::new();
     for nt in &changes.notetypes {
+        let incoming_fields: Vec<&SyncFieldRow> =
+            changes.fields.iter().filter(|f| f.ntid == nt.id).collect();
+        let incoming_templates: Vec<&SyncTemplateRow> =
+            changes.templates.iter().filter(|t| t.ntid == nt.id).collect();
         let existing_mtime: Option<i64> = tx
             .query_row(
                 "SELECT mtime_secs FROM notetypes WHERE id = ?1",
@@ -665,73 +667,62 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
                 |r| r.get(0),
             )
             .optional()?;
-        if existing_mtime.is_none_or(|m| nt.mtime_secs >= m) {
-            tx.execute(
-                "INSERT OR REPLACE INTO notetypes (id, name, mtime_secs, usn, config)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                (nt.id, &nt.name, nt.mtime_secs, nt.usn, &nt.config),
-            )?;
-            accepted_ntids.insert(nt.id);
+        if let Some(existing) = existing_mtime {
+            if existing > nt.mtime_secs {
+                continue;
+            }
+            let count = |table: &str| -> MataResult<usize> {
+                let n: i64 = tx.query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE ntid = ?1"),
+                    [nt.id],
+                    |r| r.get(0),
+                )?;
+                Ok(usize::try_from(n).unwrap_or(usize::MAX))
+            };
+            if count("fields")? != incoming_fields.len()
+                || count("templates")? != incoming_templates.len()
+            {
+                return Err(MataError::InvalidInput(format!(
+                    "notetype {} schema changed; a full sync is required",
+                    nt.id
+                )));
+            }
         }
-    }
-
-    for field in &changes.fields {
-        if accepted_ntids.contains(&field.ntid) {
+        let name = unique_name(&tx, "notetypes", nt.id, &nt.name)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO notetypes (id, name, mtime_secs, usn, config)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (nt.id, &name, nt.mtime_secs, nt.usn, &nt.config),
+        )?;
+        // Positions are the ords, and names are unique per notetype, so the old
+        // rows must go before the new ones arrive.
+        tx.execute("DELETE FROM fields WHERE ntid = ?1", [nt.id])?;
+        tx.execute("DELETE FROM templates WHERE ntid = ?1", [nt.id])?;
+        for field in incoming_fields {
             tx.execute(
-                "INSERT OR REPLACE INTO fields (ntid, ord, name, config)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO fields (ntid, ord, name, config) VALUES (?1, ?2, ?3, ?4)",
                 (field.ntid, field.ord, &field.name, &field.config),
             )?;
         }
-    }
-
-    for tpl in &changes.templates {
-        let existing_mtime: Option<i64> = tx
-            .query_row(
-                "SELECT mtime_secs FROM templates WHERE ntid = ?1 AND ord = ?2",
-                (tpl.ntid, tpl.ord),
-                |r| r.get(0),
-            )
-            .optional()?;
-        if accepted_ntids.contains(&tpl.ntid)
-            || existing_mtime.is_none_or(|m| tpl.mtime_secs >= m)
-        {
+        for tpl in incoming_templates {
             tx.execute(
-                "INSERT OR REPLACE INTO templates (ntid, ord, name, mtime_secs, usn, config)
+                "INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (
-                    tpl.ntid,
-                    tpl.ord,
-                    &tpl.name,
-                    tpl.mtime_secs,
-                    tpl.usn,
-                    &tpl.config,
-                ),
+                (tpl.ntid, tpl.ord, &tpl.name, tpl.mtime_secs, tpl.usn, &tpl.config),
             )?;
         }
     }
 
     for cfg in &changes.config {
-        let existing_mtime: Option<i64> = tx
-            .query_row(
-                "SELECT mtime_secs FROM config WHERE key = ?1",
-                [&cfg.key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if existing_mtime.is_none_or(|m| cfg.mtime_secs >= m) {
-            tx.execute(
-                "INSERT OR REPLACE INTO config (key, usn, mtime_secs, val)
-                 VALUES (?1, ?2, ?3, ?4)",
-                (&cfg.key, cfg.usn, cfg.mtime_secs, &cfg.val),
-            )?;
-        }
+        tx.execute(
+            "INSERT OR REPLACE INTO config (KEY, usn, mtime_secs, val) VALUES (?1, ?2, ?3, ?4)",
+            (&cfg.key, cfg.usn, cfg.mtime_secs, &cfg.val),
+        )?;
     }
 
     for tag in &changes.tags {
         tx.execute(
-            "INSERT OR REPLACE INTO tags (tag, usn, collapsed, config)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, ?2, ?3, ?4)",
             (&tag.tag, tag.usn, tag.collapsed, &tag.config),
         )?;
     }
@@ -739,6 +730,25 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
     tx.commit()?;
     col.refresh_id_floor()?;
     Ok(())
+}
+
+/// Upstream's `ensure_*_name_unique`: append `+` while another object owns the
+/// name. The comparison uses the column's `unicase` collation.
+fn unique_name(conn: &Connection, table: &str, id: i64, name: &str) -> MataResult<String> {
+    let mut candidate = name.to_string();
+    loop {
+        let taken: Option<i64> = conn
+            .query_row(
+                &format!("SELECT id FROM {table} WHERE name = ?1 AND id != ?2 LIMIT 1"),
+                (&candidate, id),
+                |r| r.get(0),
+            )
+            .optional()?;
+        if taken.is_none() {
+            return Ok(candidate);
+        }
+        candidate.push('+');
+    }
 }
 
 pub fn apply_chunk(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()> {
@@ -986,6 +996,19 @@ pub fn replace_from_sqlite_bytes(col: &mut Collection, sqlite_bytes: &[u8]) -> M
         ));
     }
 
+    // Upstream keeps collections in WAL mode and uploads the checkpointed file
+    // as-is, so its header (bytes 18-19, write/read format version) says WAL,
+    // which an in-memory database cannot open. With no -wal file the pages are
+    // complete; the legacy rollback-journal values make the image openable.
+    let mut owned;
+    let sqlite_bytes = if sqlite_bytes.get(18..20) == Some(&[2, 2]) {
+        owned = sqlite_bytes.to_vec();
+        owned[18] = 1;
+        owned[19] = 1;
+        owned.as_slice()
+    } else {
+        sqlite_bytes
+    };
     let mut mem_src = open_anki_in_memory()?;
     mem_src.deserialize_read_exact(
         rusqlite::MAIN_DB,
