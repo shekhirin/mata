@@ -10,7 +10,7 @@ publish = false
 default = []
 core-api = ["dep:mata-core", "dep:prost", "dep:rusqlite"]
 scheduler-api = ["dep:mata-scheduler", "dep:mata-core"]
-metal-api = []
+metal-api = ["scheduler-api", "dep:mata-metal"]
 full = ["core-api", "scheduler-api"]
 
 [dependencies]
@@ -19,5 +19,6 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 zstd = { version = "0.13", default-features = false, features = ["arrays"] }
 mata-core = { path = "../../crates/mata-core", optional = true }
 mata-scheduler = { path = "../../crates/mata-scheduler", optional = true }
+mata-metal = { path = "../../crates/mata-metal", optional = true }
 prost = { version = "0.13", default-features = false, features = ["derive", "std"], optional = true }
 rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "serialize", "backup"], optional = true }

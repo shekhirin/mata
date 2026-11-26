@@ -45,7 +45,6 @@ md-5 = { version = "0.10", default-features = false, features = ["std"] }
 regex = { version = "1.13", default-features = false, features = ["std", "perf-literal", "unicode-case", "unicode-perl", "unicode-gencat"] }
 unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
 cc = { version = "1.11", default-features = false }
-half = { version = "=2.6.0", default-features = false, features = ["alloc", "std"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

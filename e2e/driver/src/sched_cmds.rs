@@ -41,7 +41,7 @@ mod enabled {
 
     fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
         let clean = s.trim();
-        if clean.len() % 2 != 0 {
+        if !clean.len().is_multiple_of(2) {
             return Err("hex string length must be even".to_string());
         }
         let mut out = Vec::with_capacity(clean.len() / 2);
@@ -284,6 +284,104 @@ mod enabled {
         }))
     }
 
+    #[cfg(feature = "metal-api")]
+    mod metal {
+        use std::process::ExitCode;
+
+        use mata_metal::{MetalBackend, max_abs_diff};
+        use mata_scheduler::{
+            ComputeBackend, CpuBackend, Head, StateBatch, WeightPackage, validate_batch,
+        };
+        use serde::Deserialize;
+
+        use super::{map_mata_err, read_weight_bytes};
+        use crate::{emit_err, emit_ok, read_stdin_json};
+
+        #[derive(Deserialize)]
+        struct MetalReq {
+            weights_path: Option<String>,
+            weights_hex: Option<String>,
+            card_ids: Vec<i64>,
+            elapsed_days: Vec<f32>,
+            #[serde(default)]
+            mode: Option<String>,
+            #[serde(default)]
+            tolerance: Option<f32>,
+        }
+
+        fn load(req: &MetalReq) -> Result<WeightPackage, ExitCode> {
+            let bytes = read_weight_bytes(req.weights_path.as_deref(), req.weights_hex.as_deref())
+                .map_err(|e| emit_err("DriverInput", e))?;
+            WeightPackage::from_bytes(&bytes).map_err(map_mata_err)
+        }
+
+        pub fn score() -> ExitCode {
+            let req: MetalReq = match read_stdin_json() {
+                Ok(v) => v,
+                Err(e) => return emit_err("DriverInput", e),
+            };
+            let pkg = match load(&req) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            // Reject bad batches before paying for device setup and shader compilation.
+            if let Err(e) = validate_batch(req.card_ids.len(), &req.elapsed_days) {
+                return map_mata_err(e);
+            }
+            let backend = match MetalBackend::new(pkg) {
+                Ok(b) => b,
+                Err(e) => return map_mata_err(e),
+            };
+            match backend.score_batch(&req.card_ids, &req.elapsed_days) {
+                Ok(scores) => emit_ok(serde_json::json!({
+                    "backend": backend.name(),
+                    "scores": scores,
+                })),
+                Err(e) => map_mata_err(e),
+            }
+        }
+
+        pub fn parity() -> ExitCode {
+            let req: MetalReq = match read_stdin_json() {
+                Ok(v) => v,
+                Err(e) => return emit_err("DriverInput", e),
+            };
+            let head = match req.mode.as_deref().unwrap_or("instant") {
+                "instant" => Head::Instant,
+                "curve" => Head::Curve,
+                other => return emit_err("InvalidInput", format!("unknown parity mode {other}")),
+            };
+            let pkg = match load(&req) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            if let Err(e) = validate_batch(req.card_ids.len(), &req.elapsed_days) {
+                return map_mata_err(e);
+            }
+            let cpu = CpuBackend::new(pkg.clone());
+            let gpu = match MetalBackend::new(pkg) {
+                Ok(b) => b,
+                Err(e) => return map_mata_err(e),
+            };
+            let cpu_out = match cpu.predict(StateBatch::Zero, &req.elapsed_days, head) {
+                Ok(v) => v,
+                Err(e) => return map_mata_err(e),
+            };
+            let gpu_out = match gpu.predict(StateBatch::Zero, &req.elapsed_days, head) {
+                Ok(v) => v,
+                Err(e) => return map_mata_err(e),
+            };
+            let diff = max_abs_diff(&cpu_out, &gpu_out);
+            emit_ok(serde_json::json!({
+                "mode": head,
+                "count": req.card_ids.len(),
+                "max_abs_diff": diff,
+                "tolerance": req.tolerance,
+                "within_tolerance": req.tolerance.map(|t| diff <= t),
+            }))
+        }
+    }
+
     fn cmd_metal_score() -> ExitCode {
         #[cfg(not(feature = "metal-api"))]
         {
@@ -294,8 +392,7 @@ mod enabled {
         }
         #[cfg(feature = "metal-api")]
         {
-            // Wired once M2 creates crates/mata-metal.
-            emit_err("FeatureNotEnabled", "metal-api not linked")
+            metal::score()
         }
     }
 
@@ -309,7 +406,7 @@ mod enabled {
         }
         #[cfg(feature = "metal-api")]
         {
-            emit_err("FeatureNotEnabled", "metal-api not linked")
+            metal::parity()
         }
     }
 
