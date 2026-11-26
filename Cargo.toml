@@ -50,6 +50,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.6", default-features = false, features = ["cors"] }
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 hyper = { version = "1.7", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 http = { version = "1.3", default-features = false, features = ["std"] }

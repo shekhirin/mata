@@ -4,10 +4,41 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
-[lints]
-workspace = true
+[lib]
+# `staticlib` is linked into MataCoreFFI.xcframework; `cdylib` is what `uniffi-bindgen`
+# reads in library mode to generate the Swift bindings; `lib` serves Rust tests.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# Pulls clap/cargo_metadata only for the binding generator, never into app binaries.
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+# Spelled out instead of `workspace = true`: UniFFI's `setup_scaffolding!` and export macros
+# expand to `extern "C"` shims containing `unsafe`, which a workspace-wide `forbid` rejects
+# (and `forbid` cannot be relaxed per item). Handwritten code in this crate stays unsafe-free:
+# `deny` still rejects any `unsafe` we write ourselves; only macro output is allowed.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"
 
 [dependencies]
+mata-ankiconnect.workspace = true
 mata-core.workspace = true
 mata-scheduler.workspace = true
 mata-sync.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
