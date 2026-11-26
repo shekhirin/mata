@@ -10,6 +10,10 @@ workspace = true
 [dependencies]
 axum.workspace = true
 base64.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 mata-core.workspace = true
 md-5.workspace = true
 serde.workspace = true
@@ -19,8 +23,4 @@ tokio.workspace = true
 tower-http.workspace = true
 
 [dev-dependencies]
-http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 tower.workspace = true

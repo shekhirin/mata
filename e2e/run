@@ -35,9 +35,11 @@ if [ -z "$PY" ]; then
 fi
 
 PY_DIR="$(dirname "$PY")"
+# Append, never prepend: the fallback interpreter lives in /usr/bin, and putting that
+# first would shadow the Nix cc-wrapper with Apple's cc, dropping NIX_LDFLAGS (libiconv).
 case ":${PATH:-}:" in
     *":${PY_DIR}:"*) ;;
-    *) export PATH="${PY_DIR}${PATH:+:$PATH}" ;;
+    *) export PATH="${PATH:+$PATH:}${PY_DIR}" ;;
 esac
 
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:$PYTHONPATH}"

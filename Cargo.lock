@@ -523,9 +523,11 @@ dependencies = [
 name = "mata-server"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "mata-ankiconnect",
  "mata-core",
  "mata-sync",
+ "tokio",
 ]
 
 [[package]]

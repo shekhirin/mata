@@ -381,6 +381,77 @@ impl Collection {
         Ok(decks)
     }
 
+    /// Adds Anki's stock notetypes, mirroring what Anki creates for a brand-new collection.
+    ///
+    /// Callers invoke this only when they create a collection: AnkiConnect clients
+    /// (Yomitan, Hoshi Reader) and official Anki clients assume `Basic` and `Cloze`
+    /// exist, but re-adding them to an existing collection would duplicate user data.
+    pub fn add_stock_notetypes(&mut self, clock: &dyn Clock) -> MataResult<Vec<NotetypeRecord>> {
+        const BASIC_ANSWER: &str = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}";
+        const REVERSE_ANSWER: &str = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Front}}";
+        let tpl = |name: &str, qfmt: &str, afmt: &str| TemplateSpec {
+            name: name.to_string(),
+            qfmt: qfmt.to_string(),
+            afmt: afmt.to_string(),
+        };
+        let front_back = ["Front".to_string(), "Back".to_string()];
+        let stock: [(&str, Vec<String>, Vec<TemplateSpec>); 5] = [
+            (
+                "Basic",
+                front_back.to_vec(),
+                vec![tpl("Card 1", "{{Front}}", BASIC_ANSWER)],
+            ),
+            (
+                "Basic (and reversed card)",
+                front_back.to_vec(),
+                vec![
+                    tpl("Card 1", "{{Front}}", BASIC_ANSWER),
+                    tpl("Card 2", "{{Back}}", REVERSE_ANSWER),
+                ],
+            ),
+            (
+                "Basic (optional reversed card)",
+                vec![
+                    "Front".to_string(),
+                    "Back".to_string(),
+                    "Add Reverse".to_string(),
+                ],
+                vec![
+                    tpl("Card 1", "{{Front}}", BASIC_ANSWER),
+                    tpl(
+                        "Card 2",
+                        "{{#Add Reverse}}{{Back}}{{/Add Reverse}}",
+                        REVERSE_ANSWER,
+                    ),
+                ],
+            ),
+            (
+                "Basic (type in the answer)",
+                front_back.to_vec(),
+                vec![tpl(
+                    "Card 1",
+                    "{{Front}}\n\n{{type:Back}}",
+                    "{{Front}}\n\n<hr id=answer>\n\n{{type:Back}}",
+                )],
+            ),
+            (
+                "Cloze",
+                vec!["Text".to_string(), "Back Extra".to_string()],
+                vec![tpl(
+                    "Cloze",
+                    "{{cloze:Text}}",
+                    "{{cloze:Text}}<br>\n{{Back Extra}}",
+                )],
+            ),
+        ];
+
+        let mut created = Vec::with_capacity(stock.len());
+        for (name, fields, templates) in &stock {
+            created.push(self.create_notetype(name, fields, templates, clock)?);
+        }
+        Ok(created)
+    }
+
     pub fn create_notetype(
         &mut self,
         name: &str,
