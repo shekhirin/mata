@@ -7,3 +7,5 @@ result-*
 .DS_Store
 apple/.build/
 apple/.swiftpm/
+__pycache__/
+*.pyc

@@ -1,0 +1,47 @@
+{
+  "corpus_name": "hoshi_reader_epub_mining_offline",
+  "origin": "app://hoshi-reader",
+  "parent_deck": "Japanese::Reading",
+  "child_deck": "Japanese::Reading::Novels",
+  "model_name": "Lapis",
+  "notes": [
+    {
+      "Expression": "木漏れ日",
+      "ExpressionReading": "こもれび",
+      "ExpressionFurigana": "木[こ]漏[も]れ 日[び]",
+      "Sentence": "森の中で木漏れ日を浴びて歩いた。",
+      "Glossary": "sunlight filtering through trees",
+      "tags": ["hoshi-reader", "novel"],
+      "word_audio_b64": "SUQzAwAAAGtvbW9yZWJp",
+      "word_audio_name": "hoshi_komorebi.mp3",
+      "picture_b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "picture_name": "hoshi_cover_01.png"
+    },
+    {
+      "Expression": "雰囲気",
+      "ExpressionReading": "ふんいき",
+      "ExpressionFurigana": "雰[ふん]囲[い]気[き]",
+      "Sentence": "この店は落ち着いた雰囲気がある。",
+      "Glossary": "atmosphere; mood",
+      "tags": ["hoshi-reader", "novel"],
+      "word_audio_b64": "SUQzAwAAAGZ1bmlraQ==",
+      "word_audio_name": "hoshi_funiki.mp3",
+      "picture_b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "picture_name": "hoshi_cover_02.png"
+    }
+  ],
+  "duplicate_scope_checks": [
+    {
+      "desc": "checkChildren=true on parent deck rejects note already in child deck",
+      "deckName": "Japanese::Reading",
+      "checkChildren": true,
+      "expect_can_add": false
+    },
+    {
+      "desc": "checkChildren=false on parent deck allows note only in child deck",
+      "deckName": "Japanese::Reading",
+      "checkChildren": false,
+      "expect_can_add": true
+    }
+  ]
+}

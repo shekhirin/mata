@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "mata-e2e-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+core-api = ["dep:mata-core", "dep:prost", "dep:rusqlite"]
+scheduler-api = ["dep:mata-scheduler", "dep:mata-core"]
+metal-api = []
+full = ["core-api", "scheduler-api"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+zstd = { version = "0.13", default-features = false, features = ["arrays"] }
+mata-core = { path = "../../crates/mata-core", optional = true }
+mata-scheduler = { path = "../../crates/mata-scheduler", optional = true }
+prost = { version = "0.13", default-features = false, features = ["derive", "std"], optional = true }
+rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "serialize", "backup"], optional = true }

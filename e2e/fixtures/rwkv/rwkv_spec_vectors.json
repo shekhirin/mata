@@ -1,0 +1,38 @@
+{
+  "spec": "JSchoreels/anki-rwkv",
+  "weight_formats": ["F32", "Int8", "T24"],
+  "tolerances": {
+    "F32": 1e-4,
+    "Int8": 1e-3,
+    "T24": 1e-3
+  },
+  "model_configs": [
+    {"name": "tiny", "d_model": 32, "n_layer": 2, "t24_rank": 2},
+    {"name": "small", "d_model": 64, "n_layer": 4, "t24_rank": 4},
+    {"name": "big", "d_model": 128, "n_layer": 6, "t24_rank": 4}
+  ],
+  "input_feature_names": ["IL", "FIL", "G", "SR", "AT"],
+  "sample_review_histories": [
+    {
+      "card_id": 1001,
+      "scope_id": 1,
+      "events": [
+        {"il": 0.0, "fil": 0.0, "grade": 3, "sr": 1, "at": 0.0},
+        {"il": 1.0, "fil": 1.0, "grade": 3, "sr": 1, "at": 1.0},
+        {"il": 4.0, "fil": 1.0, "grade": 4, "sr": 1, "at": 5.0},
+        {"il": 10.0, "fil": 1.0, "grade": 1, "sr": 2, "at": 15.0}
+      ],
+      "query_elapsed_days": [1.0, 7.0, 30.0]
+    },
+    {
+      "card_id": 1002,
+      "scope_id": 2,
+      "events": [
+        {"il": 0.0, "fil": 0.0, "grade": 4, "sr": 1, "at": 0.0},
+        {"il": 5.0, "fil": 5.0, "grade": 3, "sr": 1, "at": 5.0}
+      ],
+      "query_elapsed_days": [0.0, 1e-5, 10000.0]
+    }
+  ],
+  "batch_sizes_for_parity": [1, 31, 97, 256, 257, 1000, 1025]
+}

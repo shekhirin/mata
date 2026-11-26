@@ -1,0 +1,103 @@
+{
+  "spec": "FSRS-5",
+  "default_weights": [
+    0.40255,
+    1.18385,
+    3.173,
+    15.69105,
+    7.1949,
+    0.5345,
+    1.4604,
+    0.0046,
+    1.54575,
+    0.1192,
+    1.01925,
+    1.9395,
+    0.11,
+    0.29605,
+    2.2698,
+    0.2315,
+    2.9898,
+    0.51655,
+    0.6621
+  ],
+  "tolerance": 1e-5,
+  "forgetting_curve_identity": {
+    "elapsed_days": 5.0,
+    "stability": 5.0,
+    "expected_retrievability": 0.9
+  },
+  "init_by_rating": {
+    "1": {
+      "stability": 0.40255,
+      "difficulty": 7.1949,
+      "retrievability": 1.0,
+      "interval_days": 1.0
+    },
+    "2": {
+      "stability": 1.18385,
+      "difficulty": 6.488305268471453,
+      "retrievability": 1.0,
+      "interval_days": 1.0
+    },
+    "3": {
+      "stability": 3.173,
+      "difficulty": 5.282434422319005,
+      "retrievability": 1.0,
+      "interval_days": 3.0
+    },
+    "4": {
+      "stability": 15.69105,
+      "difficulty": 3.2245015893713678,
+      "retrievability": 1.0,
+      "interval_days": 16.0
+    }
+  },
+  "review_sequence": [
+    {
+      "step": 1,
+      "rating": 3,
+      "elapsed_days": 0.0,
+      "expected_stability": 3.173,
+      "expected_difficulty": 5.282434422319005,
+      "expected_retrievability": 1.0,
+      "expected_interval_days": 3.0
+    },
+    {
+      "step": 2,
+      "rating": 3,
+      "elapsed_days": 3.0,
+      "expected_stability": 10.73892584613159,
+      "expected_difficulty": 5.272967931287446,
+      "expected_retrievability": 0.9046982108893272,
+      "expected_interval_days": 11.0
+    },
+    {
+      "step": 3,
+      "rating": 1,
+      "elapsed_days": 10.0,
+      "expected_stability": 2.146380692406721,
+      "expected_difficulty": 6.790567694566929,
+      "expected_retrievability": 0.9059414190992712,
+      "expected_interval_days": 2.0
+    },
+    {
+      "step": 4,
+      "rating": 3,
+      "elapsed_days": 1.0,
+      "expected_stability": 4.19197137208953,
+      "expected_difficulty": 6.774163790483029,
+      "expected_retrievability": 0.9494637037668767,
+      "expected_interval_days": 4.0
+    },
+    {
+      "step": 5,
+      "rating": 3,
+      "elapsed_days": 0.0,
+      "expected_stability": 5.901336630631476,
+      "expected_difficulty": 6.7578353443579156,
+      "expected_retrievability": 1.0,
+      "expected_interval_days": 6.0
+    }
+  ]
+}

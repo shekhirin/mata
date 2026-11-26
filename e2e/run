@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+is_working_python3() {
+    local candidate="$1"
+    [ -n "$candidate" ] && [ "$("$candidate" -c 'import sys; assert sys.version_info >= (3, 9); print("PY_OK")' 2>/dev/null || true)" = "PY_OK" ]
+}
+
+PY=""
+if command -v python3 >/dev/null 2>&1; then
+    CANDIDATE="$(command -v python3)"
+    if is_working_python3 "$CANDIDATE"; then
+        PY="$CANDIDATE"
+    fi
+fi
+
+if [ -z "$PY" ]; then
+    for fallback in \
+        "/Library/Developer/CommandLineTools/usr/bin/python3" \
+        "/usr/bin/python3"
+    do
+        if [ -x "$fallback" ] && is_working_python3 "$fallback"; then
+            PY="$fallback"
+            break
+        fi
+    done
+fi
+
+if [ -z "$PY" ]; then
+    echo "e2e/run: error: no working Python >= 3.9 interpreter found on PATH or standard macOS CLT paths" >&2
+    exit 127
+fi
+
+PY_DIR="$(dirname "$PY")"
+case ":${PATH:-}:" in
+    *":${PY_DIR}:"*) ;;
+    *) export PATH="${PY_DIR}${PATH:+:$PATH}" ;;
+esac
+
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" "$REPO_ROOT/e2e/lib/runner.py" "$@"
