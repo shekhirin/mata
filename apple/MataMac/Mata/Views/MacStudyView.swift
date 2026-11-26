@@ -1,0 +1,166 @@
+import SwiftUI
+import MataUI
+
+/// Keyboard-first study screen. Reuses MataUI's session model, key map and card renderers,
+/// and adds what only the Mac app has: the note editor sheet (E) and a way back (Esc).
+struct MacStudyView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.mataTheme) private var theme
+    @State private var session: StudySessionViewModel?
+    @State private var audio: AudioPlaybackController?
+    @FocusState private var focused: Bool
+    let deckID: DeckID
+    private let registry = CardRendererRegistry()
+
+    var body: some View {
+        Group {
+            if let session, let audio, let client = model.client {
+                screen(session: session, client: client)
+                    .environment(audio)
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.palette.background)
+        .task {
+            guard session == nil, let client = model.client else { return }
+            let study = StudySessionViewModel(deckID: deckID, client: client)
+            study.feedback = model
+            session = study
+            audio = AudioPlaybackController(client: client)
+            await study.start()
+            focused = true
+        }
+    }
+
+    private func screen(session: StudySessionViewModel, client: any MataCoreClient) -> some View {
+        @Bindable var session = session
+        return VStack(spacing: 0) {
+            card(session: session, client: client)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            controls(session: session)
+                .padding(Spacing.m)
+            footer(session: session)
+        }
+        .focusable()
+        .focused($focused)
+        .focusEffectDisabled()
+        .onKeyPress { press in
+            if press.key == .escape {
+                model.studyingDeckID = nil
+                return .handled
+            }
+            let command = StudyKeyMap.command(
+                forKey: press.characters,
+                command: press.modifiers.contains(.command),
+                phase: session.phase
+            )
+            guard let command else { return .ignored }
+            Task { await session.handle(command) }
+            return .handled
+        }
+        .sheet(item: editingNote(session)) { item in
+            NoteEditorSheet(noteID: item.id) {
+                // Re-render the current card with the edited fields.
+                Task { await session.start() }
+            }
+            .environment(model)
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button { model.studyingDeckID = nil } label: { Label("Decks", systemImage: "chevron.backward") }
+                    .help("Back to the deck overview (Esc)")
+            }
+            ToolbarItem {
+                Button { Task { await session.undo() } } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
+                    .disabled(!session.canUndo)
+                    .help("Undo the last answer (⌘Z)")
+                    .accessibilityIdentifier("study.undo")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func card(session: StudySessionViewModel, client: any MataCoreClient) -> some View {
+        switch session.phase {
+        case .idle, .loading:
+            ProgressView()
+        case .question(let card, _):
+            CardView(card: card, side: .question, registry: registry, client: client)
+                .id("q\(card.id)")
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("study.question")
+                .accessibilityValue("\(card.id)")
+        case .answer(let card, _):
+            CardView(card: card, side: .answer, registry: registry, client: client)
+                .id("a\(card.id)")
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("study.answer")
+                .accessibilityValue("\(card.id)")
+        case .finished:
+            VStack(spacing: Spacing.s) {
+                Image(systemName: "checkmark.circle").font(.system(size: 40))
+                Text("Done for now").font(TypeScale.title)
+            }
+            .accessibilityIdentifier("study.finished")
+        case .failed(let message):
+            Text(message).foregroundStyle(theme.palette.secondaryText)
+        }
+    }
+
+    @ViewBuilder
+    private func controls(session: StudySessionViewModel) -> some View {
+        switch session.phase {
+        case .question:
+            Button("Show Answer") { session.reveal() }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("study.reveal")
+        case .answer(let card, _):
+            HStack(spacing: Spacing.s) {
+                ForEach(Rating.allCases, id: \.self) { rating in
+                    Button {
+                        Task { await session.answer(rating) }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text(card.nextIntervals[rating] ?? " ").font(.caption)
+                            Text("\(rating.label) (\(rating.rawValue))")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("study.rate.\(rating.rawValue)")
+                }
+            }
+        case .idle, .loading, .finished, .failed:
+            EmptyView()
+        }
+    }
+
+    private func footer(session: StudySessionViewModel) -> some View {
+        HStack {
+            Text("\(session.reviewedCount) reviewed")
+                .accessibilityIdentifier("study.reviewedCount")
+            Spacer()
+            if let error = session.lastError {
+                Text(error).lineLimit(1)
+            }
+            Text("Space reveal · 1–4 answer · ⌘Z undo · E edit · Esc decks")
+        }
+        .font(.caption)
+        .foregroundStyle(theme.palette.secondaryText)
+        .padding(.horizontal, Spacing.m)
+        .padding(.bottom, Spacing.s)
+    }
+
+    private func editingNote(_ session: StudySessionViewModel) -> Binding<EditedNote?> {
+        Binding(
+            get: { session.editingNoteID.map(EditedNote.init) },
+            set: { session.editingNoteID = $0?.id }
+        )
+    }
+}
+
+struct EditedNote: Identifiable {
+    let id: NoteID
+}

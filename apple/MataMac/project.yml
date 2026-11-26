@@ -1,0 +1,147 @@
+# XcodeGen spec for the macOS app. Generate with `xcodegen generate` (in `nix develop`);
+# Mata.xcodeproj is generated and ignored. Prerequisite: `scripts/build-xcframework.sh`
+# (MataCoreFFI.xcframework + Swift bindings, consumed through apple/MataCoreFFI).
+name: Mata
+options:
+  bundleIdPrefix: dev.mata
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+
+packages:
+  MataUI:
+    path: ../MataUI
+  MataCoreFFI:
+    path: ../MataCoreFFI
+  MataCoreFFIClient:
+    path: ../MataCoreFFIClient
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    # Ad-hoc signing for local runs; distribution signing is configured at release time.
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    # Build phases read the RWKV reference checkout outside the source tree.
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    DEAD_CODE_STRIPPING: YES
+    # MataCoreFFI.xcframework ships an arm64-only macOS slice (Apple silicon; Metal RWKV).
+    ARCHS: arm64
+
+targets:
+  Mata:
+    type: application
+    platform: macOS
+    sources:
+      - path: Mata
+        excludes:
+          - "**/*.entitlements"
+    dependencies:
+      - package: MataUI
+      - package: MataCoreFFI
+        product: MataCore
+      - package: MataCoreFFIClient
+    settings:
+      base:
+        PRODUCT_NAME: Mata
+        PRODUCT_BUNDLE_IDENTIFIER: dev.mata.mac
+        CODE_SIGN_ENTITLEMENTS: Mata/Mata.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.education
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+    info:
+      path: Mata/Info.plist
+      properties:
+        CFBundleDisplayName: Mata
+        LSApplicationCategoryType: public.app-category.education
+        NSHumanReadableCopyright: ""
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Anki Deck Package
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [dev.mata.anki-package]
+          - CFBundleTypeName: Anki Collection Package
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [dev.mata.anki-collection-package]
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: dev.mata.anki-package
+            UTTypeDescription: Anki Deck Package
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [apkg]
+          - UTTypeIdentifier: dev.mata.anki-collection-package
+            UTTypeDescription: Anki Collection Package
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [colpkg]
+    preBuildScripts:
+      - name: Check MataCoreFFI.xcframework
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ ! -d "$SRCROOT/../../output/ffi/MataCoreFFI.xcframework" ]; then
+            echo "error: run scripts/build-xcframework.sh first (in nix develop)"
+            exit 1
+          fi
+    postCompileScripts:
+      - name: Bundle RWKV models
+        basedOnDependencyAnalysis: false
+        script: |
+          # Weights ship in the app (permission granted) but are never committed. Without
+          # a reference checkout the app still builds and runs FSRS, and says so.
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Models"
+          for model in sm98 sm92; do
+            if ! "$SRCROOT/../../scripts/bundle-rwkv-model.sh" "$model" "$dest"; then
+              echo "warning: RWKV model $model was not bundled; the app will fall back to FSRS-5"
+            fi
+          done
+
+  MataTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+      - target: Mata
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.mata.mac.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Mata.app/Contents/MacOS/Mata"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+  MataUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - path: UITests
+        excludes:
+          - "Fixtures/*.py"
+    dependencies:
+      - target: Mata
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.mata.mac.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Mata
+
+schemes:
+  Mata:
+    build:
+      targets:
+        Mata: all
+        MataTests: [test]
+        MataUITests: [test]
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - MataTests
+        - MataUITests
+    run:
+      config: Debug
+    archive:
+      config: Release

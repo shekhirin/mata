@@ -1,0 +1,138 @@
+import SwiftUI
+import MataUI
+
+struct SettingsView: View {
+    var body: some View {
+        TabView {
+            GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }
+            SyncSettingsView().tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+            AnkiConnectSettingsView().tabItem { Label("AnkiConnect", systemImage: "puzzlepiece.extension") }
+        }
+        .frame(width: 520)
+        .padding(Spacing.m)
+    }
+}
+
+struct GeneralSettings: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var preferences = model.preferences
+        Form {
+            Picker("Theme", selection: $preferences.theme) {
+                ForEach(MataTheme.allCases) { Text($0.rawValue.capitalized).tag($0) }
+            }
+            Picker("Scheduler", selection: schedulerBinding) {
+                Text("RWKV-Instant (recommended)").tag(SchedulingMode.rwkvInstant)
+                Text("RWKV-Curve (calendar)").tag(SchedulingMode.rwkvCurve)
+                Text("FSRS-5").tag(SchedulingMode.fsrs)
+            }
+            LabeledContent("Model", value: model.modelStatus)
+        }
+        .formStyle(.grouped)
+    }
+
+    private var schedulerBinding: Binding<SchedulingMode> {
+        Binding(
+            get: { model.preferences.scheduler },
+            set: { mode in Task { await model.setScheduler(mode) } }
+        )
+    }
+}
+
+struct SyncSettingsView: View {
+    @Environment(AppModel.self) private var model
+    @State private var endpoint = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var message: String?
+    @State private var isWorking = false
+
+    var body: some View {
+        @Bindable var preferences = model.preferences
+        Form {
+            if model.isLoggedIn {
+                LabeledContent("Server", value: model.preferences.syncEndpoint)
+                LabeledContent("Account", value: model.preferences.syncUsername)
+                Toggle("Sync media", isOn: $preferences.syncMedia)
+                Button("Log Out") { model.logOut() }
+            } else {
+                TextField("Server URL", text: $endpoint, prompt: Text("https://sync.example.com/"))
+                TextField("Username", text: $username)
+                SecureField("Password", text: $password)
+                Button("Log In") { Task { await logIn() } }
+                    .disabled(endpoint.isEmpty || username.isEmpty || password.isEmpty || isWorking)
+            }
+            if let message {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            endpoint = model.preferences.syncEndpoint
+            username = model.preferences.syncUsername
+        }
+    }
+
+    private func logIn() async {
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            try await model.logIn(endpoint: endpoint, username: username, password: password)
+            password = ""
+            message = "Logged in. The host key is stored in your Keychain."
+        } catch {
+            message = String(describing: error)
+        }
+    }
+}
+
+struct AnkiConnectSettingsView: View {
+    @Environment(AppModel.self) private var model
+    @State private var enabled = true
+    @State private var port = AnkiConnectConfiguration.defaultPort
+    @State private var originsText = ""
+    @State private var problem: String?
+
+    var body: some View {
+        Form {
+            Toggle("Enable AnkiConnect (Yomitan, ASBPlayer, …)", isOn: $enabled)
+            TextField("Port", value: $port, format: .number.grouping(.never))
+            VStack(alignment: .leading) {
+                Text("Allowed origins (one per line)")
+                TextEditor(text: $originsText)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minHeight: 70)
+                Text("Origins listed here are granted by requestPermission without asking, e.g. chrome-extension://<id>.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent("Status", value: model.ankiConnectStatus.summary)
+            if let problem {
+                Text(problem).foregroundStyle(.red).font(.caption)
+            }
+            Button("Apply") { Task { await apply() } }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            enabled = model.preferences.ankiConnectEnabled
+            port = model.preferences.ankiConnectPort
+            originsText = model.preferences.ankiConnectAllowedOrigins.joined(separator: "\n")
+        }
+    }
+
+    private func apply() async {
+        let configuration = AnkiConnectConfiguration(
+            enabled: enabled, port: port, allowedOrigins: AnkiConnectConfiguration.parseOrigins(originsText)
+        )
+        if let problem = configuration.validate() {
+            self.problem = problem.description
+            return
+        }
+        problem = nil
+        model.preferences.ankiConnectEnabled = configuration.enabled
+        model.preferences.ankiConnectPort = configuration.port
+        model.preferences.ankiConnectAllowedOrigins = configuration.allowedOrigins
+        await model.applyAnkiConnect()
+    }
+}

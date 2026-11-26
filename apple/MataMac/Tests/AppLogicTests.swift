@@ -1,0 +1,126 @@
+import Foundation
+import Testing
+import MataUI
+@testable import Mata
+
+@Suite struct AnkiConnectConfigurationTests {
+    @Test func bindsLoopbackOnly() {
+        let config = AnkiConnectConfiguration(enabled: true, port: 8765, allowedOrigins: [])
+        #expect(config.bindAddress == "127.0.0.1:8765")
+        #expect(config.validate() == nil)
+    }
+
+    @Test func rejectsPortsOutsideRange() {
+        #expect(AnkiConnectConfiguration(enabled: true, port: 0, allowedOrigins: []).validate() == .portOutOfRange(0))
+        #expect(AnkiConnectConfiguration(enabled: true, port: 70_000, allowedOrigins: []).validate() == .portOutOfRange(70_000))
+    }
+
+    @Test func acceptsExtensionAndWebOrigins() {
+        for origin in ["chrome-extension://likgccmbimhjbgkjambclfkhldnlhbnn", "moz-extension://1234-abcd", "http://localhost:3000"] {
+            #expect(AnkiConnectConfiguration.isOrigin(origin), "\(origin)")
+        }
+    }
+
+    @Test func rejectsNonOrigins() {
+        for text in ["localhost", "https://example.com/path", "https://", "*"] {
+            #expect(!AnkiConnectConfiguration.isOrigin(text), "\(text)")
+        }
+        let config = AnkiConnectConfiguration(enabled: true, port: 8765, allowedOrigins: ["https://a.dev", "nope"])
+        #expect(config.validate() == .malformedOrigin("nope"))
+    }
+
+    @Test func parsesOneOriginPerLine() {
+        let parsed = AnkiConnectConfiguration.parseOrigins("  chrome-extension://abc \n\n moz-extension://def\n")
+        #expect(parsed == ["chrome-extension://abc", "moz-extension://def"])
+    }
+}
+
+@MainActor
+@Suite struct PreferencesTests {
+    private func freshDefaults() -> UserDefaults {
+        let name = "MataTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        return defaults
+    }
+
+    @Test func defaultsFavourRwkvInstantAndAnkiConnect() {
+        let preferences = Preferences(defaults: freshDefaults())
+        #expect(preferences.scheduler == .rwkvInstant)
+        #expect(preferences.ankiConnectEnabled)
+        #expect(preferences.ankiConnectPort == 8765)
+        #expect(preferences.syncMedia)
+    }
+
+    @Test func persistsChanges() {
+        let defaults = freshDefaults()
+        let first = Preferences(defaults: defaults)
+        first.scheduler = .fsrs
+        first.ankiConnectPort = 9000
+        first.ankiConnectAllowedOrigins = ["chrome-extension://abc"]
+        first.theme = .sepia
+        let second = Preferences(defaults: defaults)
+        #expect(second.scheduler == .fsrs)
+        #expect(second.ankiConnect == AnkiConnectConfiguration(enabled: true, port: 9000, allowedOrigins: ["chrome-extension://abc"]))
+        #expect(second.theme == .sepia)
+    }
+}
+
+@MainActor
+@Suite struct AppModelTests {
+    @Test func dueCountSumsTopLevelDecksOnly() {
+        // Deck counts already include subdecks, so children must not be added again.
+        let decks = [
+            DeckSummary(id: 1, name: "Japanese", newCount: 5, learnCount: 1, reviewCount: 10),
+            DeckSummary(id: 2, name: "Japanese::Kanji", newCount: 3, learnCount: 0, reviewCount: 4),
+            DeckSummary(id: 3, name: "Default", newCount: 0, learnCount: 0, reviewCount: 2),
+        ]
+        #expect(AppModel.dueCount(of: decks) == 18)
+    }
+
+    @Test func guiBrowseOpensBrowserWithQuery() {
+        let model = AppModel()
+        model.handle(.browse(query: "deck:Mining is:new", cardIDs: [1, 2]))
+        #expect(model.browserQuery == "deck:Mining is:new")
+        #expect(model.windowRequest?.target == .browser)
+        #expect(model.browserSearchGeneration == 1)
+    }
+
+    @Test func guiAddCardsOpensAddWindowWithTemplate() {
+        let model = AppModel()
+        model.handle(.addCards(noteID: 42))
+        #expect(model.addNoteTemplateID == 42)
+        #expect(model.windowRequest?.target == .addNote)
+    }
+
+    @Test func modelsMatchSchedulingModes() {
+        #expect(ModelCatalog.modelName(for: .rwkvInstant) == "sm98")
+        #expect(ModelCatalog.modelName(for: .rwkvCurve) == "sm92")
+        #expect(ModelCatalog.modelName(for: .fsrs) == nil)
+    }
+}
+
+@MainActor
+@Suite struct NoteDraftTests {
+    private let basic = Notetype(id: 1, name: "Basic", fields: ["Front", "Back"], templates: [])
+
+    @Test func padsAndTruncatesToNotetypeFields() {
+        let draft = NoteDraft()
+        draft.reset(to: basic, values: ["猫"])
+        #expect(draft.values == ["猫", ""])
+        draft.reset(to: basic, values: ["a", "b", "c"])
+        #expect(draft.values == ["a", "b"])
+    }
+
+    @Test func requiresNonEmptyFirstFieldAndSplitsTags() {
+        let draft = NoteDraft()
+        draft.reset(to: basic)
+        #expect(!draft.canSave)
+        draft.values[0] = "  "
+        #expect(!draft.canSave)
+        draft.values[0] = "犬"
+        draft.tagsText = " animal  n5 "
+        #expect(draft.canSave)
+        #expect(draft.tags == ["animal", "n5"])
+    }
+}
