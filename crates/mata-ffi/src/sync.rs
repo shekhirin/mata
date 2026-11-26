@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mata_core::MataError;
-use mata_sync::client::{ClientError, ClientMediaState};
+use mata_sync::client::{ClientError, ClientMediaState, ClientVersion};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::{
     SYNC_DB_BYTES_MAX, SyncClient, SyncEndpoint, SyncOutcome, SyncRequest, SyncResponse,
@@ -245,12 +245,15 @@ impl Http {
     }
 }
 
-fn client_version() -> String {
-    // Upstream's `name,version,platform` shape.
-    format!(
-        "mata,{} (ffi),{}",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS
+/// Identifies as an upstream-compatible client so AnkiWeb accepts it (it rejects
+/// unknown client names and malformed version strings with HTTP 400), with Mata's own
+/// name and version in the free-form build-hash slot so it stays recognizable.
+fn client_version() -> ClientVersion {
+    ClientVersion::upstream(
+        "anki",
+        mata_sync::UPSTREAM_ANKI_VERSION,
+        &format!("mata-{}", env!("CARGO_PKG_VERSION")),
+        std::env::consts::OS,
     )
 }
 
@@ -518,7 +521,7 @@ pub(crate) fn login(
 ) -> FfiResult<String> {
     let http = Http::new(transport)?;
     let mut t = Transport::new(&http, endpoint, None, None)?;
-    let client = SyncClient::login(&mut t, username, password, &client_version())
+    let client = SyncClient::login(&mut t, username, password, client_version())
         .map_err(|err| map_client_error(err, None, t.failure.take()))?;
     Ok(client.host_key().to_string())
 }
@@ -559,7 +562,7 @@ pub(crate) fn sync(
     let http = Http::new(transport)?;
     let mut t = Transport::new(&http, &settings.endpoint, cancel, listener)?;
     t.report(SyncStage::Connecting);
-    let client = SyncClient::from_host_key(&settings.host_key, &client_version());
+    let client = SyncClient::from_host_key(&settings.host_key, client_version());
     let outcome = client.sync(
         &mut t,
         &mut state.col,
@@ -609,7 +612,7 @@ pub(crate) fn full_sync(
     let http = Http::new(transport)?;
     let mut t = Transport::new(&http, &settings.endpoint, cancel, listener)?;
     t.report(SyncStage::Connecting);
-    let client = SyncClient::from_host_key(&settings.host_key, &client_version());
+    let client = SyncClient::from_host_key(&settings.host_key, client_version());
     let result = match direction {
         FullSyncDirection::Upload => client.full_upload(&mut t, &mut state.col),
         FullSyncDirection::Download => client.full_download(&mut t, &mut state.col),

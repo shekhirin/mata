@@ -19,10 +19,16 @@ pub mod wire;
 /// Official Anki Sync protocol version supported by Mata client & server.
 pub const ANKI_SYNC_PROTOCOL_VERSION: u32 = 11;
 
+/// Upstream Anki release whose Sync v11 wire shapes Mata's client matches (verified
+/// against rslib at that version). AnkiWeb gates clients on the version in the
+/// client-version strings, so this is what Mata reports there; Mata's own identity
+/// travels in the build-hash slot (see `ClientVersion::upstream`).
+pub const UPSTREAM_ANKI_VERSION: &str = "26.08.1";
+
 pub use mata_core::{SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX};
 
 pub use auth::AccountRegistry;
-pub use client::{SyncClient, SyncOutcome, SyncTransport, TransportError};
+pub use client::{ClientVersion, SyncClient, SyncOutcome, SyncTransport, TransportError};
 pub use collection::CollectionSyncServer;
 pub use error::{SyncError, SyncResult};
 pub use framing::{SyncEndpoint, SyncHeader, SyncRequest, SyncResponse};

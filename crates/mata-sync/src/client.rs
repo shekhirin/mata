@@ -101,9 +101,57 @@ pub struct ClientMediaState {
     pub synced: BTreeMap<String, String>,
 }
 
+/// How the client identifies itself, in upstream's two formats (rslib `version.rs`).
+///
+/// AnkiWeb validates both: the `anki-sync` header's `c` field carries the short
+/// `version,buildhash,platform` form, while `meta`'s `cv` and media `begin`'s `v` carry
+/// the long `name,version (buildhash),platform` form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientVersion {
+    header: String,
+    long: String,
+}
+
+impl ClientVersion {
+    pub fn upstream(name: &str, version: &str, buildhash: &str, platform: &str) -> Self {
+        Self {
+            header: format!("{version},{buildhash},{platform}"),
+            long: format!("{name},{version} ({buildhash}),{platform}"),
+        }
+    }
+
+    /// One string in both places, for simulators and tests talking to Mata's own server.
+    pub fn opaque(version: &str) -> Self {
+        Self {
+            header: version.to_string(),
+            long: version.to_string(),
+        }
+    }
+
+    pub fn header(&self) -> &str {
+        &self.header
+    }
+
+    pub fn long(&self) -> &str {
+        &self.long
+    }
+}
+
+impl From<&str> for ClientVersion {
+    fn from(version: &str) -> Self {
+        Self::opaque(version)
+    }
+}
+
+impl From<&ClientVersion> for ClientVersion {
+    fn from(version: &ClientVersion) -> Self {
+        version.clone()
+    }
+}
+
 pub struct SyncClient {
     host_key: String,
-    client_version: String,
+    client_version: ClientVersion,
 }
 
 fn has_pending_changes(col: &Collection) -> ClientResult<bool> {
@@ -167,10 +215,10 @@ fn creation_stamp(col: &Collection) -> ClientResult<i64> {
 const PENDING_ONLY: i64 = i64::MAX;
 
 impl SyncClient {
-    pub fn from_host_key(host_key: &str, client_version: &str) -> Self {
+    pub fn from_host_key(host_key: &str, client_version: impl Into<ClientVersion>) -> Self {
         Self {
             host_key: host_key.to_string(),
-            client_version: client_version.to_string(),
+            client_version: client_version.into(),
         }
     }
 
@@ -182,9 +230,10 @@ impl SyncClient {
         transport: &mut dyn SyncTransport,
         username: &str,
         password: &str,
-        client_version: &str,
+        client_version: impl Into<ClientVersion>,
     ) -> ClientResult<Self> {
-        let anonymous = Self::from_host_key("", client_version);
+        let client_version = client_version.into();
+        let anonymous = Self::from_host_key("", &client_version);
         let resp: HostKeyResponse = anonymous.call_json(
             transport,
             SyncEndpoint::HostKey,
@@ -208,7 +257,7 @@ impl SyncClient {
             endpoint,
             header: Some(SyncHeader::new(
                 &self.host_key,
-                &self.client_version,
+                self.client_version.header(),
                 session_key,
             )),
             body: encode_body(payload)?,
@@ -255,7 +304,7 @@ impl SyncClient {
             .map_err(|_| SyncError::Internal("sync version exceeds u8".to_string()))?;
         let request = MetaRequest {
             sync_version: version,
-            client_version: self.client_version.clone(),
+            client_version: self.client_version.long().to_string(),
         };
         match self.call_json(transport, SyncEndpoint::Meta, "", &request) {
             Err(ClientError::Redirected { location }) => {
@@ -485,7 +534,7 @@ impl SyncClient {
             transport,
             SyncEndpoint::MediaBegin,
             "",
-            &serde_json::json!({ "v": self.client_version }),
+            &serde_json::json!({ "v": self.client_version.long() }),
         )?;
 
         let mut server_usn = begin.data.usn;
@@ -715,6 +764,69 @@ mod redirect_tests {
             "{err:?}"
         );
         assert_eq!(transport.moves.len(), 1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod client_version_tests {
+    use mata_core::{DeterministicClock, InMemoryMediaStore};
+
+    use super::*;
+    use serde_json::Value;
+
+    use crate::framing::decode_body;
+
+    /// Test bodies are tiny JSON; the bound only guards the decoder.
+    const TEST_BODY_BYTES_MAX: usize = 1 << 20;
+    use crate::memory::InMemorySyncServer;
+
+    #[test]
+    fn upstream_formats_match_what_ankiweb_accepts_from_upstream_clients() {
+        // Amgi (stock rslib 26.09.4+fsrs7, BUILDHASH unset) syncs with AnkiWeb sending
+        // exactly these two strings.
+        let amgi = ClientVersion::upstream("anki", "26.09.4+fsrs7", "dev", "ios");
+        assert_eq!(amgi.header(), "26.09.4+fsrs7,dev,ios");
+        assert_eq!(amgi.long(), "anki,26.09.4+fsrs7 (dev),ios");
+    }
+
+    /// Records which client-version string each request carried, where.
+    struct Recording<'a> {
+        server: &'a mut InMemorySyncServer,
+        seen: Vec<(SyncEndpoint, String, Value)>,
+    }
+
+    impl SyncTransport for Recording<'_> {
+        fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+            let header = request.header.as_ref().map(|h| h.client_version.clone()).unwrap_or_default();
+            let body = decode_body(&request.body, TEST_BODY_BYTES_MAX)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
+            self.seen.push((request.endpoint, header, body));
+            self.server.send(request)
+        }
+    }
+
+    #[test]
+    fn header_carries_the_short_form_and_meta_and_media_the_long_form() -> ClientResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 3, 1);
+        server.add_user("alice", "pw")?;
+        let version = ClientVersion::upstream("anki", "26.08.1", "mata-0.1.0", "ios");
+        let mut rec = Recording { server: &mut server, seen: Vec::new() };
+        let client = SyncClient::login(&mut rec, "alice", "pw", &version)?;
+        client.meta(&mut rec)?;
+        client.sync_media(&mut rec, &mut InMemoryMediaStore::new(), &mut ClientMediaState::default())?;
+
+        assert!(rec.seen.iter().all(|(_, header, _)| header == "26.08.1,mata-0.1.0,ios"));
+        let body_of = |endpoint| {
+            rec.seen.iter().find(|(e, _, _)| *e == endpoint).map(|(_, _, b)| b.clone())
+        };
+        assert_eq!(body_of(SyncEndpoint::Meta).and_then(|b| b["cv"].as_str().map(str::to_string)).as_deref(),
+                   Some("anki,26.08.1 (mata-0.1.0),ios"));
+        assert_eq!(body_of(SyncEndpoint::MediaBegin).and_then(|b| b["v"].as_str().map(str::to_string)).as_deref(),
+                   Some("anki,26.08.1 (mata-0.1.0),ios"));
         Ok(())
     }
 }

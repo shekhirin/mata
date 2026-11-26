@@ -71,6 +71,9 @@ private struct SyncAccountView: View {
             Button("Sync Now") { Task { await app.sync?.sync() } }
                 .disabled(app.sync?.isRunning ?? true)
             Button("Log Out", role: .destructive) { app.logout() }
+            if endpoint.host()?.hasSuffix("ankiweb.net") == true {
+                AnkiWebAttribution()
+            }
         } else {
             TextField("Server", text: $server, prompt: Text(AppModel.ankiWebSyncEndpoint))
                 .textContentType(.URL)
@@ -113,5 +116,26 @@ private struct SyncAccountView: View {
         } catch {
             self.error = SyncCoordinator.describe(error)
         }
+    }
+}
+
+/// AnkiWeb is a free service funded by AnkiMobile sales; clients that use it should say so.
+private struct AnkiWebAttribution: View {
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Sync provided by AnkiWeb", systemImage: "icloud.and.arrow.up")
+                .font(.footnote.weight(.semibold))
+            Text("AnkiWeb is supported by sales of AnkiMobile. Please consider purchasing a copy to support the sync servers.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button("View AnkiMobile in the App Store") {
+                // AnkiMobile Flashcards (Ankitects Pty Ltd).
+                if let url = URL(string: "https://apps.apple.com/app/id373493387") { openURL(url) }
+            }
+            .font(.footnote)
+        }
+        .padding(.vertical, 4)
     }
 }
