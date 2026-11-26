@@ -43,6 +43,7 @@ def _sync_client(srv: process.MataServerHandle, user: Optional[str] = None, pass
         decompress_fn=driver_client.zstd_decompress,
     )
     if user is not None:
+        srv.ensure_user(user, password)
         st, body = client.host_key(user, password)
         assert st == 200 and isinstance(body, dict) and body.get("key"), f"hostKey failed: {st} {body!r}"
     return client
@@ -176,6 +177,7 @@ def test_r4_1_zstd_response_negotiation(ctx: E2EContext) -> None:
 @e2e_case("T1-R4.2-01", 1, "R4.2", "/sync/hostKey authenticates valid user credentials")
 def test_r4_2_host_key_auth(ctx: E2EContext) -> None:
     with _server(ctx) as srv:
+        srv.ensure_user("alice", "secret")
         c = _sync_client(srv)
         st, body = c.host_key("alice", "secret")
         assert st == 200

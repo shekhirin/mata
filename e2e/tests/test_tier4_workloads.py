@@ -147,6 +147,7 @@ def test_t4_01_yomitan_browser_mining_workflow(ctx: E2EContext) -> None:
             compress_fn=driver_client.zstd_compress,
             decompress_fn=driver_client.zstd_decompress,
         )
+        srv.ensure_user("yomitan_user", "yomitan-pw")
         assert sync.host_key("yomitan_user", "yomitan-pw")[0] == 200
         dl_st, dl_bytes = sync.download()
         assert dl_st == 200
@@ -206,7 +207,10 @@ def test_t4_02_hoshi_reader_epub_mining_workflow(ctx: E2EContext) -> None:
                     "word_audio_b64": base64.b64encode(f"ID3hoshi{idx}".encode()).decode("ascii"),
                     "word_audio_name": f"hoshi_word_{idx:02d}.mp3",
                     "picture_b64": hoshi["notes"][0]["picture_b64"],
-                    "picture_name": f"hoshi_cover_{idx:02d}.png",
+                    # The corpus notes already use hoshi_cover_01/02; reusing 02
+                    # would overwrite it (AnkiConnect media defaults to
+                    # deleteExisting=true), leaving 19 files instead of 20.
+                    "picture_name": f"hoshi_cover_{idx + 1:02d}.png",
                 }
             )
 
@@ -311,6 +315,7 @@ def test_t4_02_hoshi_reader_epub_mining_workflow(ctx: E2EContext) -> None:
             compress_fn=driver_client.zstd_compress,
             decompress_fn=driver_client.zstd_decompress,
         )
+        srv.ensure_user("hoshi_user", "hoshi-pw")
         assert sync.host_key("hoshi_user", "hoshi-pw")[0] == 200
         dl_st, dl_bytes = sync.download()
         assert dl_st == 200
@@ -681,6 +686,10 @@ def test_t4_05_multi_device_bidirectional_sync_and_media(ctx: E2EContext) -> Non
             ctx.work_dir,
             fmt="anki21b",
             seed=4005,
+            # Stamp the base collection at the scenario's start; the builder's
+            # seed-derived default (BASE + 4005 s) would make every device edit
+            # below older than the notes it edits, so sync would rightly drop them.
+            clock_ms=BASE_CLOCK_MS,
             zstd_compressor=driver_client.zstd_compress,
             decks=[(1, "Default"), (1700000000202, "Japanese::Lapis")],
             notetypes=[fixtures.default_lapis_notetype()],
@@ -722,8 +731,10 @@ def test_t4_05_multi_device_bidirectional_sync_and_media(ctx: E2EContext) -> Non
         c_bob = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert c_mac.host_key("alice", "alice-pw")[0] == 200
         assert c_ios.host_key("alice", "alice-pw")[0] == 200
+        srv.ensure_user("bob", "bob-pw")
         assert c_bob.host_key("bob", "bob-pw")[0] == 200
 
         mac_sqlite_exp = ctx.temp_path("mac_upload.sqlite")
@@ -863,6 +874,7 @@ def test_t4_06_server_crash_mid_sync_abort_restart_recovery(ctx: E2EContext) -> 
         c1 = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert c1.host_key("alice", "alice-pw")[0] == 200
         _, pre_meta = c1.meta({"v": 11, "mod": BASE_CLOCK_MS, "scm": 0, "usn": 0, "ts": BASE_CLOCK_MS // 1000})
         pre_usn = pre_meta["usn"]
@@ -903,6 +915,7 @@ def test_t4_06_server_crash_mid_sync_abort_restart_recovery(ctx: E2EContext) -> 
         c2 = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert c2.host_key("alice", "alice-pw")[0] == 200
         _, mid_meta = c2.meta({"v": 11, "mod": BASE_CLOCK_MS + 6000, "scm": 0, "usn": pre_usn, "ts": (BASE_CLOCK_MS + 6000) // 1000})
         assert mid_meta["usn"] == pre_usn

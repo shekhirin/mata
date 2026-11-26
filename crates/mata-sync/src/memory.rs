@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use mata_core::{Clock, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore};
 
-use crate::auth::{AccountRegistry, RegistrationPolicy, login};
+use crate::auth::{AccountRegistry, login};
 use crate::client::{SyncTransport, TransportError};
 use crate::error::{SyncError, SyncResult};
 use crate::framing::{SyncEndpoint, SyncRequest, SyncResponse, decode_body};
@@ -25,7 +25,6 @@ pub struct InMemorySyncServer {
     pub clock: DeterministicClock,
     pub rng: DeterministicRng,
     pub registry: AccountRegistry,
-    pub policy: RegistrationPolicy,
     /// PBKDF2 work factor; simulations lower it, the HTTP server never does.
     pub password_iterations: u32,
     pub users: BTreeMap<String, MemoryUser>,
@@ -37,10 +36,15 @@ impl InMemorySyncServer {
             clock,
             rng: DeterministicRng::from_seed(seed),
             registry: AccountRegistry::new(),
-            policy: RegistrationPolicy::Open,
             password_iterations,
             users: BTreeMap::new(),
         }
+    }
+
+    /// Provisions a sync account, as `mata-server user add` does for the real server.
+    pub fn add_user(&mut self, username: &str, password: &str) -> SyncResult<String> {
+        self.registry
+            .add_user(username, password, &mut self.rng, self.password_iterations)
     }
 
     /// Returns (creating on first use) the user's server state.
@@ -78,10 +82,9 @@ impl InMemorySyncServer {
             let body = decode_body(&request.body, request.endpoint.body_bytes_max())?;
             let req: HostKeyRequest = parse_json(&body)?;
             let key = login(
-                &mut self.registry,
+                &self.registry,
                 &req.username,
                 &req.password,
-                self.policy,
                 &mut self.rng,
                 self.password_iterations,
             )?;
@@ -160,6 +163,7 @@ mod tests {
     fn two_devices_converge_through_server() -> Result<(), ClientError> {
         let mut clock = DeterministicClock::new(1_700_000_000_000);
         let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
         let mut rng = DeterministicRng::from_seed(5);
 
         let mut a = Collection::open_in_memory(&clock)?;

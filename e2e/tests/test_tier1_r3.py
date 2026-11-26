@@ -72,6 +72,7 @@ def _ensure_models(ctx: E2EContext, srv: process.MataServerHandle, notetypes: Li
             compress_fn=driver_client.zstd_compress,
             decompress_fn=driver_client.zstd_decompress,
         )
+        srv.ensure_user(user, "secret")
         hk_st, _ = sync.host_key(user, "secret")
         assert hk_st == 200
         up_st, _ = sync.upload(db_bytes)
@@ -319,6 +320,7 @@ def test_r3_4_models_after_apkg_import(ctx: E2EContext) -> None:
                 features=("core-api",),
             )
             sync = http_client.SyncHttpClient("127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress)
+            srv.ensure_user("alice", "secret")
             sync.host_key("alice", "secret")
             sync.upload(anki_db.read_bytes())
 

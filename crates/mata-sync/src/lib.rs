@@ -20,7 +20,7 @@ pub const ANKI_SYNC_PROTOCOL_VERSION: u32 = 11;
 
 pub use mata_core::{SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX};
 
-pub use auth::{AccountRegistry, RegistrationPolicy};
+pub use auth::AccountRegistry;
 pub use client::{SyncClient, SyncOutcome, SyncTransport, TransportError};
 pub use collection::CollectionSyncServer;
 pub use error::{SyncError, SyncResult};

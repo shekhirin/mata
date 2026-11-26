@@ -23,7 +23,8 @@ mod enabled {
     use mata_core::sync_support::{
         ChunkCursor, CollectionChanges, GraveBatch, SanityCheckCounts, SyncChunkData,
         apply_changes, apply_chunk, apply_graves, compute_sanity_counts, export_sqlite_bytes,
-        extract_changes_since_usn, extract_chunk, mark_synced, replace_from_sqlite_bytes,
+        extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
+        replace_from_sqlite_bytes,
     };
     use mata_core::{
         Clock, Collection, DeterministicClock, DeterministicRng, DuplicateScope, MataError,
@@ -1167,6 +1168,13 @@ mod enabled {
             #[serde(default = "default_clock_ms")]
             clock_ms: i64,
         },
+        ExtractGraves {
+            anki_db_path: String,
+            sidecar_db_path: String,
+            since_usn: i64,
+            #[serde(default = "default_clock_ms")]
+            clock_ms: i64,
+        },
         ExtractChunk {
             anki_db_path: String,
             sidecar_db_path: String,
@@ -1255,6 +1263,22 @@ mod enabled {
                     };
                 match extract_changes_since_usn(&col, since_usn) {
                     Ok(changes) => emit_ok(changes),
+                    Err(e) => map_mata_err(e),
+                }
+            }
+            SyncDeltaReq::ExtractGraves {
+                anki_db_path,
+                sidecar_db_path,
+                since_usn,
+                clock_ms,
+            } => {
+                let (col, _) =
+                    match open_collection_at(&anki_db_path, &sidecar_db_path, clock_ms) {
+                        Ok(v) => v,
+                        Err(e) => return map_mata_err(e),
+                    };
+                match extract_graves_since_usn(&col, since_usn) {
+                    Ok(graves) => emit_ok(graves),
                     Err(e) => map_mata_err(e),
                 }
             }

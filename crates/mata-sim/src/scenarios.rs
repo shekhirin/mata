@@ -959,6 +959,7 @@ fn canary_sync_usn_regression_detected() -> Result<(), String> {
 
     let clock = DeterministicClock::new(1_700_000_000_000);
     let mut server = InMemorySyncServer::new(clock.clone(), 77, 1);
+    server.add_user("canary", "pw").map_err(|e| e.to_string())?;
     let mut rng = DeterministicRng::from_seed(78);
     let client = SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
     let mut col = sim_collection_with_note(&clock, 79)?;
@@ -988,6 +989,7 @@ fn canary_sync_stale_finish_rejected() -> Result<(), String> {
 
     let clock = DeterministicClock::new(1_700_000_000_000);
     let mut server = InMemorySyncServer::new(clock.clone(), 91, 1);
+    server.add_user("canary", "pw").map_err(|e| e.to_string())?;
     let client = SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
     let mut col = sim_collection_with_note(&clock, 92)?;
     client.full_upload(&mut server, &mut col).map_err(|e| e.to_string())?;

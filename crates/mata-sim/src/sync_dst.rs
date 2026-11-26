@@ -205,7 +205,8 @@ fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
 impl World {
     fn new(seed: u64, rates: FaultRates, mutation: Mutation) -> Result<Self, String> {
         let clock = DeterministicClock::new(BASE_MS);
-        let server = InMemorySyncServer::new(clock.clone(), seed ^ 0x5eed, SIM_PASSWORD_ITERATIONS);
+        let mut server = InMemorySyncServer::new(clock.clone(), seed ^ 0x5eed, SIM_PASSWORD_ITERATIONS);
+        server.add_user(USER, PASSWORD).map_err(err("add user"))?;
         let mut devices = Vec::with_capacity(DEVICES);
         for idx in 0..DEVICES {
             // Distinct sub-step offsets (never 0, which is the server's). Anki ids
@@ -663,6 +664,7 @@ pub fn run_multi_device_sync(seed: u64) -> Result<(), String> {
 fn check_clock_skew_refused(seed: u64) -> Result<(), String> {
     let clock = DeterministicClock::new(BASE_MS);
     let mut server = InMemorySyncServer::new(clock.clone(), seed, SIM_PASSWORD_ITERATIONS);
+    server.add_user(USER, PASSWORD).map_err(err("add user"))?;
     let client =
         SyncClient::login(&mut server, USER, PASSWORD, CLIENT_VERSION).map_err(err("login"))?;
     let mut skewed = clock.clone();

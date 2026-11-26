@@ -89,14 +89,6 @@ pub struct Account {
     pub host_key: String,
 }
 
-/// Whether `hostKey` may create an account for an unknown username.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegistrationPolicy {
-    /// First successful `hostKey` for a username creates the account.
-    Open,
-    /// Only pre-existing accounts may log in.
-    Closed,
-}
 
 /// Normalizes a username: ASCII-lowercased (Anki usernames are e-mail
 /// addresses, case-insensitive in practice) and restricted to characters that
@@ -122,15 +114,28 @@ pub fn normalize_username(raw: &str) -> SyncResult<String> {
     Ok(name)
 }
 
+fn validate_password(password: &str) -> SyncResult<()> {
+    if password.is_empty() {
+        return Err(SyncError::BadRequest(
+            "password cannot be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// What a credential check needs, cloned out so the expensive hash runs
 /// without holding any lock on the registry.
 #[derive(Debug, Clone)]
 pub enum LoginPlan {
-    Verify { username: String, account: Account },
-    Register { username: String },
+    Verify { account: Account },
+    /// Unknown user: still burns a full hash so timing does not reveal
+    /// whether the account exists.
     Reject,
 }
 
+/// Accounts are created only by an administrator ([`AccountRegistry::add_user`]);
+/// `hostKey` never registers, so a reachable server cannot be used to create
+/// accounts.
 #[derive(Debug, Clone)]
 pub struct AccountRegistry {
     accounts: BTreeMap<String, Account>,
@@ -182,76 +187,100 @@ impl AccountRegistry {
     }
 
     /// Decides how to check a login (cheap; safe to call under a lock).
-    pub fn plan_login(
-        &self,
-        raw_username: &str,
-        password: &str,
-        policy: RegistrationPolicy,
-    ) -> SyncResult<LoginPlan> {
-        if password.is_empty() {
-            return Err(SyncError::BadRequest(
-                "password cannot be empty".to_string(),
-            ));
-        }
+    pub fn plan_login(&self, raw_username: &str, password: &str) -> SyncResult<LoginPlan> {
+        validate_password(password)?;
         let username = normalize_username(raw_username)?;
-        Ok(match (self.accounts.get(&username), policy) {
-            (Some(account), _) => LoginPlan::Verify {
-                username,
+        Ok(match self.accounts.get(&username) {
+            Some(account) => LoginPlan::Verify {
                 account: account.clone(),
             },
-            (None, RegistrationPolicy::Open) => LoginPlan::Register { username },
-            (None, RegistrationPolicy::Closed) => LoginPlan::Reject,
+            None => LoginPlan::Reject,
         })
     }
 
-    /// Registers a new account (if the name is still free) and returns its key.
-    pub fn register(
+    /// Creates an account and returns its normalized name. Fails if it exists.
+    pub fn add_user(
         &mut self,
-        username: &str,
-        password: PasswordHash,
+        raw_username: &str,
+        password: &str,
         rng: &mut dyn Rng,
+        iterations: u32,
     ) -> SyncResult<String> {
-        if self.accounts.contains_key(username) {
-            // Callers re-check under their write lock; reaching this means a
-            // concurrent registration won the name.
-            return Err(SyncError::Forbidden);
+        validate_password(password)?;
+        let username = normalize_username(raw_username)?;
+        if self.accounts.contains_key(&username) {
+            return Err(SyncError::BadRequest(format!(
+                "user {username:?} already exists"
+            )));
         }
-        let key: [u8; HOST_KEY_BYTES] = random_bytes(rng);
-        let host_key = hex(&key);
+        let password = PasswordHash::new(password, rng, iterations);
+        let host_key = new_host_key(rng);
         self.insert(Account {
-            username: username.to_string(),
+            username: username.clone(),
             password,
-            host_key: host_key.clone(),
+            host_key,
         });
-        Ok(host_key)
+        Ok(username)
+    }
+
+    /// Replaces the password and rotates the host key, so devices logged in
+    /// with the old password must log in again.
+    pub fn set_password(
+        &mut self,
+        raw_username: &str,
+        password: &str,
+        rng: &mut dyn Rng,
+        iterations: u32,
+    ) -> SyncResult<String> {
+        validate_password(password)?;
+        let username = normalize_username(raw_username)?;
+        let Some(old) = self.accounts.get(&username) else {
+            return Err(SyncError::BadRequest(format!("no such user {username:?}")));
+        };
+        let old_key = old.host_key.clone();
+        self.by_host_key.remove(&old_key);
+        self.insert(Account {
+            username: username.clone(),
+            password: PasswordHash::new(password, rng, iterations),
+            host_key: new_host_key(rng),
+        });
+        Ok(username)
+    }
+
+    /// Deletes the account and invalidates its host key. The user's
+    /// collection and media on disk are left for the operator to remove.
+    pub fn remove_user(&mut self, raw_username: &str) -> SyncResult<String> {
+        let username = normalize_username(raw_username)?;
+        let Some(account) = self.accounts.remove(&username) else {
+            return Err(SyncError::BadRequest(format!("no such user {username:?}")));
+        };
+        self.by_host_key.remove(&account.host_key);
+        Ok(username)
     }
 }
 
-/// Executes a [`LoginPlan`] (CPU-heavy; run off async executors). Returns the
-/// host key for existing accounts, or the password hash to register.
+fn new_host_key(rng: &mut dyn Rng) -> String {
+    let key: [u8; HOST_KEY_BYTES] = random_bytes(rng);
+    hex(&key)
+}
+
+/// Executes a [`LoginPlan`] (CPU-heavy; run off async executors) and returns
+/// the account's host key.
 pub fn execute_login_plan(
     plan: LoginPlan,
     password: &str,
     rng: &mut dyn Rng,
     iterations: u32,
-) -> SyncResult<LoginVerdict> {
+) -> SyncResult<String> {
     match plan {
-        LoginPlan::Verify { account, .. } => {
+        LoginPlan::Verify { account } => {
             if account.password.verify(password) {
-                Ok(LoginVerdict::Existing {
-                    host_key: account.host_key,
-                })
+                Ok(account.host_key)
             } else {
                 Err(SyncError::Forbidden)
             }
         }
-        LoginPlan::Register { username } => Ok(LoginVerdict::Register {
-            username,
-            password: PasswordHash::new(password, rng, iterations),
-        }),
         LoginPlan::Reject => {
-            // Burn the same work as a real verification so timing does not
-            // reveal whether the account exists.
             let salt: [u8; SALT_BYTES] = random_bytes(rng);
             let _ = derive(password, &salt, iterations);
             Err(SyncError::Forbidden)
@@ -259,33 +288,16 @@ pub fn execute_login_plan(
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum LoginVerdict {
-    Existing {
-        host_key: String,
-    },
-    Register {
-        username: String,
-        password: PasswordHash,
-    },
-}
-
 /// Single-threaded convenience used by the simulator and tests.
 pub fn login(
-    registry: &mut AccountRegistry,
+    registry: &AccountRegistry,
     username: &str,
     password: &str,
-    policy: RegistrationPolicy,
     rng: &mut dyn Rng,
     iterations: u32,
 ) -> SyncResult<String> {
-    let plan = registry.plan_login(username, password, policy)?;
-    match execute_login_plan(plan, password, rng, iterations)? {
-        LoginVerdict::Existing { host_key } => Ok(host_key),
-        LoginVerdict::Register { username, password } => {
-            registry.register(&username, password, rng)
-        }
-    }
+    let plan = registry.plan_login(username, password)?;
+    execute_login_plan(plan, password, rng, iterations)
 }
 
 #[cfg(test)]
@@ -298,51 +310,11 @@ mod tests {
     const TEST_ITERATIONS: u32 = 2;
 
     #[test]
-    fn open_registration_then_verify() -> SyncResult<()> {
-        let mut rng = DeterministicRng::from_seed(1);
-        let mut reg = AccountRegistry::new();
-        let open = RegistrationPolicy::Open;
-        let key = login(
-            &mut reg,
-            "Alice@Example.com",
-            "pw",
-            open,
-            &mut rng,
-            TEST_ITERATIONS,
-        )?;
-        assert_eq!(reg.user_for_host_key(&key), Some("alice@example.com"));
-        assert_eq!(
-            login(
-                &mut reg,
-                "alice@example.com",
-                "pw",
-                open,
-                &mut rng,
-                TEST_ITERATIONS
-            )?,
-            key
-        );
-        assert!(matches!(
-            login(
-                &mut reg,
-                "alice@example.com",
-                "nope",
-                open,
-                &mut rng,
-                TEST_ITERATIONS
-            ),
-            Err(SyncError::Forbidden)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn closed_registration_and_bad_names() {
+    fn unknown_users_are_rejected() {
         let mut rng = DeterministicRng::from_seed(2);
-        let mut reg = AccountRegistry::new();
-        let closed = RegistrationPolicy::Closed;
+        let reg = AccountRegistry::new();
         assert!(matches!(
-            login(&mut reg, "bob", "pw", closed, &mut rng, TEST_ITERATIONS),
+            login(&reg, "bob", "pw", &mut rng, TEST_ITERATIONS),
             Err(SyncError::Forbidden)
         ));
         for bad in ["", "../x", ".hidden", "a/b"] {
@@ -351,17 +323,47 @@ mod tests {
     }
 
     #[test]
+    fn added_user_logs_in_with_stable_key() -> SyncResult<()> {
+        let mut rng = DeterministicRng::from_seed(1);
+        let mut reg = AccountRegistry::new();
+        let name = reg.add_user("Alice@Example.com", "pw", &mut rng, TEST_ITERATIONS)?;
+        assert_eq!(name, "alice@example.com");
+        let key = login(&reg, "ALICE@example.com", "pw", &mut rng, TEST_ITERATIONS)?;
+        assert_eq!(reg.user_for_host_key(&key), Some("alice@example.com"));
+        assert_eq!(login(&reg, "alice@example.com", "pw", &mut rng, TEST_ITERATIONS)?, key);
+        assert!(matches!(
+            login(&reg, "alice@example.com", "nope", &mut rng, TEST_ITERATIONS),
+            Err(SyncError::Forbidden)
+        ));
+        assert!(reg.add_user("alice@example.com", "x", &mut rng, TEST_ITERATIONS).is_err());
+        assert!(reg.add_user("eve", "", &mut rng, TEST_ITERATIONS).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn set_password_rotates_host_key_and_remove_revokes_it() -> SyncResult<()> {
+        let mut rng = DeterministicRng::from_seed(4);
+        let mut reg = AccountRegistry::new();
+        reg.add_user("dan", "old", &mut rng, TEST_ITERATIONS)?;
+        let old_key = login(&reg, "dan", "old", &mut rng, TEST_ITERATIONS)?;
+        reg.set_password("dan", "new", &mut rng, TEST_ITERATIONS)?;
+        assert_eq!(reg.user_for_host_key(&old_key), None);
+        assert!(login(&reg, "dan", "old", &mut rng, TEST_ITERATIONS).is_err());
+        let new_key = login(&reg, "dan", "new", &mut rng, TEST_ITERATIONS)?;
+        assert_ne!(new_key, old_key);
+        reg.remove_user("dan")?;
+        assert_eq!(reg.user_for_host_key(&new_key), None);
+        assert!(login(&reg, "dan", "new", &mut rng, TEST_ITERATIONS).is_err());
+        assert!(reg.remove_user("dan").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn registry_roundtrips_through_json() -> SyncResult<()> {
         let mut rng = DeterministicRng::from_seed(3);
         let mut reg = AccountRegistry::new();
-        let key = login(
-            &mut reg,
-            "carol",
-            "pw",
-            RegistrationPolicy::Open,
-            &mut rng,
-            TEST_ITERATIONS,
-        )?;
+        reg.add_user("carol", "pw", &mut rng, TEST_ITERATIONS)?;
+        let key = login(&reg, "carol", "pw", &mut rng, TEST_ITERATIONS)?;
         let accounts: Vec<Account> = reg.accounts().cloned().collect();
         let json = serde_json::to_string(&accounts)?;
         let back = AccountRegistry::from_accounts(serde_json::from_str(&json)?);

@@ -1,4 +1,5 @@
 mod accounts;
+mod admin;
 mod http;
 mod platform;
 mod users;
@@ -9,7 +10,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use mata_ankiconnect::AnkiConnectServerConfig;
-use mata_sync::RegistrationPolicy;
 use mata_sync::auth::normalize_username;
 use tokio::net::TcpListener;
 
@@ -21,7 +21,6 @@ use crate::users::{AnkiConnectUser, Users};
 struct Args {
     bind: SocketAddr,
     data_dir: PathBuf,
-    registration: RegistrationPolicy,
     ankiconnect: Option<AnkiConnectArgs>,
 }
 
@@ -31,17 +30,22 @@ struct AnkiConnectArgs {
     api_key: Option<String>,
 }
 
-const USAGE: &str = "usage: mata-server --bind ADDR --data-dir DIR [--closed-registration] \
+const USAGE: &str = "usage:
+  mata-server --bind ADDR --data-dir DIR \
 [--ankiconnect [--ankiconnect-bind ADDR] [--ankiconnect-user NAME] [--ankiconnect-api-key KEY]]
+  mata-server user add NAME --data-dir DIR      password read from stdin
+  mata-server user passwd NAME --data-dir DIR   password read from stdin; logs out devices
+  mata-server user remove NAME --data-dir DIR   keeps the user's collection on disk
+  mata-server user list --data-dir DIR
 
-  By default the first successful /sync/hostKey for an unknown username creates
-  that account. --closed-registration only admits accounts already in
-  DIR/accounts.json.";
+  Sync accounts exist only once created with `user add`; /sync/hostKey never
+  registers anyone. Account changes apply to a running server on its next
+  request. The --ankiconnect-user owns a local collection and needs no sync
+  account (AnkiConnect `sync` reports an error until it has one).";
 
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut bind = None;
     let mut data_dir = None;
-    let mut registration = RegistrationPolicy::Open;
     let mut ankiconnect = false;
     let mut ac_bind = None;
     let mut ac_user = None;
@@ -55,7 +59,6 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         match flag.as_str() {
             "--bind" => bind = Some(parse_addr(&value("--bind")?)?),
             "--data-dir" => data_dir = Some(PathBuf::from(value("--data-dir")?)),
-            "--closed-registration" => registration = RegistrationPolicy::Closed,
             "--ankiconnect" => ankiconnect = true,
             "--ankiconnect-bind" => ac_bind = Some(parse_addr(&value("--ankiconnect-bind")?)?),
             "--ankiconnect-user" => ac_user = Some(value("--ankiconnect-user")?),
@@ -72,7 +75,6 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(Args {
         bind: bind.ok_or_else(|| format!("--bind is required\n{USAGE}"))?,
         data_dir: data_dir.ok_or_else(|| format!("--data-dir is required\n{USAGE}"))?,
-        registration,
         ankiconnect: ankiconnect.then(|| AnkiConnectArgs {
             bind: ac_bind.unwrap_or_else(|| AnkiConnectServerConfig::default().bind_addr),
             user: ac_user.unwrap_or_else(|| "default".to_string()),
@@ -89,10 +91,7 @@ fn parse_addr(raw: &str) -> Result<SocketAddr, String> {
 async fn run(args: Args) -> Result<(), String> {
     std::fs::create_dir_all(args.data_dir.join("users"))
         .map_err(|err| format!("create {}: {err}", args.data_dir.display()))?;
-    let accounts = Arc::new(Accounts::load(
-        args.data_dir.join("accounts.json"),
-        args.registration,
-    )?);
+    let accounts = Arc::new(Accounts::load(&args.data_dir)?);
     let ankiconnect_user = match &args.ankiconnect {
         Some(ac) => Some(AnkiConnectUser {
             username: normalize_username(&ac.user)
@@ -152,7 +151,22 @@ async fn run(args: Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let mut argv = std::env::args().skip(1).peekable();
+    if argv.peek().map(String::as_str) == Some("user") {
+        argv.next();
+        return match admin::run(argv) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(admin::AdminError::Usage(msg)) => {
+                eprintln!("{msg}\n{USAGE}");
+                ExitCode::from(2)
+            }
+            Err(admin::AdminError::Failed(msg)) => {
+                eprintln!("mata-server user: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let args = match parse_args(argv) {
         Ok(args) => args,
         Err(msg) => {
             eprintln!("{msg}");

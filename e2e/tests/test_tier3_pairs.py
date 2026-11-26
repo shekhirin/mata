@@ -154,6 +154,7 @@ def _seed_lapis_server_via_sync(
         compress_fn=driver_client.zstd_compress,
         decompress_fn=driver_client.zstd_decompress,
     )
+    server.ensure_user(username, password)
     status, _ = sync.host_key(username, password)
     assert status == 200, f"hostKey failed with status {status}"
     up_status, up_body = sync.upload(exp_sqlite.read_bytes())
@@ -235,6 +236,22 @@ def _sync_client_with_server(
                 "clock_ms": clock_ms,
             },
         )
+
+    # Push local deletions, as upstream's client does right after `start`;
+    # without this a note deleted on this device is resurrected by the next pull.
+    graves_local = _core(
+        "core-sync-delta",
+        {
+            "op": "extract_graves",
+            "anki_db_path": str(anki_db),
+            "sidecar_db_path": str(sidecar_db),
+            "since_usn": since_usn,
+            "clock_ms": clock_ms,
+        },
+    )
+    if any(graves_local.get(k) for k in ("cards", "notes", "decks")):
+        gr_st, gr_resp = client.apply_graves(graves_local)
+        assert gr_st == 200, f"/sync/applyGraves failed: {gr_st} {gr_resp!r}"
 
     changes_local = _core(
         "core-sync-delta",
@@ -1836,6 +1853,7 @@ def test_t3_23_200_add_notes_schema_v18_pure(ctx: E2EContext) -> None:
             compress_fn=driver_client.zstd_compress,
             decompress_fn=driver_client.zstd_decompress,
         )
+        srv.ensure_user("alice", "alice-pw")
         assert sync.host_key("alice", "alice-pw")[0] == 200
         dl_st, dl_bytes = sync.download()
         assert dl_st == 200
@@ -1970,6 +1988,7 @@ def test_t3_25_update_fields_sync_chunk_to_peer(ctx: E2EContext) -> None:
         ca = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert ca.host_key("alice", "pw")[0] == 200
         assert ca.upload(exp_a.read_bytes())[0] == 200
 
@@ -1977,6 +1996,7 @@ def test_t3_25_update_fields_sync_chunk_to_peer(ctx: E2EContext) -> None:
         cb = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert cb.host_key("alice", "pw")[0] == 200
         dl_st, dl_bytes = cb.download()
         assert dl_st == 200
@@ -2062,6 +2082,7 @@ def test_t3_26_delete_notes_graves_sync(ctx: E2EContext) -> None:
         cb = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert ca.host_key("alice", "pw")[0] == 200
         assert cb.host_key("alice", "pw")[0] == 200
         assert ca.upload(exp_a.read_bytes())[0] == 200
@@ -2156,6 +2177,7 @@ def test_t3_27_review_sync_finish_clears_undo(ctx: E2EContext) -> None:
         ca = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert ca.host_key("alice", "pw")[0] == 200
         _sync_client_with_server(ca, anki_db, sidecar_db, since_usn=0, clock_ms=BASE_CLOCK_MS + 2000)
         _core("core-review-undo", {"op": "clear_undo_checkpoints", "anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
@@ -2203,6 +2225,7 @@ def test_t3_28_sidecar_isolated_across_full_sync(ctx: E2EContext) -> None:
         client = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert client.host_key("alice", "pw")[0] == 200
         assert client.upload(exp.read_bytes())[0] == 200
         dl_st, dl_bytes = client.download()
@@ -2235,6 +2258,7 @@ def test_t3_29_fs_media_store_msync_roundtrip(ctx: E2EContext) -> None:
         ca = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert ca.host_key("alice", "pw")[0] == 200
         assert ca.msync_begin()[0] == 200
         assert ca.msync_upload_changes(_build_msync_zip(files))[0] == 200
@@ -2243,6 +2267,7 @@ def test_t3_29_fs_media_store_msync_roundtrip(ctx: E2EContext) -> None:
         cb = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert cb.host_key("alice", "pw")[0] == 200
         assert cb.msync_begin()[0] == 200
         chg_st, chg_body = cb.msync_media_changes(0)
@@ -2303,6 +2328,7 @@ def test_t3_30_rwkv_instant_shadow_sync_to_peer(ctx: E2EContext) -> None:
         cb = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert ca.host_key("alice", "pw")[0] == 200
         assert cb.host_key("alice", "pw")[0] == 200
         exp = ctx.temp_path("a.sqlite")
@@ -2415,12 +2441,14 @@ def test_t3_31_rwkv_curve_sync_rebuild(ctx: E2EContext) -> None:
         ca = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert ca.host_key("alice", "pw")[0] == 200
         assert ca.upload(exp_a.read_bytes())[0] == 200
 
         cb = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert cb.host_key("alice", "pw")[0] == 200
         _, dl_bytes = cb.download()
         dl_b = ctx.temp_path("b_curve.sqlite")
@@ -2604,6 +2632,7 @@ def test_t3_33_ankiconnect_add_note_syncs_to_client(ctx: E2EContext) -> None:
         client = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert client.host_key("alice", "alice-pw")[0] == 200
         c_anki, c_side, _ = _col_paths(ctx, "client")
         _core("core-init-open", {"anki_db_path": str(c_anki), "sidecar_db_path": str(c_side)})
@@ -2640,6 +2669,7 @@ def test_t3_34_ankiconnect_media_downloads_via_msync(ctx: E2EContext) -> None:
         client = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert client.host_key("alice", "alice-pw")[0] == 200
         assert client.msync_begin()[0] == 200
         mc_st, mc_body = client.msync_media_changes(0)
@@ -2692,6 +2722,7 @@ def test_t3_35_ankiconnect_update_tags_syncs_to_client(ctx: E2EContext) -> None:
         client = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert client.host_key("alice", "alice-pw")[0] == 200
         c_anki, c_side, _ = _col_paths(ctx, "client")
         _core("core-init-open", {"anki_db_path": str(c_anki), "sidecar_db_path": str(c_side)})
@@ -2737,6 +2768,7 @@ def test_t3_36_ankiconnect_sync_action(ctx: E2EContext) -> None:
         client = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert client.host_key("alice", "alice-pw")[0] == 200
         dl_st, dl_bytes = client.download()
         assert dl_st == 200
@@ -2769,7 +2801,9 @@ def test_t3_37_multi_user_msync_isolation(ctx: E2EContext) -> None:
         cb = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert ca.host_key("alice", "alice-pw")[0] == 200
+        srv.ensure_user("bob", "bob-pw")
         assert cb.host_key("bob", "bob-pw")[0] == 200
 
         assert ca.msync_begin()[0] == 200
@@ -2803,6 +2837,7 @@ def test_t3_38_scm_mismatch_full_download_recovery(ctx: E2EContext) -> None:
         client = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert client.host_key("alice", "alice-pw")[0] == 200
         m_st, m_body = client.meta(
             {"v": 11, "mod": BASE_CLOCK_MS, "scm": 999_999, "usn": 0, "ts": BASE_CLOCK_MS // 1000}
@@ -2882,6 +2917,7 @@ def test_t3_39_bidirectional_full_incremental_sync(ctx: E2EContext) -> None:
         cb = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert ca.host_key("alice", "pw")[0] == 200
         assert cb.host_key("alice", "pw")[0] == 200
 
@@ -2982,6 +3018,7 @@ def test_t3_40_sync_abort_server_restart(ctx: E2EContext) -> None:
         c1 = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert c1.host_key("alice", "alice-pw")[0] == 200
         _, pre_meta = c1.meta({"v": 11, "mod": BASE_CLOCK_MS, "scm": 0, "usn": 0, "ts": BASE_CLOCK_MS // 1000})
         pre_usn = pre_meta["usn"]
@@ -3017,6 +3054,7 @@ def test_t3_40_sync_abort_server_restart(ctx: E2EContext) -> None:
         c2 = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "alice-pw")
         assert c2.host_key("alice", "alice-pw")[0] == 200
         m_st, post_meta = c2.meta({"v": 11, "mod": BASE_CLOCK_MS, "scm": 0, "usn": 0, "ts": BASE_CLOCK_MS // 1000})
         assert m_st == 200
@@ -3049,6 +3087,7 @@ def test_t3_41_server_fresh_user_schema_v18(ctx: E2EContext) -> None:
         client = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("freshuser", "pw")
         assert client.host_key("freshuser", "pw")[0] == 200
         dl_st, dl_bytes = client.download()
         assert dl_st == 200
@@ -3171,11 +3210,17 @@ def test_t3_44_dst_media_sync_retry(ctx: E2EContext) -> None:
         client = http_client.SyncHttpClient(
             "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
         )
+        srv.ensure_user("alice", "pw")
         assert client.host_key("alice", "pw")[0] == 200
         assert client.msync_begin()[0] == 200
         assert client.msync_upload_changes(_build_msync_zip({"retry_a.mp3": files["retry_a.mp3"]}))[0] == 200
-        # Drop session / restart server, then retry remaining upload.
+        # Drop session / restart server, then retry remaining upload. The
+        # restarted server listens on fresh ports, so the device reconnects;
+        # the account persists across the restart.
         srv.restart()
+        client = http_client.SyncHttpClient(
+            "127.0.0.1", srv.sync_port, compress_fn=driver_client.zstd_compress, decompress_fn=driver_client.zstd_decompress
+        )
         assert client.host_key("alice", "pw")[0] == 200
         assert client.msync_begin()[0] == 200
         assert client.msync_upload_changes(_build_msync_zip(files))[0] == 200

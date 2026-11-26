@@ -82,6 +82,7 @@ def _new_sync_client(
         decompress_fn=driver_client.zstd_decompress,
     )
     if username is not None:
+        srv.ensure_user(username, password)
         st, body = client.host_key(username, password)
         assert st == 200 and isinstance(body, dict) and body.get("key"), (
             f"host_key failed for {username}: st={st}, body={body!r}"

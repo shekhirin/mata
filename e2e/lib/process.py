@@ -8,7 +8,7 @@ import signal
 import socket
 import subprocess
 import time
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -208,6 +208,7 @@ class MataServerHandle:
         extra_args: Optional[Sequence[str]] = None,
         binary_path: Optional[Path] = None,
         startup_timeout_secs: float = 15.0,
+        users: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.data_dir = data_dir
         self.log_dir = log_dir
@@ -216,6 +217,10 @@ class MataServerHandle:
         self.extra_args = list(extra_args or [])
         self.binary_path = binary_path
         self.startup_timeout_secs = startup_timeout_secs
+        # Sync accounts to create before the first start. Registration is
+        # closed, so a test must provision every user it logs in with.
+        self.users: Dict[str, str] = dict(users or {})
+        self._provisioned: Dict[str, str] = {}
         self.sync_port: int = 0
         self.ankiconnect_port: Optional[int] = None
         self._managed: Optional[ManagedProcess] = None
@@ -225,6 +230,8 @@ class MataServerHandle:
         if self.binary_path is None:
             self.binary_path = ensure_workspace_binary("mata-server")
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        for name, password in self.users.items():
+            self.ensure_user(name, password)
 
         last_err = ""
         for attempt in range(max_retries):
@@ -288,6 +295,27 @@ class MataServerHandle:
             )
 
         raise ProcessError(f"failed to start mata-server:\n{last_err}")
+
+    def ensure_user(self, name: str, password: str) -> None:
+        """Creates a sync account via `mata-server user add` (the only way
+        accounts come to exist). Idempotent: an existing account keeps its
+        original password. Works while the server runs, since it re-reads
+        the account file on the next request."""
+        if name in self._provisioned:
+            return
+        if self.binary_path is None:
+            self.binary_path = ensure_workspace_binary("mata-server")
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        rc, stdout, stderr, _ = run_cli(
+            [str(self.binary_path), "user", "add", name, "--data-dir", str(self.data_dir)],
+            stdin_bytes=(password + "\n").encode("utf-8"),
+            timeout=60.0,
+        )
+        if rc != 0 and "already exists" not in stderr:
+            raise ProcessError(
+                f"mata-server user add {name!r} failed (rc={rc}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            )
+        self._provisioned[name] = password
 
     def stop(self) -> Optional[int]:
         if self._managed is not None:
