@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::io::Cursor;
 use std::time::Duration;
 
 use rusqlite::backup::Backup;
@@ -11,7 +10,7 @@ use crate::collection::{
 };
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
-use crate::schema::{open_anki_in_memory, sanity_check_conn, verify_schema_v18};
+use crate::schema::{sanity_check_conn, verify_schema_v18};
 
 /// Maximum uncompressed Sync v11 chunk payload size (4 MiB).
 pub const SYNC_CHUNK_BYTES_MAX: usize = 4 * 1024 * 1024;
@@ -996,26 +995,8 @@ pub fn replace_from_sqlite_bytes(col: &mut Collection, sqlite_bytes: &[u8]) -> M
         ));
     }
 
-    // Upstream keeps collections in WAL mode and uploads the checkpointed file
-    // as-is, so its header (bytes 18-19, write/read format version) says WAL,
-    // which an in-memory database cannot open. With no -wal file the pages are
-    // complete; the legacy rollback-journal values make the image openable.
-    let mut owned;
-    let sqlite_bytes = if sqlite_bytes.get(18..20) == Some(&[2, 2]) {
-        owned = sqlite_bytes.to_vec();
-        owned[18] = 1;
-        owned[19] = 1;
-        owned.as_slice()
-    } else {
-        sqlite_bytes
-    };
-    let mut mem_src = open_anki_in_memory()?;
-    mem_src.deserialize_read_exact(
-        rusqlite::MAIN_DB,
-        Cursor::new(sqlite_bytes),
-        sqlite_bytes.len(),
-        true,
-    )?;
+    // Upstream uploads WAL-mode images; see `open_anki_image`.
+    let mem_src = crate::schema::open_anki_image(sqlite_bytes)?;
     verify_schema_v18(&mem_src)?;
     sanity_check_conn(&mem_src)?;
     {

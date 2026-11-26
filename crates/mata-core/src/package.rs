@@ -127,13 +127,7 @@ pub fn import_apkg_bytes(
         ));
     }
 
-    let mut src_conn = crate::schema::open_anki_in_memory()?;
-    src_conn.deserialize_read_exact(
-        rusqlite::MAIN_DB,
-        Cursor::new(&sqlite_bytes),
-        sqlite_bytes.len(),
-        true,
-    )?;
+    let src_conn = crate::schema::open_anki_image(&sqlite_bytes)?;
 
     let validated_media = match format {
         PackageFormat::Anki21b => extract_modern_media(&mut archive, &entry_names)?,

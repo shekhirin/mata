@@ -71,6 +71,33 @@ pub fn open_anki_in_memory() -> MataResult<Connection> {
     Ok(conn)
 }
 
+/// Loads a complete SQLite database image (from a package or a full-sync upload)
+/// into an in-memory connection ready for Anki Schema v18 data.
+///
+/// Upstream keeps collections in WAL mode and ships the checkpointed file as-is, so
+/// the header's write/read format versions (bytes 18-19) say WAL, which an in-memory
+/// database cannot open ("unable to open database file"). With no -wal file alongside,
+/// the pages are complete; the legacy rollback-journal values make the image openable.
+pub fn open_anki_image(sqlite_bytes: &[u8]) -> MataResult<Connection> {
+    let mut owned;
+    let image = if sqlite_bytes.get(18..20) == Some(&[2, 2]) {
+        owned = sqlite_bytes.to_vec();
+        owned[18] = 1;
+        owned[19] = 1;
+        owned.as_slice()
+    } else {
+        sqlite_bytes
+    };
+    let mut conn = open_anki_in_memory()?;
+    conn.deserialize_read_exact(
+        rusqlite::MAIN_DB,
+        std::io::Cursor::new(image),
+        image.len(),
+        true,
+    )?;
+    Ok(conn)
+}
+
 /// Opens (or creates) an on-disk SQLite connection ready for Anki Schema v18 data.
 pub fn open_anki_file(path: &std::path::Path) -> MataResult<Connection> {
     let conn = Connection::open(path)?;
@@ -507,6 +534,34 @@ pub fn sanity_check_conn(conn: &Connection) -> MataResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_anki_image_accepts_wal_mode_images_from_upstream() -> MataResult<()> {
+        let conn = open_anki_in_memory()?;
+        init_schema_v18(&conn, 1_700_000_000, 1_700_000_000_000)?;
+        let mut image = conn.serialize(rusqlite::MAIN_DB)?.to_vec();
+        // Upstream Anki ships collections in WAL mode (header bytes 18-19 = 2), e.g.
+        // inside every .colpkg it exports.
+        image[18] = 2;
+        image[19] = 2;
+
+        // The bug this guards against: a plain in-memory deserialize of a WAL image
+        // fails on first read with "unable to open database file".
+        let mut naive = open_anki_in_memory()?;
+        naive.deserialize_read_exact(
+            rusqlite::MAIN_DB,
+            std::io::Cursor::new(&image),
+            image.len(),
+            true,
+        )?;
+        let naive_read = naive.query_row("SELECT count(*) FROM col", [], |r| r.get::<_, i64>(0));
+        assert!(naive_read.is_err(), "WAL image unexpectedly readable without the fix");
+
+        let fixed = open_anki_image(&image)?;
+        verify_schema_v18(&fixed)?;
+        assert_eq!(fixed.query_row("SELECT count(*) FROM col", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
+    }
 
     #[test]
     fn verify_schema_v18_validates_columns_and_all_upstream_indexes() -> MataResult<()> {
