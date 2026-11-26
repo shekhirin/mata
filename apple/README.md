@@ -45,27 +45,38 @@ from the repo root inside `nix develop` (the e2e driver builds with the Nix tool
 
 ### TestFlight
 
-App Store Connect app "Mata SRS" (`com.shekhirin.mata`, team `V3LZ43EQTP`). Release builds
-require the RWKV models (`MATA_REQUIRE_RWKV_MODELS=1` is set for Release). Bump
-`MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` in `project.yml` for every upload.
+App Store Connect app "Mata SRS" (`6839800448`, `com.shekhirin.mata`, team `V3LZ43EQTP`);
+internal group "Internal" gets every build. App Store Connect calls go through the
+[`asc`](https://github.com/rorkai/App-Store-Connect-CLI) CLI (`asc auth doctor` to check
+its key). Release builds require the RWKV models (`MATA_REQUIRE_RWKV_MODELS=1`). Bump
+`CURRENT_PROJECT_VERSION` (and `MARKETING_VERSION` when appropriate) in `project.yml`
+for every upload — App Store Connect rejects duplicate build numbers.
 
-Prerequisites: the "Apple Distribution" identity in the login keychain, the "Mata iOS
-App Store" provisioning profile installed, and an App Store Connect team API key at
-`~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8` (never commit it). Export signs
-manually because team API keys may not use Apple's cloud-managed distribution
-certificate.
+Signing is manual: team API keys may not use Apple's cloud-managed distribution
+certificate, so export uses the local "Apple Distribution" identity and the
+"Mata iOS App Store" profile. To (re)create the profile:
+
+```sh
+asc certificates list --certificate-type DISTRIBUTION     # note the certificate id
+asc profiles create --name "Mata iOS App Store" --profile-type IOS_APP_STORE \
+  --bundle N23VWZJ3PL --certificate <CERT_ID>
+asc profiles download --id <PROFILE_ID> --output output/mata.mobileprovision
+asc profiles local install --path output/mata.mobileprovision
+```
+
+Build, export an IPA, upload and wait for processing (inside `nix develop`):
 
 ```sh
 scripts/build-xcframework.sh
 cd apple/MataIOS && xcodegen generate
-AUTH=(-authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8 \
-      -authenticationKeyID <KEY_ID> -authenticationKeyIssuerID <ISSUER_ID>)
 xcodebuild -project MataIOS.xcodeproj -scheme Mata -configuration Release \
-  -destination generic/platform=iOS -archivePath ../../output/ios-archive/Mata.xcarchive \
-  -allowProvisioningUpdates "${AUTH[@]}" archive
+  -destination generic/platform=iOS -archivePath ../../output/ios-archive/Mata.xcarchive archive
 xcodebuild -exportArchive -archivePath ../../output/ios-archive/Mata.xcarchive \
-  -exportPath ../../output/ios-export -exportOptionsPlist ExportOptions.plist "${AUTH[@]}"
+  -exportPath ../../output/ios-export -exportOptionsPlist ExportOptions.plist
+asc publish testflight --app 6839800448 --ipa ../../output/ios-export/Mata.ipa \
+  --group Internal --wait
 ```
 
-`ExportOptions.plist` uploads directly (internal TestFlight only). The placeholder icon
-is rendered by `scripts/make-app-icon.swift`.
+Testers: `asc testflight testers list --app 6839800448`;
+invite with `asc testflight testers invite --app 6839800448 --email <email> --group Internal`.
+The placeholder icon is rendered by `scripts/make-app-icon.swift`.

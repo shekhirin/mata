@@ -2,11 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- App Store Connect export that uploads straight to TestFlight. See apple/README.md. -->
+	<!-- App Store Connect export to a local IPA; `asc publish testflight` uploads it. See apple/README.md. -->
 	<key>method</key>
 	<string>app-store-connect</string>
 	<key>destination</key>
-	<string>upload</string>
+	<string>export</string>
 	<key>teamID</key>
 	<string>V3LZ43EQTP</string>
 	<!-- Manual: the team API key may not use Apple's cloud-managed distribution
