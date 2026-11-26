@@ -26,6 +26,11 @@ pub enum SyncError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// Upstream answers an unsupported sync version with 501, which old
+    /// clients turn into an "upgrade required" message.
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -42,6 +47,7 @@ impl SyncError {
             Self::Conflict(_) => 409,
             Self::PayloadTooLarge { .. } => 413,
             Self::Internal(_) => 500,
+            Self::NotImplemented(_) => 501,
         }
     }
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import http.client
 import json
-from typing import Any, Callable, Dict, Optional, Tuple
+import os
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from e2e.lib.fixtures import ZSTD_MAGIC, encode_zstd_raw_frame
+from e2e.lib.oracles import compute_anki_csum, strip_html
 
 
 def raw_http_request(
@@ -91,6 +93,75 @@ def ankiconnect_post_raw(
     except json.JSONDecodeError:
         parsed = text
     return status, resp_headers, parsed
+
+
+# Upstream Anki serialises sync rows positionally; these are the field orders.
+NOTE_FIELDS = ("id", "guid", "mid", "mod_secs", "usn", "tags", "flds", "sfld", "csum", "flags", "data")
+CARD_FIELDS = (
+    "id", "nid", "did", "ord", "mod_secs", "usn", "card_type", "queue", "due", "ivl",
+    "factor", "reps", "lapses", "left", "odue", "odid", "flags", "data",
+)
+REVLOG_FIELDS = ("id", "cid", "usn", "ease", "ivl", "last_ivl", "factor", "time_ms", "rev_type")
+SANITY_FIELDS = ("due_counts", "cards", "notes", "revlog", "graves", "notetypes", "decks", "deck_config")
+
+
+def _row_to_wire(row: Any, fields: Sequence[str], defaults: Dict[str, Any]) -> List[Any]:
+    if isinstance(row, (list, tuple)):
+        return list(row)
+    return [row.get(name, defaults.get(name, 0)) for name in fields]
+
+
+def chunk_to_wire(chunk: Dict[str, Any]) -> Dict[str, Any]:
+    """Named row dicts -> upstream `Chunk` (empty lists omitted, as upstream does)."""
+    out: Dict[str, Any] = {"done": bool(chunk.get("done", False))}
+    # Upstream sends a note's sort field and checksum empty; receivers derive them.
+    note_defaults = {"sfld": "", "csum": "", "flags": 0, "data": "", "tags": ""}
+    for key, fields, defaults in (
+        ("revlog", REVLOG_FIELDS, {"rev_type": 0}),
+        ("cards", CARD_FIELDS, {"data": ""}),
+        ("notes", NOTE_FIELDS, note_defaults),
+    ):
+        rows = chunk.get(key) or []
+        if rows:
+            wire_rows = [_row_to_wire(r, fields, defaults) for r in rows]
+            if key == "notes":
+                for r in wire_rows:
+                    r[7], r[8] = "", ""
+            out[key] = wire_rows
+    return out
+
+
+def chunk_from_wire(chunk: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"done": bool(chunk.get("done", False))}
+    for key, fields in (("revlog", REVLOG_FIELDS), ("cards", CARD_FIELDS), ("notes", NOTE_FIELDS)):
+        out[key] = [dict(zip(fields, row)) if isinstance(row, list) else row for row in chunk.get(key, [])]
+    # Upstream sends a note's sort field and checksum empty; the receiver derives
+    # them from the first field, as upstream's `prepare_for_update` does.
+    for note in out["notes"]:
+        first = str(note.get("flds", "")).split("\x1f")[0]
+        note["sfld"] = strip_html(first)
+        note["csum"] = compute_anki_csum(first)
+    return out
+
+
+def graves_to_wire(graves: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: list(graves.get(k, [])) for k in ("cards", "decks", "notes")}
+
+
+def sanity_counts_to_wire(counts: Any) -> List[Any]:
+    """`[[new, learn, review], cards, notes, revlog, graves, models, decks, deck_config]`."""
+    if isinstance(counts, (list, tuple)):
+        return list(counts)
+    out = [list(counts.get("due_counts", [0, 0, 0]))]
+    for name in SANITY_FIELDS[1:]:
+        out.append(counts.get(name, counts.get("models", 0) if name == "notetypes" else 0))
+    return out
+
+
+def sanity_counts_from_wire(counts: Any) -> Dict[str, Any]:
+    if isinstance(counts, list):
+        return dict(zip(SANITY_FIELDS, counts))
+    return counts
 
 
 class SyncHttpClient:
@@ -191,37 +262,61 @@ class SyncHttpClient:
             self.hkey = body["key"]
         return status, body
 
-    def meta(self, client_meta: Dict[str, Any]) -> Tuple[int, Any]:
-        status, _, body = self.post_json("/sync/meta", client_meta)
+    def meta(self, client_meta: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
+        """Upstream `MetaRequest` is `{v, cv}`; extra keys are ignored by servers."""
+        payload = {"v": self.protocol_ver, "cv": self.client_ver}
+        payload.update(client_meta or {})
+        status, _, body = self.post_json("/sync/meta", payload)
         return status, body
 
     def start(self, payload: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
-        status, _, body = self.post_json("/sync/start", payload or {})
-        if status == 200 and isinstance(body, dict) and isinstance(body.get("s"), str):
-            self.session = body["s"]
+        """Opens a session under a fresh client-chosen key, as upstream clients do.
+
+        Accepts the legacy `min_usn`/`usn` spellings for convenience; the wire
+        request is always `{minUsn, lnewer[, graves]}`. Returns the server graves.
+        """
+        payload = dict(payload or {})
+        self.session = os.urandom(8).hex()
+        wire: Dict[str, Any] = {
+            "minUsn": payload.pop("minUsn", payload.pop("min_usn", payload.pop("usn", 0))),
+            "lnewer": bool(payload.pop("lnewer", False)),
+        }
+        if "graves" in payload:
+            wire["graves"] = payload.pop("graves")
+        wire.update(payload)
+        status, _, body = self.post_json("/sync/start", wire)
         return status, body
 
     def apply_graves(self, graves: Dict[str, Any]) -> Tuple[int, Any]:
-        status, _, body = self.post_json("/sync/applyGraves", graves)
+        wire = graves if "chunk" in graves else {"chunk": graves_to_wire(graves)}
+        status, _, body = self.post_json("/sync/applyGraves", wire)
         return status, body
 
     def apply_changes(self, changes: Dict[str, Any]) -> Tuple[int, Any]:
-        status, _, body = self.post_json("/sync/applyChanges", changes)
+        """`changes` is upstream's `UnchunkedChanges` (`{models, decks: [decks, dconf], tags}`)."""
+        wire = changes if "changes" in changes else {"changes": changes}
+        status, _, body = self.post_json("/sync/applyChanges", wire)
         return status, body
 
     def chunk(self, cursor: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
+        """Returns the chunk with its positional rows turned into named dicts."""
         status, _, body = self.post_json("/sync/chunk", cursor or {})
+        if status == 200 and isinstance(body, dict):
+            body = chunk_from_wire(body)
         return status, body
 
     def apply_chunk(self, chunk_data: Dict[str, Any]) -> Tuple[int, Any]:
-        status, _, body = self.post_json("/sync/applyChunk", chunk_data)
+        wire = chunk_data if "chunk" in chunk_data else {"chunk": chunk_to_wire(chunk_data)}
+        status, _, body = self.post_json("/sync/applyChunk", wire)
         return status, body
 
-    def sanity_check2(self, counts: Dict[str, Any]) -> Tuple[int, Any]:
-        status, _, body = self.post_json("/sync/sanityCheck2", counts)
+    def sanity_check2(self, counts: Any) -> Tuple[int, Any]:
+        wire = counts if isinstance(counts, dict) and "client" in counts else {"client": sanity_counts_to_wire(counts)}
+        status, _, body = self.post_json("/sync/sanityCheck2", wire)
         return status, body
 
     def finish(self) -> Tuple[int, Any]:
+        """Upstream answers with the new collection `mod` in milliseconds."""
         status, _, body = self.post_json("/sync/finish", {})
         return status, body
 
@@ -242,7 +337,7 @@ class SyncHttpClient:
         return status, body
 
     def msync_media_changes(self, last_usn: int) -> Tuple[int, Any]:
-        status, _, body = self.post_json("/msync/mediaChanges", {"last_usn": last_usn})
+        status, _, body = self.post_json("/msync/mediaChanges", {"lastUsn": last_usn})
         return status, body
 
     def msync_upload_changes(self, zip_bytes: bytes) -> Tuple[int, Any]:
@@ -262,5 +357,10 @@ class SyncHttpClient:
         return status, body
 
     def msync_media_sanity(self, local_count_or_payload: Any) -> Tuple[int, Any]:
-        status, _, body = self.post_json("/msync/mediaSanity", local_count_or_payload)
+        payload = (
+            {"local": local_count_or_payload}
+            if isinstance(local_count_or_payload, int)
+            else local_count_or_payload
+        )
+        status, _, body = self.post_json("/msync/mediaSanity", payload)
         return status, body

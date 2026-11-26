@@ -8,25 +8,24 @@
 use std::collections::BTreeSet;
 
 use mata_core::{
-    ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, Rng, SYNC_CHUNK_BYTES_MAX,
-    SanityCheckCounts, SyncChunkData, apply_changes, apply_chunk_from_peer, apply_graves,
-    compute_field_checksum, compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn,
-    extract_chunk, extract_graves_since_usn, mark_synced_as_server, record_graves,
-    replace_from_sqlite_bytes, strip_html_for_checksum,
+    ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
+    SyncChunkData, apply_changes, apply_chunk_from_peer, apply_graves, compute_field_checksum,
+    compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
+    extract_graves_since_usn, mark_synced_as_server, record_graves, replace_from_sqlite_bytes,
+    strip_html_for_checksum,
 };
 use rusqlite::OptionalExtension;
 
 use crate::ANKI_SYNC_PROTOCOL_VERSION;
 use crate::error::{SyncError, SyncResult};
-use crate::protocol::{
-    ChunkResponse, FinishResponse, MetaRequest, MetaResponse, SanityResponse, SanityStatus,
-    StartRequest, StartResponse,
+use crate::wire::{
+    Chunk, Graves, MetaRequest, SanityCheckResponse, SanityCheckStatus, StartRequest, SyncMeta,
+    UnchunkedChanges, WireSanityCounts, changes_from_wire, changes_to_wire, chunk_to_rows,
+    config_map, rows_to_chunk,
 };
 
-/// Largest clock difference tolerated between client and server.
-///
-/// Upstream clients refuse to sync beyond 300 s of skew (`ClockIncorrect`); the
-/// server reports the same verdict through `cont: false`.
+/// Largest clock difference a client tolerates between itself and the server;
+/// beyond it upstream clients refuse to sync (`ClockIncorrect`).
 pub const CLOCK_SKEW_SECS_MAX: i64 = 300;
 
 /// Anki stores note fields joined by the ASCII unit separator.
@@ -79,6 +78,8 @@ struct ActiveSession {
     key: String,
     working: Collection,
     client_usn: i64,
+    /// Decides which side's config and creation stamp win (`lnewer`).
+    client_is_newer: bool,
     /// Usn every row touched in this session receives at `finish`.
     pending_usn: i64,
     /// An empty server collection is normally replaced by a full upload; an
@@ -86,7 +87,6 @@ struct ActiveSession {
     /// proves both sides agree.
     started_empty: bool,
     cursor: ChunkCursor,
-    chunks_served: u64,
     sanity: SanityState,
 }
 
@@ -151,86 +151,62 @@ impl CollectionSyncServer {
         result
     }
 
+    /// `/sync/meta`. Upstream clients send only `{v, cv}`; clock skew is judged
+    /// client-side from `ts`.
     pub fn meta(
         &mut self,
         col: &Collection,
         req: &MetaRequest,
-        session_key: &str,
         media_usn: i64,
         clock: &dyn Clock,
-    ) -> SyncResult<MetaResponse> {
-        if req.usn.is_some_and(|usn| usn < 0) {
-            return Err(SyncError::BadRequest("client usn must be >= 0".to_string()));
+    ) -> SyncResult<SyncMeta> {
+        if u32::from(req.sync_version) != ANKI_SYNC_PROTOCOL_VERSION {
+            return Err(SyncError::NotImplemented(format!(
+                "unsupported sync version {}; this server speaks v{ANKI_SYNC_PROTOCOL_VERSION}",
+                req.sync_version
+            )));
         }
-        if req.modified_ms.is_some_and(|m| m < 0) {
-            return Err(SyncError::BadRequest("client mod must be >= 0".to_string()));
-        }
-        // A meta call opens a new sync attempt: any other attempt is stale.
-        if let SessionSlot::Active(session) = &self.slot
-            && session.key != session_key
-        {
-            self.abort();
-        }
-
         let markers = read_markers(col)?;
-        let now_secs = clock.now_epoch_secs();
-        let mut server_message = String::new();
-        let mut should_continue = true;
-        if let Some(v) = req.version
-            && v != i64::from(ANKI_SYNC_PROTOCOL_VERSION)
-        {
-            server_message = format!(
-                "unsupported sync protocol {v}; this server speaks v{ANKI_SYNC_PROTOCOL_VERSION}"
-            );
-            should_continue = false;
-        } else if let Some(ts) = req.current_time_secs
-            && ts.abs_diff(now_secs) > CLOCK_SKEW_SECS_MAX.unsigned_abs()
-        {
-            server_message = format!(
-                "client clock differs from server by {}s (max {CLOCK_SKEW_SECS_MAX}s)",
-                ts.abs_diff(now_secs)
-            );
-            should_continue = false;
-        }
-
-        let counts = match &self.slot {
-            SessionSlot::Active(session) => compute_sanity_counts(&session.working, clock)?,
-            SessionSlot::Idle => compute_sanity_counts(col, clock)?,
-        };
-        Ok(MetaResponse {
+        Ok(SyncMeta {
             modified_ms: markers.modified_ms,
             schema_ms: markers.schema_ms,
             usn: markers.usn,
-            current_time_secs: now_secs,
-            server_message,
-            should_continue,
+            current_time_secs: clock.now_epoch_secs(),
+            server_message: String::new(),
+            should_continue: true,
             host_number: 0,
             empty: !markers.has_cards,
             media_usn,
-            version: ANKI_SYNC_PROTOCOL_VERSION,
-            full_sync: req.schema_ms.is_some_and(|scm| scm != markers.schema_ms),
-            counts,
         })
     }
 
+    /// `/sync/start`: opens a session under the client's session key and returns
+    /// the server's deletions since the client last synced.
     pub fn start(
         &mut self,
         col: &Collection,
         req: StartRequest,
         session_key: &str,
         clock: &dyn Clock,
-        rng: &mut dyn Rng,
-    ) -> SyncResult<StartResponse> {
+    ) -> SyncResult<Graves> {
+        if session_key.is_empty() {
+            return Err(SyncError::BadRequest("missing session key".to_string()));
+        }
         // Re-starting under a live or just-finished key would silently discard
         // what the client already pushed (or replay a committed session), and
         // `finish` would then commit without it. Each attempt needs a new key.
-        let reused = !session_key.is_empty()
-            && (matches!(&self.slot, SessionSlot::Active(s) if s.key == session_key)
-                || self.last_finished_key.as_deref() == Some(session_key));
+        let reused = matches!(&self.slot, SessionSlot::Active(s) if s.key == session_key)
+            || self.last_finished_key.as_deref() == Some(session_key);
         if reused {
             return Err(SyncError::Conflict(
                 "session key already used; start a new sync with a fresh key".to_string(),
             ));
+        }
+        if req.client_usn < 0 {
+            return Err(SyncError::BadRequest(format!(
+                "client usn {} is negative",
+                req.client_usn
+            )));
         }
         self.abort();
         let markers = read_markers(col)?;
@@ -245,121 +221,132 @@ impl CollectionSyncServer {
         // usn they will carry after `finish`, so peers receive final usns.
         mark_synced_as_server(&mut working, pending_usn, markers.modified_ms)?;
         let graves = extract_graves_since_usn(&working, req.client_usn)?;
+        if let Some(legacy) = req.deprecated_client_graves {
+            let legacy: GraveBatch = legacy.into();
+            apply_graves(&mut working, &legacy).map_err(SyncError::from_peer_data)?;
+            record_graves(&mut working, &legacy).map_err(SyncError::from_peer_data)?;
+        }
 
-        let key = if session_key.is_empty() {
-            random_hex_key(rng)
-        } else {
-            session_key.to_string()
-        };
         self.slot = SessionSlot::Active(Box::new(ActiveSession {
-            key: key.clone(),
+            key: session_key.to_string(),
             working,
             client_usn: req.client_usn,
+            client_is_newer: req.local_is_newer,
             pending_usn,
             started_empty: !markers.has_cards,
             cursor: ChunkCursor::default(),
-            chunks_served: 0,
             sanity: SanityState::Unchecked,
         }));
-        Ok(StartResponse {
-            session_key: key,
-            usn: markers.usn,
-            graves,
-        })
+        Ok(graves.into())
     }
 
-    pub fn apply_graves(&mut self, key: &str, graves: &GraveBatch) -> SyncResult<()> {
+    pub fn apply_graves(&mut self, key: &str, graves: Graves) -> SyncResult<()> {
+        let graves: GraveBatch = graves.into();
         self.with_session(key, |s| {
-            apply_graves(&mut s.working, graves).map_err(SyncError::from_peer_data)?;
-            record_graves(&mut s.working, graves).map_err(SyncError::from_peer_data)?;
+            apply_graves(&mut s.working, &graves).map_err(SyncError::from_peer_data)?;
+            record_graves(&mut s.working, &graves).map_err(SyncError::from_peer_data)?;
             s.sanity = SanityState::Unchecked;
             Ok(())
         })
     }
 
     /// Applies the client's unchunked changes and returns ours, extracted first
-    /// so the client never gets its own rows echoed back.
+    /// so the client never gets its own objects echoed back. Our whole config
+    /// and creation stamp go along only when our collection is the newer one.
     pub fn apply_changes(
         &mut self,
         key: &str,
-        mut changes: CollectionChanges,
-    ) -> SyncResult<CollectionChanges> {
+        changes: UnchunkedChanges,
+        clock: &dyn Clock,
+    ) -> SyncResult<UnchunkedChanges> {
         self.with_session(key, |s| {
-            validate_changes(&s.working, &changes)?;
-            let server_changes = extract_changes_since_usn(&s.working, s.client_usn)?;
-            mark_changes_pending(&mut changes);
-            apply_changes(&mut s.working, &changes).map_err(SyncError::from_peer_data)?;
+            // Peer objects become pending so `finish` stamps them with the
+            // session's usn and other devices pick them up.
+            let mut incoming = changes_from_wire(&changes, -1, clock.now_epoch_secs())?;
+            mark_changes_pending(&mut incoming);
+            validate_changes(&s.working, &incoming)?;
+            let ours = extract_changes_since_usn(&s.working, s.client_usn)?;
+            let (config, creation_stamp) = if s.client_is_newer {
+                (None, None)
+            } else {
+                (
+                    Some(config_map(&extract_changes_since_usn(&s.working, -1)?.config)?),
+                    Some(creation_stamp(&s.working)?),
+                )
+            };
+            let reply = changes_to_wire(&ours, None, config, creation_stamp)?;
+            apply_changes(&mut s.working, &incoming).map_err(SyncError::from_peer_data)?;
+            if let Some(crt) = changes.creation_stamp {
+                set_creation_stamp(&s.working, crt)?;
+            }
             s.sanity = SanityState::Unchecked;
-            Ok(server_changes)
+            Ok(reply)
         })
     }
 
-    pub fn chunk(&mut self, key: &str) -> SyncResult<ChunkResponse> {
+    pub fn chunk(&mut self, key: &str) -> SyncResult<Chunk> {
         self.with_session(key, |s| {
             let reserve = chunk_envelope_bytes()?;
             let before = s.cursor.clone();
-            let mut chunk = extract_chunk(
+            let mut rows = extract_chunk(
                 &s.working,
                 s.client_usn,
                 &mut s.cursor,
                 SYNC_CHUNK_BYTES_MAX - reserve,
             )?;
-            limit_chunk_rows(&mut chunk, &before, &mut s.cursor, CHUNK_ROWS_MAX);
-            s.chunks_served = s.chunks_served.saturating_add(1);
-            Ok(ChunkResponse {
-                chunk,
-                next_cursor: s.chunks_served,
-            })
+            limit_chunk_rows(&mut rows, &before, &mut s.cursor, CHUNK_ROWS_MAX);
+            Ok(rows_to_chunk(&rows, None))
         })
     }
 
-    pub fn apply_chunk(&mut self, key: &str, mut chunk: SyncChunkData) -> SyncResult<()> {
+    pub fn apply_chunk(&mut self, key: &str, chunk: Chunk) -> SyncResult<()> {
+        let mut rows = chunk_to_rows(chunk);
         self.with_session(key, |s| {
-            validate_and_normalize_chunk(&s.working, &mut chunk)?;
+            normalize_peer_chunk(&s.working, &mut rows)?;
+            mark_chunk_pending(&mut rows);
+            skip_unchanged_rows(&s.working, &mut rows)?;
             // Server rows written locally since the last sync (stamped with the
             // session's pending usn at start) compete with the client's by
             // `mod`; anything older the client has already seen, so it wins.
-            apply_chunk_from_peer(&mut s.working, &chunk, &[s.pending_usn])
+            apply_chunk_from_peer(&mut s.working, &rows, &[s.pending_usn])
                 .map_err(SyncError::from_peer_data)?;
             s.sanity = SanityState::Unchecked;
             Ok(())
         })
     }
 
-    /// Compares structural counts (upstream ignores due counts and graves).
-    /// A mismatch aborts the session so it can never be finished.
+    /// Compares structural counts; due counts and graves are ignored, as
+    /// upstream does. A mismatch aborts the session so it can never finish.
     pub fn sanity_check(
         &mut self,
         key: &str,
-        client: SanityCheckCounts,
+        client: WireSanityCounts,
         clock: &dyn Clock,
-    ) -> SyncResult<SanityResponse> {
+    ) -> SyncResult<SanityCheckResponse> {
         let session = self.session(key)?;
-        let server = compute_sanity_counts(&session.working, clock)?;
-        let ok = client.matches_remote(&server);
+        let client = client.comparable();
+        let server = WireSanityCounts::from(&compute_sanity_counts(&session.working, clock)?)
+            .comparable();
+        let ok = client == server;
         if ok {
             session.sanity = SanityState::Passed;
         } else {
             self.abort();
         }
-        Ok(SanityResponse {
+        Ok(SanityCheckResponse {
             status: if ok {
-                SanityStatus::Ok
+                SanityCheckStatus::Ok
             } else {
-                SanityStatus::Bad
+                SanityCheckStatus::Bad
             },
-            ok,
-            client,
-            server,
+            client: Some(client),
+            server: Some(server),
         })
     }
 
-    pub fn finish(
-        &mut self,
-        col: &mut Collection,
-        key: &str,
-        clock: &dyn Clock,
-    ) -> SyncResult<FinishResponse> {
+    /// `/sync/finish`: commits the session and answers with the new `mod`
+    /// stamp in milliseconds, which the client adopts.
+    pub fn finish(&mut self, col: &mut Collection, key: &str, clock: &dyn Clock) -> SyncResult<i64> {
         let session = self.session(key)?;
         if session.started_empty && session.sanity != SanityState::Passed {
             return Err(SyncError::Conflict(
@@ -379,27 +366,30 @@ impl CollectionSyncServer {
         let bytes = export_sqlite_bytes(&session.working)?;
         replace_from_sqlite_bytes(col, &bytes).map_err(SyncError::from_peer_data)?;
         self.last_finished_key = Some(session.key.clone());
-        Ok(FinishResponse {
-            usn: session.pending_usn,
-            modified_ms: now_ms,
-        })
+        Ok(now_ms)
     }
 
-    /// Full upload: validated wholesale replacement of the collection.
+    /// Full upload: validated wholesale replacement of the collection. Upstream
+    /// answers a corrupt upload with HTTP 200 and an explanation instead of `OK`.
     ///
     /// Rows the uploader still had pending are now on the server: they are
     /// stamped with a fresh usn once, so clients that never synced still pull
     /// them while devices downloading afterwards are not sent them again.
-    pub fn upload(&mut self, col: &mut Collection, sqlite_bytes: &[u8]) -> SyncResult<()> {
+    pub fn upload(&mut self, col: &mut Collection, sqlite_bytes: &[u8]) -> SyncResult<UploadOutcome> {
         self.abort();
-        replace_from_sqlite_bytes(col, sqlite_bytes).map_err(SyncError::from_peer_data)?;
+        if sqlite_bytes.len() >= SYNC_DB_BYTES_MAX {
+            return Ok(UploadOutcome::Rejected(UPLOAD_TOO_LARGE_MESSAGE.to_string()));
+        }
+        if replace_from_sqlite_bytes(col, sqlite_bytes).is_err() {
+            return Ok(UploadOutcome::Rejected(CORRUPT_UPLOAD_MESSAGE.to_string()));
+        }
         let markers = read_markers(col)?;
         let usn = markers
             .usn
             .checked_add(1)
             .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
         mark_synced_as_server(col, usn, markers.modified_ms)?;
-        Ok(())
+        Ok(UploadOutcome::Accepted)
     }
 
     /// Full download of the committed collection.
@@ -413,6 +403,30 @@ impl CollectionSyncServer {
     }
 }
 
+/// What `/sync/upload` answers; both travel with HTTP 200.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadOutcome {
+    Accepted,
+    Rejected(String),
+}
+
+/// Upstream's exact wording, which clients show to the user.
+pub const CORRUPT_UPLOAD_MESSAGE: &str =
+    "Your upload was corrupt. Please use Check Database, or restore from backup.";
+pub const UPLOAD_TOO_LARGE_MESSAGE: &str = "collection exceeds size limit";
+
+fn creation_stamp(col: &Collection) -> SyncResult<i64> {
+    Ok(col
+        .anki_connection()
+        .query_row("SELECT crt FROM col WHERE id = 1", [], |r| r.get(0))?)
+}
+
+pub fn set_creation_stamp(col: &Collection, crt: i64) -> SyncResult<()> {
+    col.anki_connection()
+        .execute("UPDATE col SET crt = ?1 WHERE id = 1", [crt])?;
+    Ok(())
+}
+
 /// Upstream serves at most 250 objects per chunk (`CHUNK_SIZE`), on top of
 /// Mata's byte bound.
 pub const CHUNK_ROWS_MAX: usize = 250;
@@ -420,7 +434,7 @@ pub const CHUNK_ROWS_MAX: usize = 250;
 /// Truncates `chunk` to `max_rows` (notes, then cards, then revlog — the
 /// order `extract_chunk` fills them) and rewinds `cursor` so the dropped rows
 /// are served next time. `before` is the cursor prior to extraction.
-fn limit_chunk_rows(
+pub(crate) fn limit_chunk_rows(
     chunk: &mut SyncChunkData,
     before: &ChunkCursor,
     cursor: &mut ChunkCursor,
@@ -455,14 +469,10 @@ fn limit_chunk_rows(
     chunk.done = cursor.notes_done && cursor.cards_done && cursor.revlog_done;
 }
 
-fn random_hex_key(rng: &mut dyn Rng) -> String {
-    format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64())
-}
-
 fn chunk_envelope_bytes() -> SyncResult<usize> {
-    let empty = ChunkResponse {
-        chunk: SyncChunkData::default(),
-        next_cursor: u64::MAX,
+    let empty = Chunk {
+        done: true,
+        ..Chunk::default()
     };
     Ok(serde_json::to_vec(&empty)
         .map_err(|e| SyncError::Internal(e.to_string()))?
@@ -547,8 +557,11 @@ fn mark_changes_pending(changes: &mut CollectionChanges) {
     changes.tags.iter_mut().for_each(|r| r.usn = -1);
 }
 
-fn validate_and_normalize_chunk(working: &Collection, chunk: &mut SyncChunkData) -> SyncResult<()> {
-    let conn = working.anki_connection();
+/// Validates a peer's chunk against `col` and derives each note's sort field
+/// and checksum from its fields: upstream sends them empty, and they are
+/// derived data that must never be trusted from a peer anyway.
+pub fn normalize_peer_chunk(col: &Collection, chunk: &mut SyncChunkData) -> SyncResult<()> {
+    let conn = col.anki_connection();
     let exists = |sql: &str, id: i64| -> SyncResult<bool> {
         Ok(conn
             .query_row(sql, [id], |r| r.get::<_, i64>(0))
@@ -559,10 +572,7 @@ fn validate_and_normalize_chunk(working: &Collection, chunk: &mut SyncChunkData)
     let mut chunk_note_ids = BTreeSet::new();
     for note in &mut chunk.notes {
         if note.id <= 0 {
-            return Err(SyncError::BadRequest(format!(
-                "invalid note id {}",
-                note.id
-            )));
+            return Err(SyncError::BadRequest(format!("invalid note id {}", note.id)));
         }
         require_non_empty("note guid", &note.guid)?;
         let field_count: i64 = conn.query_row(
@@ -585,19 +595,14 @@ fn validate_and_normalize_chunk(working: &Collection, chunk: &mut SyncChunkData)
                 note.mid
             )));
         }
-        // Sort field and checksum are derived data; recompute rather than trust.
         note.sfld = strip_html_for_checksum(fields[0]);
         note.csum = compute_field_checksum(fields[0]);
-        note.usn = -1;
         chunk_note_ids.insert(note.id);
     }
 
-    for card in &mut chunk.cards {
+    for card in &chunk.cards {
         if card.id <= 0 {
-            return Err(SyncError::BadRequest(format!(
-                "invalid card id {}",
-                card.id
-            )));
+            return Err(SyncError::BadRequest(format!("invalid card id {}", card.id)));
         }
         if !chunk_note_ids.contains(&card.nid)
             && !exists("SELECT 1 FROM notes WHERE id = ?1", card.nid)?
@@ -613,28 +618,34 @@ fn validate_and_normalize_chunk(working: &Collection, chunk: &mut SyncChunkData)
                 card.id, card.did
             )));
         }
-        card.usn = -1;
     }
+    for rev in &chunk.revlog {
+        if rev.id <= 0 {
+            return Err(SyncError::BadRequest(format!("invalid revlog id {}", rev.id)));
+        }
+    }
+    Ok(())
+}
 
-    // A peer re-sending rows we already hold verbatim (e.g. a client that did
-    // not mark rows synced after a full upload) changes nothing; re-stamping
-    // them would push stale copies over other devices' pending edits.
+fn mark_chunk_pending(chunk: &mut SyncChunkData) {
+    chunk.notes.iter_mut().for_each(|n| n.usn = -1);
+    chunk.cards.iter_mut().for_each(|c| c.usn = -1);
+    chunk.revlog.iter_mut().for_each(|r| r.usn = -1);
+}
+
+/// A peer re-sending rows we already hold verbatim (e.g. a client that did
+/// not mark rows synced after a full upload) changes nothing; re-stamping them
+/// would push stale copies over other devices' pending edits. Upstream never
+/// syncs note `flags`/`data`, so they are not compared.
+fn skip_unchanged_rows(col: &Collection, chunk: &mut SyncChunkData) -> SyncResult<()> {
+    let conn = col.anki_connection();
     let mut unchanged_notes = BTreeSet::new();
     for note in &chunk.notes {
         let same: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM notes WHERE id = ?1 AND guid = ?2 AND mid = ?3 AND mod = ?4
-                 AND tags = ?5 AND flds = ?6 AND flags = ?7 AND data = ?8",
-                rusqlite::params![
-                    note.id,
-                    note.guid,
-                    note.mid,
-                    note.mod_secs,
-                    note.tags,
-                    note.flds,
-                    note.flags,
-                    note.data
-                ],
+                 AND tags = ?5 AND flds = ?6",
+                rusqlite::params![note.id, note.guid, note.mid, note.mod_secs, note.tags, note.flds],
                 |r| r.get(0),
             )
             .optional()?;
@@ -679,14 +690,5 @@ fn validate_and_normalize_chunk(working: &Collection, chunk: &mut SyncChunkData)
     }
     chunk.cards.retain(|c| !unchanged_cards.contains(&c.id));
 
-    for rev in &mut chunk.revlog {
-        if rev.id <= 0 {
-            return Err(SyncError::BadRequest(format!(
-                "invalid revlog id {}",
-                rev.id
-            )));
-        }
-        rev.usn = -1;
-    }
     Ok(())
 }

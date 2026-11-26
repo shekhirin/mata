@@ -1152,9 +1152,74 @@ mod enabled {
         }
     }
 
+    fn changes_to_wire(rows: &CollectionChanges) -> MataResult<serde_json::Value> {
+        let mut models = Vec::new();
+        for nt in &rows.notetypes {
+            models.push(mata_core::notetype_to_schema11(&mata_core::NotetypeRows {
+                notetype: nt.clone(),
+                fields: rows.fields.iter().filter(|f| f.ntid == nt.id).cloned().collect(),
+                templates: rows.templates.iter().filter(|t| t.ntid == nt.id).cloned().collect(),
+            })?);
+        }
+        let decks = rows.decks.iter().map(mata_core::deck_to_schema11).collect::<MataResult<Vec<_>>>()?;
+        let dconf = rows
+            .deck_config
+            .iter()
+            .map(mata_core::deck_config_to_schema11)
+            .collect::<MataResult<Vec<_>>>()?;
+        let tags: Vec<&str> = rows.tags.iter().map(|t| t.tag.as_str()).collect();
+        Ok(serde_json::json!({ "models": models, "decks": [decks, dconf], "tags": tags }))
+    }
+
+    fn changes_from_wire(wire: &serde_json::Value, latest_usn: i64) -> MataResult<CollectionChanges> {
+        let mut rows = CollectionChanges::default();
+        let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+        for nt in list(&wire["models"]) {
+            let group = mata_core::notetype_from_schema11(&nt)?;
+            rows.fields.extend(group.fields);
+            rows.templates.extend(group.templates);
+            rows.notetypes.push(group.notetype);
+        }
+        for deck in list(&wire["decks"][0]) {
+            rows.decks.push(mata_core::deck_from_schema11(&deck)?);
+        }
+        for conf in list(&wire["decks"][1]) {
+            rows.deck_config.push(mata_core::deck_config_from_schema11(&conf)?);
+        }
+        for tag in list(&wire["tags"]) {
+            if let Some(tag) = tag.as_str() {
+                rows.tags.push(mata_core::SyncTagRow {
+                    tag: tag.to_string(),
+                    usn: latest_usn,
+                    collapsed: 0,
+                    config: None,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
     #[derive(Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case")]
     enum SyncDeltaReq {
+        /// Pending objects as upstream's `UnchunkedChanges` (schema 11 JSON).
+        ExtractChangesWire {
+            anki_db_path: String,
+            sidecar_db_path: String,
+            since_usn: i64,
+            #[serde(default = "default_clock_ms")]
+            clock_ms: i64,
+        },
+        /// Applies upstream's `UnchunkedChanges`; tags take `latest_usn`.
+        ApplyChangesWire {
+            anki_db_path: String,
+            sidecar_db_path: String,
+            changes: serde_json::Value,
+            #[serde(default)]
+            latest_usn: i64,
+            #[serde(default = "default_clock_ms")]
+            clock_ms: i64,
+        },
         ComputeSanity {
             anki_db_path: String,
             sidecar_db_path: String,
@@ -1247,6 +1312,41 @@ mod enabled {
                     };
                 match compute_sanity_counts(&col, &clock) {
                     Ok(counts) => emit_ok(counts),
+                    Err(e) => map_mata_err(e),
+                }
+            }
+            SyncDeltaReq::ExtractChangesWire {
+                anki_db_path,
+                sidecar_db_path,
+                since_usn,
+                clock_ms,
+            } => {
+                let (col, _) =
+                    match open_collection_at(&anki_db_path, &sidecar_db_path, clock_ms) {
+                        Ok(v) => v,
+                        Err(e) => return map_mata_err(e),
+                    };
+                match extract_changes_since_usn(&col, since_usn).and_then(|c| changes_to_wire(&c)) {
+                    Ok(v) => emit_ok(v),
+                    Err(e) => map_mata_err(e),
+                }
+            }
+            SyncDeltaReq::ApplyChangesWire {
+                anki_db_path,
+                sidecar_db_path,
+                changes,
+                latest_usn,
+                clock_ms,
+            } => {
+                let (mut col, _) =
+                    match open_collection_at(&anki_db_path, &sidecar_db_path, clock_ms) {
+                        Ok(v) => v,
+                        Err(e) => return map_mata_err(e),
+                    };
+                match changes_from_wire(&changes, latest_usn)
+                    .and_then(|rows| apply_changes(&mut col, &rows))
+                {
+                    Ok(()) => emit_ok(serde_json::json!({ "applied": true })),
                     Err(e) => map_mata_err(e),
                 }
             }

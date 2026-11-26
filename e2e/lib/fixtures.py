@@ -861,3 +861,77 @@ def build_corrupt_apkg(kind: str, work_dir: Path) -> bytes:
             zf.writestr("0", encode_zstd_raw_frame(raw_media))
         return buf.getvalue()
     raise ValueError(f"unknown corrupt apkg kind: {kind}")
+
+
+# ---------------------------------------------------------------------------
+# Upstream schema 11 JSON, the shape notetypes and decks take in /sync/applyChanges
+# ---------------------------------------------------------------------------
+
+
+def legacy_deck_json(deck_id: int, name: str, *, mtime: int, usn: int = -1, conf: int = 1) -> Dict[str, Any]:
+    return {
+        "id": deck_id,
+        "mod": mtime,
+        "name": name,
+        "usn": usn,
+        "lrnToday": [0, 0],
+        "revToday": [0, 0],
+        "newToday": [0, 0],
+        "timeToday": [0, 0],
+        "collapsed": False,
+        "browserCollapsed": False,
+        "desc": "",
+        "dyn": 0,
+        "conf": conf,
+        "extendNew": 0,
+        "extendRev": 0,
+    }
+
+
+def legacy_notetype_json(
+    notetype_id: int,
+    name: str,
+    fields: Sequence[str],
+    templates: Sequence[Tuple[str, str, str]],
+    *,
+    mtime: int,
+    usn: int = -1,
+    css: str = "",
+) -> Dict[str, Any]:
+    return {
+        "id": notetype_id,
+        "name": name,
+        "type": 0,
+        "mod": mtime,
+        "usn": usn,
+        "sortf": 0,
+        "did": None,
+        "tmpls": [
+            {"name": tname, "ord": ord_, "qfmt": qfmt, "afmt": afmt, "bqfmt": "", "bafmt": "", "did": None, "bfont": "", "bsize": 0}
+            for ord_, (tname, qfmt, afmt) in enumerate(templates)
+        ],
+        "flds": [
+            {"name": fname, "ord": ord_, "sticky": False, "rtl": False, "font": "Arial", "size": 20}
+            for ord_, fname in enumerate(fields)
+        ],
+        "css": css,
+        "latexPre": "",
+        "latexPost": "",
+        "latexsvg": False,
+        "req": [],
+    }
+
+
+def legacy_changes(
+    *,
+    notetypes: Sequence[Dict[str, Any]] = (),
+    decks: Sequence[Dict[str, Any]] = (),
+    deck_configs: Sequence[Dict[str, Any]] = (),
+    tags: Sequence[str] = (),
+    config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Upstream `UnchunkedChanges`: `{models, decks: [decks, dconf], tags[, conf]}`."""
+    out: Dict[str, Any] = {"models": list(notetypes), "decks": [list(decks), list(deck_configs)], "tags": list(tags)}
+    if config is not None:
+        out["conf"] = config
+    return out

@@ -4,10 +4,10 @@
 //! host key, then hand the framed request to the user's [`UserSyncState`] on
 //! the worker that owns that user's collection and media folder.
 
-use mata_core::{Clock, Collection, MediaStore, Rng, SanityCheckCounts, mark_modified};
+use mata_core::{Clock, Collection, MediaStore, Rng, mark_modified};
 use serde_json::Value;
 
-use crate::collection::{CollectionSyncServer, change_counter};
+use crate::collection::{CollectionSyncServer, UploadOutcome, change_counter};
 use crate::error::{SyncError, SyncResult};
 use crate::framing::{SyncEndpoint, SyncHeader, SyncResponse, decode_body};
 use crate::media::{
@@ -16,8 +16,12 @@ use crate::media::{
 };
 use crate::protocol::{
     MEDIA_SANITY_FAILED, MEDIA_SANITY_OK, MediaBeginData, MediaBeginResponse, MediaChangesResponse,
-    MediaDownloadRequest, MediaResult, MediaSanityResponse, MediaUploadData, MetaRequest,
-    StartRequest, integer_field, parse_json, parse_object,
+    MediaDownloadRequest, MediaResult, MediaSanityResponse, MediaUploadData, integer_field,
+    parse_json, parse_object,
+};
+use crate::wire::{
+    ApplyChangesRequest, ApplyChunkRequest, ApplyGravesRequest, MetaRequest, SanityCheckRequest,
+    StartRequest,
 };
 
 /// Everything a user's sync request may touch, borrowed from the owning worker.
@@ -95,22 +99,20 @@ impl UserSyncState {
             SyncEndpoint::Meta => {
                 let req: MetaRequest = parse_json(&body)?;
                 let media_usn = self.media_index.last_usn()?;
-                let meta = self
-                    .collection
-                    .meta(col, &req, skey, media_usn, ctx.clock)?;
-                SyncResponse::ok_json(&meta)
+                SyncResponse::ok_json(&self.collection.meta(col, &req, media_usn, ctx.clock)?)
             }
             SyncEndpoint::Start => {
-                let req = StartRequest::from_json(&body)?;
-                let resp = self.collection.start(col, req, skey, ctx.clock, ctx.rng)?;
-                SyncResponse::ok_json(&resp)
+                let req: StartRequest = parse_json(&body)?;
+                SyncResponse::ok_json(&self.collection.start(col, req, skey, ctx.clock)?)
             }
             SyncEndpoint::ApplyGraves => {
-                self.collection.apply_graves(skey, &parse_json(&body)?)?;
+                let req: ApplyGravesRequest = parse_json(&body)?;
+                self.collection.apply_graves(skey, req.chunk)?;
                 SyncResponse::ok_json(&null)
             }
             SyncEndpoint::ApplyChanges => {
-                let theirs = self.collection.apply_changes(skey, parse_json(&body)?)?;
+                let req: ApplyChangesRequest = parse_json(&body)?;
+                let theirs = self.collection.apply_changes(skey, req.changes, ctx.clock)?;
                 SyncResponse::ok_json(&theirs)
             }
             SyncEndpoint::Chunk => {
@@ -119,12 +121,13 @@ impl UserSyncState {
                 SyncResponse::ok_json(&self.collection.chunk(skey)?)
             }
             SyncEndpoint::ApplyChunk => {
-                self.collection.apply_chunk(skey, parse_json(&body)?)?;
+                let req: ApplyChunkRequest = parse_json(&body)?;
+                self.collection.apply_chunk(skey, req.chunk)?;
                 SyncResponse::ok_json(&null)
             }
             SyncEndpoint::SanityCheck2 => {
-                let client: SanityCheckCounts = parse_json(&body)?;
-                SyncResponse::ok_json(&self.collection.sanity_check(skey, client, ctx.clock)?)
+                let req: SanityCheckRequest = parse_json(&body)?;
+                SyncResponse::ok_json(&self.collection.sanity_check(skey, req.client, ctx.clock)?)
             }
             SyncEndpoint::Finish => {
                 let _: Value = parse_json(&body)?;
@@ -134,11 +137,11 @@ impl UserSyncState {
                 self.collection.abort();
                 SyncResponse::ok_json(&null)
             }
-            SyncEndpoint::Upload => {
-                self.collection.upload(col, &body)?;
+            SyncEndpoint::Upload => match self.collection.upload(col, &body)? {
                 // The legacy protocol expects this exact bare string.
-                SyncResponse::ok(b"OK")
-            }
+                UploadOutcome::Accepted => SyncResponse::ok(b"OK"),
+                UploadOutcome::Rejected(message) => SyncResponse::ok(message.as_bytes()),
+            },
             SyncEndpoint::Download => SyncResponse::ok(&self.collection.download(col)?),
             SyncEndpoint::MediaBegin => {
                 self.media_index.reconcile(ctx.media)?;
@@ -149,8 +152,6 @@ impl UserSyncState {
                         host_key: header.host_key.clone(),
                     },
                     err: String::new(),
-                    usn,
-                    host_key: header.host_key.clone(),
                 })
             }
             SyncEndpoint::MediaChanges => {
@@ -159,9 +160,8 @@ impl UserSyncState {
                 self.media_index.reconcile(ctx.media)?;
                 let changes = self.media_index.changes_since(last_usn)?;
                 SyncResponse::ok_json(&MediaChangesResponse {
-                    data: changes.clone(),
+                    data: changes,
                     err: String::new(),
-                    changes,
                 })
             }
             SyncEndpoint::MediaUploadChanges => {
@@ -205,7 +205,6 @@ impl UserSyncState {
                     }
                     .to_string(),
                     err: String::new(),
-                    ok,
                 })
             }
         })

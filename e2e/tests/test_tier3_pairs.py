@@ -205,14 +205,15 @@ def _sync_client_with_server(
 
     start_st, start_resp = client.start({"usn": since_usn})
     assert start_st == 200, f"/sync/start failed: {start_st} {start_resp!r}"
-    if isinstance(start_resp, dict) and "graves" in start_resp and start_resp["graves"]:
+    # Upstream's start answers with the server graves themselves.
+    if isinstance(start_resp, dict) and any(start_resp.get(k) for k in ("cards", "notes", "decks")):
         _core(
             "core-sync-delta",
             {
                 "op": "apply_graves",
                 "anki_db_path": str(anki_db),
                 "sidecar_db_path": str(sidecar_db),
-                "graves": start_resp["graves"],
+                "graves": start_resp,
                 "clock_ms": clock_ms,
             },
         )
@@ -236,7 +237,7 @@ def _sync_client_with_server(
     changes_local = _core(
         "core-sync-delta",
         {
-            "op": "extract_changes",
+            "op": "extract_changes_wire",
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
             "since_usn": since_usn,
@@ -245,13 +246,11 @@ def _sync_client_with_server(
     )
     chg_st, chg_resp = client.apply_changes(changes_local)
     assert chg_st == 200, f"/sync/applyChanges failed: {chg_st} {chg_resp!r}"
-    if isinstance(chg_resp, dict) and any(
-        k in chg_resp for k in ("decks", "notetypes", "fields", "templates", "config", "tags")
-    ):
+    if isinstance(chg_resp, dict) and (chg_resp.get("models") or any(chg_resp.get("decks", [[], []])) or chg_resp.get("tags")):
         _core(
             "core-sync-delta",
             {
-                "op": "apply_changes",
+                "op": "apply_changes_wire",
                 "anki_db_path": str(anki_db),
                 "sidecar_db_path": str(sidecar_db),
                 "changes": chg_resp,
@@ -317,7 +316,8 @@ def _sync_client_with_server(
 
     fin_st, fin_resp = client.finish()
     assert fin_st == 200, f"/sync/finish failed: {fin_st} {fin_resp!r}"
-    new_usn = int(fin_resp.get("usn", since_usn + 1)) if isinstance(fin_resp, dict) else since_usn + 1
+    # Upstream's finish answers with the new mod; the client adopts the server usn + 1.
+    new_usn = int(meta_resp["usn"]) + 1
     _core(
         "core-sync-delta",
         {

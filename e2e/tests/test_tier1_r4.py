@@ -105,7 +105,7 @@ def _seed_sample_db(ctx: E2EContext, name: str, *, num_notes: int = 3, scm: int 
 def test_r4_1_zstd_framing_roundtrip(ctx: E2EContext) -> None:
     with _server(ctx) as srv:
         c = _sync_client(srv, "alice")
-        payload = json.dumps({"v": 11, "mod": NOW_SECS, "scm": DEFAULT_CLOCK_MS, "usn": 0, "ts": NOW_SECS}).encode("utf-8")
+        payload = json.dumps({"v": 11, "cv": "mata-e2e-1.0"}).encode("utf-8")
         compressed = driver_client.zstd_compress(payload)
         assert compressed.startswith(fixtures.ZSTD_MAGIC)
         st, _, raw_resp = http_client.raw_http_request(
@@ -130,7 +130,7 @@ def test_r4_1_anki_sync_header_parsing(ctx: E2EContext) -> None:
     with _server(ctx) as srv:
         c = _sync_client(srv, "alice")
         hdr = json.dumps({"v": 11, "k": c.hkey, "c": "mata-1.0", "s": "sess1"})
-        st, _, body = c.post_json("/sync/meta", {"v": 11, "mod": 0, "scm": 0, "usn": 0, "ts": int(time.time())}, header_override=hdr)
+        st, _, body = c.post_json("/sync/meta", {"v": 11, "cv": "mata-1.0"}, header_override=hdr)
         assert st == 200 and isinstance(body, dict)
 
 
@@ -146,7 +146,8 @@ def test_r4_1_sync_transport_sim_and_http(ctx: E2EContext) -> None:
         st_m, meta = c.meta({"v": 11, "mod": 0, "scm": 0, "usn": 0, "ts": int(time.time())})
         assert st_m == 200 and isinstance(meta, dict)
         st_s, start = c.start({})
-        assert st_s == 200 and isinstance(start, dict) and start.get("s")
+        # Upstream clients choose the session key; start answers with server graves.
+        assert st_s == 200 and c.session and set(start) == {"cards", "decks", "notes"}
 
 
 @e2e_case("T1-R4.1-04", 1, "R4.1", "Protocol version v: 11 advertised and accepted")
@@ -162,7 +163,7 @@ def test_r4_1_protocol_v11_accepted(ctx: E2EContext) -> None:
 def test_r4_1_zstd_response_negotiation(ctx: E2EContext) -> None:
     with _server(ctx) as srv:
         c = _sync_client(srv, "alice")
-        raw = json.dumps({"v": 11, "mod": 0, "scm": 0, "usn": 0, "ts": int(time.time())}).encode("utf-8")
+        raw = json.dumps({"v": 11, "cv": "mata-e2e-1.0"}).encode("utf-8")
         st, _, decoded = c.post_raw("/sync/meta", raw, compress=True)
         assert st == 200
         parsed = json.loads(decoded.decode("utf-8"))
@@ -226,7 +227,7 @@ def test_r4_2_hkey_authorized_for_msync(ctx: E2EContext) -> None:
     with _server(ctx) as srv:
         c = _sync_client(srv, "alice")
         st, body = c.msync_begin()
-        assert st == 200 and isinstance(body, dict) and "sk" in body
+        assert st == 200 and isinstance(body, dict) and "sk" in body["data"]
 
 
 # ---------------------------------------------------------------------------
@@ -300,8 +301,10 @@ def test_r4_4_start_session_and_graves(ctx: E2EContext) -> None:
         assert c.upload(raw_db)[0] == 200
         st, body = c.start({"min_usn": 0})
         assert st == 200
-        assert isinstance(body["s"], str) and len(body["s"]) > 0
-        assert "graves" in body or "cards" in body
+        # The session key is the client's (sent in the anki-sync header); the
+        # body is upstream's Graves object.
+        assert isinstance(c.session, str) and len(c.session) > 0
+        assert set(body) == {"cards", "decks", "notes"}
 
 
 @e2e_case("T1-R4.4-02", 1, "R4.4", "/sync/applyGraves deletes notes/cards/decks on peer")
@@ -336,15 +339,14 @@ def test_r4_4_apply_changes_merges_decks_and_notetypes(ctx: E2EContext) -> None:
         assert c.upload(raw_db)[0] == 200
         assert c.start({})[0] == 200
         st, _ = c.apply_changes(
-            {
-                "notetypes": [{"id": 1700000088001, "name": "ModelY", "mtime_secs": NOW_SECS + 10, "usn": -1, "config": []}],
-                "fields": [{"ntid": 1700000088001, "ord": 0, "name": "Word", "config": []}],
-                "templates": [{"ntid": 1700000088001, "ord": 0, "name": "Card 1", "mtime_secs": NOW_SECS + 10, "usn": -1, "config": []}],
-                "decks": [{"id": 1700000088002, "name": "DeckX", "mtime_secs": NOW_SECS + 10, "usn": -1, "common": [], "kind": []}],
-                "deck_config": [],
-                "config": [],
-                "tags": [],
-            }
+            fixtures.legacy_changes(
+                notetypes=[
+                    fixtures.legacy_notetype_json(
+                        1700000088001, "ModelY", ["Word"], [("Card 1", "{{Word}}", "{{Word}}")], mtime=NOW_SECS + 10
+                    )
+                ],
+                decks=[fixtures.legacy_deck_json(1700000088002, "DeckX", mtime=NOW_SECS + 10)],
+            )
         )
         assert st == 200
         assert c.finish()[0] == 200
@@ -367,8 +369,8 @@ def test_r4_4_apply_changes_mtime_wins(ctx: E2EContext) -> None:
         _, raw_db = _seed_sample_db(ctx, "mtime_base", num_notes=1)
         assert c.upload(raw_db)[0] == 200
         assert c.start({})[0] == 200
-        assert c.apply_changes({"notetypes": [], "fields": [], "templates": [], "decks": [{"id": 7001, "name": "OlderDeck", "mtime_secs": 100, "usn": -1, "common": [], "kind": []}], "deck_config": [], "config": [], "tags": []})[0] == 200
-        assert c.apply_changes({"notetypes": [], "fields": [], "templates": [], "decks": [{"id": 7001, "name": "NewerDeck", "mtime_secs": 200, "usn": -1, "common": [], "kind": []}], "deck_config": [], "config": [], "tags": []})[0] == 200
+        assert c.apply_changes(fixtures.legacy_changes(decks=[fixtures.legacy_deck_json(7001, "OlderDeck", mtime=100)]))[0] == 200
+        assert c.apply_changes(fixtures.legacy_changes(decks=[fixtures.legacy_deck_json(7001, "NewerDeck", mtime=200)]))[0] == 200
         assert c.finish()[0] == 200
         _, dl_bytes = c.download()
         dl_path = ctx.temp_path("mtime_out.sqlite")
@@ -388,17 +390,8 @@ def test_r4_4_apply_changes_merges_tags_and_config(ctx: E2EContext) -> None:
         _, raw_db = _seed_sample_db(ctx, "cfg_base", num_notes=1)
         assert c.upload(raw_db)[0] == 200
         assert c.start({})[0] == 200
-        st, _ = c.apply_changes(
-            {
-                "notetypes": [],
-                "fields": [],
-                "templates": [],
-                "decks": [],
-                "deck_config": [],
-                "config": [{"key": "rollover", "usn": -1, "mtime_secs": NOW_SECS + 5, "val": list(b"4")}],
-                "tags": [{"tag": "JLPT::N2", "usn": -1, "collapsed": 1, "config": None}],
-            }
-        )
+        # Upstream syncs tags by name only and config as a key -> JSON value map.
+        st, _ = c.apply_changes(fixtures.legacy_changes(tags=["JLPT::N2"], config={"rollover": 4}))
         assert st == 200
         assert c.finish()[0] == 200
         _, dl_bytes = c.download()
@@ -407,7 +400,7 @@ def test_r4_4_apply_changes_merges_tags_and_config(ctx: E2EContext) -> None:
         conn = oracles.open_sqlite_readonly(dl_path)
         try:
             assert conn.execute("SELECT val FROM config WHERE key = 'rollover'").fetchone()[0] == b"4"
-            assert conn.execute("SELECT collapsed FROM tags WHERE tag = 'JLPT::N2'").fetchone()[0] == 1
+            assert conn.execute("SELECT tag FROM tags WHERE tag = 'JLPT::N2'").fetchone() is not None
         finally:
             conn.close()
 
@@ -452,9 +445,17 @@ def test_r4_5_multi_chunk_pagination_4mib_cap(ctx: E2EContext) -> None:
             for i in range(500)
         ]
         db_path = ctx.temp_path("big_500.sqlite")
-        raw_db = fixtures.build_schema_v18_sqlite_bytes(db_path, seed=4502, decks=[(1, "Default")], notetypes=[nt], notes=notes)
+        fixtures.build_schema_v18_sqlite_bytes(db_path, seed=4502, decks=[(1, "Default")], notetypes=[nt], notes=notes)
+        # Pending rows get a fresh server usn on upload, so a minUsn 0 session
+        # pulls them all (Mata's server returns rows with usn > minUsn).
+        conn = oracles.connect_anki(str(db_path))
+        conn.execute("UPDATE notes SET usn = -1")
+        conn.execute("UPDATE cards SET usn = -1")
+        conn.commit()
+        conn.close()
+        raw_db = db_path.read_bytes()
         assert c.upload(raw_db)[0] == 200
-        assert c.start({"min_usn": -1})[0] == 200
+        assert c.start({"min_usn": 0})[0] == 200
         chunks = 0
         total_notes = 0
         cursor = None
@@ -574,7 +575,8 @@ def test_r4_6_finish_commits_usn_and_ls(ctx: E2EContext) -> None:
         assert st_f == 200
         _, meta_after = c.meta({"v": 11, "mod": 0, "scm": DEFAULT_CLOCK_MS, "usn": 0, "ts": int(time.time())})
         assert meta_after["usn"] >= meta_before["usn"]
-        assert isinstance(f_body, dict)
+        # Upstream answers finish with the new collection mod (ms).
+        assert isinstance(f_body, int) and meta_after["mod"] == f_body
 
 
 @e2e_case("T1-R4.6-03", 1, "R4.6", "/sync/abort rolls back uncommitted session cleanly")
@@ -711,8 +713,8 @@ def test_r4_8_msync_begin(ctx: E2EContext) -> None:
         c = _sync_client(srv, "alice")
         st, body = c.msync_begin()
         assert st == 200
-        assert isinstance(body["sk"], str) and len(body["sk"]) > 0
-        assert isinstance(body["usn"], int)
+        assert isinstance(body["data"]["sk"], str) and len(body["data"]["sk"]) > 0
+        assert isinstance(body["data"]["usn"], int) and body["err"] == ""
 
 
 @e2e_case("T1-R4.8-02", 1, "R4.8", "/msync/uploadChanges uploads ZIP (_meta + numbered files)")
@@ -736,7 +738,7 @@ def test_r4_8_msync_media_changes(ctx: E2EContext) -> None:
         assert c2.msync_begin()[0] == 200
         st, changes = c2.msync_media_changes(0)
         assert st == 200
-        names = [item["fname"] if isinstance(item, dict) else item[0] for item in (changes.get("changes", changes) if isinstance(changes, dict) else changes)]
+        names = [item["fname"] if isinstance(item, dict) else item[0] for item in changes["data"]]
         assert "audio1.mp3" in names and "img1.png" in names
 
 

@@ -1001,7 +1001,7 @@ fn canary_sync_stale_finish_rejected() -> Result<(), String> {
             body: encode_body(body).map_err(|e| e.to_string())?,
         })
     };
-    let start = server.handle(request(SyncEndpoint::Start, br#"{"minUsn":0}"#)?);
+    let start = server.handle(request(SyncEndpoint::Start, br#"{"minUsn":0,"lnewer":false}"#)?);
     let finish = server.handle(request(SyncEndpoint::Finish, b"{}")?);
     let replay = server.handle(request(SyncEndpoint::Finish, b"{}")?);
     if start.status != 200 || finish.status != 200 {

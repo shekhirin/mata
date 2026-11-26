@@ -14,6 +14,7 @@ pub mod media;
 pub mod memory;
 pub mod protocol;
 pub mod server;
+pub mod wire;
 
 /// Official Anki Sync protocol version supported by Mata client & server.
 pub const ANKI_SYNC_PROTOCOL_VERSION: u32 = 11;

@@ -1206,13 +1206,13 @@ def test_t2_r4_2_05(ctx: E2EContext) -> None:
 def test_t2_r4_3_01(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs"), enable_ankiconnect=False) as srv:
         client = _new_sync_client(srv, username="alice")
+        # Upstream clients judge skew themselves from the server's `ts` and refuse
+        # beyond 300 s; the server only has to report an accurate clock.
         now_s = int(time.time())
+        st, body = client.meta(_meta_payload(ts=now_s - 86400))
+        assert st == 200 and abs(body["ts"] - now_s) <= 300
         for skewed_ts in (now_s - 86400, now_s + 86400):
-            st, body = client.meta(_meta_payload(ts=skewed_ts))
-            if st == 200:
-                assert isinstance(body, dict) and body.get("cont") is False
-            else:
-                assert st in (400, 409, 422)
+            assert abs(skewed_ts - body["ts"]) > 300
 
 
 @e2e_case(
@@ -1225,10 +1225,8 @@ def test_t2_r4_3_02(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs"), enable_ankiconnect=False) as srv:
         client = _new_sync_client(srv, username="alice")
         st, body = client.meta(_meta_payload(v=10))
-        if st == 200:
-            assert isinstance(body, dict) and body.get("cont") is False
-        else:
-            assert st in (400, 409, 426)
+        # Upstream answers an unsupported sync version with 501.
+        assert st == 501
 
 
 @e2e_case(
@@ -1240,9 +1238,9 @@ def test_t2_r4_3_02(ctx: E2EContext) -> None:
 def test_t2_r4_3_03(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs"), enable_ankiconnect=False) as srv:
         client = _new_sync_client(srv, username="alice")
-        for kwargs in ({"usn": -5}, {"mod": -1}):
-            st, _ = client.meta(_meta_payload(**kwargs))
-            assert st == 400
+        # Upstream's MetaRequest is `{v, cv}`; a request without `cv` is malformed.
+        st, _, _ = client.post_json("/sync/meta", {"v": 11})
+        assert st == 400
 
 
 @e2e_case(
@@ -1543,7 +1541,7 @@ def test_t2_r4_6_01(ctx: E2EContext) -> None:
                 "deck_config": 99,
             }
         )
-        assert st_san != 200 or (isinstance(body_san, dict) and body_san.get("ok") is False)
+        assert st_san != 200 or (isinstance(body_san, dict) and body_san.get("status") == "bad")
         st_fin, _ = client.finish()
         assert st_fin in (400, 409)
 
@@ -1663,8 +1661,9 @@ def test_t2_r4_6_05(ctx: E2EContext) -> None:
 def test_t2_r4_7_01(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs"), enable_ankiconnect=False) as srv:
         client = _new_sync_client(srv, username="alice")
-        st, _ = client.upload(b"NOT A SQLITE DATABASE" * 16)
-        assert st in (400, 422)
+        # Upstream answers a corrupt upload with HTTP 200 and this exact message.
+        st, body = client.upload(b"NOT A SQLITE DATABASE" * 16)
+        assert st == 200 and body == b"Your upload was corrupt. Please use Check Database, or restore from backup."
         st_dl, dl_bytes = client.download()
         if st_dl == 200:
             dl_path = ctx.temp_path("after_bad_upload.sqlite")
@@ -1688,8 +1687,8 @@ def test_t2_r4_7_02(ctx: E2EContext) -> None:
         conn.commit()
         conn.close()
 
-        st, _ = client.upload(polluted.read_bytes())
-        assert st in (400, 422)
+        st, body = client.upload(polluted.read_bytes())
+        assert st == 200 and body == b"Your upload was corrupt. Please use Check Database, or restore from backup."
 
 
 @e2e_case(
@@ -1701,8 +1700,9 @@ def test_t2_r4_7_02(ctx: E2EContext) -> None:
 def test_t2_r4_7_03(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs"), enable_ankiconnect=False) as srv:
         client = _new_sync_client(srv, username="alice")
-        st, _, _ = client.post_raw("/sync/upload", b"\x00\x01\x02not-zstd", compress=False)
-        assert st == 400
+        st, _, body = client.post_raw("/sync/upload", b"\x00\x01\x02not-zstd", compress=False)
+        # Mata reads non-zstd bodies verbatim; the bytes are then a corrupt upload.
+        assert st == 400 or (st == 200 and body == b"Your upload was corrupt. Please use Check Database, or restore from backup.")
 
 
 @e2e_case(
@@ -1757,8 +1757,8 @@ def test_t2_r4_8_02(ctx: E2EContext) -> None:
         client = _new_sync_client(srv, username="alice")
         st_b, b_body = client.msync_begin()
         assert st_b == 200
-        if isinstance(b_body, dict) and isinstance(b_body.get("sk"), str):
-            client.session = b_body["sk"]
+        if isinstance(b_body, dict) and isinstance(b_body["data"].get("sk"), str):
+            client.session = b_body["data"]["sk"]
 
         st1, _ = client.msync_upload_changes(b"not-a-zip")
         assert st1 == 400
@@ -1829,7 +1829,7 @@ def test_t2_r4_8_05(ctx: E2EContext) -> None:
         assert client.msync_upload_changes(up_zip)[0] == 200
 
         st_san, san_body = client.msync_media_sanity({"count": 999, "local_count": 999})
-        assert st_san != 200 or (isinstance(san_body, dict) and san_body.get("ok") is False)
+        assert st_san != 200 or (isinstance(san_body, dict) and san_body.get("data") != "OK")
 
 
 @e2e_case(

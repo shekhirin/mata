@@ -4,26 +4,34 @@
 use std::collections::BTreeMap;
 
 use mata_core::{
-    ChunkCursor, Clock, Collection, CollectionChanges, MataError, MediaStore, Rng,
-    SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, SyncChunkData, apply_changes, apply_chunk_from_peer,
-    apply_graves, compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn,
-    extract_chunk, extract_graves_since_usn, mark_synced, replace_from_sqlite_bytes,
+    ChunkCursor, Clock, Collection, MataError, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX,
+    SYNC_DB_BYTES_MAX, apply_changes, apply_chunk_from_peer, apply_graves,
+    compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
+    extract_graves_since_usn, mark_synced, replace_from_sqlite_bytes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use crate::ANKI_SYNC_PROTOCOL_VERSION;
-use crate::collection::{CollectionMarkers, read_markers};
+use crate::collection::{
+    CHUNK_ROWS_MAX, CLOCK_SKEW_SECS_MAX, CollectionMarkers, limit_chunk_rows, normalize_peer_chunk,
+    read_markers, set_creation_stamp,
+};
 use crate::error::SyncError;
 use crate::framing::{SyncEndpoint, SyncHeader, SyncRequest, SyncResponse, encode_body};
 use crate::media::{
     MEDIA_FILES_PER_ZIP_MAX, UploadedChange, sha1_hex, unzip_downloaded_files, zip_files_for_upload,
 };
 use crate::protocol::{
-    ChunkResponse, FinishResponse, HostKeyRequest, HostKeyResponse, MediaBeginResponse,
-    MediaChangesResponse, MediaDownloadRequest, MediaSanityResponse, MetaRequest, MetaResponse,
-    SanityResponse, StartResponse,
+    HostKeyRequest, HostKeyResponse, MediaBeginResponse, MediaChangesResponse,
+    MEDIA_SANITY_OK, MediaDownloadRequest, MediaSanityResponse,
+};
+use crate::wire::{
+    ApplyChangesRequest, ApplyChunkRequest, ApplyGravesRequest, Chunk, Graves, MetaRequest,
+    SanityCheckRequest, SanityCheckResponse, SanityCheckStatus, StartRequest, SyncMeta,
+    UnchunkedChanges, WireSanityCounts, changes_from_wire, changes_to_wire, chunk_to_rows,
+    config_map, rows_to_chunk,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -52,7 +60,7 @@ pub enum ClientError {
         local_empty: bool,
     },
     #[error("sanity check failed; a full sync is required")]
-    SanityCheckFailed(Box<SanityResponse>),
+    SanityCheckFailed(Box<SanityCheckResponse>),
     #[error("media sanity check failed")]
     MediaSanityFailed,
     #[error(transparent)]
@@ -108,6 +116,31 @@ fn has_pending_changes(col: &Collection) -> ClientResult<bool> {
         }
     }
     Ok(false)
+}
+
+/// Upstream sends deletions in batches of at most 250 ids (`CHUNK_SIZE`).
+const GRAVES_PER_CHUNK_MAX: usize = 250;
+
+fn take_grave_chunk(graves: &mut Graves) -> Option<Graves> {
+    let mut budget = GRAVES_PER_CHUNK_MAX;
+    let mut out = Graves::default();
+    for (from, to) in [
+        (&mut graves.cards, &mut out.cards),
+        (&mut graves.notes, &mut out.notes),
+        (&mut graves.decks, &mut out.decks),
+    ] {
+        let take = budget.min(from.len());
+        to.extend(from.drain(..take));
+        budget -= take;
+    }
+    (budget < GRAVES_PER_CHUNK_MAX).then_some(out)
+}
+
+fn creation_stamp(col: &Collection) -> ClientResult<i64> {
+    Ok(col
+        .anki_connection()
+        .query_row("SELECT crt FROM col WHERE id = 1", [], |r| r.get(0))
+        .map_err(MataError::from)?)
 }
 
 /// Selects only rows still pending locally (`usn = -1`): every core extractor
@@ -186,29 +219,26 @@ impl SyncClient {
         Ok(serde_json::from_slice(&raw).map_err(MataError::from)?)
     }
 
-    pub fn meta(
-        &self,
-        transport: &mut dyn SyncTransport,
-        local: &CollectionMarkers,
-        clock: &dyn Clock,
-    ) -> ClientResult<MetaResponse> {
+    pub fn meta(&self, transport: &mut dyn SyncTransport) -> ClientResult<SyncMeta> {
+        let version = u8::try_from(ANKI_SYNC_PROTOCOL_VERSION)
+            .map_err(|_| SyncError::Internal("sync version exceeds u8".to_string()))?;
         self.call_json(
             transport,
             SyncEndpoint::Meta,
             "",
             &MetaRequest {
-                version: Some(i64::from(ANKI_SYNC_PROTOCOL_VERSION)),
-                client_version: Some(self.client_version.clone()),
-                modified_ms: Some(local.modified_ms),
-                schema_ms: Some(local.schema_ms),
-                usn: Some(local.usn),
-                current_time_secs: Some(clock.now_epoch_secs()),
+                sync_version: version,
+                client_version: self.client_version.clone(),
             },
         )
     }
 
-    /// Incremental sync. Returns [`ClientError::FullSyncRequired`] when the
-    /// schemas diverged; the caller then picks upload or download.
+    /// Incremental sync, following upstream's client: compare `meta`, then
+    /// start → deletions → unchunked changes → chunks both ways → sanity check
+    /// → finish. Returns [`ClientError::FullSyncRequired`] when the schemas
+    /// diverged; the caller then picks upload or download. On any failure the
+    /// collection is restored to its state before the sync, as upstream rolls
+    /// back its transaction.
     pub fn sync(
         &self,
         transport: &mut dyn SyncTransport,
@@ -217,7 +247,14 @@ impl SyncClient {
         rng: &mut dyn Rng,
     ) -> ClientResult<SyncOutcome> {
         let local = read_markers(col)?;
-        let remote = self.meta(transport, &local, clock)?;
+        let remote = self.meta(transport)?;
+        if remote.current_time_secs.abs_diff(clock.now_epoch_secs())
+            > CLOCK_SKEW_SECS_MAX.unsigned_abs()
+        {
+            return Err(ClientError::Refused(format!(
+                "local clock differs from the server's by more than {CLOCK_SKEW_SECS_MAX}s"
+            )));
+        }
         if !remote.should_continue {
             return Err(ClientError::Refused(remote.server_message));
         }
@@ -234,77 +271,141 @@ impl SyncClient {
             return Ok(SyncOutcome::NoChanges);
         }
 
+        let snapshot = export_sqlite_bytes(col)?;
         let skey = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
-        let start: StartResponse = self.call_json(
-            transport,
-            SyncEndpoint::Start,
-            &skey,
-            &serde_json::json!({ "minUsn": local.usn }),
-        )?;
-        apply_graves(col, &start.graves)?;
-
-        let local_graves = extract_graves_since_usn(col, PENDING_ONLY)?;
-        if !local_graves.cards.is_empty()
-            || !local_graves.notes.is_empty()
-            || !local_graves.decks.is_empty()
-        {
-            let _: serde_json::Value =
-                self.call_json(transport, SyncEndpoint::ApplyGraves, &skey, &local_graves)?;
-        }
-
-        let local_changes = extract_changes_since_usn(col, PENDING_ONLY)?;
-        let remote_changes: CollectionChanges =
-            self.call_json(transport, SyncEndpoint::ApplyChanges, &skey, &local_changes)?;
-        apply_changes(col, &remote_changes)?;
-
-        loop {
-            let chunk: ChunkResponse = self.call_json(
-                transport,
-                SyncEndpoint::Chunk,
-                &skey,
-                &serde_json::json!({}),
-            )?;
-            // Rows still pending locally (usn -1) keep priority only if newer.
-            apply_chunk_from_peer(col, &chunk.chunk, &[-1])?;
-            if chunk.chunk.done {
-                break;
+        match self.sync_session(transport, col, clock, &skey, &local, &remote) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                // Neither side committed anything: the server drops the session
+                // on a failed sanity check or abort, and we restore our copy.
+                // Upstream's client also forces the next sync to be a full one
+                // after a sanity failure; Mata leaves that to the caller, because
+                // a retry is safe and a full sync discards one side's changes.
+                replace_from_sqlite_bytes(col, &snapshot)?;
+                let _ = self.call(transport, SyncEndpoint::Abort, &skey, b"{}");
+                Err(err)
             }
         }
+    }
 
-        let envelope = serde_json::to_vec(&SyncChunkData::default())
-            .map_err(MataError::from)?
-            .len();
-        let mut cursor = ChunkCursor::default();
-        loop {
-            let chunk = extract_chunk(
-                col,
-                PENDING_ONLY,
-                &mut cursor,
-                SYNC_CHUNK_BYTES_MAX - envelope,
+    fn sync_session(
+        &self,
+        transport: &mut dyn SyncTransport,
+        col: &mut Collection,
+        clock: &dyn Clock,
+        skey: &str,
+        local: &CollectionMarkers,
+        remote: &SyncMeta,
+    ) -> ClientResult<SyncOutcome> {
+        let server_usn = remote.usn;
+        let local_is_newer = local.modified_ms > remote.modified_ms;
+
+        let remote_graves: Graves = self.call_json(
+            transport,
+            SyncEndpoint::Start,
+            skey,
+            &StartRequest {
+                client_usn: local.usn,
+                local_is_newer,
+                deprecated_client_graves: None,
+            },
+        )?;
+        let mut local_graves: Graves = extract_graves_since_usn(col, PENDING_ONLY)?.into();
+        while let Some(chunk) = take_grave_chunk(&mut local_graves) {
+            let _: serde_json::Value = self.call_json(
+                transport,
+                SyncEndpoint::ApplyGraves,
+                skey,
+                &ApplyGravesRequest { chunk },
             )?;
+        }
+        apply_graves(col, &remote_graves.into())?;
+
+        let local_changes = extract_changes_since_usn(col, PENDING_ONLY)?;
+        let (config, creation) = if local_is_newer {
+            let all = extract_changes_since_usn(col, -1)?;
+            (Some(config_map(&all.config)?), Some(creation_stamp(col)?))
+        } else {
+            (None, None)
+        };
+        let outgoing = changes_to_wire(&local_changes, Some(server_usn), config, creation)?;
+        let incoming: UnchunkedChanges = self.call_json(
+            transport,
+            SyncEndpoint::ApplyChanges,
+            skey,
+            &ApplyChangesRequest { changes: outgoing },
+        )?;
+        let incoming_rows = changes_from_wire(&incoming, server_usn, clock.now_epoch_secs())?;
+        apply_changes(col, &incoming_rows)?;
+        if let Some(crt) = incoming.creation_stamp {
+            set_creation_stamp(col, crt)?;
+        }
+
+        loop {
+            let chunk: Chunk =
+                self.call_json(transport, SyncEndpoint::Chunk, skey, &serde_json::json!({}))?;
             let done = chunk.done;
-            let _: serde_json::Value =
-                self.call_json(transport, SyncEndpoint::ApplyChunk, &skey, &chunk)?;
+            let mut rows = chunk_to_rows(chunk);
+            normalize_peer_chunk(col, &mut rows)?;
+            // Rows still pending locally (usn -1) keep priority only if newer.
+            apply_chunk_from_peer(col, &rows, &[-1])?;
             if done {
                 break;
             }
         }
 
-        let counts = compute_sanity_counts(col, clock)?;
-        let sanity: SanityResponse =
-            self.call_json(transport, SyncEndpoint::SanityCheck2, &skey, &counts)?;
-        if !sanity.ok {
-            return Err(ClientError::SanityCheckFailed(Box::new(sanity)));
+        let envelope = serde_json::to_vec(&ApplyChunkRequest {
+            chunk: Chunk {
+                done: true,
+                ..Chunk::default()
+            },
+        })
+        .map_err(MataError::from)?
+        .len();
+        let mut cursor = ChunkCursor::default();
+        loop {
+            let before = cursor.clone();
+            let mut rows = extract_chunk(
+                col,
+                PENDING_ONLY,
+                &mut cursor,
+                SYNC_CHUNK_BYTES_MAX - envelope,
+            )?;
+            limit_chunk_rows(&mut rows, &before, &mut cursor, CHUNK_ROWS_MAX);
+            let done = rows.done;
+            let _: serde_json::Value = self.call_json(
+                transport,
+                SyncEndpoint::ApplyChunk,
+                skey,
+                &ApplyChunkRequest {
+                    chunk: rows_to_chunk(&rows, Some(server_usn)),
+                },
+            )?;
+            if done {
+                break;
+            }
         }
 
-        let finish: FinishResponse = self.call_json(
+        // Everything pending has been sent: it now carries the server's usn,
+        // which is also what makes the counts comparable.
+        mark_synced(col, server_usn, local.modified_ms)?;
+        let counts = WireSanityCounts::from(&compute_sanity_counts(col, clock)?);
+        let sanity: SanityCheckResponse = self.call_json(
             transport,
-            SyncEndpoint::Finish,
-            &skey,
-            &serde_json::json!({}),
+            SyncEndpoint::SanityCheck2,
+            skey,
+            &SanityCheckRequest { client: counts },
         )?;
-        mark_synced(col, finish.usn, finish.modified_ms)?;
-        Ok(SyncOutcome::Normal { usn: finish.usn })
+        if sanity.status != SanityCheckStatus::Ok {
+            return Err(ClientError::SanityCheckFailed(Box::new(sanity)));
+        }
+        let finished_ms: i64 =
+            self.call_json(transport, SyncEndpoint::Finish, skey, &serde_json::json!({}))?;
+        let next_usn = server_usn
+            .checked_add(1)
+            .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
+        mark_synced(col, next_usn, finished_ms)?;
+        Ok(SyncOutcome::Normal { usn: next_usn })
     }
 
     /// Replaces the server collection with ours.
@@ -354,7 +455,7 @@ impl SyncClient {
             &serde_json::json!({ "v": self.client_version }),
         )?;
 
-        let mut server_usn = begin.usn;
+        let mut server_usn = begin.data.usn;
         while state.last_usn < server_usn {
             let resp: MediaChangesResponse = self.call_json(
                 transport,
@@ -447,7 +548,7 @@ impl SyncClient {
             "",
             &serde_json::json!({ "local": local_count }),
         )?;
-        if !sanity.ok {
+        if sanity.data != MEDIA_SANITY_OK {
             return Err(ClientError::MediaSanityFailed);
         }
         Ok(())
