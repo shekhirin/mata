@@ -101,6 +101,9 @@ struct DeckSidebar: View {
                 ForEach(model.decks) { deck in
                     DeckSidebarRow(deck: deck)
                         .tag(deck.id)
+                        // One element per row: without combining, macOS copies the
+                        // identifier onto every child (name and each count label).
+                        .accessibilityElement(children: .combine)
                         .accessibilityIdentifier("deck.\(deck.name)")
                 }
             }
