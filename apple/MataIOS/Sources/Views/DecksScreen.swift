@@ -109,7 +109,7 @@ struct DecksScreen: View {
             "Full sync required",
             isPresented: Binding(
                 get: { app.sync?.phase == .needsFullSyncChoice },
-                set: { if !$0 { app.sync?.cancelFullSyncChoice() } }
+                set: { if !$0 { app.sync?.dismissFullSyncChoice() } }
             ),
             titleVisibility: .visible
         ) {

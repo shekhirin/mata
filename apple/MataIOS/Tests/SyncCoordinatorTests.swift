@@ -77,7 +77,25 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
         await sync.sync()
         sync.cancelFullSyncChoice()
         #expect(sync.phase == .idle)
+        await sync.fullSync(.download)
         #expect(client.fullSyncDirections.isEmpty)
+    }
+
+    /// On device SwiftUI dismisses the confirmation dialog (calling the binding's setter)
+    /// before the tapped button's action runs; the choice must still go through.
+    @Test func choiceStillRunsWhenTheDialogIsDismissedFirst() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [.finished(.fullSyncRequired)]
+        client.fullSyncScript = [.connecting, .finished(.synced)]
+        let sync = SyncCoordinator(client: client)
+        await sync.sync()
+        #expect(sync.phase == .needsFullSyncChoice)
+
+        sync.dismissFullSyncChoice()
+        #expect(sync.phase == .idle)
+        await sync.fullSync(.download)
+        #expect(client.fullSyncDirections == [.download])
+        #expect(sync.phase == .done(.synced))
     }
 
     @Test func errorsAndTruncatedStreamsFail() async {

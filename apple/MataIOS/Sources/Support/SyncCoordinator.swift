@@ -16,6 +16,10 @@ final class SyncCoordinator {
     }
 
     private(set) var phase: Phase = .idle
+    /// Whether the server's last answer asked for a full sync. Kept apart from `phase`
+    /// because SwiftUI may dismiss the choice dialog (resetting what it shows) before
+    /// the tapped button's action runs; only an explicit cancel or a new sync withdraws it.
+    private var fullSyncOffered = false
     private let client: any MataCoreClient
     private let onFinished: @MainActor () async -> Void
 
@@ -45,16 +49,28 @@ final class SyncCoordinator {
     }
 
     func sync() async {
+        guard !isRunning else { return }
+        fullSyncOffered = false
         await run(client.sync())
     }
 
+    /// Runs the full sync the server asked for; a no-op unless it asked.
     func fullSync(_ direction: FullSyncDirection) async {
-        guard phase == .needsFullSyncChoice else { return }
+        guard fullSyncOffered, !isRunning else { return }
+        fullSyncOffered = false
         await run(client.fullSync(direction))
     }
 
-    func cancelFullSyncChoice() {
+    /// The dialog went away (any reason): stop showing it, keep the offer for a tap
+    /// whose action SwiftUI delivers after the dismissal.
+    func dismissFullSyncChoice() {
         if phase == .needsFullSyncChoice { phase = .idle }
+    }
+
+    /// The user explicitly declined.
+    func cancelFullSyncChoice() {
+        fullSyncOffered = false
+        dismissFullSyncChoice()
     }
 
     private func run(_ stream: AsyncThrowingStream<SyncProgress, Error>) async {
@@ -64,6 +80,7 @@ final class SyncCoordinator {
             for try await progress in stream {
                 switch progress {
                 case .finished(.fullSyncRequired):
+                    fullSyncOffered = true
                     phase = .needsFullSyncChoice
                 case .finished(let outcome):
                     phase = .done(outcome)
