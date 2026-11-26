@@ -1,0 +1,64 @@
+# Mata
+
+An Anki replacement built on a shared Rust core, a standalone Rust sync server, and native minimalistic SwiftUI apps for macOS and iOS. Full bidirectional Anki Sync v11 compatibility, AnkiConnect (Yomitan) API compatibility, and an `anki-rwkv` scheduler (`RWKV-Instant` default, `RWKV-Curve` and FSRS optional) accelerated by native Apple Metal GPU compute shaders.
+
+## Architecture & Crate Boundaries
+
+- Keep domain, storage, protocol, and scheduling crates platform-agnostic:
+  - `crates/mata-core` — Anki Schema v18 SQLite engine, `mata_state.db` sidecar, template renderer, search parser, `.apkg`/`.colpkg` codec.
+  - `crates/mata-scheduler` — `anki-rwkv` (`RWKV-Instant` & `RWKV-Curve`, `f32`/`int8`/`T24` weights) with pluggable `ComputeBackend` (Metal GPU on Apple targets, pure-Rust CPU fallback on server/CI) + FSRS fallback.
+  - `crates/mata-sync` — Anki Sync v11 (`/sync/*`) and Media Sync (`/msync/*`) client and server protocol codecs and state machines.
+  - `crates/mata-ankiconnect` — AnkiConnect v5/v6 HTTP JSON-RPC server (`127.0.0.1:8765`, CORS-ready for Yomitan and browser extensions).
+  - `crates/mata-server` — Standalone multi-user Rust sync server (+ optional headless AnkiConnect daemon).
+  - `crates/mata-ffi` — UniFFI bridge producing `MataCoreFFI.xcframework` for macOS and iOS.
+  - `crates/mata-sim` — Deterministic Simulation Testing (DST) harness.
+  - `crates/mata-fuzz` — Differential fuzzing harnesses against upstream Anki, AnkiConnect, and `anki-rwkv`.
+  - `apple/` — Shared `MataUI` Swift Package (native SwiftUI renderers for Kaishi 1.5k, Lapis, Basic, Cloze + sandboxed `WKWebView` Anki fallback), `MataMac`, and `MataIOS`.
+- Never leak `mata-ffi`, Metal, or Apple UI types into core/protocol crates.
+- Never pollute Anki's SQLite schema (Schema v18) with Mata-only tables or columns; all RWKV recurrent states and local metadata live in `mata_state.db` so `sanityCheck2` and AnkiWeb sync remain bit-compatible.
+
+## Code & TigerStyle
+
+- [TIGER_STYLE.md](TIGER_STYLE.md) defines how we apply TigerStyle (Safety > Performance > Developer Experience); this file wins where they differ.
+- Keep code simple and changes small. Preserve unrelated work and public APIs.
+- Make invalid states unrepresentable: model lifecycles (sync sessions, card queues, review undo checkpoints, GPU command batches) as enums whose variants carry only what that phase owns.
+- No magic constants or arbitrary caps: every bound comes from the Anki protocol, hardware limits, or caller policy. Surface invalid states as typed errors; never hide them with silent truncation, clamping, or fallbacks.
+- Keep blocking I/O (SQLite, filesystem media, Metal command submission) on dedicated owning workers behind bounded channels—never block async runtime worker threads, and avoid shared `Mutex`/`RwLock` contention across hot paths.
+- Keep comments focused strictly on *why* (protocol quirks, invariants, safety proofs), never narrating *what* the code does.
+
+## Deterministic Simulation Testing (DST) & Differential Fuzzing
+
+Correctness is verified primarily through seeded simulation and differential testing against upstream reference implementations:
+
+- **DST (`crates/mata-sim`)**:
+  - All core crates (`mata-core`, `mata-scheduler`, `mata-sync`, `mata-ankiconnect`) must be deterministic under injected `Clock`, `Rng`, storage, and network transport traits—no direct `SystemTime::now()`, `Instant::now()`, `getrandom`, or nondeterministic hash iteration (`HashMap` iteration order must never affect persisted bytes, wire payloads, or scheduling decisions).
+  - Simulate multi-device topologies (MataMac + MataIOS + official Anki client + `mata-server`) with fault injection: packet drops, reordering, mid-sync disconnects, clock skew, partial writes, crash/restart, and LIFO undo interleaved with sync.
+  - Every new invariant must ship with a seedable simulation check and a mutation/canary proving the simulator catches a violation.
+- **Differential Fuzzing (`crates/mata-fuzz`)**:
+  - **Anki Core & Sync**: Fuzz SQLite Schema v18 mutations, `sanityCheck2`, `.apkg`/`.colpkg` import/export, template rendering (`{{cloze:...}}`, `{{furigana:...}}`, conditionals), and Sync v11 + Media Sync chunks directly against upstream Anki (`ankitects/anki` / `anki-sync-server`).
+  - **AnkiConnect**: Fuzz HTTP JSON-RPC requests (`version`, `deckNames`, `modelNames`, `modelFieldNames`, `canAddNotes`, `addNote`, `notesInfo`, `storeMediaFile`, `multi`, etc.) and Yomitan payloads against reference AnkiConnect behavior, asserting identical JSON shapes, duplicate-detection semantics, and error responses.
+  - **RWKV Inference**: Differential-test Metal GPU compute shaders against the pure-Rust CPU backend and reference `JSchoreels/anki-rwkv` outputs across `f32`, `int8`, and `T24` weights for both `RWKV-Instant` and `RWKV-Curve` within strict floating-point tolerances.
+
+## Environment, Nix & Checks
+
+- **Nix (`flake.nix` + `flake.lock`)**: Pin all reproducible dev/build tooling in `flake.nix` (Rust toolchain + Apple cross targets, `jj`, `sccache`, `protobuf`, `sqlite`, `zstd`, `cargo-fuzz`, `cargo-bloat`, etc.). Run workspace commands inside `nix develop` (or via `direnv` + `use flake`). Apple Xcode / Metal / SwiftUI builds use the host macOS Xcode SDK alongside the Nix dev shell. Never rely on unpinned global system binaries.
+- **Single check entrypoint (`scripts/check`)**:
+  - Prints one `PASS`/`FAIL` line per check with elapsed time, ending in `GREEN` or `RED`; full logs go to `output/check/<name>.log`.
+  - `scripts/check` — Incremental gate for touched crates and dependents: builds with Cargo `[profile.fast]`, runs `--tidy` static invariant checks (banning nondeterministic APIs, crate boundary leaks, and Schema v18 pollution), runs `mata-sim` pass jobs (`--seeds 8`) + mutation canaries, and runs Swift/Metal checks when Apple or shader files change. Supports `--plan`, `--seeds N`, and `--no-sim`.
+  - `scripts/check --full` — Release gate: full workspace build (native + Apple targets), `nix flake check`, extended DST seed sweep (`--seeds 64`), all canaries, differential fuzz corpus replay, and Metal vs. CPU parity tests.
+  - All checks and differential fuzz replays must run **100% offline**; acquiring upstream reference binaries or RWKV weight files is a separate setup step cached in `output/` or Nix.
+- **Parallel `jj` workspaces & caching**: Use `sccache` (pinned in `flake.nix`) and per-workspace `target/` directories so parallel `jj workspace` checkouts never contend on Cargo locks.
+- **Reproducible benchmarks & budgets**: Track core budgets (Metal GPU vs. CPU 10k-card `RWKV-Instant` scoring latency, `revlog` replay throughput, `MataCoreFFI.xcframework` binary size, and build time) in `.agents/bench-baseline.yaml`. Back every performance change with interleaved before/after measurements recorded in the `jj` commit description.
+- **Scratch harnesses & test data**: Put local test harnesses (e.g. standalone `output/hand-wiring` Cargo workspace), personal `.apkg` decks (e.g. Kaishi 1.5k, Lapis), RWKV weight files, and benchmark outputs in ignored `output/`. Never commit personal collections, credentials, or large binary weights.
+- **Documentation**: Docs describe what exists right now and how to use it. Do not commit sprawl of status logs or stale planning docs; design history lives in `jj` commit descriptions.
+
+## Version Control (`jj` — Jujutsu)
+
+- Use **Jujutsu (`jj`)** exclusively for version control. Never run mutating `git` commands (`git commit`, `git checkout`, `git rebase`, `git push`).
+- Keep changes small, atomic, and green on `scripts/check`:
+  - Inspect state with `jj status`, `jj diff`, and `jj log`.
+  - Describe every change clearly with `jj describe -m "type(scope): summary"` followed by *why*, commands run, and benchmark/seed results.
+  - Start new work with `jj new`; combine fixups with `jj squash`.
+  - Sync with upstream using `jj git fetch`, `jj rebase -d main@origin`, re-run `scripts/check`, advance bookmark `jj bookmark set main -r @-`, and push with `jj git push`.
+- Never rewrite or force-push commits authored by another contributor/agent. On a conflict with another change, preserve theirs and replay yours cleanly on top.
+- End every session with a clean working copy (`jj status` clean, no stray untracked artifacts outside `output/`).

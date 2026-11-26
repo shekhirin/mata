@@ -1,0 +1,13 @@
+[package]
+name = "mata-scheduler"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mata-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

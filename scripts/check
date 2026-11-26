@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# scripts/check: compact PASS/FAIL check gate for Mata.
+#   scripts/check          incremental gate (cargo check, --tidy, mata-sim --seeds 8 --canaries)
+#   scripts/check --full   release gate (clippy -D warnings, --seeds 64, --canaries, nix flake check)
+# Options: --seeds N, --no-sim, --plan, --full
+set -uo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+full=0
+no_sim=0
+plan=0
+seeds=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --full) full=1 ;;
+    --no-sim) no_sim=1 ;;
+    --plan) plan=1 ;;
+    --seeds)
+      shift
+      seeds="${1:-}"
+      if [ -z "$seeds" ]; then
+        echo "scripts/check: --seeds requires an argument" >&2
+        exit 2
+      fi
+      ;;
+    -h|--help)
+      sed -n '2,5p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "scripts/check: unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+if [ -z "$seeds" ]; then
+  if [ "$full" -eq 1 ]; then
+    seeds=64
+  else
+    seeds=8
+  fi
+fi
+
+if [ "$plan" -eq 1 ]; then
+  echo "PLAN  cargo-check (workspace --all-targets --profile fast)"
+  if [ "$full" -eq 1 ]; then
+    echo "PLAN  clippy      (workspace --all-targets -D warnings)"
+  fi
+  echo "PLAN  tidy        (mata-sim --tidy)"
+  if [ "$no_sim" -eq 0 ]; then
+    echo "PLAN  sim         (mata-sim --seeds $seeds)"
+    echo "PLAN  canaries    (mata-sim --canaries)"
+  fi
+  exit 0
+fi
+
+mkdir -p output/check
+export CARGO_TERM_COLOR=never
+failed=0
+
+run_step() {
+  local name="$1"
+  shift
+  local log="output/check/${name}.log"
+  local t0=$SECONDS
+  if "$@" >"$log" 2>&1; then
+    local dt=$((SECONDS - t0))
+    printf 'PASS  %-14s (%ds)\n' "$name" "$dt"
+  else
+    local dt=$((SECONDS - t0))
+    printf 'FAIL  %-14s (%ds) -> %s\n' "$name" "$dt" "$log"
+    tail -n 20 "$log" | sed 's/^/      | /'
+    failed=1
+  fi
+}
+
+locked_flag=()
+if [ -f Cargo.lock ]; then
+  locked_flag=(--locked)
+fi
+
+run_step cargo-check cargo check "${locked_flag[@]}" --workspace --all-targets --profile fast
+
+if [ "$full" -eq 1 ]; then
+  run_step clippy cargo clippy "${locked_flag[@]}" --workspace --all-targets -- -D warnings
+fi
+
+run_step build-sim cargo build "${locked_flag[@]}" --profile fast -p mata-sim
+
+sim_bin="target/fast/mata-sim"
+if [ -x "$sim_bin" ]; then
+  run_step tidy "$sim_bin" --tidy
+  if [ "$no_sim" -eq 0 ]; then
+    run_step "sim-${seeds}" "$sim_bin" --seeds "$seeds"
+    run_step canaries "$sim_bin" --canaries
+  fi
+fi
+
+if [ "$failed" -eq 0 ]; then
+  printf 'GREEN mata\n'
+  exit 0
+else
+  printf 'RED   mata\n'
+  exit 1
+fi

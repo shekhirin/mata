@@ -1,0 +1,9 @@
+/target/
+/output/
+.direnv/
+result
+result-*
+*.xcresult
+.DS_Store
+apple/.build/
+apple/.swiftpm/

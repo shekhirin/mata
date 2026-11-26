@@ -1,0 +1,13 @@
+[package]
+name = "mata-ffi"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mata-core.workspace = true
+mata-scheduler.workspace = true
+mata-sync.workspace = true

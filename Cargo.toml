@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mata-core",
+    "crates/mata-scheduler",
+    "crates/mata-sync",
+    "crates/mata-ankiconnect",
+    "crates/mata-server",
+    "crates/mata-ffi",
+    "crates/mata-sim",
+    "crates/mata-fuzz",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"
+
+[workspace.dependencies]
+mata-core = { path = "crates/mata-core" }
+mata-scheduler = { path = "crates/mata-scheduler" }
+mata-sync = { path = "crates/mata-sync" }
+mata-ankiconnect = { path = "crates/mata-ankiconnect" }
+
+rusqlite = { version = "0.32", default-features = false, features = ["bundled"] }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+thiserror = { version = "2", default-features = false }
+
+[profile.fast]
+inherits = "dev"
+opt-level = 0
+debug = 1
+
+[profile.fast.package."*"]
+opt-level = 1
+debug = 0
