@@ -1,9 +1,16 @@
 use std::collections::BTreeMap;
 
 use mata_core::collection::TemplateSpec;
+use mata_core::package::fixtures::{
+    build_corrupt_media_sha1_apkg, build_path_traversal_apkg, build_zstd_bomb_apkg,
+};
 use mata_core::{
-    Collection, DeterministicClock, DeterministicRng, MataError, NewNote, RenderContext, Rng,
-    RwkvStateRecord, TEMPLATE_DEPTH_MAX, render_template, verify_schema_v18,
+    ChunkCursor, Clock, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore,
+    MataError, MediaStore, NewNote, PackageFormat, RenderContext, ReviewCommit, Rng,
+    RwkvStateRecord, SEARCH_DEPTH_MAX, TEMPLATE_DEPTH_MAX, apply_changes, apply_chunk,
+    apply_graves, compute_field_checksum, compute_sanity_counts, export_apkg_bytes,
+    export_sqlite_bytes, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
+    import_apkg_bytes, mark_synced, render_template, replace_from_sqlite_bytes, verify_schema_v18,
 };
 
 pub fn run_seed_sweep(seed_count: u64) -> Result<(), String> {
@@ -11,6 +18,10 @@ pub fn run_seed_sweep(seed_count: u64) -> Result<(), String> {
         run_collection_determinism(seed)?;
         run_template_scenarios(seed)?;
         run_sidecar_isolation(seed)?;
+        run_apkg_roundtrip_scenario(seed)?;
+        run_review_undo_rwkv_scenario(seed)?;
+        run_search_parity_scenario(seed)?;
+        run_sync_delta_sanity_scenario(seed)?;
     }
     Ok(())
 }
@@ -205,6 +216,12 @@ pub fn run_canaries() -> Result<(), String> {
     canary_schema_pollution()?;
     canary_duplicate_note_rejected()?;
     canary_template_depth_bound()?;
+    canary_apkg_path_traversal_rejected()?;
+    canary_undo_empty_rejected()?;
+    canary_search_depth_bound()?;
+    canary_sync_sanity_mismatch_detected()?;
+    canary_apkg_zstd_bomb()?;
+    canary_apkg_corrupt_media_sha1()?;
     Ok(())
 }
 
@@ -285,6 +302,607 @@ fn canary_template_depth_bound() -> Result<(), String> {
         }) => Ok(()),
         other => Err(format!(
             "canary_template_depth_bound failed: expected BoundExceeded(template_depth), got {other:?}"
+        )),
+    }
+}
+
+fn run_apkg_roundtrip_scenario(seed: u64) -> Result<(), String> {
+    let mut clock = DeterministicClock::new(1_700_000_000_000 + (seed as i64) * 1_000);
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x1111_2222_3333_4444);
+
+    let mut src = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let deck = src
+        .create_deck("Japanese::Roundtrip", &clock)
+        .map_err(|e| e.to_string())?;
+    let nt = src
+        .create_notetype(
+            "Kaishi",
+            &[
+                "Expression".to_string(),
+                "Reading".to_string(),
+                "Cloze".to_string(),
+            ],
+            &[TemplateSpec {
+                name: "Recognition".to_string(),
+                qfmt: "{{Expression}}".to_string(),
+                afmt: "{{furigana:Reading}}<br>{{cloze:Cloze}}".to_string(),
+            }],
+            &clock,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let count = 2 + (rng.next_range_u64(4) as usize);
+    let mut expected_csums = Vec::with_capacity(count);
+    for i in 0..count {
+        clock.advance_ms(250);
+        let front = format!("<b>語彙_{seed}_{i}</b>");
+        expected_csums.push(compute_field_checksum(&front));
+        src.add_note(
+            &NewNote {
+                deck_id: deck.id,
+                notetype_id: nt.id,
+                fields: &[
+                    front,
+                    format!("語彙[ごい]_{seed}_{i}"),
+                    format!("{{{{c1::answer_{i}::hint}}}}"),
+                ],
+                tags: &["kaishi".to_string()],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let mut src_media = InMemoryMediaStore::new();
+    let audio_bytes = format!("audio-payload-{seed}").into_bytes();
+    src_media
+        .put_media("voice.mp3", &audio_bytes)
+        .map_err(|e| e.to_string())?;
+
+    for format in [PackageFormat::LegacyAnki21, PackageFormat::Anki21b] {
+        let pkg_a = export_apkg_bytes(&src, &src_media, format).map_err(|e| e.to_string())?;
+        let pkg_b = export_apkg_bytes(&src, &src_media, format).map_err(|e| e.to_string())?;
+        if pkg_a != pkg_b {
+            return Err(format!("seed {seed}: {format:?} export was not bit-identical"));
+        }
+
+        let mut dst = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+        let mut dst_media = InMemoryMediaStore::new();
+        let report = import_apkg_bytes(&pkg_a, &mut dst, &mut dst_media, &clock)
+            .map_err(|e| e.to_string())?;
+        if report.notes_imported != count || report.cards_imported != count || report.media_imported != 1 {
+            return Err(format!("seed {seed}: unexpected import counts {report:?}"));
+        }
+        if dst_media.get_media("voice.mp3").map_err(|e| e.to_string())? != Some(audio_bytes.clone()) {
+            return Err(format!("seed {seed}: media bytes mismatch on {format:?}"));
+        }
+
+        let imported_notes = dst
+            .find_notes("deck:Japanese::Roundtrip", &clock)
+            .map_err(|e| e.to_string())?;
+        if imported_notes.len() != count {
+            return Err(format!("seed {seed}: imported note search count mismatch"));
+        }
+        for (idx, nid) in imported_notes.iter().enumerate() {
+            let note = dst
+                .get_note(*nid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "imported note missing".to_string())?;
+            if note.checksum != expected_csums[idx] {
+                return Err(format!("seed {seed}: checksum mismatch after {format:?} roundtrip"));
+            }
+        }
+        dst.sanity_check().map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+fn run_review_undo_rwkv_scenario(seed: u64) -> Result<(), String> {
+    let mut clock = DeterministicClock::new(1_700_000_000_000 + (seed as i64) * 5_000);
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x9999_AAAA_BBBB_CCCC);
+
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let nt = col
+        .create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )
+        .map_err(|e| e.to_string())?;
+    let (_, cards) = col
+        .add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &[format!("card_{seed}"), "back".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )
+        .map_err(|e| e.to_string())?;
+    let initial_card = cards[0].clone();
+
+    let steps = 2 + (rng.next_range_u64(4) as usize);
+    let mut expected_cards = Vec::with_capacity(steps);
+    let mut expected_states = Vec::with_capacity(steps);
+    let mut expected_rev_ids = Vec::with_capacity(steps);
+
+    for step in 0..steps {
+        let current_card = col
+            .get_card(initial_card.id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "card missing before review".to_string())?;
+        let current_state = col
+            .sidecar()
+            .get_rwkv_state(1, initial_card.id)
+            .map_err(|e| e.to_string())?;
+        expected_cards.push(current_card);
+        expected_states.push(current_state);
+
+        clock.advance_ms(1_500);
+        let next_state = RwkvStateRecord {
+            scope_kind: 1,
+            scope_id: initial_card.id,
+            model_hash: "rwkv-instant".to_string(),
+            last_revlog_id: step as i64 + 1,
+            state_blob: vec![(step as u8) ^ (seed as u8); 16],
+        };
+        let rev = col
+            .commit_review(
+                ReviewCommit {
+                    card_id: initial_card.id,
+                    now_epoch_ms: clock.now_epoch_ms(),
+                    ease: 3,
+                    rev_type: if step == 0 { 0 } else { 1 },
+                    time_ms: 800 + (step as i64) * 100,
+                    next_card_type: 2,
+                    next_queue: 2,
+                    next_due: 10 + step as i64,
+                    next_ivl: (step as i64 + 1) * 3,
+                    next_factor: 2500,
+                    next_reps: step as i64 + 1,
+                    next_lapses: 0,
+                    next_left: 0,
+                },
+                Some(&next_state),
+            )
+            .map_err(|e| e.to_string())?;
+        expected_rev_ids.push(rev.id);
+    }
+
+    for step in (0..steps).rev() {
+        let undo = col.undo_last_review().map_err(|e| e.to_string())?;
+        if undo.removed_revlog_id != expected_rev_ids[step] {
+            return Err(format!("seed {seed}: LIFO revlog id mismatch at step {step}"));
+        }
+        if undo.restored_card != expected_cards[step] {
+            return Err(format!("seed {seed}: restored card mismatch at step {step}"));
+        }
+        if undo.restored_rwkv_state != expected_states[step] {
+            return Err(format!("seed {seed}: restored rwkv state mismatch at step {step}"));
+        }
+        let persisted_state = col
+            .sidecar()
+            .get_rwkv_state(1, initial_card.id)
+            .map_err(|e| e.to_string())?;
+        if persisted_state != expected_states[step] {
+            return Err(format!("seed {seed}: sidecar state mismatch at step {step}"));
+        }
+    }
+
+    let revlog_count: i64 = col
+        .anki_connection()
+        .query_row("SELECT COUNT(*) FROM revlog", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if revlog_count != 0 {
+        return Err(format!("seed {seed}: revlog not empty after full undo"));
+    }
+    verify_schema_v18(col.anki_connection()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn run_search_parity_scenario(seed: u64) -> Result<(), String> {
+    let run_once = |s: u64| -> Result<Vec<Vec<i64>>, String> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000 + (s as i64) * 1_000);
+        let mut rng = DeterministicRng::from_seed(s ^ 0xCAFE_BABE_1234_5678);
+        let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+        let d1 = col
+            .create_deck("Core::Sub", &clock)
+            .map_err(|e| e.to_string())?;
+        let nt = col
+            .create_notetype(
+                "Basic",
+                &["Front".to_string(), "Back".to_string()],
+                &[TemplateSpec {
+                    name: "Card 1".to_string(),
+                    qfmt: "{{Front}}".to_string(),
+                    afmt: "{{Back}}".to_string(),
+                }],
+                &clock,
+            )
+            .map_err(|e| e.to_string())?;
+
+        clock.advance_ms(100);
+        let (_, c1) = col
+            .add_note(
+                &NewNote {
+                    deck_id: d1.id,
+                    notetype_id: nt.id,
+                    fields: &["résumé".to_string(), "summary".to_string()],
+                    tags: &["lang::fr".to_string()],
+                    allow_duplicate: false,
+                },
+                &clock,
+                &mut rng,
+            )
+            .map_err(|e| e.to_string())?;
+
+        clock.advance_ms(100);
+        let (_, c2) = col
+            .add_note(
+                &NewNote {
+                    deck_id: 1,
+                    notetype_id: nt.id,
+                    fields: &["alpha".to_string(), "beta".to_string()],
+                    tags: &["core".to_string()],
+                    allow_duplicate: false,
+                },
+                &clock,
+                &mut rng,
+            )
+            .map_err(|e| e.to_string())?;
+
+        clock.advance_ms(100);
+        col.commit_review(
+            ReviewCommit {
+                card_id: c1[0].id,
+                now_epoch_ms: clock.now_epoch_ms(),
+                ease: 3,
+                rev_type: 0,
+                time_ms: 500,
+                next_card_type: 2,
+                next_queue: 2,
+                next_due: 0,
+                next_ivl: 12,
+                next_factor: 2500,
+                next_reps: 1,
+                next_lapses: 0,
+                next_left: 0,
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        col.anki_connection()
+            .execute("UPDATE cards SET queue = -1 WHERE id = ?1", [c2[0].id])
+            .map_err(|e| e.to_string())?;
+
+        let queries = [
+            "deck:Core",
+            "tag:lang",
+            "(deck:Core OR is:suspended) -tag:none",
+            "prop:ivl>=10",
+            "is:suspended",
+            "re:^alp",
+            "nc:resume",
+            "front:alpha",
+        ];
+        let mut results = Vec::with_capacity(queries.len());
+        for q in queries {
+            let mut ids = col.find_cards(q, &clock).map_err(|e| e.to_string())?;
+            let mut sorted = ids.clone();
+            sorted.sort();
+            if ids != sorted {
+                return Err(format!("query '{q}' did not return sorted IDs"));
+            }
+            ids.dedup();
+            results.push(ids);
+        }
+        Ok(results)
+    };
+
+    let first = run_once(seed)?;
+    let second = run_once(seed)?;
+    if first != second {
+        return Err(format!("seed {seed}: search results were non-deterministic"));
+    }
+    Ok(())
+}
+
+fn run_sync_delta_sanity_scenario(seed: u64) -> Result<(), String> {
+    let mut clock = DeterministicClock::new(1_700_000_000_000 + (seed as i64) * 2_000);
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x5555_6666_7777_8888);
+
+    let mut peer_a = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let nt = peer_a
+        .create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )
+        .map_err(|e| e.to_string())?;
+    let (base_note, _) = peer_a
+        .add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &[format!("base_{seed}"), "root".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )
+        .map_err(|e| e.to_string())?;
+    mark_synced(&mut peer_a, 1, clock.now_epoch_ms()).map_err(|e| e.to_string())?;
+
+    let mut peer_b = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let snapshot = export_sqlite_bytes(&peer_a).map_err(|e| e.to_string())?;
+    replace_from_sqlite_bytes(&mut peer_b, &snapshot).map_err(|e| e.to_string())?;
+
+    // Mutate peer_a (add note + review) and peer_b (add different note + delete base)
+    clock.advance_ms(1_000);
+    let (_, a_cards) = peer_a
+        .add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &[format!("from_a_{seed}"), "a".to_string()],
+                tags: &["a".to_string()],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )
+        .map_err(|e| e.to_string())?;
+    peer_a
+        .commit_review(
+            ReviewCommit {
+                card_id: a_cards[0].id,
+                now_epoch_ms: clock.now_epoch_ms(),
+                ease: 3,
+                rev_type: 0,
+                time_ms: 400,
+                next_card_type: 2,
+                next_queue: 2,
+                next_due: 5,
+                next_ivl: 1,
+                next_factor: 2500,
+                next_reps: 1,
+                next_lapses: 0,
+                next_left: 0,
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+
+    clock.advance_ms(1_000);
+    peer_b
+        .add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &[format!("from_b_{seed}"), "b".to_string()],
+                tags: &["b".to_string()],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )
+        .map_err(|e| e.to_string())?;
+    peer_b
+        .delete_notes(&[base_note.id], &clock)
+        .map_err(|e| e.to_string())?;
+
+    // Exchange graves, changes, and chunks bidirectionally
+    let graves_a = extract_graves_since_usn(&peer_a, 1).map_err(|e| e.to_string())?;
+    let graves_b = extract_graves_since_usn(&peer_b, 1).map_err(|e| e.to_string())?;
+    let changes_a = extract_changes_since_usn(&peer_a, 1).map_err(|e| e.to_string())?;
+    let changes_b = extract_changes_since_usn(&peer_b, 1).map_err(|e| e.to_string())?;
+
+    let mut cur_a = ChunkCursor::default();
+    let mut chunks_a = Vec::new();
+    loop {
+        let ch = extract_chunk(&peer_a, 1, &mut cur_a, 512).map_err(|e| e.to_string())?;
+        let done = ch.done;
+        chunks_a.push(ch);
+        if done {
+            break;
+        }
+    }
+
+    let mut cur_b = ChunkCursor::default();
+    let mut chunks_b = Vec::new();
+    loop {
+        let ch = extract_chunk(&peer_b, 1, &mut cur_b, 512).map_err(|e| e.to_string())?;
+        let done = ch.done;
+        chunks_b.push(ch);
+        if done {
+            break;
+        }
+    }
+
+    apply_graves(&mut peer_a, &graves_b).map_err(|e| e.to_string())?;
+    apply_graves(&mut peer_b, &graves_a).map_err(|e| e.to_string())?;
+    apply_changes(&mut peer_a, &changes_b).map_err(|e| e.to_string())?;
+    apply_changes(&mut peer_b, &changes_a).map_err(|e| e.to_string())?;
+    for ch in &chunks_b {
+        apply_chunk(&mut peer_a, ch).map_err(|e| e.to_string())?;
+    }
+    for ch in &chunks_a {
+        apply_chunk(&mut peer_b, ch).map_err(|e| e.to_string())?;
+    }
+
+    mark_synced(&mut peer_a, 2, clock.now_epoch_ms()).map_err(|e| e.to_string())?;
+    mark_synced(&mut peer_b, 2, clock.now_epoch_ms()).map_err(|e| e.to_string())?;
+
+    if peer_a
+        .sidecar()
+        .undo_checkpoint_count()
+        .map_err(|e| e.to_string())?
+        != 0
+    {
+        return Err("mark_synced must clear undo checkpoints".to_string());
+    }
+
+    let counts_a = compute_sanity_counts(&peer_a, &clock).map_err(|e| e.to_string())?;
+    let counts_b = compute_sanity_counts(&peer_b, &clock).map_err(|e| e.to_string())?;
+    if !counts_a.matches_remote(&counts_b) {
+        return Err(format!(
+            "seed {seed}: sanity mismatch after bidirectional sync: {counts_a:?} != {counts_b:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn canary_apkg_path_traversal_rejected() -> Result<(), String> {
+    let mut mem = InMemoryMediaStore::new();
+    match mem.put_media("../evil", b"x") {
+        Err(MataError::InvalidInput(_)) => {}
+        other => {
+            return Err(format!(
+                "canary_apkg_path_traversal_rejected (store) failed: got {other:?}"
+            ));
+        }
+    }
+
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let bad_apkg = build_path_traversal_apkg().map_err(|e| e.to_string())?;
+    match import_apkg_bytes(&bad_apkg, &mut col, &mut mem, &clock) {
+        Err(MataError::InvalidInput(_)) => Ok(()),
+        other => Err(format!(
+            "canary_apkg_path_traversal_rejected (apkg) failed: expected InvalidInput, got {other:?}"
+        )),
+    }
+}
+
+fn canary_undo_empty_rejected() -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    match col.undo_last_review() {
+        Err(MataError::NotFound(_)) => {}
+        other => {
+            return Err(format!(
+                "canary_undo_empty_rejected failed: expected NotFound, got {other:?}"
+            ));
+        }
+    }
+    col.clear_undo_checkpoints().map_err(|e| e.to_string())?;
+    match col.undo_last_review() {
+        Err(MataError::NotFound(_)) => Ok(()),
+        other => Err(format!(
+            "canary_undo_empty_rejected after clear failed: expected NotFound, got {other:?}"
+        )),
+    }
+}
+
+fn canary_search_depth_bound() -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let deep = format!(
+        "{}tag:a{}",
+        "(".repeat(SEARCH_DEPTH_MAX + 1),
+        ")".repeat(SEARCH_DEPTH_MAX + 1)
+    );
+    match col.find_cards(&deep, &clock) {
+        Err(MataError::BoundExceeded {
+            name: "search_depth",
+            ..
+        }) => Ok(()),
+        other => Err(format!(
+            "canary_search_depth_bound failed: expected BoundExceeded(search_depth), got {other:?}"
+        )),
+    }
+}
+
+fn canary_sync_sanity_mismatch_detected() -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut rng = DeterministicRng::from_seed(321);
+    let mut peer_a = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let nt = peer_a
+        .create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )
+        .map_err(|e| e.to_string())?;
+    let (_, cards) = peer_a
+        .add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &["word".to_string(), "def".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut peer_b = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let bytes = export_sqlite_bytes(&peer_a).map_err(|e| e.to_string())?;
+    replace_from_sqlite_bytes(&mut peer_b, &bytes).map_err(|e| e.to_string())?;
+
+    // Inject silent unsynced card deletion directly into peer_a
+    peer_a
+        .anki_connection()
+        .execute("DELETE FROM cards WHERE id = ?1", [cards[0].id])
+        .map_err(|e| e.to_string())?;
+
+    let counts_a = compute_sanity_counts(&peer_a, &clock).map_err(|e| e.to_string())?;
+    let counts_b = compute_sanity_counts(&peer_b, &clock).map_err(|e| e.to_string())?;
+    if counts_a.matches_remote(&counts_b) {
+        return Err("canary_sync_sanity_mismatch_detected failed: mismatch went undetected".to_string());
+    }
+    Ok(())
+}
+
+fn canary_apkg_zstd_bomb() -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let mut mem = InMemoryMediaStore::new();
+    let bomb = build_zstd_bomb_apkg().map_err(|e| e.to_string())?;
+    match import_apkg_bytes(&bomb, &mut col, &mut mem, &clock) {
+        Err(MataError::BoundExceeded {
+            name: "package_media_file_bytes",
+            ..
+        }) => Ok(()),
+        other => Err(format!(
+            "canary_apkg_zstd_bomb failed: expected BoundExceeded(package_media_file_bytes), got {other:?}"
+        )),
+    }
+}
+
+fn canary_apkg_corrupt_media_sha1() -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let mut mem = InMemoryMediaStore::new();
+    let corrupt = build_corrupt_media_sha1_apkg().map_err(|e| e.to_string())?;
+    match import_apkg_bytes(&corrupt, &mut col, &mut mem, &clock) {
+        Err(MataError::InvalidInput(_)) => Ok(()),
+        other => Err(format!(
+            "canary_apkg_corrupt_media_sha1 failed: expected InvalidInput, got {other:?}"
         )),
     }
 }

@@ -1,0 +1,1508 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use regex::{Regex, RegexBuilder};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::collection::{ANKI_FIELD_SEPARATOR, Collection, parse_anki_tags, strip_html_for_checksum};
+use crate::error::{MataError, MataResult};
+use crate::platform::Clock;
+use crate::schema_proto::{deck_kind, decode_deck_kind};
+
+pub const SEARCH_DEPTH_MAX: usize = 32;
+pub const SEARCH_TOKENS_MAX: usize = 512;
+pub const SEARCH_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Atom {
+    ch: char,
+    escaped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    LParen,
+    RParen,
+    Not,
+    Or,
+    Term(Vec<Atom>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackOp {
+    LParen,
+    Not,
+    And,
+    Or,
+}
+
+impl StackOp {
+    fn precedence(self) -> u8 {
+        match self {
+            StackOp::Not => 3,
+            StackOp::Or => 2,
+            StackOp::And => 1,
+            StackOp::LParen => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatternUnit {
+    Star,
+    Any,
+    Lit(char),
+}
+
+#[derive(Debug, Clone)]
+enum PatternMatch {
+    Exact(String),
+    Wildcard(Vec<PatternUnit>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdTarget {
+    Mid,
+    Cid,
+    Nid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardIsState {
+    New,
+    Learn,
+    Review,
+    Suspended,
+    Buried,
+    Due,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PropField {
+    Due,
+    Ivl,
+    Reps,
+    Lapses,
+    Ease,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PropOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone)]
+enum Predicate {
+    DeckCurrent,
+    DeckFiltered,
+    DeckHierarchy(String),
+    DeckWildcard(Vec<PatternUnit>),
+    TagNone,
+    TagHierarchy(String),
+    TagWildcard(Vec<PatternUnit>),
+    NoteType(PatternMatch),
+    CardTemplate(PatternMatch),
+    IdList(IdTarget, BTreeSet<i64>),
+    IsState(CardIsState),
+    Flag(i64),
+    Prop(PropField, PropOp, f64),
+    AddedDays(i64),
+    RatedDays { days: i64, ease: Option<i64> },
+    EditedDays(i64),
+    IntroducedDays(i64),
+    Regex(Regex),
+    Word(Regex),
+    NoCombining(String),
+    FieldExact {
+        field_lower: String,
+        pattern: PatternMatch,
+    },
+    BareSubstring(String),
+    BareWildcard(Vec<PatternUnit>),
+}
+
+#[derive(Debug, Clone)]
+enum RpnOp {
+    Pred(Predicate),
+    Not,
+    And,
+    Or,
+}
+
+pub fn find_notes(col: &Collection, query: &str, clock: &dyn Clock) -> MataResult<Vec<i64>> {
+    let cards = evaluate_matching_cards(col, query, clock)?;
+    let notes: BTreeSet<i64> = cards.into_iter().map(|(_, nid)| nid).collect();
+    Ok(notes.into_iter().collect())
+}
+
+pub fn find_cards(col: &Collection, query: &str, clock: &dyn Clock) -> MataResult<Vec<i64>> {
+    let cards = evaluate_matching_cards(col, query, clock)?;
+    let ids: BTreeSet<i64> = cards.into_iter().map(|(cid, _)| cid).collect();
+    Ok(ids.into_iter().collect())
+}
+
+struct DeckSnap {
+    name_lower: String,
+    is_filtered: bool,
+}
+
+struct NotetypeSnap {
+    name_lower: String,
+    field_names_lower: Vec<String>,
+    template_names_lower: Vec<String>,
+}
+
+struct NoteSnap {
+    mid: i64,
+    mod_secs: i64,
+    tags_lower: Vec<String>,
+    raw_fields: Vec<String>,
+    stripped_fields: Vec<String>,
+    stripped_fields_lower: Vec<String>,
+    nc_fields_lower: Vec<String>,
+}
+
+struct CardSnap {
+    id: i64,
+    nid: i64,
+    did: i64,
+    ord: i64,
+    card_type: i64,
+    queue: i64,
+    due: i64,
+    ivl: i64,
+    factor: i64,
+    reps: i64,
+    lapses: i64,
+    flags: i64,
+}
+
+struct RevlogStats {
+    min_id: i64,
+    entries: Vec<(i64, i64)>,
+}
+
+struct SearchSnapshot {
+    col_crt: i64,
+    today_day: i64,
+    today_start_ms: i64,
+    now_secs: i64,
+    current_deck_id: i64,
+    current_deck_prefix: Option<String>,
+    decks: BTreeMap<i64, DeckSnap>,
+    notetypes: BTreeMap<i64, NotetypeSnap>,
+    notes: BTreeMap<i64, NoteSnap>,
+    cards: Vec<CardSnap>,
+    revlog: BTreeMap<i64, RevlogStats>,
+}
+
+fn evaluate_matching_cards(
+    col: &Collection,
+    query: &str,
+    clock: &dyn Clock,
+) -> MataResult<Vec<(i64, i64)>> {
+    let tokens = lex_query(query)?;
+    if tokens.is_empty() {
+        return Ok(load_all_cards_only(col)?
+            .into_iter()
+            .map(|c| (c.id, c.nid))
+            .collect());
+    }
+
+    let rpn = parse_rpn(&tokens)?;
+    let needs_revlog = rpn.iter().any(|op| {
+        matches!(
+            op,
+            RpnOp::Pred(Predicate::RatedDays { .. } | Predicate::IntroducedDays(_))
+        )
+    });
+    let needs_nc = rpn
+        .iter()
+        .any(|op| matches!(op, RpnOp::Pred(Predicate::NoCombining(_))));
+
+    let snap = load_snapshot(col, clock, needs_revlog, needs_nc)?;
+    let mut stack: Vec<bool> = Vec::with_capacity(SEARCH_DEPTH_MAX + 4);
+    let mut matched = Vec::new();
+
+    for card in &snap.cards {
+        stack.clear();
+        for op in &rpn {
+            match op {
+                RpnOp::Pred(pred) => {
+                    stack.push(eval_predicate(pred, card, &snap));
+                }
+                RpnOp::Not => {
+                    let top = stack.pop().ok_or_else(|| {
+                        MataError::InvalidInput("invalid NOT expression".to_string())
+                    })?;
+                    stack.push(!top);
+                }
+                RpnOp::And => {
+                    let rhs = stack.pop().ok_or_else(|| {
+                        MataError::InvalidInput("invalid AND expression".to_string())
+                    })?;
+                    let lhs = stack.pop().ok_or_else(|| {
+                        MataError::InvalidInput("invalid AND expression".to_string())
+                    })?;
+                    stack.push(lhs && rhs);
+                }
+                RpnOp::Or => {
+                    let rhs = stack.pop().ok_or_else(|| {
+                        MataError::InvalidInput("invalid OR expression".to_string())
+                    })?;
+                    let lhs = stack.pop().ok_or_else(|| {
+                        MataError::InvalidInput("invalid OR expression".to_string())
+                    })?;
+                    stack.push(lhs || rhs);
+                }
+            }
+        }
+        if stack.len() != 1 {
+            return Err(MataError::InvalidInput(
+                "malformed search expression".to_string(),
+            ));
+        }
+        if stack[0] {
+            matched.push((card.id, card.nid));
+        }
+    }
+
+    Ok(matched)
+}
+
+fn load_all_cards_only(col: &Collection) -> MataResult<Vec<CardSnap>> {
+    let mut stmt = col.anki_connection().prepare(
+        "SELECT id, nid, did, ord, type, queue, due, ivl, factor, reps, lapses, flags
+         FROM cards ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(CardSnap {
+            id: r.get(0)?,
+            nid: r.get(1)?,
+            did: r.get(2)?,
+            ord: r.get(3)?,
+            card_type: r.get(4)?,
+            queue: r.get(5)?,
+            due: r.get(6)?,
+            ivl: r.get(7)?,
+            factor: r.get(8)?,
+            reps: r.get(9)?,
+            lapses: r.get(10)?,
+            flags: r.get(11)?,
+        })
+    })?;
+    let mut cards = Vec::new();
+    for r in rows {
+        cards.push(r?);
+    }
+    Ok(cards)
+}
+
+fn load_snapshot(
+    col: &Collection,
+    clock: &dyn Clock,
+    needs_revlog: bool,
+    needs_nc: bool,
+) -> MataResult<SearchSnapshot> {
+    let conn = col.anki_connection();
+    let col_crt: i64 = conn.query_row("SELECT crt FROM col WHERE id = 1", [], |r| r.get(0))?;
+    let now_secs = clock.now_epoch_secs();
+    let today_day = (now_secs - col_crt).div_euclid(86_400);
+    let today_start_ms = (col_crt + today_day * 86_400) * 1_000;
+
+    let mut decks = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, name, kind FROM decks")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, name, kind_blob) = row?;
+            let is_filtered = matches!(
+                decode_deck_kind(&kind_blob)?.kind,
+                Some(deck_kind::Kind::Filtered(_))
+            );
+            decks.insert(
+                id,
+                DeckSnap {
+                    name_lower: name.to_lowercase(),
+                    is_filtered,
+                },
+            );
+        }
+    }
+
+    let current_deck_id = col.current_deck_id();
+    let current_deck_prefix = decks
+        .get(&current_deck_id)
+        .map(|d| format!("{}::", d.name_lower));
+
+    let mut notetypes = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, name FROM notetypes")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, name) = row?;
+            notetypes.insert(
+                id,
+                NotetypeSnap {
+                    name_lower: name.to_lowercase(),
+                    field_names_lower: Vec::new(),
+                    template_names_lower: Vec::new(),
+                },
+            );
+        }
+    }
+    {
+        let mut stmt = conn.prepare("SELECT ntid, name FROM fields ORDER BY ntid ASC, ord ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (ntid, fname) = row?;
+            if let Some(nt) = notetypes.get_mut(&ntid) {
+                nt.field_names_lower.push(fname.to_lowercase());
+            }
+        }
+    }
+    {
+        let mut stmt =
+            conn.prepare("SELECT ntid, name FROM templates ORDER BY ntid ASC, ord ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (ntid, tname) = row?;
+            if let Some(nt) = notetypes.get_mut(&ntid) {
+                nt.template_names_lower.push(tname.to_lowercase());
+            }
+        }
+    }
+
+    let mut notes = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, mid, mod, tags, flds FROM notes")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, mid, mod_secs, tags_raw, flds_raw) = row?;
+            let tags_lower: Vec<String> = parse_anki_tags(&tags_raw)
+                .into_iter()
+                .map(|t| t.to_lowercase())
+                .collect();
+            let raw_fields: Vec<String> = flds_raw
+                .split(ANKI_FIELD_SEPARATOR)
+                .map(str::to_string)
+                .collect();
+            let stripped_fields: Vec<String> = raw_fields
+                .iter()
+                .map(|f| strip_html_for_checksum(f))
+                .collect();
+            let stripped_fields_lower: Vec<String> =
+                stripped_fields.iter().map(|f| f.to_lowercase()).collect();
+            let nc_fields_lower = if needs_nc {
+                stripped_fields
+                    .iter()
+                    .map(|f| strip_combining_marks(f).to_lowercase())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            notes.insert(
+                id,
+                NoteSnap {
+                    mid,
+                    mod_secs,
+                    tags_lower,
+                    raw_fields,
+                    stripped_fields,
+                    stripped_fields_lower,
+                    nc_fields_lower,
+                },
+            );
+        }
+    }
+
+    let cards = load_all_cards_only(col)?;
+
+    let mut revlog: BTreeMap<i64, RevlogStats> = BTreeMap::new();
+    if needs_revlog {
+        let mut stmt = conn.prepare("SELECT id, cid, ease FROM revlog ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (rev_id, cid, ease) = row?;
+            let entry = revlog.entry(cid).or_insert_with(|| RevlogStats {
+                min_id: rev_id,
+                entries: Vec::new(),
+            });
+            if rev_id < entry.min_id {
+                entry.min_id = rev_id;
+            }
+            entry.entries.push((rev_id, ease));
+        }
+    }
+
+    Ok(SearchSnapshot {
+        col_crt,
+        today_day,
+        today_start_ms,
+        now_secs,
+        current_deck_id,
+        current_deck_prefix,
+        decks,
+        notetypes,
+        notes,
+        cards,
+        revlog,
+    })
+}
+
+fn lex_query(query: &str) -> MataResult<Vec<Token>> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current: Vec<Atom> = Vec::new();
+    let mut had_quotes = false;
+    let mut in_quote = false;
+    let mut i = 0usize;
+
+    let flush_term = |tokens: &mut Vec<Token>,
+                      current: &mut Vec<Atom>,
+                      had_quotes: &mut bool|
+     -> MataResult<()> {
+        if !current.is_empty() || *had_quotes {
+            let is_or = !*had_quotes
+                && current.len() == 2
+                && current[0] == (Atom { ch: 'O', escaped: false })
+                && current[1] == (Atom { ch: 'R', escaped: false });
+            if is_or {
+                tokens.push(Token::Or);
+            } else {
+                tokens.push(Token::Term(std::mem::take(current)));
+            }
+            current.clear();
+            *had_quotes = false;
+            if tokens.len() > SEARCH_TOKENS_MAX {
+                return Err(MataError::BoundExceeded {
+                    name: "search_tokens",
+                    limit: SEARCH_TOKENS_MAX,
+                });
+            }
+        }
+        Ok(())
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_quote {
+            match ch {
+                '"' => {
+                    in_quote = false;
+                    i += 1;
+                }
+                '\\' => {
+                    i += 1;
+                    if i >= chars.len() {
+                        return Err(MataError::InvalidInput(
+                            "trailing backslash inside quoted search term".to_string(),
+                        ));
+                    }
+                    current.push(Atom {
+                        ch: chars[i],
+                        escaped: true,
+                    });
+                    i += 1;
+                }
+                other => {
+                    current.push(Atom {
+                        ch: other,
+                        escaped: false,
+                    });
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            c if c.is_whitespace() => {
+                flush_term(&mut tokens, &mut current, &mut had_quotes)?;
+                i += 1;
+            }
+            '(' => {
+                flush_term(&mut tokens, &mut current, &mut had_quotes)?;
+                tokens.push(Token::LParen);
+                if tokens.len() > SEARCH_TOKENS_MAX {
+                    return Err(MataError::BoundExceeded {
+                        name: "search_tokens",
+                        limit: SEARCH_TOKENS_MAX,
+                    });
+                }
+                i += 1;
+            }
+            ')' => {
+                flush_term(&mut tokens, &mut current, &mut had_quotes)?;
+                tokens.push(Token::RParen);
+                if tokens.len() > SEARCH_TOKENS_MAX {
+                    return Err(MataError::BoundExceeded {
+                        name: "search_tokens",
+                        limit: SEARCH_TOKENS_MAX,
+                    });
+                }
+                i += 1;
+            }
+            '-' if current.is_empty()
+                && !had_quotes
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|next| !next.is_whitespace() && *next != ')') =>
+            {
+                tokens.push(Token::Not);
+                if tokens.len() > SEARCH_TOKENS_MAX {
+                    return Err(MataError::BoundExceeded {
+                        name: "search_tokens",
+                        limit: SEARCH_TOKENS_MAX,
+                    });
+                }
+                i += 1;
+            }
+            '"' => {
+                in_quote = true;
+                had_quotes = true;
+                i += 1;
+            }
+            '\\' => {
+                i += 1;
+                if i >= chars.len() {
+                    return Err(MataError::InvalidInput(
+                        "trailing backslash in search query".to_string(),
+                    ));
+                }
+                current.push(Atom {
+                    ch: chars[i],
+                    escaped: true,
+                });
+                i += 1;
+            }
+            other => {
+                current.push(Atom {
+                    ch: other,
+                    escaped: false,
+                });
+                i += 1;
+            }
+        }
+    }
+
+    if in_quote {
+        return Err(MataError::InvalidInput(
+            "unclosed quote in search query".to_string(),
+        ));
+    }
+    flush_term(&mut tokens, &mut current, &mut had_quotes)?;
+    Ok(tokens)
+}
+
+fn parse_rpn(tokens: &[Token]) -> MataResult<Vec<RpnOp>> {
+    let mut output: Vec<RpnOp> = Vec::with_capacity(tokens.len());
+    let mut op_stack: Vec<StackOp> = Vec::with_capacity(SEARCH_DEPTH_MAX);
+    let mut paren_depth = 0usize;
+    let mut expect_operator = false;
+
+    for (idx, token) in tokens.iter().enumerate() {
+        let starts_operand = matches!(token, Token::Term(_) | Token::LParen | Token::Not);
+        if expect_operator && starts_operand {
+            push_binary_op(StackOp::And, &mut op_stack, &mut output)?;
+            expect_operator = false;
+        }
+
+        match token {
+            Token::Term(atoms) => {
+                let pred = compile_predicate(atoms)?;
+                output.push(RpnOp::Pred(pred));
+                expect_operator = true;
+            }
+            Token::LParen => {
+                paren_depth += 1;
+                if paren_depth > SEARCH_DEPTH_MAX {
+                    return Err(MataError::BoundExceeded {
+                        name: "search_depth",
+                        limit: SEARCH_DEPTH_MAX,
+                    });
+                }
+                if matches!(tokens.get(idx + 1), Some(Token::RParen)) {
+                    return Err(MataError::InvalidInput(
+                        "empty parentheses '()' in search query".to_string(),
+                    ));
+                }
+                op_stack.push(StackOp::LParen);
+                expect_operator = false;
+            }
+            Token::RParen => {
+                if !expect_operator || paren_depth == 0 {
+                    return Err(MataError::InvalidInput(
+                        "unexpected ')' in search query".to_string(),
+                    ));
+                }
+                paren_depth -= 1;
+                while let Some(op) = op_stack.pop() {
+                    match op {
+                        StackOp::LParen => break,
+                        StackOp::Not => output.push(RpnOp::Not),
+                        StackOp::And => output.push(RpnOp::And),
+                        StackOp::Or => output.push(RpnOp::Or),
+                    }
+                }
+                expect_operator = true;
+            }
+            Token::Not => {
+                op_stack.push(StackOp::Not);
+                expect_operator = false;
+            }
+            Token::Or => {
+                if !expect_operator {
+                    return Err(MataError::InvalidInput(
+                        "unexpected 'OR' operator in search query".to_string(),
+                    ));
+                }
+                push_binary_op(StackOp::Or, &mut op_stack, &mut output)?;
+                expect_operator = false;
+            }
+        }
+    }
+
+    if paren_depth != 0 {
+        return Err(MataError::InvalidInput(
+            "unclosed '(' in search query".to_string(),
+        ));
+    }
+    if !expect_operator {
+        return Err(MataError::InvalidInput(
+            "incomplete trailing operator in search query".to_string(),
+        ));
+    }
+
+    while let Some(op) = op_stack.pop() {
+        match op {
+            StackOp::LParen => {
+                return Err(MataError::InvalidInput(
+                    "unclosed '(' in search query".to_string(),
+                ));
+            }
+            StackOp::Not => output.push(RpnOp::Not),
+            StackOp::And => output.push(RpnOp::And),
+            StackOp::Or => output.push(RpnOp::Or),
+        }
+    }
+
+    Ok(output)
+}
+
+fn push_binary_op(
+    incoming: StackOp,
+    op_stack: &mut Vec<StackOp>,
+    output: &mut Vec<RpnOp>,
+) -> MataResult<()> {
+    while let Some(&top) = op_stack.last() {
+        if top == StackOp::LParen || top.precedence() < incoming.precedence() {
+            break;
+        }
+        let popped = op_stack.pop().ok_or_else(|| {
+            MataError::InvalidInput("operator stack underflow".to_string())
+        })?;
+        match popped {
+            StackOp::Not => output.push(RpnOp::Not),
+            StackOp::And => output.push(RpnOp::And),
+            StackOp::Or => output.push(RpnOp::Or),
+            StackOp::LParen => unreachable!(),
+        }
+    }
+    op_stack.push(incoming);
+    Ok(())
+}
+
+fn atoms_to_string(atoms: &[Atom]) -> String {
+    atoms.iter().map(|a| a.ch).collect()
+}
+
+fn atoms_to_regex_string(atoms: &[Atom]) -> String {
+    let mut out = String::with_capacity(atoms.len());
+    for atom in atoms {
+        if atom.escaped && atom.ch != '"' {
+            out.push('\\');
+        }
+        out.push(atom.ch);
+    }
+    out
+}
+
+fn atoms_has_unescaped_wildcard(atoms: &[Atom]) -> bool {
+    atoms
+        .iter()
+        .any(|a| !a.escaped && (a.ch == '*' || a.ch == '_'))
+}
+
+fn compile_pattern_units_lower(atoms: &[Atom]) -> Vec<PatternUnit> {
+    let mut units = Vec::with_capacity(atoms.len());
+    for atom in atoms {
+        if !atom.escaped && atom.ch == '*' {
+            units.push(PatternUnit::Star);
+        } else if !atom.escaped && atom.ch == '_' {
+            units.push(PatternUnit::Any);
+        } else {
+            for lc in atom.ch.to_lowercase() {
+                units.push(PatternUnit::Lit(lc));
+            }
+        }
+    }
+    units
+}
+
+fn compile_pattern_match(atoms: &[Atom]) -> PatternMatch {
+    if atoms_has_unescaped_wildcard(atoms) {
+        PatternMatch::Wildcard(compile_pattern_units_lower(atoms))
+    } else {
+        PatternMatch::Exact(atoms_to_string(atoms).to_lowercase())
+    }
+}
+
+fn compile_predicate(atoms: &[Atom]) -> MataResult<Predicate> {
+    if let Some(colon_pos) = atoms.iter().position(|a| !a.escaped && a.ch == ':') {
+        let qual = atoms_to_string(&atoms[..colon_pos]).to_ascii_lowercase();
+        let val_atoms = &atoms[colon_pos + 1..];
+        let val_plain = atoms_to_string(val_atoms);
+
+        return match qual.as_str() {
+            "deck" => {
+                let lower = val_plain.to_lowercase();
+                if lower == "current" && !atoms_has_unescaped_wildcard(val_atoms) {
+                    Ok(Predicate::DeckCurrent)
+                } else if lower == "filtered" && !atoms_has_unescaped_wildcard(val_atoms) {
+                    Ok(Predicate::DeckFiltered)
+                } else if atoms_has_unescaped_wildcard(val_atoms) {
+                    Ok(Predicate::DeckWildcard(compile_pattern_units_lower(val_atoms)))
+                } else {
+                    Ok(Predicate::DeckHierarchy(lower))
+                }
+            }
+            "tag" => {
+                let lower = val_plain.to_lowercase();
+                if lower == "none" && !atoms_has_unescaped_wildcard(val_atoms) {
+                    Ok(Predicate::TagNone)
+                } else if atoms_has_unescaped_wildcard(val_atoms) {
+                    Ok(Predicate::TagWildcard(compile_pattern_units_lower(val_atoms)))
+                } else {
+                    Ok(Predicate::TagHierarchy(lower))
+                }
+            }
+            "note" => Ok(Predicate::NoteType(compile_pattern_match(val_atoms))),
+            "card" => Ok(Predicate::CardTemplate(compile_pattern_match(val_atoms))),
+            "mid" => Ok(Predicate::IdList(IdTarget::Mid, parse_id_list(&val_plain)?)),
+            "cid" => Ok(Predicate::IdList(IdTarget::Cid, parse_id_list(&val_plain)?)),
+            "nid" => Ok(Predicate::IdList(IdTarget::Nid, parse_id_list(&val_plain)?)),
+            "is" => {
+                let state = match val_plain.to_ascii_lowercase().as_str() {
+                    "new" => CardIsState::New,
+                    "learn" => CardIsState::Learn,
+                    "review" => CardIsState::Review,
+                    "suspended" => CardIsState::Suspended,
+                    "buried" => CardIsState::Buried,
+                    "due" => CardIsState::Due,
+                    other => {
+                        return Err(MataError::InvalidInput(format!(
+                            "unknown is: state '{other}'"
+                        )));
+                    }
+                };
+                Ok(Predicate::IsState(state))
+            }
+            "flag" => {
+                let flag_val: i64 = val_plain.parse().map_err(|_| {
+                    MataError::InvalidInput(format!("invalid flag value '{val_plain}'"))
+                })?;
+                if !(0..=7).contains(&flag_val) {
+                    return Err(MataError::InvalidInput(format!(
+                        "flag must be 0..=7, got {flag_val}"
+                    )));
+                }
+                Ok(Predicate::Flag(flag_val))
+            }
+            "prop" => parse_prop_predicate(&val_plain),
+            "added" => {
+                let days = parse_positive_days(&val_plain, "added")?;
+                Ok(Predicate::AddedDays(days))
+            }
+            "edited" => {
+                let days = parse_positive_days(&val_plain, "edited")?;
+                Ok(Predicate::EditedDays(days))
+            }
+            "introduced" => {
+                let days = parse_positive_days(&val_plain, "introduced")?;
+                Ok(Predicate::IntroducedDays(days))
+            }
+            "rated" => {
+                let (days_str, ease) = match val_plain.split_once(':') {
+                    Some((d, e)) => {
+                        let ease_val: i64 = e.parse().map_err(|_| {
+                            MataError::InvalidInput(format!("invalid rated ease '{e}'"))
+                        })?;
+                        if !(1..=4).contains(&ease_val) {
+                            return Err(MataError::InvalidInput(format!(
+                                "rated ease must be 1..=4, got {ease_val}"
+                            )));
+                        }
+                        (d, Some(ease_val))
+                    }
+                    None => (val_plain.as_str(), None),
+                };
+                let days = parse_positive_days(days_str, "rated")?;
+                Ok(Predicate::RatedDays { days, ease })
+            }
+            "re" => {
+                let pattern = atoms_to_regex_string(val_atoms);
+                let regex = RegexBuilder::new(&pattern)
+                    .case_insensitive(true)
+                    .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+                    .build()
+                    .map_err(|err| {
+                        MataError::InvalidInput(format!("invalid regex '{pattern}': {err}"))
+                    })?;
+                Ok(Predicate::Regex(regex))
+            }
+            "w" => {
+                let mut pattern = String::from(r"\b");
+                for atom in val_atoms {
+                    if !atom.escaped && atom.ch == '*' {
+                        pattern.push_str(".*");
+                    } else if !atom.escaped && atom.ch == '_' {
+                        pattern.push('.');
+                    } else {
+                        let mut buf = [0u8; 4];
+                        let s = atom.ch.encode_utf8(&mut buf);
+                        pattern.push_str(&regex::escape(s));
+                    }
+                }
+                pattern.push_str(r"\b");
+                let regex = RegexBuilder::new(&pattern)
+                    .case_insensitive(true)
+                    .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+                    .build()
+                    .map_err(|err| {
+                        MataError::InvalidInput(format!("invalid word query '{val_plain}': {err}"))
+                    })?;
+                Ok(Predicate::Word(regex))
+            }
+            "nc" => Ok(Predicate::NoCombining(
+                strip_combining_marks(&val_plain).to_lowercase(),
+            )),
+            _ => Ok(Predicate::FieldExact {
+                field_lower: qual,
+                pattern: compile_pattern_match(val_atoms),
+            }),
+        };
+    }
+
+    if atoms_has_unescaped_wildcard(atoms) {
+        Ok(Predicate::BareWildcard(compile_pattern_units_lower(atoms)))
+    } else {
+        Ok(Predicate::BareSubstring(atoms_to_string(atoms).to_lowercase()))
+    }
+}
+
+fn parse_id_list(raw: &str) -> MataResult<BTreeSet<i64>> {
+    if raw.trim().is_empty() {
+        return Err(MataError::InvalidInput(
+            "id qualifier cannot be empty".to_string(),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for part in raw.split(',') {
+        let id: i64 = part.trim().parse().map_err(|_| {
+            MataError::InvalidInput(format!("invalid integer id '{part}' in search query"))
+        })?;
+        ids.insert(id);
+    }
+    Ok(ids)
+}
+
+fn parse_positive_days(raw: &str, name: &str) -> MataResult<i64> {
+    let days: i64 = raw.parse().map_err(|_| {
+        MataError::InvalidInput(format!("invalid {name}: day count '{raw}'"))
+    })?;
+    if days < 1 {
+        return Err(MataError::InvalidInput(format!(
+            "{name}: day count must be >= 1, got {days}"
+        )));
+    }
+    Ok(days)
+}
+
+fn parse_prop_predicate(raw: &str) -> MataResult<Predicate> {
+    let ops = [
+        ("!=", PropOp::Ne),
+        ("<=", PropOp::Le),
+        (">=", PropOp::Ge),
+        ("=", PropOp::Eq),
+        ("<", PropOp::Lt),
+        (">", PropOp::Gt),
+    ];
+
+    for (sym, op) in ops {
+        if let Some((lhs, rhs)) = raw.split_once(sym) {
+            let field = match lhs.trim().to_ascii_lowercase().as_str() {
+                "due" => PropField::Due,
+                "ivl" => PropField::Ivl,
+                "reps" => PropField::Reps,
+                "lapses" => PropField::Lapses,
+                "ease" => PropField::Ease,
+                other => {
+                    return Err(MataError::InvalidInput(format!(
+                        "unknown prop field '{other}'"
+                    )));
+                }
+            };
+            let val: f64 = rhs.trim().parse().map_err(|_| {
+                MataError::InvalidInput(format!("invalid prop numeric value '{rhs}'"))
+            })?;
+            if !val.is_finite() {
+                return Err(MataError::InvalidInput(
+                    "prop numeric value must be finite".to_string(),
+                ));
+            }
+            return Ok(Predicate::Prop(field, op, val));
+        }
+    }
+
+    Err(MataError::InvalidInput(format!(
+        "missing comparison operator in prop:{raw}"
+    )))
+}
+
+fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> bool {
+    match pred {
+        Predicate::DeckCurrent => {
+            if card.did == snap.current_deck_id {
+                return true;
+            }
+            if let Some(ref prefix) = snap.current_deck_prefix
+                && let Some(deck) = snap.decks.get(&card.did)
+            {
+                return deck.name_lower.starts_with(prefix);
+            }
+            false
+        }
+        Predicate::DeckFiltered => snap
+            .decks
+            .get(&card.did)
+            .is_some_and(|d| d.is_filtered),
+        Predicate::DeckHierarchy(target) => snap.decks.get(&card.did).is_some_and(|d| {
+            d.name_lower == *target
+                || (d.name_lower.starts_with(target)
+                    && d.name_lower[target.len()..].starts_with("::"))
+        }),
+        Predicate::DeckWildcard(units) => snap
+            .decks
+            .get(&card.did)
+            .is_some_and(|d| wildcard_match(units, &d.name_lower)),
+        Predicate::TagNone => snap
+            .notes
+            .get(&card.nid)
+            .is_some_and(|n| n.tags_lower.is_empty()),
+        Predicate::TagHierarchy(target) => snap.notes.get(&card.nid).is_some_and(|n| {
+            n.tags_lower.iter().any(|t| {
+                t == target || (t.starts_with(target) && t[target.len()..].starts_with("::"))
+            })
+        }),
+        Predicate::TagWildcard(units) => snap
+            .notes
+            .get(&card.nid)
+            .is_some_and(|n| n.tags_lower.iter().any(|t| wildcard_match(units, t))),
+        Predicate::NoteType(pat) => snap.notes.get(&card.nid).is_some_and(|n| {
+            snap.notetypes
+                .get(&n.mid)
+                .is_some_and(|nt| pattern_matches(pat, &nt.name_lower))
+        }),
+        Predicate::CardTemplate(pat) => snap.notes.get(&card.nid).is_some_and(|n| {
+            snap.notetypes.get(&n.mid).is_some_and(|nt| {
+                nt.template_names_lower
+                    .get(card.ord.max(0) as usize)
+                    .is_some_and(|tname| pattern_matches(pat, tname))
+            })
+        }),
+        Predicate::IdList(target, ids) => match target {
+            IdTarget::Cid => ids.contains(&card.id),
+            IdTarget::Nid => ids.contains(&card.nid),
+            IdTarget::Mid => snap
+                .notes
+                .get(&card.nid)
+                .is_some_and(|n| ids.contains(&n.mid)),
+        },
+        Predicate::IsState(state) => match state {
+            CardIsState::New => card.card_type == 0,
+            CardIsState::Learn => card.card_type == 1 || card.card_type == 3,
+            CardIsState::Review => card.card_type == 2,
+            CardIsState::Suspended => card.queue == -1,
+            CardIsState::Buried => card.queue == -2 || card.queue == -3,
+            CardIsState::Due => {
+                ((card.queue == 2 || card.queue == 3) && card.due <= snap.today_day)
+                    || (card.queue == 1 && card.due <= snap.now_secs)
+            }
+        },
+        Predicate::Flag(expected) => (card.flags & 7) == *expected,
+        Predicate::Prop(field, op, rhs) => eval_prop(card, snap.today_day, *field, *op, *rhs),
+        Predicate::AddedDays(days) => {
+            let cutoff_ms = snap
+                .today_start_ms
+                .saturating_sub(days.saturating_sub(1).saturating_mul(86_400_000));
+            card.id >= cutoff_ms
+        }
+        Predicate::EditedDays(days) => {
+            let cutoff_secs = snap
+                .col_crt
+                .saturating_add(snap.today_day.saturating_sub(days.saturating_sub(1)).saturating_mul(86_400));
+            snap.notes
+                .get(&card.nid)
+                .is_some_and(|n| n.mod_secs >= cutoff_secs)
+        }
+        Predicate::RatedDays { days, ease } => {
+            let cutoff_ms = snap
+                .today_start_ms
+                .saturating_sub(days.saturating_sub(1).saturating_mul(86_400_000));
+            snap.revlog.get(&card.id).is_some_and(|stats| {
+                stats
+                    .entries
+                    .iter()
+                    .any(|&(rev_id, r_ease)| rev_id >= cutoff_ms && ease.is_none_or(|e| e == r_ease))
+            })
+        }
+        Predicate::IntroducedDays(days) => {
+            let cutoff_ms = snap
+                .today_start_ms
+                .saturating_sub(days.saturating_sub(1).saturating_mul(86_400_000));
+            snap.revlog
+                .get(&card.id)
+                .is_some_and(|stats| stats.min_id >= cutoff_ms)
+        }
+        Predicate::Regex(re) => snap.notes.get(&card.nid).is_some_and(|n| {
+            n.stripped_fields.iter().any(|f| re.is_match(f))
+                || n.raw_fields.iter().any(|f| re.is_match(f))
+        }),
+        Predicate::Word(re) => snap
+            .notes
+            .get(&card.nid)
+            .is_some_and(|n| n.stripped_fields.iter().any(|f| re.is_match(f))),
+        Predicate::NoCombining(needle) => snap
+            .notes
+            .get(&card.nid)
+            .is_some_and(|n| n.nc_fields_lower.iter().any(|f| f.contains(needle))),
+        Predicate::FieldExact {
+            field_lower,
+            pattern,
+        } => snap.notes.get(&card.nid).is_some_and(|n| {
+            snap.notetypes.get(&n.mid).is_some_and(|nt| {
+                nt.field_names_lower
+                    .iter()
+                    .position(|name| name == field_lower)
+                    .and_then(|idx| n.stripped_fields_lower.get(idx))
+                    .is_some_and(|val| pattern_matches(pat_ref(pattern), val))
+            })
+        }),
+        Predicate::BareSubstring(needle) => snap
+            .notes
+            .get(&card.nid)
+            .is_some_and(|n| n.stripped_fields_lower.iter().any(|f| f.contains(needle))),
+        Predicate::BareWildcard(units) => snap
+            .notes
+            .get(&card.nid)
+            .is_some_and(|n| n.stripped_fields_lower.iter().any(|f| wildcard_match(units, f))),
+    }
+}
+
+fn pat_ref(pat: &PatternMatch) -> &PatternMatch {
+    pat
+}
+
+fn eval_prop(card: &CardSnap, today_day: i64, field: PropField, op: PropOp, rhs: f64) -> bool {
+    if field == PropField::Due && card.queue != 2 && card.queue != 3 {
+        return false;
+    }
+
+    if field == PropField::Ease {
+        let lhs_permille = card.factor;
+        let rhs_permille = (rhs * 1000.0).round() as i64;
+        return match op {
+            PropOp::Eq => lhs_permille == rhs_permille,
+            PropOp::Ne => lhs_permille != rhs_permille,
+            PropOp::Lt => lhs_permille < rhs_permille,
+            PropOp::Le => lhs_permille <= rhs_permille,
+            PropOp::Gt => lhs_permille > rhs_permille,
+            PropOp::Ge => lhs_permille >= rhs_permille,
+        };
+    }
+
+    let lhs = match field {
+        PropField::Due => (card.due - today_day) as f64,
+        PropField::Ivl => card.ivl as f64,
+        PropField::Reps => card.reps as f64,
+        PropField::Lapses => card.lapses as f64,
+        PropField::Ease => unreachable!(),
+    };
+
+    match op {
+        PropOp::Eq => (lhs - rhs).abs() < 1e-9,
+        PropOp::Ne => (lhs - rhs).abs() >= 1e-9,
+        PropOp::Lt => lhs < rhs,
+        PropOp::Le => lhs <= rhs,
+        PropOp::Gt => lhs > rhs,
+        PropOp::Ge => lhs >= rhs,
+    }
+}
+
+fn pattern_matches(pat: &PatternMatch, text_lower: &str) -> bool {
+    match pat {
+        PatternMatch::Exact(expected) => text_lower == expected,
+        PatternMatch::Wildcard(units) => wildcard_match(units, text_lower),
+    }
+}
+
+fn wildcard_match(units: &[PatternUnit], text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut p = 0usize;
+    let mut t = 0usize;
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+
+    while t < chars.len() {
+        if p < units.len() && units[p] == PatternUnit::Star {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if p < units.len()
+            && (units[p] == PatternUnit::Any || units[p] == PatternUnit::Lit(chars[t]))
+        {
+            p += 1;
+            t += 1;
+        } else if let Some(sp) = star_p {
+            star_t += 1;
+            t = star_t;
+            p = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while p < units.len() && units[p] == PatternUnit::Star {
+        p += 1;
+    }
+
+    p == units.len()
+}
+
+fn strip_combining_marks(input: &str) -> String {
+    input
+        .nfd()
+        .filter(|ch| !unicode_normalization::char::is_combining_mark(*ch))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collection::{NewNote, ReviewCommit, TemplateSpec};
+    use crate::platform::{DeterministicClock, DeterministicRng};
+
+    #[test]
+    fn search_qualifiers_boolean_escaping_and_bounds() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(123);
+        let mut col = Collection::open_in_memory(&clock)?;
+
+        let deck_parent = col.create_deck("Japanese", &clock)?;
+        clock.advance_ms(1_000);
+        let deck_child = col.create_deck("Japanese::Lapis", &clock)?;
+
+        let nt_basic = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Recognition".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+
+        clock.advance_ms(1_000);
+        let (n1, c1) = col.add_note(
+            &NewNote {
+                deck_id: deck_child.id,
+                notetype_id: nt_basic.id,
+                fields: &["café".to_string(), "coffee shop".to_string()],
+                tags: &["jlpt::n5".to_string()],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+
+        clock.advance_ms(1_000);
+        let (n2, c2) = col.add_note(
+            &NewNote {
+                deck_id: deck_parent.id,
+                notetype_id: nt_basic.id,
+                fields: &["hotdog".to_string(), "food 100* foo:bar".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+
+        // Review card 1 so it becomes review queue=2, ivl=5, ease=2.5, flag=3
+        clock.advance_ms(1_000);
+        col.commit_review(
+            ReviewCommit {
+                card_id: c1[0].id,
+                now_epoch_ms: clock.now_epoch_ms(),
+                ease: 3,
+                rev_type: 0,
+                time_ms: 1000,
+                next_card_type: 2,
+                next_queue: 2,
+                next_due: 0,
+                next_ivl: 5,
+                next_factor: 2500,
+                next_reps: 1,
+                next_lapses: 0,
+                next_left: 0,
+            },
+            None,
+        )?;
+        col.anki_connection()
+            .execute("UPDATE cards SET flags = 3 WHERE id = ?1", [c1[0].id])?;
+
+        // Deck hierarchy + current deck
+        assert_eq!(col.find_notes("deck:Japanese", &clock)?, vec![n1.id, n2.id]);
+        assert_eq!(col.find_notes("deck:Japanese::Lapis", &clock)?, vec![n1.id]);
+        col.set_current_deck(deck_child.id)?;
+        assert_eq!(col.find_notes("deck:current", &clock)?, vec![n1.id]);
+
+        // Tags hierarchy + tag:none
+        assert_eq!(col.find_notes("tag:jlpt", &clock)?, vec![n1.id]);
+        assert_eq!(col.find_notes("tag:none", &clock)?, vec![n2.id]);
+
+        // Note / card / IDs / flags / is / prop / time anchors
+        assert_eq!(col.find_cards("note:Basic card:Recognition", &clock)?, vec![c1[0].id, c2[0].id]);
+        assert_eq!(col.find_cards(&format!("cid:{}", c2[0].id), &clock)?, vec![c2[0].id]);
+        assert_eq!(col.find_notes(&format!("nid:{}", n1.id), &clock)?, vec![n1.id]);
+        assert_eq!(col.find_notes(&format!("mid:{}", nt_basic.id), &clock)?, vec![n1.id, n2.id]);
+        assert_eq!(col.find_cards("is:review flag:3", &clock)?, vec![c1[0].id]);
+        assert_eq!(col.find_cards("is:new", &clock)?, vec![c2[0].id]);
+        assert_eq!(col.find_cards("prop:ivl>=5 prop:ease=2.5", &clock)?, vec![c1[0].id]);
+        assert_eq!(col.find_cards("rated:1:3 introduced:1 added:1", &clock)?, vec![c1[0].id]);
+        assert_eq!(col.find_notes("edited:1", &clock)?, vec![n1.id, n2.id]);
+
+        // Field exact vs wildcard vs bare substring vs escaping vs nc vs re vs w
+        assert!(col.find_notes("front:dog", &clock)?.is_empty());
+        assert_eq!(col.find_notes("front:*dog*", &clock)?, vec![n2.id]);
+        assert_eq!(col.find_notes("dog", &clock)?, vec![n2.id]);
+        assert_eq!(col.find_notes(r"foo\:bar", &clock)?, vec![n2.id]);
+        assert_eq!(col.find_notes(r"100\*", &clock)?, vec![n2.id]);
+        assert_eq!(col.find_notes("nc:cafe", &clock)?, vec![n1.id]);
+        assert_eq!(col.find_notes("re:^hot.*g$", &clock)?, vec![n2.id]);
+        assert_eq!(col.find_notes("w:coffee", &clock)?, vec![n1.id]);
+
+        // Boolean OR / negation / grouping
+        assert_eq!(
+            col.find_notes("(tag:jlpt OR front:hotdog) -is:suspended", &clock)?,
+            vec![n1.id, n2.id]
+        );
+        assert_eq!(col.find_notes("-tag:jlpt", &clock)?, vec![n2.id]);
+
+        // Depth and syntax bounds
+        let too_deep = format!("{}a{}", "(".repeat(SEARCH_DEPTH_MAX + 1), ")".repeat(SEARCH_DEPTH_MAX + 1));
+        assert!(matches!(
+            col.find_cards(&too_deep, &clock),
+            Err(MataError::BoundExceeded { name: "search_depth", .. })
+        ));
+        assert!(matches!(
+            col.find_cards("flag:9", &clock),
+            Err(MataError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            col.find_cards("\"unclosed", &clock),
+            Err(MataError::InvalidInput(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn search_regex_preserves_single_backslash_escapes_and_or_precedence() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(456);
+        let mut col = Collection::open_in_memory(&clock)?;
+
+        let nt = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+
+        // n_a_only: has alpha, no gamma
+        let (n_a_only, _) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &["alpha foo.bar".to_string(), "12345".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        clock.advance_ms(1_000);
+
+        // n_b_and_c: has beta and gamma, and fooxbar (must NOT match foo\.bar)
+        let (n_b_and_c, _) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &["beta gamma".to_string(), "fooxbar wordsmith".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        clock.advance_ms(1_000);
+
+        // n_a_and_c: has alpha and gamma, and exact word "word"
+        let (n_a_and_c, _) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &["alpha gamma".to_string(), "exact word here".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+
+        // Single-backslash regex escapes
+        assert_eq!(col.find_notes(r"re:\d+", &clock)?, vec![n_a_only.id]);
+        assert_eq!(col.find_notes(r"re:foo\.bar", &clock)?, vec![n_a_only.id]);
+        assert_eq!(col.find_notes(r"re:\bword\b", &clock)?, vec![n_a_and_c.id]);
+
+        // Anki precedence: OR binds tighter than implicit AND: `alpha OR beta gamma` == `(alpha OR beta) AND gamma`
+        // Under AND > OR, n_a_only would falsely match `alpha`. Under OR > AND, only n_b_and_c and n_a_and_c match.
+        assert_eq!(
+            col.find_notes("alpha OR beta gamma", &clock)?,
+            vec![n_b_and_c.id, n_a_and_c.id]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn search_regex_escaped_backslash_and_quotes() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(789);
+        let mut col = Collection::open_in_memory(&clock)?;
+
+        let nt = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+
+        let (n_path, _) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &[r"path\to\file".to_string(), "plain".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        clock.advance_ms(1_000);
+
+        let (n_lit_d, _) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &[r"foo\dbar".to_string(), r"\d+".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        clock.advance_ms(1_000);
+
+        let (n_digits, _) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &["num 42".to_string(), r#"say "quote" here"#.to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+
+        // Escaped backslash in re: matches literal '\' without regex syntax error
+        assert_eq!(
+            col.find_notes(r"re:\\", &clock)?,
+            vec![n_path.id, n_lit_d.id]
+        );
+        assert_eq!(
+            col.find_notes(r#""re:\\""#, &clock)?,
+            vec![n_path.id, n_lit_d.id]
+        );
+        assert_eq!(
+            col.find_notes(r"re:\\to\\", &clock)?,
+            vec![n_path.id]
+        );
+
+        // Escaped backslash followed by 'd' matches literal "\d", not digits
+        assert_eq!(col.find_notes(r"re:\\d", &clock)?, vec![n_lit_d.id]);
+        assert_eq!(col.find_notes(r"re:\d+", &clock)?, vec![n_digits.id]);
+
+        // Escaped double-quote inside quoted re: matches literal '"'
+        assert_eq!(
+            col.find_notes(r#""re:\"quote\"""#, &clock)?,
+            vec![n_digits.id]
+        );
+        Ok(())
+    }
+}
+

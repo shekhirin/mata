@@ -78,6 +78,14 @@ pub struct MonotonicIdGenerator {
     last_id: i64,
 }
 
+impl MonotonicIdGenerator {
+    pub fn ensure_floor(&mut self, floor_id: i64) {
+        if floor_id > self.last_id {
+            self.last_id = floor_id;
+        }
+    }
+}
+
 impl IdGenerator for MonotonicIdGenerator {
     fn next_id(&mut self, clock: &dyn Clock) -> i64 {
         let candidate = clock.now_epoch_ms();

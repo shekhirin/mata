@@ -1,0 +1,1148 @@
+use std::collections::BTreeSet;
+use std::io::Cursor;
+use std::time::Duration;
+
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::collection::{CardRecord, Collection, card_from_row, validate_card_state};
+use crate::error::{MataError, MataResult};
+use crate::platform::Clock;
+use crate::schema::{sanity_check_conn, verify_schema_v18};
+
+/// Maximum uncompressed Sync v11 chunk payload size (4 MiB).
+pub const SYNC_CHUNK_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+/// Maximum full SQLite database payload accepted during `/sync/upload` or `/sync/download` (256 MiB).
+pub const SYNC_DB_BYTES_MAX: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SanityCheckCounts {
+    pub due_counts: [i64; 3],
+    pub cards: i64,
+    pub notes: i64,
+    pub revlog: i64,
+    pub graves: i64,
+    pub notetypes: i64,
+    pub decks: i64,
+    pub deck_config: i64,
+}
+
+impl SanityCheckCounts {
+    /// Compares structural collection counts between client and server per Anki `sanityCheck2`.
+    pub fn matches_remote(&self, other: &Self) -> bool {
+        self.cards == other.cards
+            && self.notes == other.notes
+            && self.revlog == other.revlog
+            && self.notetypes == other.notetypes
+            && self.decks == other.decks
+            && self.deck_config == other.deck_config
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GraveBatch {
+    pub cards: Vec<i64>,
+    pub notes: Vec<i64>,
+    pub decks: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncNotetypeRow {
+    pub id: i64,
+    pub name: String,
+    pub mtime_secs: i64,
+    pub usn: i64,
+    pub config: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncFieldRow {
+    pub ntid: i64,
+    pub ord: i64,
+    pub name: String,
+    pub config: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncTemplateRow {
+    pub ntid: i64,
+    pub ord: i64,
+    pub name: String,
+    pub mtime_secs: i64,
+    pub usn: i64,
+    pub config: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDeckRow {
+    pub id: i64,
+    pub name: String,
+    pub mtime_secs: i64,
+    pub usn: i64,
+    pub common: Vec<u8>,
+    pub kind: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDeckConfigRow {
+    pub id: i64,
+    pub name: String,
+    pub mtime_secs: i64,
+    pub usn: i64,
+    pub config: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConfigRow {
+    pub key: String,
+    pub usn: i64,
+    pub mtime_secs: i64,
+    pub val: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncTagRow {
+    pub tag: String,
+    pub usn: i64,
+    pub collapsed: i64,
+    pub config: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CollectionChanges {
+    pub notetypes: Vec<SyncNotetypeRow>,
+    pub fields: Vec<SyncFieldRow>,
+    pub templates: Vec<SyncTemplateRow>,
+    pub decks: Vec<SyncDeckRow>,
+    pub deck_config: Vec<SyncDeckConfigRow>,
+    pub config: Vec<SyncConfigRow>,
+    pub tags: Vec<SyncTagRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncNoteRow {
+    pub id: i64,
+    pub guid: String,
+    pub mid: i64,
+    pub mod_secs: i64,
+    pub usn: i64,
+    pub tags: String,
+    pub flds: String,
+    pub sfld: String,
+    pub csum: i64,
+    pub flags: i64,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCardRow {
+    pub id: i64,
+    pub nid: i64,
+    pub did: i64,
+    pub ord: i64,
+    pub mod_secs: i64,
+    pub usn: i64,
+    pub card_type: i64,
+    pub queue: i64,
+    pub due: i64,
+    pub ivl: i64,
+    pub factor: i64,
+    pub reps: i64,
+    pub lapses: i64,
+    pub left: i64,
+    pub odue: i64,
+    pub odid: i64,
+    pub flags: i64,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRevlogRow {
+    pub id: i64,
+    pub cid: i64,
+    pub usn: i64,
+    pub ease: i64,
+    pub ivl: i64,
+    pub last_ivl: i64,
+    pub factor: i64,
+    pub time_ms: i64,
+    pub rev_type: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChunkCursor {
+    pub last_note_id: i64,
+    pub notes_done: bool,
+    pub last_card_id: i64,
+    pub cards_done: bool,
+    pub last_revlog_id: i64,
+    pub revlog_done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SyncChunkData {
+    pub notes: Vec<SyncNoteRow>,
+    pub cards: Vec<SyncCardRow>,
+    pub revlog: Vec<SyncRevlogRow>,
+    pub done: bool,
+}
+
+pub fn compute_sanity_counts(col: &Collection, clock: &dyn Clock) -> MataResult<SanityCheckCounts> {
+    let conn = col.anki_connection();
+    let col_crt: i64 = conn.query_row("SELECT crt FROM col WHERE id = 1", [], |r| r.get(0))?;
+    let today_day = (clock.now_epoch_secs() - col_crt).div_euclid(86_400);
+
+    let new_due: i64 =
+        conn.query_row("SELECT COUNT(*) FROM cards WHERE queue = 0", [], |r| r.get(0))?;
+    let lrn_due: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM cards WHERE queue = 1 OR queue = 3",
+        [],
+        |r| r.get(0),
+    )?;
+    let rev_due: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM cards WHERE queue = 2 AND due <= ?1",
+        [today_day],
+        |r| r.get(0),
+    )?;
+
+    let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |r| r.get(0))?;
+    let notes: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
+    let revlog: i64 = conn.query_row("SELECT COUNT(*) FROM revlog", [], |r| r.get(0))?;
+    let graves: i64 = conn.query_row("SELECT COUNT(*) FROM graves", [], |r| r.get(0))?;
+    let notetypes: i64 = conn.query_row("SELECT COUNT(*) FROM notetypes", [], |r| r.get(0))?;
+    let decks: i64 = conn.query_row("SELECT COUNT(*) FROM decks", [], |r| r.get(0))?;
+    let deck_config: i64 = conn.query_row("SELECT COUNT(*) FROM deck_config", [], |r| r.get(0))?;
+
+    Ok(SanityCheckCounts {
+        due_counts: [new_due, lrn_due, rev_due],
+        cards,
+        notes,
+        revlog,
+        graves,
+        notetypes,
+        decks,
+        deck_config,
+    })
+}
+
+pub fn extract_graves_since_usn(col: &Collection, min_usn: i64) -> MataResult<GraveBatch> {
+    let conn = col.anki_connection();
+    let mut stmt = conn.prepare(
+        "SELECT oid, type FROM graves WHERE usn = -1 OR usn > ?1 ORDER BY type ASC, oid ASC",
+    )?;
+    let rows = stmt.query_map([min_usn], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+
+    let mut batch = GraveBatch::default();
+    for row in rows {
+        let (oid, gtype) = row?;
+        match gtype {
+            0 => batch.cards.push(oid),
+            1 => batch.notes.push(oid),
+            2 => batch.decks.push(oid),
+            other => {
+                return Err(MataError::SchemaViolation(format!(
+                    "unknown grave type {other} for oid {oid}"
+                )));
+            }
+        }
+    }
+    Ok(batch)
+}
+
+pub fn extract_changes_since_usn(
+    col: &Collection,
+    min_usn: i64,
+) -> MataResult<CollectionChanges> {
+    let conn = col.anki_connection();
+    let mut changes = CollectionChanges::default();
+    let mut changed_ntids = BTreeSet::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, mtime_secs, usn, config FROM notetypes
+             WHERE usn = -1 OR usn > ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([min_usn], |r| {
+            Ok(SyncNotetypeRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                mtime_secs: r.get(2)?,
+                usn: r.get(3)?,
+                config: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            let nt = row?;
+            changed_ntids.insert(nt.id);
+            changes.notetypes.push(nt);
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT ntid, ord, name, mtime_secs, usn, config FROM templates
+             WHERE usn = -1 OR usn > ?1 ORDER BY ntid ASC, ord ASC",
+        )?;
+        let rows = stmt.query_map([min_usn], |r| {
+            Ok(SyncTemplateRow {
+                ntid: r.get(0)?,
+                ord: r.get(1)?,
+                name: r.get(2)?,
+                mtime_secs: r.get(3)?,
+                usn: r.get(4)?,
+                config: r.get(5)?,
+            })
+        })?;
+        for row in rows {
+            let tpl = row?;
+            changed_ntids.insert(tpl.ntid);
+            changes.templates.push(tpl);
+        }
+    }
+
+    for &ntid in &changed_ntids {
+        let mut f_stmt = conn.prepare(
+            "SELECT ntid, ord, name, config FROM fields WHERE ntid = ?1 ORDER BY ord ASC",
+        )?;
+        let f_rows = f_stmt.query_map([ntid], |r| {
+            Ok(SyncFieldRow {
+                ntid: r.get(0)?,
+                ord: r.get(1)?,
+                name: r.get(2)?,
+                config: r.get(3)?,
+            })
+        })?;
+        for row in f_rows {
+            changes.fields.push(row?);
+        }
+
+        if changes.templates.iter().all(|t| t.ntid != ntid) {
+            let mut t_stmt = conn.prepare(
+                "SELECT ntid, ord, name, mtime_secs, usn, config FROM templates
+                 WHERE ntid = ?1 ORDER BY ord ASC",
+            )?;
+            let t_rows = t_stmt.query_map([ntid], |r| {
+                Ok(SyncTemplateRow {
+                    ntid: r.get(0)?,
+                    ord: r.get(1)?,
+                    name: r.get(2)?,
+                    mtime_secs: r.get(3)?,
+                    usn: r.get(4)?,
+                    config: r.get(5)?,
+                })
+            })?;
+            for row in t_rows {
+                changes.templates.push(row?);
+            }
+        }
+    }
+    changes
+        .templates
+        .sort_by(|a, b| a.ntid.cmp(&b.ntid).then(a.ord.cmp(&b.ord)));
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, mtime_secs, usn, common, kind FROM decks
+             WHERE usn = -1 OR usn > ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([min_usn], |r| {
+            Ok(SyncDeckRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                mtime_secs: r.get(2)?,
+                usn: r.get(3)?,
+                common: r.get(4)?,
+                kind: r.get(5)?,
+            })
+        })?;
+        for row in rows {
+            changes.decks.push(row?);
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, mtime_secs, usn, config FROM deck_config
+             WHERE usn = -1 OR usn > ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([min_usn], |r| {
+            Ok(SyncDeckConfigRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                mtime_secs: r.get(2)?,
+                usn: r.get(3)?,
+                config: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            changes.deck_config.push(row?);
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT key, usn, mtime_secs, val FROM config
+             WHERE usn = -1 OR usn > ?1 ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map([min_usn], |r| {
+            Ok(SyncConfigRow {
+                key: r.get(0)?,
+                usn: r.get(1)?,
+                mtime_secs: r.get(2)?,
+                val: r.get(3)?,
+            })
+        })?;
+        for row in rows {
+            changes.config.push(row?);
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT tag, usn, collapsed, config FROM tags
+             WHERE usn = -1 OR usn > ?1 ORDER BY tag ASC",
+        )?;
+        let rows = stmt.query_map([min_usn], |r| {
+            Ok(SyncTagRow {
+                tag: r.get(0)?,
+                usn: r.get(1)?,
+                collapsed: r.get(2)?,
+                config: r.get(3)?,
+            })
+        })?;
+        for row in rows {
+            changes.tags.push(row?);
+        }
+    }
+
+    Ok(changes)
+}
+
+pub fn extract_chunk(
+    col: &Collection,
+    min_usn: i64,
+    cursor: &mut ChunkCursor,
+    max_bytes: usize,
+) -> MataResult<SyncChunkData> {
+    if max_bytes == 0 {
+        return Err(MataError::InvalidInput(
+            "sync chunk max_bytes must be > 0".to_string(),
+        ));
+    }
+    if max_bytes > SYNC_CHUNK_BYTES_MAX {
+        return Err(MataError::BoundExceeded {
+            name: "sync_chunk_bytes",
+            limit: SYNC_CHUNK_BYTES_MAX,
+        });
+    }
+
+    let conn = col.anki_connection();
+    let mut chunk = SyncChunkData::default();
+    let mut used_bytes = 32usize;
+
+    if !cursor.notes_done {
+        let mut stmt = conn.prepare(
+            "SELECT id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data
+             FROM notes
+             WHERE (usn = -1 OR usn > ?1) AND id > ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map((min_usn, cursor.last_note_id), |r| {
+            Ok(SyncNoteRow {
+                id: r.get(0)?,
+                guid: r.get(1)?,
+                mid: r.get(2)?,
+                mod_secs: r.get(3)?,
+                usn: r.get(4)?,
+                tags: r.get(5)?,
+                flds: r.get(6)?,
+                sfld: r.get(7)?,
+                csum: r.get(8)?,
+                flags: r.get(9)?,
+                data: r.get(10)?,
+            })
+        })?;
+
+        let mut hit_limit = false;
+        for row in rows {
+            let note = row?;
+            let row_bytes = serde_json::to_vec(&note)?.len() + 2;
+            if used_bytes.saturating_add(row_bytes) > max_bytes {
+                if chunk.notes.is_empty() && chunk.cards.is_empty() && chunk.revlog.is_empty() {
+                    return Err(MataError::BoundExceeded {
+                        name: "sync_chunk_bytes",
+                        limit: max_bytes,
+                    });
+                }
+                hit_limit = true;
+                break;
+            }
+            used_bytes += row_bytes;
+            cursor.last_note_id = note.id;
+            chunk.notes.push(note);
+        }
+        if !hit_limit {
+            cursor.notes_done = true;
+        } else {
+            chunk.done = false;
+            return Ok(chunk);
+        }
+    }
+
+    if !cursor.cards_done {
+        let mut stmt = conn.prepare(
+            "SELECT id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data
+             FROM cards
+             WHERE (usn = -1 OR usn > ?1) AND id > ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map((min_usn, cursor.last_card_id), |r| {
+            Ok(SyncCardRow {
+                id: r.get(0)?,
+                nid: r.get(1)?,
+                did: r.get(2)?,
+                ord: r.get(3)?,
+                mod_secs: r.get(4)?,
+                usn: r.get(5)?,
+                card_type: r.get(6)?,
+                queue: r.get(7)?,
+                due: r.get(8)?,
+                ivl: r.get(9)?,
+                factor: r.get(10)?,
+                reps: r.get(11)?,
+                lapses: r.get(12)?,
+                left: r.get(13)?,
+                odue: r.get(14)?,
+                odid: r.get(15)?,
+                flags: r.get(16)?,
+                data: r.get(17)?,
+            })
+        })?;
+
+        let mut hit_limit = false;
+        for row in rows {
+            let card = row?;
+            let row_bytes = serde_json::to_vec(&card)?.len() + 2;
+            if used_bytes.saturating_add(row_bytes) > max_bytes {
+                if chunk.notes.is_empty() && chunk.cards.is_empty() && chunk.revlog.is_empty() {
+                    return Err(MataError::BoundExceeded {
+                        name: "sync_chunk_bytes",
+                        limit: max_bytes,
+                    });
+                }
+                hit_limit = true;
+                break;
+            }
+            used_bytes += row_bytes;
+            cursor.last_card_id = card.id;
+            chunk.cards.push(card);
+        }
+        if !hit_limit {
+            cursor.cards_done = true;
+        } else {
+            chunk.done = false;
+            return Ok(chunk);
+        }
+    }
+
+    if !cursor.revlog_done {
+        let mut stmt = conn.prepare(
+            "SELECT id, cid, usn, ease, ivl, lastIvl, factor, time, type
+             FROM revlog
+             WHERE (usn = -1 OR usn > ?1) AND id > ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map((min_usn, cursor.last_revlog_id), |r| {
+            Ok(SyncRevlogRow {
+                id: r.get(0)?,
+                cid: r.get(1)?,
+                usn: r.get(2)?,
+                ease: r.get(3)?,
+                ivl: r.get(4)?,
+                last_ivl: r.get(5)?,
+                factor: r.get(6)?,
+                time_ms: r.get(7)?,
+                rev_type: r.get(8)?,
+            })
+        })?;
+
+        let mut hit_limit = false;
+        for row in rows {
+            let rev = row?;
+            let row_bytes = serde_json::to_vec(&rev)?.len() + 2;
+            if used_bytes.saturating_add(row_bytes) > max_bytes {
+                if chunk.notes.is_empty() && chunk.cards.is_empty() && chunk.revlog.is_empty() {
+                    return Err(MataError::BoundExceeded {
+                        name: "sync_chunk_bytes",
+                        limit: max_bytes,
+                    });
+                }
+                hit_limit = true;
+                break;
+            }
+            used_bytes += row_bytes;
+            cursor.last_revlog_id = rev.id;
+            chunk.revlog.push(rev);
+        }
+        if !hit_limit {
+            cursor.revlog_done = true;
+        }
+    }
+
+    chunk.done = cursor.notes_done && cursor.cards_done && cursor.revlog_done;
+    Ok(chunk)
+}
+
+pub fn apply_graves(col: &mut Collection, graves: &GraveBatch) -> MataResult<()> {
+    let tx = col.anki_connection_mut().unchecked_transaction()?;
+    for &card_id in &graves.cards {
+        tx.execute("DELETE FROM cards WHERE id = ?1", [card_id])?;
+    }
+    for &note_id in &graves.notes {
+        tx.execute("DELETE FROM cards WHERE nid = ?1", [note_id])?;
+        tx.execute("DELETE FROM notes WHERE id = ?1", [note_id])?;
+    }
+    for &deck_id in &graves.decks {
+        tx.execute("DELETE FROM cards WHERE did = ?1", [deck_id])?;
+        tx.execute("DELETE FROM decks WHERE id = ?1", [deck_id])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataResult<()> {
+    let tx = col.anki_connection_mut().unchecked_transaction()?;
+
+    for dc in &changes.deck_config {
+        let existing_mtime: Option<i64> = tx
+            .query_row(
+                "SELECT mtime_secs FROM deck_config WHERE id = ?1",
+                [dc.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_mtime.is_none_or(|m| dc.mtime_secs >= m) {
+            tx.execute(
+                "INSERT OR REPLACE INTO deck_config (id, name, mtime_secs, usn, config)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (dc.id, &dc.name, dc.mtime_secs, dc.usn, &dc.config),
+            )?;
+        }
+    }
+
+    for deck in &changes.decks {
+        let existing_mtime: Option<i64> = tx
+            .query_row("SELECT mtime_secs FROM decks WHERE id = ?1", [deck.id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if existing_mtime.is_none_or(|m| deck.mtime_secs >= m) {
+            tx.execute(
+                "INSERT OR REPLACE INTO decks (id, name, mtime_secs, usn, common, kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (
+                    deck.id,
+                    &deck.name,
+                    deck.mtime_secs,
+                    deck.usn,
+                    &deck.common,
+                    &deck.kind,
+                ),
+            )?;
+        }
+    }
+
+    let mut accepted_ntids = BTreeSet::new();
+    for nt in &changes.notetypes {
+        let existing_mtime: Option<i64> = tx
+            .query_row(
+                "SELECT mtime_secs FROM notetypes WHERE id = ?1",
+                [nt.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_mtime.is_none_or(|m| nt.mtime_secs >= m) {
+            tx.execute(
+                "INSERT OR REPLACE INTO notetypes (id, name, mtime_secs, usn, config)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (nt.id, &nt.name, nt.mtime_secs, nt.usn, &nt.config),
+            )?;
+            accepted_ntids.insert(nt.id);
+        }
+    }
+
+    for field in &changes.fields {
+        if accepted_ntids.contains(&field.ntid) {
+            tx.execute(
+                "INSERT OR REPLACE INTO fields (ntid, ord, name, config)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (field.ntid, field.ord, &field.name, &field.config),
+            )?;
+        }
+    }
+
+    for tpl in &changes.templates {
+        let existing_mtime: Option<i64> = tx
+            .query_row(
+                "SELECT mtime_secs FROM templates WHERE ntid = ?1 AND ord = ?2",
+                (tpl.ntid, tpl.ord),
+                |r| r.get(0),
+            )
+            .optional()?;
+        if accepted_ntids.contains(&tpl.ntid)
+            || existing_mtime.is_none_or(|m| tpl.mtime_secs >= m)
+        {
+            tx.execute(
+                "INSERT OR REPLACE INTO templates (ntid, ord, name, mtime_secs, usn, config)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (
+                    tpl.ntid,
+                    tpl.ord,
+                    &tpl.name,
+                    tpl.mtime_secs,
+                    tpl.usn,
+                    &tpl.config,
+                ),
+            )?;
+        }
+    }
+
+    for cfg in &changes.config {
+        let existing_mtime: Option<i64> = tx
+            .query_row(
+                "SELECT mtime_secs FROM config WHERE key = ?1",
+                [&cfg.key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_mtime.is_none_or(|m| cfg.mtime_secs >= m) {
+            tx.execute(
+                "INSERT OR REPLACE INTO config (key, usn, mtime_secs, val)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (&cfg.key, cfg.usn, cfg.mtime_secs, &cfg.val),
+            )?;
+        }
+    }
+
+    for tag in &changes.tags {
+        tx.execute(
+            "INSERT OR REPLACE INTO tags (tag, usn, collapsed, config)
+             VALUES (?1, ?2, ?3, ?4)",
+            (&tag.tag, tag.usn, tag.collapsed, &tag.config),
+        )?;
+    }
+
+    tx.commit()?;
+    col.refresh_id_floor()?;
+    Ok(())
+}
+
+pub fn apply_chunk(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()> {
+    for card in &chunk.cards {
+        let record = CardRecord {
+            id: card.id,
+            note_id: card.nid,
+            deck_id: card.did,
+            ord: card.ord,
+            mod_secs: card.mod_secs,
+            usn: card.usn,
+            card_type: card.card_type,
+            queue: card.queue,
+            due: card.due,
+            ivl: card.ivl,
+            factor: card.factor,
+            reps: card.reps,
+            lapses: card.lapses,
+            left: card.left,
+            odue: card.odue,
+            odid: card.odid,
+            flags: card.flags,
+            data: card.data.clone(),
+        };
+        validate_card_state(&record)?;
+    }
+
+    let tx = col.anki_connection_mut().unchecked_transaction()?;
+
+    for note in &chunk.notes {
+        let existing_mod: Option<i64> = tx
+            .query_row("SELECT mod FROM notes WHERE id = ?1", [note.id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if existing_mod.is_none_or(|m| note.mod_secs >= m) {
+            tx.execute(
+                "INSERT OR REPLACE INTO notes
+                 (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                (
+                    note.id,
+                    &note.guid,
+                    note.mid,
+                    note.mod_secs,
+                    note.usn,
+                    &note.tags,
+                    &note.flds,
+                    &note.sfld,
+                    note.csum,
+                    note.flags,
+                    &note.data,
+                ),
+            )?;
+        }
+    }
+
+    for card in &chunk.cards {
+        let existing_mod: Option<i64> = tx
+            .query_row("SELECT mod FROM cards WHERE id = ?1", [card.id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if existing_mod.is_none_or(|m| card.mod_secs >= m) {
+            tx.execute(
+                "INSERT OR REPLACE INTO cards
+                 (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                rusqlite::params![
+                    card.id,
+                    card.nid,
+                    card.did,
+                    card.ord,
+                    card.mod_secs,
+                    card.usn,
+                    card.card_type,
+                    card.queue,
+                    card.due,
+                    card.ivl,
+                    card.factor,
+                    card.reps,
+                    card.lapses,
+                    card.left,
+                    card.odue,
+                    card.odid,
+                    card.flags,
+                    &card.data,
+                ],
+            )?;
+        }
+    }
+
+    for rev in &chunk.revlog {
+        tx.execute(
+            "INSERT OR IGNORE INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (
+                rev.id,
+                rev.cid,
+                rev.usn,
+                rev.ease,
+                rev.ivl,
+                rev.last_ivl,
+                rev.factor,
+                rev.time_ms,
+                rev.rev_type,
+            ),
+        )?;
+    }
+
+    tx.commit()?;
+    col.refresh_id_floor()?;
+    Ok(())
+}
+
+pub fn mark_synced(col: &mut Collection, new_usn: i64, synced_mod_ms: i64) -> MataResult<()> {
+    let tx = col.anki_connection_mut().unchecked_transaction()?;
+    tx.execute("UPDATE notes SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("UPDATE cards SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("UPDATE revlog SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("UPDATE decks SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("UPDATE deck_config SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("UPDATE notetypes SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("UPDATE templates SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("UPDATE config SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("UPDATE tags SET usn = ?1 WHERE usn = -1", [new_usn])?;
+    tx.execute("DELETE FROM graves WHERE usn = -1", [])?;
+    tx.execute(
+        "UPDATE col SET usn = ?1, ls = ?2, mod = ?2, dty = 0 WHERE id = 1",
+        (new_usn, synced_mod_ms),
+    )?;
+    tx.commit()?;
+
+    col.clear_undo_checkpoints()?;
+    Ok(())
+}
+
+pub fn export_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
+    let data = col.anki_connection().serialize(rusqlite::MAIN_DB)?;
+    Ok(data.to_vec())
+}
+
+pub fn replace_from_sqlite_bytes(col: &mut Collection, sqlite_bytes: &[u8]) -> MataResult<()> {
+    if sqlite_bytes.len() > SYNC_DB_BYTES_MAX {
+        return Err(MataError::BoundExceeded {
+            name: "sync_db_bytes",
+            limit: SYNC_DB_BYTES_MAX,
+        });
+    }
+    if !sqlite_bytes.starts_with(b"SQLite format 3\0") {
+        return Err(MataError::InvalidInput(
+            "payload is not a valid SQLite 3 database".to_string(),
+        ));
+    }
+
+    let mut mem_src = Connection::open_in_memory()?;
+    mem_src.deserialize_read_exact(
+        rusqlite::MAIN_DB,
+        Cursor::new(sqlite_bytes),
+        sqlite_bytes.len(),
+        true,
+    )?;
+    verify_schema_v18(&mem_src)?;
+    sanity_check_conn(&mem_src)?;
+    {
+        let mut stmt = mem_src.prepare(
+            "SELECT id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data
+             FROM cards",
+        )?;
+        let rows = stmt.query_map([], card_from_row)?;
+        for row in rows {
+            validate_card_state(&row?)?;
+        }
+    }
+
+    {
+        let backup = Backup::new(&mem_src, col.anki_connection_mut())?;
+        backup.run_to_completion(1024, Duration::ZERO, None)?;
+    }
+
+    col.clear_undo_checkpoints()?;
+    col.refresh_id_floor()?;
+    col.sanity_check()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collection::{NewNote, ReviewCommit, TemplateSpec};
+    use crate::platform::{DeterministicClock, DeterministicRng};
+
+    #[test]
+    fn delta_chunk_pagination_graves_and_mark_synced_clear_undo() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(7);
+
+        let mut local = Collection::open_in_memory(&clock)?;
+        let mut remote = Collection::open_in_memory(&clock)?;
+
+        let deck = local.create_deck("SyncDeck", &clock)?;
+        let nt = local.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+
+        let mut card_ids = Vec::new();
+        for i in 0..4 {
+            clock.advance_ms(100);
+            let fields = vec![format!("word_{i}"), format!("meaning_{i}")];
+            let (_, cards) = local.add_note(
+                &NewNote {
+                    deck_id: deck.id,
+                    notetype_id: nt.id,
+                    fields: &fields,
+                    tags: &["sync".to_string()],
+                    allow_duplicate: false,
+                },
+                &clock,
+                &mut rng,
+            )?;
+            card_ids.push(cards[0].id);
+        }
+
+        clock.advance_ms(500);
+        local.commit_review(
+            ReviewCommit {
+                card_id: card_ids[0],
+                now_epoch_ms: clock.now_epoch_ms(),
+                ease: 3,
+                rev_type: 0,
+                time_ms: 800,
+                next_card_type: 2,
+                next_queue: 2,
+                next_due: 5,
+                next_ivl: 1,
+                next_factor: 2500,
+                next_reps: 1,
+                next_lapses: 0,
+                next_left: 0,
+            },
+            None,
+        )?;
+        assert_eq!(local.sidecar().undo_checkpoint_count()?, 1);
+
+        let changes = extract_changes_since_usn(&local, 0)?;
+        apply_changes(&mut remote, &changes)?;
+
+        let mut cursor = ChunkCursor::default();
+        let mut chunk_count = 0usize;
+        loop {
+            let chunk = extract_chunk(&local, 0, &mut cursor, 600)?;
+            chunk_count += 1;
+            apply_chunk(&mut remote, &chunk)?;
+            if chunk.done {
+                break;
+            }
+        }
+        assert!(chunk_count > 1, "expected multi-chunk pagination");
+
+        let local_counts = compute_sanity_counts(&local, &clock)?;
+        let remote_counts = compute_sanity_counts(&remote, &clock)?;
+        assert!(local_counts.matches_remote(&remote_counts));
+
+        // Mark synced must advance USN and clear local undo checkpoints
+        mark_synced(&mut local, 5, clock.now_epoch_ms())?;
+        mark_synced(&mut remote, 5, clock.now_epoch_ms())?;
+        assert_eq!(local.sidecar().undo_checkpoint_count()?, 0);
+
+        // Delete a note on local and sync graves to remote
+        let note_id = local
+            .get_card(card_ids[1])?
+            .ok_or_else(|| MataError::NotFound("card".to_string()))?
+            .note_id;
+        local.delete_notes(&[note_id], &clock)?;
+        let graves = extract_graves_since_usn(&local, 5)?;
+        assert_eq!(graves.notes, vec![note_id]);
+        apply_graves(&mut remote, &graves)?;
+        mark_synced(&mut local, 6, clock.now_epoch_ms())?;
+        mark_synced(&mut remote, 6, clock.now_epoch_ms())?;
+
+        assert!(compute_sanity_counts(&local, &clock)?.matches_remote(&compute_sanity_counts(&remote, &clock)?));
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_bytes_export_and_replace_validates_schema() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(11);
+        let mut src = Collection::open_in_memory(&clock)?;
+        let nt = src.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+        let fields = vec!["空".to_string(), "sky".to_string()];
+        let (note, _) = src.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &fields,
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+
+        let bytes = export_sqlite_bytes(&src)?;
+        let mut dst = Collection::open_in_memory(&clock)?;
+        replace_from_sqlite_bytes(&mut dst, &bytes)?;
+        let reloaded = dst
+            .get_note(note.id)?
+            .ok_or_else(|| MataError::NotFound("note".to_string()))?;
+        assert_eq!(reloaded.sort_field, "空");
+
+        // Reject corrupt bytes without mutating dst
+        assert!(matches!(
+            replace_from_sqlite_bytes(&mut dst, b"not-sqlite"),
+            Err(MataError::InvalidInput(_))
+        ));
+        assert!(dst.get_note(note.id)?.is_some());
+        dst.sanity_check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn replace_from_sqlite_bytes_rejects_orphan_card_atomically() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(17);
+
+        let mut dst = Collection::open_in_memory(&clock)?;
+        let nt = dst.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+        let (existing_note, existing_cards) = dst.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &["keep".to_string(), "original".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        clock.advance_ms(1_000);
+        dst.commit_review(
+            ReviewCommit {
+                card_id: existing_cards[0].id,
+                now_epoch_ms: clock.now_epoch_ms(),
+                ease: 3,
+                rev_type: 0,
+                time_ms: 500,
+                next_card_type: 2,
+                next_queue: 2,
+                next_due: 5,
+                next_ivl: 1,
+                next_factor: 2500,
+                next_reps: 1,
+                next_lapses: 0,
+                next_left: 0,
+            },
+            None,
+        )?;
+
+        // Build a Schema v18 DB that passes verify_schema_v18 but contains an orphan card.
+        let bad_src = Collection::open_in_memory(&clock)?;
+        bad_src.anki_connection().execute(
+            "INSERT INTO cards
+             (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
+             VALUES (999999, 888888, 1, 0, 1700000000, -1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, '')",
+            [],
+        )?;
+        let bad_bytes = export_sqlite_bytes(&bad_src)?;
+
+        let err = replace_from_sqlite_bytes(&mut dst, &bad_bytes);
+        assert!(
+            matches!(err, Err(MataError::SchemaViolation(_))),
+            "expected SchemaViolation for orphan card payload, got {err:?}"
+        );
+
+        // dst and its undo stack must remain completely untouched and valid.
+        assert!(dst.get_note(existing_note.id)?.is_some());
+        assert!(dst.get_card(999999)?.is_none());
+        assert_eq!(dst.sidecar().undo_checkpoint_count()?, 1);
+        dst.sanity_check()?;
+        Ok(())
+    }
+}
+

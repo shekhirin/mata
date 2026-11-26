@@ -165,39 +165,48 @@ enum FuriganaMode {
     KanjiOnly,
 }
 
-/// Renders Anki bracket-style furigana (`食[た]べる`, `十中八九[じっちゅうはっく]`).
+/// Renders Anki bracket-style furigana (`食[た]べる`, `読[どく]書[しょ]`, `十中八九[じっちゅうはっく]`).
 fn render_furigana(input: &str, mode: FuriganaMode) -> String {
     let mut out = String::with_capacity(input.len());
     for (idx, token) in input.split(' ').enumerate() {
         if idx > 0 {
             out.push(' ');
         }
-        if let Some(open) = token.find('[')
-            && let Some(close) = token[open + 1..].find(']')
-        {
-            let base = &token[..open];
-            let reading = &token[open + 1..open + 1 + close];
-            let suffix = &token[open + 1 + close + 1..];
-            match mode {
-                FuriganaMode::Ruby => {
-                    out.push_str("<ruby>");
-                    out.push_str(base);
-                    out.push_str("<rt>");
-                    out.push_str(reading);
-                    out.push_str("</rt></ruby>");
-                    out.push_str(suffix);
-                }
-                FuriganaMode::KanaOnly => {
-                    out.push_str(reading);
-                    out.push_str(suffix);
-                }
-                FuriganaMode::KanjiOnly => {
-                    out.push_str(base);
-                    out.push_str(suffix);
+        let mut cursor = 0usize;
+        while cursor < token.len() {
+            let rest = &token[cursor..];
+            let Some(open) = rest.find('[') else {
+                out.push_str(rest);
+                break;
+            };
+            let after_open = open + 1;
+            let Some(close) = rest[after_open..].find(']') else {
+                out.push_str(rest);
+                break;
+            };
+            let base = &rest[..open];
+            let reading = &rest[after_open..after_open + close];
+            let pair_end = after_open + close + 1;
+            if base.is_empty() || reading.is_empty() {
+                out.push_str(&rest[..pair_end]);
+            } else {
+                match mode {
+                    FuriganaMode::Ruby => {
+                        out.push_str("<ruby>");
+                        out.push_str(base);
+                        out.push_str("<rt>");
+                        out.push_str(reading);
+                        out.push_str("</rt></ruby>");
+                    }
+                    FuriganaMode::KanaOnly => {
+                        out.push_str(reading);
+                    }
+                    FuriganaMode::KanjiOnly => {
+                        out.push_str(base);
+                    }
                 }
             }
-        } else {
-            out.push_str(token);
+            cursor += pair_end;
         }
     }
     out
@@ -266,4 +275,87 @@ fn strip_html_tags(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_field(template: &str, value: &str) -> MataResult<String> {
+        let mut fields = BTreeMap::new();
+        fields.insert("Field".to_string(), value.to_string());
+        let ctx = RenderContext {
+            fields: &fields,
+            front_side: None,
+            cloze_ordinal: None,
+            reveal_cloze: false,
+        };
+        render_template(template, &ctx)
+    }
+
+    #[test]
+    fn furigana_multiple_bracket_pairs_in_single_token() -> MataResult<()> {
+        let tpl = "{{furigana:Field}}|{{kana:Field}}|{{kanji:Field}}";
+
+        assert_eq!(
+            render_field(tpl, "読[どく]書[しょ]")?,
+            "<ruby>読<rt>どく</rt></ruby><ruby>書<rt>しょ</rt></ruby>|どくしょ|読書"
+        );
+        assert_eq!(
+            render_field(tpl, "見[み]上[あ]げる")?,
+            "<ruby>見<rt>み</rt></ruby><ruby>上<rt>あ</rt></ruby>げる|みあげる|見上げる"
+        );
+        assert_eq!(
+            render_field(tpl, "日本[にほん]語[ご] の 勉強[べんきょう]")?,
+            "<ruby>日本<rt>にほん</rt></ruby><ruby>語<rt>ご</rt></ruby> の <ruby>勉強<rt>べんきょう</rt></ruby>|にほんご の べんきょう|日本語 の 勉強"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn furigana_single_pair_and_space_separated_tokens() -> MataResult<()> {
+        let tpl = "{{furigana:Field}}|{{kana:Field}}|{{kanji:Field}}";
+
+        assert_eq!(
+            render_field(tpl, "食[た]べる")?,
+            "<ruby>食<rt>た</rt></ruby>べる|たべる|食べる"
+        );
+        assert_eq!(
+            render_field(tpl, "日本[にほん] 語[ご]")?,
+            "<ruby>日本<rt>にほん</rt></ruby> <ruby>語<rt>ご</rt></ruby>|にほん ご|日本 語"
+        );
+        assert_eq!(render_field(tpl, "")?, "||");
+        Ok(())
+    }
+
+    #[test]
+    fn furigana_edge_cases_and_utf8_safety() -> MataResult<()> {
+        let tpl = "{{furigana:Field}}|{{kana:Field}}|{{kanji:Field}}";
+
+        assert_eq!(render_field(tpl, "読[どく")?, "読[どく|読[どく|読[どく");
+        assert_eq!(
+            render_field(tpl, "読[どく]書[しょ")?,
+            "<ruby>読<rt>どく</rt></ruby>書[しょ|どく書[しょ|読書[しょ"
+        );
+        assert_eq!(render_field(tpl, "漢[]")?, "漢[]|漢[]|漢[]");
+        assert_eq!(
+            render_field(tpl, "漢[]字[じ]")?,
+            "漢[]<ruby>字<rt>じ</rt></ruby>|漢[]じ|漢[]字"
+        );
+        assert_eq!(render_field(tpl, "[foo]")?, "[foo]|[foo]|[foo]");
+        assert_eq!(
+            render_field(tpl, "[foo]読[どく]")?,
+            "[foo]<ruby>読<rt>どく</rt></ruby>|[foo]どく|[foo]読"
+        );
+        assert_eq!(render_field(tpl, "[]")?, "[]|[]|[]");
+        assert_eq!(
+            render_field(tpl, "𠮷[よし]野[の]")?,
+            "<ruby>𠮷<rt>よし</rt></ruby><ruby>野<rt>の</rt></ruby>|よしの|𠮷野"
+        );
+        assert_eq!(
+            render_field(tpl, "𠮟[しか]る")?,
+            "<ruby>𠮟<rt>しか</rt></ruby>る|しかる|𠮟る"
+        );
+        Ok(())
+    }
 }

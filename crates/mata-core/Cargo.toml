@@ -8,7 +8,13 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+prost.workspace = true
+regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 thiserror.workspace = true
+unicode-normalization.workspace = true
+zip.workspace = true
+zstd.workspace = true
