@@ -17,12 +17,18 @@ use mata_ankiconnect::{
 use mata_core::collection::TemplateSpec;
 use mata_core::{
     Clock, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MediaStore,
-    NewNote, ReviewCommit, ReviewKind, RevlogInterval, Rng,
+    NewNote, Rng,
 };
 use mata_sync::client::{ClientError, ClientMediaState, SyncClient, SyncTransport, TransportError};
 use mata_sync::collection::{CLOCK_SKEW_SECS_MAX, read_markers};
 use mata_sync::memory::InMemorySyncServer;
+use mata_scheduler::synthetic::synthetic_bundle;
+use mata_scheduler::{
+    ComputeBackend, CpuBackend, ModelBundle, Rating, RwkvEngine, SchedTiming, SchedulerConfig,
+    SchedulingMode, canonical_history, query_card, rank_instant, review_card,
+};
 use mata_sync::{SyncEndpoint, SyncRequest, SyncResponse};
+use std::sync::OnceLock;
 
 const USER: &str = "sim";
 const PASSWORD: &str = "sim-password";
@@ -91,6 +97,9 @@ pub enum Mutation {
     None,
     /// Acknowledges `applyChunk` without delivering it (silent data loss).
     SwallowApplyChunk,
+    /// Scores with an RWKV engine that skipped syncing after pulling a peer's review
+    /// (stale recurrent state).
+    StaleRwkvEngine,
 }
 
 pub struct FaultyNetwork<'a> {
@@ -184,6 +193,8 @@ struct Device {
     media_state: ClientMediaState,
     notetype_id: i64,
     reviewed_since_sync: bool,
+    /// Long-lived RWKV-Instant engine, advanced incrementally like an app session.
+    engine: RwkvEngine,
 }
 
 struct World {
@@ -227,6 +238,7 @@ impl World {
                 media_state: ClientMediaState::default(),
                 notetype_id: 0,
                 reviewed_since_sync: false,
+                engine: RwkvEngine::new(sim_bundle()?).map_err(err("rwkv engine"))?,
             });
         }
         Ok(Self {
@@ -364,48 +376,52 @@ impl World {
         Ok(usize::try_from(pick).ok().and_then(|i| ids.get(i).copied()))
     }
 
+    /// An RWKV-Instant review: half the time the card the ranking puts first (lowest
+    /// predicted recall), otherwise a random one, with a random rating. The device's
+    /// long-lived engine advances incrementally; peers' reviews arrive through sync.
     fn review(&mut self, idx: usize, undo: bool) -> Result<(), String> {
-        let Some(card_id) = self.random_id(idx, "SELECT id FROM cards ORDER BY id")? else {
+        let Some(random_card) = self.random_id(idx, "SELECT id FROM cards ORDER BY id")? else {
             return Ok(());
         };
+        let by_rank = self.op_rng.next_range_u64(2) == 0;
+        let rating = Rating::ALL[usize::try_from(self.op_rng.next_range_u64(4)).map_err(err("rating"))?];
+        let cpu = sim_cpu()?;
+        let config = SchedulerConfig::default();
         let dev = &mut self.devices[idx];
+        let now = dev.clock.now_epoch_ms();
+        let card_id = if by_rank {
+            // Rank a seeded sample: exercises RWKV-Instant ordering without scoring the
+            // whole deck on every review (forward passes dominate the sweep at opt-level 0).
+            let all = card_ids(&dev.col)?;
+            let mut cards: Vec<i64> = (0..RANK_SAMPLE.min(all.len()))
+                .map(|i| all[(i * 7 + usize::try_from(random_card.unsigned_abs() % 101).unwrap_or(0)) % all.len()])
+                .collect();
+            cards.sort_unstable();
+            cards.dedup();
+            rank_instant(&dev.col, &mut dev.engine, cpu, &cards, now, &config)
+                .map_err(err("rank"))?
+                .first()
+                .map_or(random_card, |s| s.card_id)
+        } else {
+            random_card
+        };
         let card = dev
             .col
             .get_card(card_id)
             .map_err(err("get card"))?
             .ok_or("card vanished")?;
-        let last_ivl = dev
-            .col
-            .answered_state_interval(&card)
-            .map_err(err("last interval"))?;
-        dev.col
-            .commit_review(
-                ReviewCommit {
-                    card_id,
-                    now_epoch_ms: dev.clock.now_epoch_ms(),
-                    ease: 3,
-                    kind: match card.card_type {
-                        0 | 1 => ReviewKind::Learning,
-                        3 => ReviewKind::Relearning,
-                        _ => ReviewKind::Review,
-                    },
-                    time_ms: 1_000,
-                    revlog_ivl: RevlogInterval::Days(
-                        u32::try_from(card.ivl + 1).map_err(|_| "card ivl out of range")?,
-                    ),
-                    revlog_last_ivl: last_ivl,
-                    next_card_type: 2,
-                    next_queue: 2,
-                    next_due: card.due + 1,
-                    next_ivl: card.ivl + 1,
-                    next_factor: 2_500,
-                    next_reps: card.reps + 1,
-                    next_lapses: card.lapses,
-                    next_left: 0,
-                },
-                None,
-            )
-            .map_err(err("commit review"))?;
+        self.trace.push(format!("  rwkv review card {card_id} {rating:?}"));
+        review_card(
+            &mut dev.col,
+            &mut dev.engine,
+            SchedulingMode::RwkvInstant,
+            card_id,
+            rating,
+            now,
+            1_000,
+            &config,
+        )
+        .map_err(err("rwkv review"))?;
         dev.reviewed_since_sync = true;
         if undo {
             let undone = dev.col.undo_last_review().map_err(err("undo"))?;
@@ -549,7 +565,20 @@ impl World {
         for _ in 0..ROUNDS {
             self.step()?;
         }
-        self.converge()
+        self.converge()?;
+        if self.mutation == Mutation::StaleRwkvEngine {
+            // Guarantee device 0 pulls a peer's review after its engine last advanced,
+            // while every collection still converges.
+            for (idx, op) in [(0, "review"), (0, "sync"), (1, "review"), (1, "sync"), (0, "sync"), (2, "sync")] {
+                self.tick();
+                if op == "review" {
+                    self.review(idx, false)?;
+                } else {
+                    self.sync(idx)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Heals the network and syncs everyone until changes have propagated.
@@ -655,7 +684,98 @@ pub fn run_scenario(seed: u64, rates: FaultRates, mutation: Mutation) -> Result<
             ));
         }
     }
-    Ok(format!("{expected}|{expected_media}"))
+    let rwkv = check_rwkv_convergence(&mut world, seed)?;
+    Ok(format!("{expected}|{expected_media}|{rwkv}"))
+}
+
+/// Recurrent RWKV state is a pure function of revlog, so once collections converge every
+/// device must score every card bit-identically to a from-scratch replay of the server's
+/// revlog: through its long-lived incrementally advanced engine and through a fresh engine
+/// that resumes from the device's sidecar cache.
+fn check_rwkv_convergence(world: &mut World, seed: u64) -> Result<String, String> {
+    let now = world.clock.now_epoch_ms() + STEP_MS;
+    let bundle = sim_bundle()?;
+    let server_col = &world
+        .server
+        .users
+        .get(USER)
+        .ok_or("server has no collection for the sim user")?
+        .col;
+    let timing = SchedTiming::for_collection(server_col, now, 4, 0).map_err(err("timing"))?;
+    let mut replayed = RwkvEngine::new(bundle).map_err(err("engine"))?;
+    replayed
+        .replay(&canonical_history(server_col).map_err(err("history"))?, &timing)
+        .map_err(err("replay"))?;
+    let expected = rwkv_scores(server_col, &mut replayed, now, false)?;
+    for (idx, dev) in world.devices.iter_mut().enumerate() {
+        let stale = world.mutation == Mutation::StaleRwkvEngine && idx == 0;
+        let live = rwkv_scores(&dev.col, &mut dev.engine, now, !stale)?;
+        let mut fresh = RwkvEngine::new(bundle).map_err(err("engine"))?;
+        let resumed = rwkv_scores(&dev.col, &mut fresh, now, true)?;
+        for (label, got) in [("live engine", &live), ("sidecar-resumed engine", &resumed)] {
+            if got != &expected {
+                return Err(format!(
+                    "seed {seed}: device {idx} RWKV {label} diverged from a replay of the server revlog"
+                ));
+            }
+        }
+    }
+    Ok(format!("{expected:?}"))
+}
+
+const SIM_RWKV_SEED: u64 = 2026;
+/// Candidates ranked per RWKV-Instant review in the DST.
+const RANK_SAMPLE: usize = 4;
+
+/// A Tiny synthetic bundle in the exact anki-rwkv export format (random weights: the DST
+/// checks state plumbing and determinism, not learned behaviour).
+fn sim_bundle() -> Result<&'static ModelBundle, String> {
+    static BUNDLE: OnceLock<Result<ModelBundle, String>> = OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let syn = synthetic_bundle(SIM_RWKV_SEED, 1);
+            ModelBundle::from_parts(&syn.architecture_json, &syn.manifest_json, &syn.weights_f32)
+                .map_err(|e| format!("sim RWKV bundle: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// The CPU scorer for [`sim_bundle`], built once: decoding the weights dominates otherwise.
+fn sim_cpu() -> Result<&'static CpuBackend, String> {
+    static CPU: OnceLock<Result<CpuBackend, String>> = OnceLock::new();
+    CPU.get_or_init(|| {
+        CpuBackend::new(sim_bundle()?).map_err(|e| format!("sim RWKV backend: {e}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn card_ids(col: &Collection) -> Result<Vec<i64>, String> {
+    let conn = col.anki_connection();
+    let mut stmt = conn.prepare("SELECT id FROM cards ORDER BY id").map_err(err("cards"))?;
+    let rows = stmt.query_map([], |r| r.get(0)).map_err(err("cards"))?;
+    rows.collect::<Result<_, _>>().map_err(err("cards"))
+}
+
+type ScoreBits = Vec<(i64, u32, [u32; 4])>;
+
+/// Scores every card at `now`; `sync = false` uses the engine as-is (stale-state canary).
+fn rwkv_scores(col: &Collection, engine: &mut RwkvEngine, now: i64, sync: bool) -> Result<ScoreBits, String> {
+    let timing = SchedTiming::for_collection(col, now, 4, 0).map_err(err("timing"))?;
+    if sync {
+        engine.sync(col, &timing).map_err(err("engine sync"))?;
+    }
+    let mut rows = Vec::new();
+    for card_id in card_ids(col)? {
+        let (_, query) = query_card(col, card_id).map_err(err("query card"))?;
+        rows.push(engine.query(col, &query, now, &timing).map_err(err("query"))?);
+    }
+    let scores = sim_cpu()?.score(&rows).map_err(err("score"))?;
+    Ok(scores
+        .iter()
+        .map(|s| (s.card_id, s.retrievability.to_bits(), s.button_probabilities.map(f32::to_bits)))
+        .collect())
 }
 
 /// Seed-sweep entry: hostile network, convergence, determinism, and the

@@ -224,6 +224,7 @@ pub fn run_canaries() -> Result<(), String> {
     canary_sync_swallowed_chunk_detected()?;
     canary_sync_usn_regression_detected()?;
     canary_sync_stale_finish_rejected()?;
+    canary_rwkv_stale_engine_detected()?;
     canary_apkg_zstd_bomb()?;
     canary_apkg_corrupt_media_sha1()?;
     Ok(())
@@ -932,6 +933,21 @@ fn canary_sync_swallowed_chunk_detected() -> Result<(), String> {
     match run_scenario(1, FaultRates::NONE, Mutation::SwallowApplyChunk) {
         Err(_) => Ok(()),
         Ok(_) => Err("canary_sync_swallowed_chunk_detected failed: lost chunks went unnoticed".to_string()),
+    }
+}
+
+/// An app that scores with an RWKV engine it forgot to advance after pulling a peer's
+/// review serves stale recall predictions; the cross-device RWKV check must notice.
+fn canary_rwkv_stale_engine_detected() -> Result<(), String> {
+    use crate::sync_dst::{FaultRates, Mutation, run_scenario};
+    match run_scenario(1, FaultRates::NONE, Mutation::StaleRwkvEngine) {
+        Err(e) if e.contains("RWKV live engine diverged") => Ok(()),
+        Err(e) => Err(format!(
+            "canary_rwkv_stale_engine_detected failed: scenario broke before the RWKV check: {e}"
+        )),
+        Ok(_) => Err(
+            "canary_rwkv_stale_engine_detected failed: stale RWKV state went unnoticed".to_string(),
+        ),
     }
 }
 

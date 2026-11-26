@@ -779,6 +779,7 @@ version = "0.1.0"
 dependencies = [
  "mata-ankiconnect",
  "mata-core",
+ "mata-scheduler",
  "mata-sync",
  "serde_json",
 ]
