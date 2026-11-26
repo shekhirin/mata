@@ -1,0 +1,356 @@
+import SwiftUI
+
+/// Renders one side of a card with whichever renderer the registry picks.
+public struct CardView: View {
+    var card: StudyCard
+    var side: CardSide
+    var registry: CardRendererRegistry
+    var client: any MataCoreClient
+    @Environment(\.mataTheme) private var theme
+    @Environment(AudioPlaybackController.self) private var audio
+
+    public init(card: StudyCard, side: CardSide, registry: CardRendererRegistry, client: any MataCoreClient) {
+        self.card = card
+        self.side = side
+        self.registry = registry
+        self.client = client
+    }
+
+    public var body: some View {
+        switch registry.renderer(for: card) {
+        case .kaishi(let fields):
+            NativeCardScroll { KaishiCardView(card: card, fields: fields, side: side, client: client) }
+        case .lapis(let fields):
+            NativeCardScroll { LapisCardView(card: card, fields: fields, side: side, client: client) }
+        case .basic(let front, let back):
+            NativeCardScroll { BasicCardView(card: card, front: front, back: back, side: side, client: client) }
+        case .cloze(let text, let extra):
+            NativeCardScroll { ClozeCardView(card: card, text: text, extra: extra, side: side, client: client) }
+        case .web:
+            AnkiWebCardView(
+                html: AnkiHTMLDocument.build(
+                    bodyHTML: side == .question ? card.questionHTML : card.answerHTML,
+                    css: card.notetype.css,
+                    ord: card.ord,
+                    nightMode: theme.isNightMode
+                ),
+                client: client,
+                onPlaySound: { name in Task { await audio.play(name) } }
+            )
+        }
+    }
+}
+
+struct NativeCardScroll<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollView {
+            content
+                .frame(maxWidth: 640)
+                .padding(.horizontal, Spacing.l)
+                .padding(.vertical, Spacing.xl)
+                .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+extension StudyCard {
+    func value(_ index: Int?) -> String? {
+        guard let index, index < fields.count else { return nil }
+        let value = fields[index]
+        let isEmpty = AnkiFieldText.plainText(value).isEmpty && AnkiFieldText.mediaReferences(in: value).isEmpty
+        return isEmpty ? nil : value
+    }
+
+    func images(_ index: Int?) -> [String] {
+        guard let value = value(index) else { return [] }
+        return AnkiFieldText.mediaReferences(in: value).compactMap {
+            if case .image(let name) = $0 { name } else { nil }
+        }
+    }
+}
+
+// MARK: - Kaishi 1.5k
+
+struct KaishiCardView: View {
+    var card: StudyCard
+    var fields: KaishiFields
+    var side: CardSide
+    var client: any MataCoreClient
+    @Environment(\.mataTheme) private var theme
+
+    var body: some View {
+        VStack(spacing: Spacing.l) {
+            headword
+            if side == .answer {
+                Divider().overlay(theme.palette.divider)
+                answer
+            }
+        }
+        .foregroundStyle(theme.palette.text)
+    }
+
+    @ViewBuilder private var headword: some View {
+        VStack(spacing: Spacing.s) {
+            // Readings stay hidden on the front: recognising the word is the test.
+            if side == .answer, let furigana = card.value(fields.furigana) {
+                FuriganaText(furigana, font: TypeScale.headword)
+            } else {
+                Text(AnkiFieldText.plainText(card.fields[fields.word])).font(TypeScale.headword)
+            }
+            if side == .answer {
+                if let reading = card.value(fields.reading), card.value(fields.furigana) == nil {
+                    Text(AnkiFieldText.plainText(reading))
+                        .font(TypeScale.body)
+                        .foregroundStyle(theme.palette.secondaryText)
+                }
+                pitch
+                if let audio = card.value(fields.audio) {
+                    AudioButton(field: audio)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var pitch: some View {
+        if let pitchField = card.value(fields.pitchAccent),
+           let reading = card.value(fields.reading).map(AnkiFieldText.plainText) {
+            ForEach(PitchAccent.downsteps(in: pitchField), id: \.self) { downstep in
+                if let accent = PitchAccent(reading: reading, downstep: downstep) {
+                    PitchAccentView(accent: accent)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var answer: some View {
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            Text(AnkiFieldText.plainText(card.fields[fields.meaning]))
+                .font(TypeScale.title)
+                .frame(maxWidth: .infinity, alignment: .center)
+            if let sentence = card.value(fields.sentenceFurigana) ?? card.value(fields.sentence) {
+                VStack(spacing: Spacing.s) {
+                    FuriganaText(sentence)
+                    if let meaning = card.value(fields.sentenceMeaning) {
+                        Text(AnkiFieldText.plainText(meaning))
+                            .font(TypeScale.caption)
+                            .foregroundStyle(theme.palette.secondaryText)
+                    }
+                    if let audio = card.value(fields.sentenceAudio) {
+                        AudioButton(field: audio)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            ForEach(card.images(fields.picture), id: \.self) { name in
+                MediaImage(filename: name, client: client).frame(maxHeight: 240)
+            }
+            if let notes = card.value(fields.notes) {
+                CollapsibleSection("Notes", expanded: false) {
+                    Text(AnkiFieldText.plainText(notes)).font(TypeScale.caption)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Lapis
+
+struct LapisCardView: View {
+    var card: StudyCard
+    var fields: LapisFields
+    var side: CardSide
+    var client: any MataCoreClient
+    @Environment(\.mataTheme) private var theme
+
+    private var style: LapisCardStyle { LapisCardStyle(fields: fields, values: card.fields) }
+
+    var body: some View {
+        VStack(spacing: Spacing.l) {
+            front
+            if side == .answer {
+                Divider().overlay(theme.palette.divider)
+                back
+            }
+        }
+        .foregroundStyle(theme.palette.text)
+    }
+
+    private var sentenceSource: String? {
+        card.value(fields.sentenceFurigana).flatMap { side == .answer ? $0 : nil } ?? card.value(fields.sentence)
+    }
+
+    @ViewBuilder private var front: some View {
+        switch style {
+        case .word:
+            expression
+        case .sentence:
+            if let sentence = sentenceSource { FuriganaText(sentence) } else { expression }
+        case .wordAndSentence:
+            expression
+            if let sentence = sentenceSource { FuriganaText(sentence) }
+        case .click:
+            // The mined word is blanked until the answer side.
+            if let sentence = sentenceSource {
+                FuriganaText(sentence, hideEmphasis: side == .question)
+            } else {
+                expression
+            }
+        case .audio:
+            // The answer side's header shows the expression, so only the prompt lives here.
+            if side == .question {
+                AudioButton(field: card.value(fields.audio) ?? "")
+            }
+        }
+        if side == .question, let hint = card.value(fields.hint) {
+            Text(AnkiFieldText.plainText(hint))
+                .font(TypeScale.caption)
+                .foregroundStyle(theme.palette.secondaryText)
+        }
+    }
+
+    @ViewBuilder private var expression: some View {
+        if side == .answer, let furigana = card.value(fields.furigana) {
+            FuriganaText(furigana, font: TypeScale.headword)
+        } else {
+            Text(AnkiFieldText.plainText(card.fields[fields.expression])).font(TypeScale.headword)
+        }
+    }
+
+    @ViewBuilder private var back: some View {
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            HStack(alignment: .center, spacing: Spacing.m) {
+                // Styles whose front hid the headword reveal it here.
+                if style == .sentence || style == .click || style == .audio {
+                    expression
+                }
+                pitch
+                if let audio = card.value(fields.audio) {
+                    AudioButton(field: audio)
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            if let main = card.value(fields.mainDefinition) {
+                Text(AnkiFieldText.plainText(main)).font(TypeScale.title)
+            }
+            CollapsibleSection(card.value(fields.mainDefinition) == nil ? "Definition" : "Glossary",
+                               expanded: card.value(fields.mainDefinition) == nil) {
+                Text(AnkiFieldText.plainText(card.fields[fields.definition]))
+                    .font(TypeScale.body)
+                    .textSelection(.enabled)
+            }
+            ForEach(card.images(fields.definitionPicture), id: \.self) { name in
+                MediaImage(filename: name, client: client).frame(maxHeight: 200)
+            }
+            if style == .word, let sentence = sentenceSource {
+                VStack(spacing: Spacing.s) {
+                    FuriganaText(sentence)
+                    if let audio = card.value(fields.sentenceAudio) { AudioButton(field: audio) }
+                }
+                .frame(maxWidth: .infinity)
+            } else if let audio = card.value(fields.sentenceAudio) {
+                AudioButton(field: audio).frame(maxWidth: .infinity)
+            }
+            ForEach(card.images(fields.picture), id: \.self) { name in
+                MediaImage(filename: name, client: client).frame(maxHeight: 240)
+            }
+            if let misc = card.value(fields.miscInfo) {
+                Text(AnkiFieldText.plainText(misc))
+                    .font(TypeScale.caption)
+                    .foregroundStyle(theme.palette.secondaryText)
+            }
+        }
+    }
+
+    @ViewBuilder private var pitch: some View {
+        if let pitchField = card.value(fields.pitchPosition),
+           let reading = card.value(fields.reading).map(AnkiFieldText.plainText) {
+            ForEach(PitchAccent.downsteps(in: pitchField), id: \.self) { downstep in
+                if let accent = PitchAccent(reading: reading, downstep: downstep) {
+                    PitchAccentView(accent: accent)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Basic & Cloze
+
+struct BasicCardView: View {
+    var card: StudyCard
+    var front: Int
+    var back: Int
+    var side: CardSide
+    var client: any MataCoreClient
+    @Environment(\.mataTheme) private var theme
+
+    var body: some View {
+        VStack(spacing: Spacing.l) {
+            FieldBlock(card: card, index: front, font: TypeScale.headword, client: client)
+            if side == .answer {
+                Divider().overlay(theme.palette.divider)
+                FieldBlock(card: card, index: back, font: TypeScale.title, client: client)
+            }
+        }
+        .foregroundStyle(theme.palette.text)
+    }
+}
+
+struct ClozeCardView: View {
+    var card: StudyCard
+    var text: Int
+    var extra: Int?
+    var side: CardSide
+    var client: any MataCoreClient
+    @Environment(\.mataTheme) private var theme
+
+    var body: some View {
+        VStack(spacing: Spacing.l) {
+            spans.reduce(Text("")) { partial, span in
+                switch span {
+                case .plain(let s):
+                    partial + Text(AnkiFieldText.plainText(s))
+                case .revealed(let s):
+                    partial + Text(AnkiFieldText.plainText(s)).bold().foregroundColor(theme.palette.accent)
+                case .hidden(let placeholder):
+                    partial + Text(placeholder).bold().foregroundColor(theme.palette.accent)
+                }
+            }
+            .font(TypeScale.sentence)
+            .multilineTextAlignment(.center)
+            if side == .answer, let extra, card.value(extra) != nil {
+                Divider().overlay(theme.palette.divider)
+                FieldBlock(card: card, index: extra, font: TypeScale.body, client: client)
+            }
+        }
+        .foregroundStyle(theme.palette.text)
+    }
+
+    private var spans: [ClozeSpan] {
+        Cloze.render(card.fields[text], clozeNumber: card.ord + 1, side: side)
+    }
+}
+
+/// A simple field: text, its images, and an audio button.
+struct FieldBlock: View {
+    var card: StudyCard
+    var index: Int
+    var font: Font
+    var client: any MataCoreClient
+
+    var body: some View {
+        let value = card.fields[index]
+        VStack(spacing: Spacing.m) {
+            let text = AnkiFieldText.plainText(value)
+            if !text.isEmpty {
+                Text(text).font(font).multilineTextAlignment(.center)
+            }
+            ForEach(card.images(index), id: \.self) { name in
+                MediaImage(filename: name, client: client).frame(maxHeight: 280)
+            }
+            AudioButton(field: value)
+        }
+    }
+}

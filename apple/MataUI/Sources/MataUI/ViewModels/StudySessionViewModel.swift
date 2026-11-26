@@ -1,0 +1,164 @@
+import Foundation
+import Observation
+
+/// What the user asked the study screen to do, independent of input device.
+public enum StudyCommand: Sendable, Hashable {
+    case reveal
+    case answer(Rating)
+    case undo
+    case edit
+}
+
+/// Review session state. Each phase carries only what it owns, so e.g. answering
+/// without a revealed card is unrepresentable.
+public enum StudyPhase: Sendable, Hashable {
+    case idle
+    case loading
+    case question(StudyCard, shownAt: Date)
+    case answer(StudyCard, shownAt: Date)
+    case finished
+    case failed(String)
+
+    public var card: StudyCard? {
+        switch self {
+        case .question(let card, _), .answer(let card, _): card
+        case .idle, .loading, .finished, .failed: nil
+        }
+    }
+}
+
+/// Platform hook for haptic feedback; iOS wires it to `UIImpactFeedbackGenerator`.
+@MainActor
+public protocol StudyFeedback: AnyObject {
+    func didAnswer(_ rating: Rating)
+    func didUndo()
+}
+
+@MainActor
+@Observable
+public final class StudySessionViewModel {
+    public private(set) var phase: StudyPhase = .idle
+    public private(set) var reviewedCount = 0
+    /// Set when the user asks to edit the current note; the view presents the editor.
+    public var editingNoteID: NoteID?
+    public var lastError: String?
+
+    public let deckID: DeckID
+    private let client: any MataCoreClient
+    private let now: @Sendable () -> Date
+    public weak var feedback: (any StudyFeedback)?
+
+    public init(deckID: DeckID, client: any MataCoreClient, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.deckID = deckID
+        self.client = client
+        self.now = now
+    }
+
+    public var canUndo: Bool { reviewedCount > 0 }
+
+    public func start() async {
+        await loadNext()
+    }
+
+    public func handle(_ command: StudyCommand) async {
+        switch command {
+        case .reveal: reveal()
+        case .answer(let rating): await answer(rating)
+        case .undo: await undo()
+        case .edit: editingNoteID = phase.card?.noteID
+        }
+    }
+
+    public func reveal() {
+        guard case .question(let card, let shownAt) = phase else { return }
+        phase = .answer(card, shownAt: shownAt)
+    }
+
+    public func answer(_ rating: Rating) async {
+        guard case .answer(let card, let shownAt) = phase else { return }
+        // Leave the answer phase before awaiting so a double key press cannot
+        // answer the same card twice.
+        phase = .loading
+        let elapsed = max(0, Int64(now().timeIntervalSince(shownAt) * 1000))
+        do {
+            _ = try await client.answer(card: card.id, rating: rating, timeTakenMs: elapsed)
+            reviewedCount += 1
+            feedback?.didAnswer(rating)
+            await loadNext()
+        } catch {
+            lastError = String(describing: error)
+            phase = .answer(card, shownAt: shownAt)
+        }
+    }
+
+    public func undo() async {
+        guard canUndo else { return }
+        let previous = phase
+        phase = .loading
+        do {
+            _ = try await client.undoLastReview()
+            reviewedCount -= 1
+            feedback?.didUndo()
+            await loadNext()
+        } catch {
+            lastError = String(describing: error)
+            phase = previous
+        }
+    }
+
+    private func loadNext() async {
+        phase = .loading
+        do {
+            if let card = try await client.nextCard(in: deckID) {
+                phase = .question(card, shownAt: now())
+            } else {
+                phase = .finished
+            }
+        } catch {
+            phase = .failed(String(describing: error))
+        }
+    }
+}
+
+/// Keyboard mapping (macOS): Space reveals then answers Good, 1–4 rate, ⌘Z undoes,
+/// E edits — the same keys Anki desktop uses so muscle memory carries over.
+public enum StudyKeyMap {
+    public static func command(forKey key: String, command commandModifier: Bool, phase: StudyPhase) -> StudyCommand? {
+        let key = key.lowercased()
+        if commandModifier {
+            return key == "z" ? .undo : nil
+        }
+        switch (key, phase) {
+        case (" ", .question), ("\r", .question):
+            return .reveal
+        case (" ", .answer), ("\r", .answer):
+            return .answer(.good)
+        case ("e", .question), ("e", .answer):
+            return .edit
+        case (_, .answer):
+            guard let digit = Int(key), let rating = Rating(rawValue: digit) else { return nil }
+            return .answer(rating)
+        default:
+            return nil
+        }
+    }
+}
+
+/// Swipe mapping (iOS): horizontal swipes are the two most common answers.
+public enum StudySwipe: Sendable, Hashable {
+    case left
+    case right
+    case up
+    case down
+
+    public func command(phase: StudyPhase) -> StudyCommand? {
+        switch (self, phase) {
+        case (_, .question): .reveal
+        case (.left, .answer): .answer(.again)
+        case (.right, .answer): .answer(.good)
+        case (.up, .answer): .answer(.easy)
+        case (.down, .answer): .answer(.hard)
+        default: nil
+        }
+    }
+}

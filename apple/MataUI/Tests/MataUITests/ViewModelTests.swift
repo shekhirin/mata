@@ -1,0 +1,142 @@
+import Foundation
+import Testing
+@testable import MataUI
+
+@MainActor
+@Suite struct StudySessionTests {
+    func makeClient() -> FakeMataCoreClient {
+        FakeMataCoreClient(
+            decks: [DeckSummary(id: 1, name: "Default", newCount: 2, learnCount: 0, reviewCount: 0)],
+            notetypes: [Fixtures.basic],
+            cards: [
+                Fixtures.card(Fixtures.basic, ["猫", "cat"], id: 1),
+                Fixtures.card(Fixtures.basic, ["犬", "dog"], id: 2),
+            ]
+        )
+    }
+
+    @Test func questionRevealAnswerFinish() async {
+        let client = makeClient()
+        let model = StudySessionViewModel(deckID: 1, client: client)
+        await model.start()
+        #expect(model.phase.card?.id == 1)
+        guard case .question = model.phase else { Issue.record("expected question"); return }
+
+        // Answering before reveal is a no-op.
+        await model.answer(.good)
+        #expect(model.reviewedCount == 0)
+
+        model.reveal()
+        guard case .answer = model.phase else { Issue.record("expected answer"); return }
+        await model.answer(.good)
+        #expect(model.phase.card?.id == 2)
+        #expect(model.reviewedCount == 1)
+
+        model.reveal()
+        await model.answer(.easy)
+        #expect(model.phase == .finished)
+        let log = await client.answerLog.map { "\($0.0):\($0.1.rawValue)" }
+        #expect(log == ["1:3", "2:4"])
+    }
+
+    @Test func againRequeuesAndUndoRestores() async {
+        let client = makeClient()
+        let model = StudySessionViewModel(deckID: 1, client: client)
+        await model.start()
+        model.reveal()
+        await model.answer(.again)
+        #expect(model.phase.card?.id == 2)
+
+        await model.undo()
+        #expect(model.phase.card?.id == 1)
+        #expect(model.reviewedCount == 0)
+        #expect(!model.canUndo)
+        // Undo with nothing to undo leaves state alone.
+        await model.undo()
+        #expect(model.phase.card?.id == 1)
+    }
+
+    @Test func timeTakenUsesInjectedClock() async {
+        final class Box: @unchecked Sendable { var now = Date(timeIntervalSince1970: 0) }
+        let box = Box()
+        let client = makeClient()
+        let model = StudySessionViewModel(deckID: 1, client: client, now: { box.now })
+        await model.start()
+        box.now = Date(timeIntervalSince1970: 2.5)
+        model.reveal()
+        await model.answer(.hard)
+        #expect(model.reviewedCount == 1)
+    }
+
+    @Test func editCommandTargetsCurrentNote() async {
+        let model = StudySessionViewModel(deckID: 1, client: makeClient())
+        await model.start()
+        await model.handle(.edit)
+        #expect(model.editingNoteID == 10)
+    }
+
+    @Test func emptyDeckFinishesImmediately() async {
+        let model = StudySessionViewModel(deckID: 42, client: makeClient())
+        await model.start()
+        #expect(model.phase == .finished)
+    }
+}
+
+@Suite struct InputMappingTests {
+    let card = Fixtures.card(Fixtures.basic, ["a", "b"])
+    var question: StudyPhase { .question(card, shownAt: .distantPast) }
+    var answer: StudyPhase { .answer(card, shownAt: .distantPast) }
+
+    @Test func keyboard() {
+        #expect(StudyKeyMap.command(forKey: " ", command: false, phase: question) == .reveal)
+        #expect(StudyKeyMap.command(forKey: " ", command: false, phase: answer) == .answer(.good))
+        #expect(StudyKeyMap.command(forKey: "1", command: false, phase: answer) == .answer(.again))
+        #expect(StudyKeyMap.command(forKey: "4", command: false, phase: answer) == .answer(.easy))
+        // Ratings only apply once the answer is visible.
+        #expect(StudyKeyMap.command(forKey: "3", command: false, phase: question) == nil)
+        #expect(StudyKeyMap.command(forKey: "5", command: false, phase: answer) == nil)
+        #expect(StudyKeyMap.command(forKey: "z", command: true, phase: .finished) == .undo)
+        #expect(StudyKeyMap.command(forKey: "E", command: false, phase: question) == .edit)
+    }
+
+    @Test func swipes() {
+        #expect(StudySwipe.left.command(phase: question) == .reveal)
+        #expect(StudySwipe.left.command(phase: answer) == .answer(.again))
+        #expect(StudySwipe.right.command(phase: answer) == .answer(.good))
+        #expect(StudySwipe.up.command(phase: .finished) == nil)
+    }
+}
+
+@MainActor
+@Suite struct DeckAndBrowserTests {
+    @Test func deckTreeOrdersChildrenUnderParents() {
+        let rows = DeckListViewModel.tree([
+            DeckSummary(id: 3, name: "Japanese::Mining", newCount: 0, learnCount: 0, reviewCount: 0),
+            DeckSummary(id: 1, name: "Default", newCount: 0, learnCount: 0, reviewCount: 0),
+            DeckSummary(id: 2, name: "Japanese", newCount: 0, learnCount: 0, reviewCount: 0),
+            DeckSummary(id: 4, name: "Japanese::Kaishi", newCount: 0, learnCount: 0, reviewCount: 0),
+        ])
+        #expect(rows.map(\.title) == ["Default", "Japanese", "Kaishi", "Mining"])
+        #expect(rows.map(\.depth) == [0, 0, 1, 1])
+    }
+
+    @Test func syncReportsOutcome() async {
+        let model = DeckListViewModel(client: FakeMataCoreClient.preview())
+        await model.sync()
+        #expect(model.syncState == .done(.synced))
+        #expect(model.rows.count == 1)
+    }
+
+    @Test func browserSearch() async {
+        let model = BrowserViewModel(client: FakeMataCoreClient.preview())
+        model.query = "cat"
+        await model.search()
+        #expect(model.rows.map(\.sortField) == ["猫"])
+        #expect(model.rows.first?.deckName == "Japanese::Mining")
+    }
+
+    @Test func fakeClientRejectsUnsafeMediaNames() async {
+        let client = FakeMataCoreClient.preview()
+        await #expect(throws: MataCoreError.self) { try await client.mediaData(named: "../x") }
+    }
+}

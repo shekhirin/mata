@@ -1,0 +1,189 @@
+import Foundation
+
+/// In-memory `MataCoreClient` for previews and tests.
+///
+/// Scheduling is deliberately trivial (each answered card leaves the queue; Again
+/// re-queues it at the back) — real scheduling lives in `mata-scheduler`.
+public actor FakeMataCoreClient: MataCoreClient {
+    public private(set) var deckList: [DeckSummary]
+    public private(set) var notetypeList: [Notetype]
+    private var queues: [DeckID: [StudyCard]]
+    private var notes: [NoteID: Note]
+    private var media: [String: Data]
+    private var answered: [(card: StudyCard, deckID: DeckID, revlogID: Int64)] = []
+    private var nextRevlogID: Int64 = 1_700_000_000_000
+    public private(set) var answerLog: [(CardID, Rating)] = []
+    public var syncScript: [SyncProgress] = [.connecting, .collection(sentChunks: 1, receivedChunks: 1), .finished(.synced)]
+
+    public init(decks: [DeckSummary], notetypes: [Notetype], cards: [StudyCard], notes: [Note] = [], media: [String: Data] = [:]) {
+        self.deckList = decks
+        self.notetypeList = notetypes
+        self.queues = Dictionary(grouping: cards, by: \.deckID)
+        self.notes = Dictionary(uniqueKeysWithValues: notes.map { ($0.id, $0) })
+        self.media = media
+    }
+
+    public func decks() async throws -> [DeckSummary] { deckList }
+
+    public func createDeck(named name: String) async throws -> DeckSummary {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { throw MataCoreError.invalidInput("deck name cannot be empty") }
+        if let existing = deckList.first(where: { $0.name == trimmed }) {
+            return existing
+        }
+        let deck = DeckSummary(id: (deckList.map(\.id).max() ?? 1) + 1, name: trimmed, newCount: 0, learnCount: 0, reviewCount: 0)
+        deckList.append(deck)
+        return deck
+    }
+
+    public func notetypes() async throws -> [Notetype] { notetypeList }
+
+    public func nextCard(in deckID: DeckID) async throws -> StudyCard? {
+        queues[deckID]?.first
+    }
+
+    public func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome {
+        guard let (deckID, index) = locate(cardID) else { throw MataCoreError.notFound("card \(cardID)") }
+        let card = queues[deckID]!.remove(at: index)
+        if rating == .again {
+            queues[deckID]!.append(card)
+        }
+        nextRevlogID += 1
+        answered.append((card, deckID, nextRevlogID))
+        answerLog.append((cardID, rating))
+        return AnswerOutcome(revlogID: nextRevlogID, cardID: cardID, rating: rating, interval: rating == .again ? -600 : Int64(rating.rawValue))
+    }
+
+    public func undoLastReview() async throws -> UndoOutcome {
+        guard let last = answered.popLast() else { throw MataCoreError.nothingToUndo }
+        queues[last.deckID, default: []].removeAll { $0.id == last.card.id }
+        queues[last.deckID, default: []].insert(last.card, at: 0)
+        answerLog.removeLast()
+        return UndoOutcome(restoredCardID: last.card.id, removedRevlogID: last.revlogID)
+    }
+
+    public func findCards(query: String) async throws -> [CardID] {
+        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        return allCards
+            .filter { needle.isEmpty || $0.fields.joined(separator: " ").lowercased().contains(needle) }
+            .map(\.id)
+            .sorted()
+    }
+
+    public func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow] {
+        let cards = Dictionary(allCards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return cardIDs.compactMap { id in
+            guard let card = cards[id] else { return nil }
+            let deckName = deckList.first { $0.id == card.deckID }?.name ?? ""
+            return BrowserRow(
+                id: id,
+                noteID: card.noteID,
+                deckName: deckName,
+                notetypeName: card.notetype.name,
+                sortField: AnkiFieldText.plainText(card.fields.first ?? ""),
+                due: 0,
+                interval: 0,
+                tags: card.tags
+            )
+        }
+    }
+
+    public func note(id: NoteID) async throws -> Note {
+        guard let note = notes[id] else { throw MataCoreError.notFound("note \(id)") }
+        return note
+    }
+
+    public func updateNoteFields(noteID: NoteID, fields: [String: String]) async throws {
+        guard var note = notes[noteID],
+              let notetype = notetypeList.first(where: { $0.id == note.notetypeID })
+        else { throw MataCoreError.notFound("note \(noteID)") }
+        for (name, value) in fields {
+            guard let index = notetype.fields.firstIndex(of: name) else {
+                throw MataCoreError.invalidInput("unknown field \(name)")
+            }
+            note.fields[index] = value
+        }
+        notes[noteID] = note
+    }
+
+    public func addTags(noteIDs: [NoteID], tags: [String]) async throws {
+        for id in noteIDs {
+            guard var note = notes[id] else { throw MataCoreError.notFound("note \(id)") }
+            note.tags = Array(Set(note.tags).union(tags)).sorted()
+            notes[id] = note
+        }
+    }
+
+    public func removeTags(noteIDs: [NoteID], tags: [String]) async throws {
+        for id in noteIDs {
+            guard var note = notes[id] else { throw MataCoreError.notFound("note \(id)") }
+            note.tags.removeAll { tags.contains($0) }
+            notes[id] = note
+        }
+    }
+
+    public func mediaData(named filename: String) async throws -> Data? {
+        guard MediaURL.isValidFilename(filename) else { throw MataCoreError.invalidInput("unsafe media filename") }
+        return media[filename]
+    }
+
+    public nonisolated func sync() -> AsyncThrowingStream<SyncProgress, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                for step in await self.syncScript {
+                    continuation.yield(step)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public nonisolated func fullSync(_ direction: FullSyncDirection) -> AsyncThrowingStream<SyncProgress, Error> {
+        sync()
+    }
+
+    private var allCards: [StudyCard] {
+        queues.values.flatMap { $0 } + answered.map(\.card)
+    }
+
+    private func locate(_ cardID: CardID) -> (DeckID, Int)? {
+        for (deckID, cards) in queues {
+            if let index = cards.firstIndex(where: { $0.id == cardID }) {
+                return (deckID, index)
+            }
+        }
+        return nil
+    }
+}
+
+extension FakeMataCoreClient {
+    /// A small Japanese-mining collection for SwiftUI previews.
+    public static func preview() -> FakeMataCoreClient {
+        let lapis = Notetype(
+            id: 1_700_000_002_001,
+            name: "Lapis",
+            fields: ["Expression", "ExpressionReading", "ExpressionFurigana", "Sentence", "SentenceAudio", "WordAudio", "Picture", "Glossary", "PitchPosition"],
+            templates: [TemplateSpec(name: "Lapis Card", qfmt: "{{Expression}}", afmt: "{{FrontSide}}<hr id=answer>{{Glossary}}")]
+        )
+        let basic = Notetype(
+            id: 1_700_000_003_001,
+            name: "Basic",
+            fields: ["Front", "Back"],
+            templates: [TemplateSpec(name: "Card 1", qfmt: "{{Front}}", afmt: "{{FrontSide}}<hr id=answer>{{Back}}")]
+        )
+        let deck = DeckSummary(id: 1, name: "Japanese::Mining", newCount: 2, learnCount: 0, reviewCount: 0)
+        let cards = [
+            StudyCard(
+                id: 10, noteID: 100, deckID: 1, ord: 0, notetype: lapis,
+                fields: ["読書", "どくしょ", "読[どく]書[しょ]", "休日は静かなカフェで<b>読書</b>をする。", "", "[sound:dokusho.mp3]", "", "<ol><li>reading (a book)</li></ol>", "1"],
+                questionHTML: "読書", answerHTML: "読書<hr id=answer>reading"
+            ),
+            StudyCard(
+                id: 11, noteID: 101, deckID: 1, ord: 0, notetype: basic,
+                fields: ["猫", "cat"], questionHTML: "猫", answerHTML: "猫<hr id=answer>cat"
+            ),
+        ]
+        return FakeMataCoreClient(decks: [deck], notetypes: [lapis, basic], cards: cards)
+    }
+}

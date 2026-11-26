@@ -1,0 +1,255 @@
+import Foundation
+
+// Value types mirror the public records of `mata-core`, `mata-scheduler` and
+// `mata-ankiconnect` so the UniFFI bridge can map them field-for-field. Ids are
+// `Int64` because Anki ids are epoch-millisecond `i64`s.
+
+public typealias DeckID = Int64
+public typealias NoteID = Int64
+public typealias CardID = Int64
+public typealias NotetypeID = Int64
+
+/// Mirrors `mata_scheduler::Rating`; raw values are Anki's revlog `ease`.
+public enum Rating: Int, Sendable, CaseIterable, Hashable, Codable {
+    case again = 1
+    case hard = 2
+    case good = 3
+    case easy = 4
+
+    public var label: String {
+        switch self {
+        case .again: "Again"
+        case .hard: "Hard"
+        case .good: "Good"
+        case .easy: "Easy"
+        }
+    }
+}
+
+/// Mirrors `mata_scheduler::SchedulingMode`.
+public enum SchedulingMode: String, Sendable, Hashable, Codable {
+    case rwkvInstant
+    case rwkvCurve
+    case fsrs
+}
+
+/// Mirrors `mata_core::TemplateSpec`.
+public struct TemplateSpec: Sendable, Hashable, Codable {
+    public var name: String
+    public var qfmt: String
+    public var afmt: String
+
+    public init(name: String, qfmt: String, afmt: String) {
+        self.name = name
+        self.qfmt = qfmt
+        self.afmt = afmt
+    }
+}
+
+/// Mirrors `mata_core::NotetypeRecord` plus the notetype CSS the web renderer needs.
+public struct Notetype: Sendable, Hashable, Codable, Identifiable {
+    public var id: NotetypeID
+    public var name: String
+    public var fields: [String]
+    public var templates: [TemplateSpec]
+    public var css: String
+
+    public init(id: NotetypeID, name: String, fields: [String], templates: [TemplateSpec], css: String = "") {
+        self.id = id
+        self.name = name
+        self.fields = fields
+        self.templates = templates
+        self.css = css
+    }
+}
+
+/// A deck row for the deck list: `mata_core::DeckRecord` plus today's queue counts.
+public struct DeckSummary: Sendable, Hashable, Codable, Identifiable {
+    public var id: DeckID
+    /// Full `Parent::Child` name, as stored by Anki.
+    public var name: String
+    public var newCount: Int
+    public var learnCount: Int
+    public var reviewCount: Int
+
+    public init(id: DeckID, name: String, newCount: Int, learnCount: Int, reviewCount: Int) {
+        self.id = id
+        self.name = name
+        self.newCount = newCount
+        self.learnCount = learnCount
+        self.reviewCount = reviewCount
+    }
+
+    public var dueCount: Int { newCount + learnCount + reviewCount }
+
+    /// Anki separates deck hierarchy levels with `::`.
+    public var pathComponents: [String] { name.components(separatedBy: "::") }
+}
+
+/// Mirrors `mata_core::NoteRecord` (fields are ordered like the notetype's fields).
+public struct Note: Sendable, Hashable, Codable, Identifiable {
+    public var id: NoteID
+    public var notetypeID: NotetypeID
+    public var fields: [String]
+    public var tags: [String]
+
+    public init(id: NoteID, notetypeID: NotetypeID, fields: [String], tags: [String]) {
+        self.id = id
+        self.notetypeID = notetypeID
+        self.fields = fields
+        self.tags = tags
+    }
+}
+
+/// One card ready to study. `questionHTML`/`answerHTML` come from
+/// `mata_core::render_template`; native renderers use `fields` instead.
+public struct StudyCard: Sendable, Hashable, Identifiable {
+    public var id: CardID
+    public var noteID: NoteID
+    public var deckID: DeckID
+    /// Template ordinal; for cloze notetypes this is the cloze number minus one.
+    public var ord: Int
+    public var notetype: Notetype
+    public var fields: [String]
+    public var tags: [String]
+    public var questionHTML: String
+    public var answerHTML: String
+    /// Predicted interval label per rating ("10m", "4d"), as AnkiConnect `nextReviews`.
+    public var nextIntervals: [Rating: String]
+
+    public init(
+        id: CardID,
+        noteID: NoteID,
+        deckID: DeckID,
+        ord: Int,
+        notetype: Notetype,
+        fields: [String],
+        tags: [String] = [],
+        questionHTML: String,
+        answerHTML: String,
+        nextIntervals: [Rating: String] = [:]
+    ) {
+        self.id = id
+        self.noteID = noteID
+        self.deckID = deckID
+        self.ord = ord
+        self.notetype = notetype
+        self.fields = fields
+        self.tags = tags
+        self.questionHTML = questionHTML
+        self.answerHTML = answerHTML
+        self.nextIntervals = nextIntervals
+    }
+
+    /// Field value by notetype field name.
+    public func field(named name: String) -> String? {
+        guard let index = notetype.fields.firstIndex(of: name), index < fields.count else { return nil }
+        return fields[index]
+    }
+
+    /// Media files referenced by any field (`[sound:x]` and `<img src="x">`).
+    public var mediaReferences: [MediaReference] {
+        fields.flatMap(AnkiFieldText.mediaReferences(in:))
+    }
+}
+
+public enum MediaReference: Sendable, Hashable {
+    case sound(String)
+    case image(String)
+
+    public var filename: String {
+        switch self {
+        case .sound(let name), .image(let name): name
+        }
+    }
+}
+
+/// Result of committing an answer (`mata_core::ReviewLogRecord` essentials).
+public struct AnswerOutcome: Sendable, Hashable {
+    public var revlogID: Int64
+    public var cardID: CardID
+    public var rating: Rating
+    /// New interval in days; negative values are seconds, as in Anki's revlog.
+    public var interval: Int64
+
+    public init(revlogID: Int64, cardID: CardID, rating: Rating, interval: Int64) {
+        self.revlogID = revlogID
+        self.cardID = cardID
+        self.rating = rating
+        self.interval = interval
+    }
+}
+
+/// Result of `mata_core::Collection::undo_last_review`.
+public struct UndoOutcome: Sendable, Hashable {
+    public var restoredCardID: CardID
+    public var removedRevlogID: Int64
+
+    public init(restoredCardID: CardID, removedRevlogID: Int64) {
+        self.restoredCardID = restoredCardID
+        self.removedRevlogID = removedRevlogID
+    }
+}
+
+/// One card-browser row (subset of AnkiConnect `cardsInfo`).
+public struct BrowserRow: Sendable, Hashable, Identifiable {
+    public var id: CardID
+    public var noteID: NoteID
+    public var deckName: String
+    public var notetypeName: String
+    /// Sort field with HTML stripped, as Anki's browser shows it.
+    public var sortField: String
+    public var due: Int64
+    public var interval: Int64
+    public var tags: [String]
+
+    public init(
+        id: CardID,
+        noteID: NoteID,
+        deckName: String,
+        notetypeName: String,
+        sortField: String,
+        due: Int64,
+        interval: Int64,
+        tags: [String]
+    ) {
+        self.id = id
+        self.noteID = noteID
+        self.deckName = deckName
+        self.notetypeName = notetypeName
+        self.sortField = sortField
+        self.due = due
+        self.interval = interval
+        self.tags = tags
+    }
+}
+
+/// Sync lifecycle as reported to the UI; each phase carries only what it owns.
+public enum SyncProgress: Sendable, Hashable {
+    case connecting
+    case collection(sentChunks: Int, receivedChunks: Int)
+    case media(transferred: Int, total: Int)
+    case finished(SyncOutcome)
+}
+
+public enum SyncOutcome: Sendable, Hashable {
+    case noChanges
+    case synced
+    /// Schemas diverged; the user must choose upload or download, as in Anki.
+    case fullSyncRequired
+}
+
+public enum FullSyncDirection: Sendable, Hashable {
+    case upload
+    case download
+}
+
+/// Typed errors surfaced from the core (mirrors `mata_core::MataError` categories).
+public enum MataCoreError: Error, Sendable, Hashable {
+    case notFound(String)
+    case invalidInput(String)
+    case boundExceeded(name: String, limit: Int)
+    case storage(String)
+    case sync(String)
+    case nothingToUndo
+}

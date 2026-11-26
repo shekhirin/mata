@@ -1,0 +1,187 @@
+import SwiftUI
+
+// MARK: - Deck list
+
+public struct DeckListView: View {
+    @State private var model: DeckListViewModel
+    var onStudy: (DeckSummary) -> Void
+    @Environment(\.mataTheme) private var theme
+
+    public init(client: any MataCoreClient, onStudy: @escaping (DeckSummary) -> Void) {
+        self._model = State(initialValue: DeckListViewModel(client: client))
+        self.onStudy = onStudy
+    }
+
+    public var body: some View {
+        List(model.rows) { row in
+            Button { onStudy(row.deck) } label: {
+                HStack {
+                    Text(row.title)
+                        .font(TypeScale.body)
+                        .padding(.leading, CGFloat(row.depth) * Spacing.m)
+                    Spacer()
+                    CountBadge(count: row.deck.newCount, color: theme.palette.accent)
+                    CountBadge(count: row.deck.learnCount, color: theme.palette.pitchHigh)
+                    CountBadge(count: row.deck.reviewCount, color: .green)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .overlay {
+            if model.rows.isEmpty {
+                Text("No decks yet").foregroundStyle(theme.palette.secondaryText)
+            }
+        }
+        .toolbar {
+            ToolbarItem {
+                Button {
+                    Task { await model.sync() }
+                } label: {
+                    Label("Sync", systemImage: model.isSyncing ? "arrow.triangle.2.circlepath.circle" : "arrow.triangle.2.circlepath")
+                }
+                .disabled(model.isSyncing)
+            }
+        }
+        .task { await model.load() }
+        .refreshable { await model.sync() }
+    }
+}
+
+struct CountBadge: View {
+    var count: Int
+    var color: Color
+
+    var body: some View {
+        Text("\(count)")
+            .font(TypeScale.caption.monospacedDigit())
+            .foregroundStyle(count == 0 ? Color.secondary.opacity(0.4) : color)
+            .frame(minWidth: 28, alignment: .trailing)
+    }
+}
+
+// MARK: - Study
+
+public struct StudyView: View {
+    @State private var model: StudySessionViewModel
+    @State private var audio: AudioPlaybackController
+    var registry: CardRendererRegistry
+    var client: any MataCoreClient
+    @Environment(\.mataTheme) private var theme
+
+    public init(deckID: DeckID, client: any MataCoreClient, registry: CardRendererRegistry = CardRendererRegistry()) {
+        self._model = State(initialValue: StudySessionViewModel(deckID: deckID, client: client))
+        self._audio = State(initialValue: AudioPlaybackController(client: client))
+        self.registry = registry
+        self.client = client
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .gesture(swipe)
+            controls
+                .padding(Spacing.m)
+        }
+        .background(theme.palette.background)
+        .environment(audio)
+        .task { await model.start() }
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress { press in
+            let commandDown = press.modifiers.contains(.command)
+            guard let command = StudyKeyMap.command(forKey: press.characters, command: commandDown, phase: model.phase) else {
+                return .ignored
+            }
+            Task { await model.handle(command) }
+            return .handled
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch model.phase {
+        case .idle, .loading:
+            ProgressView()
+        case .question(let card, _):
+            CardView(card: card, side: .question, registry: registry, client: client).id("q\(card.id)")
+        case .answer(let card, _):
+            CardView(card: card, side: .answer, registry: registry, client: client).id("a\(card.id)")
+        case .finished:
+            VStack(spacing: Spacing.s) {
+                Image(systemName: "checkmark.circle").font(.system(size: 40))
+                Text("Done for now").font(TypeScale.title)
+                Text("\(model.reviewedCount) reviewed").foregroundStyle(theme.palette.secondaryText)
+            }
+        case .failed(let message):
+            Text(message).foregroundStyle(theme.palette.secondaryText)
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        switch model.phase {
+        case .question:
+            // No keyboardShortcut: Space is routed through StudyKeyMap via onKeyPress,
+            // and binding it twice would reveal and then immediately answer Good.
+            Button("Show Answer") { model.reveal() }
+                .buttonStyle(.borderedProminent)
+        case .answer(let card, _):
+            HStack(spacing: Spacing.s) {
+                ForEach(Rating.allCases, id: \.self) { rating in
+                    Button {
+                        Task { await model.answer(rating) }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text(card.nextIntervals[rating] ?? " ").font(TypeScale.caption)
+                            Text(rating.label)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        case .idle, .loading, .finished, .failed:
+            EmptyView()
+        }
+    }
+
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 40).onEnded { value in
+            let dx = value.translation.width
+            let dy = value.translation.height
+            let direction: StudySwipe = abs(dx) > abs(dy) ? (dx < 0 ? .left : .right) : (dy < 0 ? .up : .down)
+            guard let command = direction.command(phase: model.phase) else { return }
+            Task { await model.handle(command) }
+        }
+    }
+}
+
+// MARK: - Browser
+
+public struct BrowserView: View {
+    @State private var model: BrowserViewModel
+    @Environment(\.mataTheme) private var theme
+
+    public init(client: any MataCoreClient) {
+        self._model = State(initialValue: BrowserViewModel(client: client))
+    }
+
+    public var body: some View {
+        List(model.rows) { row in
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                Text(row.sortField).font(TypeScale.body).lineLimit(1)
+                Text("\(row.deckName) · \(row.notetypeName)")
+                    .font(TypeScale.caption)
+                    .foregroundStyle(theme.palette.secondaryText)
+            }
+        }
+        .searchable(text: $model.query, prompt: "deck:Japanese tag:N3 is:due")
+        .onSubmit(of: .search) { Task { await model.search() } }
+        .overlay {
+            if let error = model.lastError {
+                Text(error).foregroundStyle(theme.palette.secondaryText)
+            }
+        }
+        .task { await model.search() }
+    }
+}
