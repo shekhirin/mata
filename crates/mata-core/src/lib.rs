@@ -1,3 +1,4 @@
+pub mod cardgen;
 pub mod collection;
 pub mod error;
 pub mod media;
@@ -13,9 +14,10 @@ pub mod template;
 
 pub use collection::{
     CardRecord, Collection, DeckRecord, DeleteNotesReport, DuplicateScope, NewNote, NoteRecord,
-    NotetypeRecord, ReviewCommit, ReviewLogRecord, TemplateSpec, UndoResult,
-    compute_field_checksum, strip_html_for_checksum, validate_card_state,
+    NoteKeys, NotetypeRecord, ReviewCommit, ReviewLogRecord, TemplateSpec, UndoResult,
+    compute_field_checksum, derive_note_keys, strip_html_for_checksum, validate_card_state,
 };
+pub use cardgen::cloze_numbers_in_fields;
 pub use error::{MataError, MataResult};
 pub use media::{
     FsMediaStore, InMemoryMediaStore, MEDIA_FILE_BYTES_MAX, MEDIA_FILENAME_BYTES_MAX, MediaStore,

@@ -9,8 +9,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 use crate::collection::{
-    ANKI_FIELD_SEPARATOR, CardRecord, Collection, compute_field_checksum, parse_anki_tags,
-    read_sort_field, strip_html_for_checksum, validate_card_state,
+    ANKI_FIELD_SEPARATOR, CardRecord, Collection, derive_note_keys, parse_anki_tags,
+    read_sort_field, validate_card_state,
 };
 use crate::error::{MataError, MataResult};
 use crate::media::{MediaStore, validate_media_filename};
@@ -692,14 +692,11 @@ fn merge_v18_database(
             ))
         })?;
         for row in rows {
-            let (id, guid, mid, mod_secs, tags, flds, sfld, csum, flags, data) = row?;
-            let first_field = flds.split(ANKI_FIELD_SEPARATOR).next().unwrap_or(&sfld);
-            let normalized_sfld = strip_html_for_checksum(first_field);
-            let normalized_csum = if csum == 0 {
-                compute_field_checksum(first_field)
-            } else {
-                csum
-            };
+            let (id, guid, mid, mod_secs, tags, flds, _sfld, _csum, flags, data) = row?;
+            // Recomputed rather than trusted: the source may predate a sort-field change.
+            let fields: Vec<&str> = flds.split(ANKI_FIELD_SEPARATOR).collect();
+            let keys = derive_note_keys(&tx, mid, &fields)?;
+            let (normalized_sfld, normalized_csum) = (keys.sort_field, keys.checksum);
             tx.execute(
                 "INSERT OR REPLACE INTO notes
                  (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
@@ -944,9 +941,9 @@ fn merge_v11_database(
         })?;
         for row in rows {
             let (id, guid, mid, mod_secs, tags, flds, _raw_sfld, flags, data) = row?;
-            let first_field = flds.split(ANKI_FIELD_SEPARATOR).next().unwrap_or("");
-            let sfld = strip_html_for_checksum(first_field);
-            let csum = compute_field_checksum(first_field);
+            let fields: Vec<&str> = flds.split(ANKI_FIELD_SEPARATOR).collect();
+            let keys = derive_note_keys(&tx, mid, &fields)?;
+            let (sfld, csum) = (keys.sort_field, keys.checksum);
             tx.execute(
                 "INSERT OR REPLACE INTO notes
                  (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
@@ -1627,6 +1624,7 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+    use crate::collection::compute_field_checksum;
     use crate::schema_proto::{
         DeckCommon, DeckKind, FieldConfig, NormalDeck, decode_deck_common, decode_deck_kind,
         decode_field_config, deck_kind, encode_deck_common, encode_deck_kind,

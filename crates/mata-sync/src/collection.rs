@@ -9,10 +9,9 @@ use std::collections::BTreeSet;
 
 use mata_core::{
     ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
-    SyncChunkData, apply_changes, apply_chunk_from_peer, apply_graves, compute_field_checksum,
-    compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
+    SyncChunkData, apply_changes, apply_chunk_from_peer, apply_graves, compute_sanity_counts,
+    derive_note_keys, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
     extract_graves_since_usn, mark_synced_as_server, record_graves, replace_from_sqlite_bytes,
-    strip_html_for_checksum,
 };
 use rusqlite::OptionalExtension;
 
@@ -595,8 +594,9 @@ pub fn normalize_peer_chunk(col: &Collection, chunk: &mut SyncChunkData) -> Sync
                 note.mid
             )));
         }
-        note.sfld = strip_html_for_checksum(fields[0]);
-        note.csum = compute_field_checksum(fields[0]);
+        let keys = derive_note_keys(conn, note.mid, &fields)?;
+        note.sfld = keys.sort_field;
+        note.csum = keys.checksum;
         chunk_note_ids.insert(note.id);
     }
 

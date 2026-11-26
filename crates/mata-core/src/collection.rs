@@ -5,13 +5,14 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
+use crate::cardgen::{CardGenRequest, GeneratedCard, generate_cards};
 use crate::error::{MataError, MataResult};
 use crate::platform::{Clock, DeterministicClock, IdGenerator, MonotonicIdGenerator, Rng};
 use crate::schema::{init_schema_v18, open_anki_file, open_anki_in_memory, sanity_check_conn};
 use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 use crate::schema_proto::{
     CARD_REQUIREMENT_ALL, CARD_REQUIREMENT_ANY, CARD_REQUIREMENT_NONE, CardRequirement,
-    FieldConfig, NotetypeConfig, OriginalStockKind, decode_template_config,
+    FieldConfig, NotetypeConfig, OriginalStockKind, decode_notetype_config, decode_template_config,
     default_deck_common_bytes, default_deck_kind_bytes, encode_field_config,
     encode_notetype_config, encode_template_spec,
 };
@@ -744,7 +745,7 @@ impl Collection {
         })
     }
 
-    fn validate_new_note_inputs(&self, input: &NewNote<'_>) -> MataResult<(i64, String, i64)> {
+    fn validate_new_note_inputs(&self, input: &NewNote<'_>) -> MataResult<NoteKeys> {
         let deck_exists: i64 = self.anki_conn.query_row(
             "SELECT COUNT(*) FROM decks WHERE id = ?1",
             [input.deck_id],
@@ -791,35 +792,24 @@ impl Collection {
             input.notetype_id
         );
 
-        let sort_field = strip_html_for_checksum(&input.fields[0]);
-        let checksum = compute_field_checksum(&input.fields[0]);
-        Ok((template_count, sort_field, checksum))
+        derive_note_keys(&self.anki_conn, input.notetype_id, input.fields)
     }
 
+    /// Upstream's duplicate test: a note with the same notetype (unless
+    /// `check_all_models`) whose stripped *first* field equals ours. `csum` narrows the
+    /// candidates; `sfld` cannot be used because it follows the sort field, which may
+    /// not be the first field.
     fn has_duplicate_for_scope(
         &self,
         input: &NewNote<'_>,
-        sort_field: &str,
+        first_field: &str,
         checksum: i64,
         scope: &DuplicateScope,
     ) -> MataResult<bool> {
-        match scope {
-            DuplicateScope::Collection { check_all_models } => {
-                let count: i64 = if *check_all_models {
-                    self.anki_conn.query_row(
-                        "SELECT COUNT(*) FROM notes WHERE csum = ?1 AND sfld = ?2",
-                        (checksum, sort_field),
-                        |row| row.get(0),
-                    )?
-                } else {
-                    self.anki_conn.query_row(
-                        "SELECT COUNT(*) FROM notes WHERE mid = ?1 AND csum = ?2 AND sfld = ?3",
-                        (input.notetype_id, checksum, sort_field),
-                        |row| row.get(0),
-                    )?
-                };
-                Ok(count > 0)
-            }
+        use rusqlite::types::Value;
+
+        let (check_all_models, deck_filter) = match scope {
+            DuplicateScope::Collection { check_all_models } => (*check_all_models, None),
             DuplicateScope::Deck {
                 deck_name,
                 check_children,
@@ -832,55 +822,45 @@ impl Collection {
                         .ok_or_else(|| MataError::NotFound(format!("deck {}", input.deck_id)))?
                         .name,
                 });
-                let child_prefix = format!("{target_deck_name}{DECK_NAME_SEPARATOR}");
+                (*check_all_models, Some((target_deck_name, *check_children)))
+            }
+        };
 
-                let count: i64 = match (*check_children, *check_all_models) {
-                    (false, false) => self.anki_conn.query_row(
-                        "SELECT COUNT(*) FROM notes n
-                         JOIN cards c ON c.nid = n.id
-                         JOIN decks d ON d.id = c.did
-                         WHERE LOWER(d.name) = LOWER(?1)
-                           AND n.mid = ?2 AND n.csum = ?3 AND n.sfld = ?4",
-                        (&target_deck_name, input.notetype_id, checksum, sort_field),
-                        |row| row.get(0),
-                    )?,
-                    (false, true) => self.anki_conn.query_row(
-                        "SELECT COUNT(*) FROM notes n
-                         JOIN cards c ON c.nid = n.id
-                         JOIN decks d ON d.id = c.did
-                         WHERE LOWER(d.name) = LOWER(?1)
-                           AND n.csum = ?2 AND n.sfld = ?3",
-                        (&target_deck_name, checksum, sort_field),
-                        |row| row.get(0),
-                    )?,
-                    (true, false) => self.anki_conn.query_row(
-                        "SELECT COUNT(*) FROM notes n
-                         JOIN cards c ON c.nid = n.id
-                         JOIN decks d ON d.id = c.did
-                         WHERE (LOWER(d.name) = LOWER(?1) OR SUBSTR(LOWER(d.name), 1, LENGTH(?2)) = LOWER(?2))
-                           AND n.mid = ?3 AND n.csum = ?4 AND n.sfld = ?5",
-                        (
-                            &target_deck_name,
-                            &child_prefix,
-                            input.notetype_id,
-                            checksum,
-                            sort_field,
-                        ),
-                        |row| row.get(0),
-                    )?,
-                    (true, true) => self.anki_conn.query_row(
-                        "SELECT COUNT(*) FROM notes n
-                         JOIN cards c ON c.nid = n.id
-                         JOIN decks d ON d.id = c.did
-                         WHERE (LOWER(d.name) = LOWER(?1) OR SUBSTR(LOWER(d.name), 1, LENGTH(?2)) = LOWER(?2))
-                           AND n.csum = ?3 AND n.sfld = ?4",
-                        (&target_deck_name, &child_prefix, checksum, sort_field),
-                        |row| row.get(0),
-                    )?,
-                };
-                Ok(count > 0)
+        let mut sql = String::from("SELECT DISTINCT n.flds FROM notes n");
+        let mut params: Vec<Value> = vec![Value::Integer(checksum)];
+        let mut conditions = vec!["n.csum = ?1".to_string()];
+        if !check_all_models {
+            params.push(Value::Integer(input.notetype_id));
+            conditions.push(format!("n.mid = ?{}", params.len()));
+        }
+        if let Some((deck, check_children)) = deck_filter {
+            sql.push_str(" JOIN cards c ON c.nid = n.id JOIN decks d ON d.id = c.did");
+            params.push(Value::Text(deck.clone()));
+            let deck_param = params.len();
+            if check_children {
+                params.push(Value::Text(format!("{deck}{DECK_NAME_SEPARATOR}")));
+                let prefix_param = params.len();
+                conditions.push(format!(
+                    "(LOWER(d.name) = LOWER(?{deck_param}) OR \
+                     SUBSTR(LOWER(d.name), 1, LENGTH(?{prefix_param})) = LOWER(?{prefix_param}))"
+                ));
+            } else {
+                conditions.push(format!("LOWER(d.name) = LOWER(?{deck_param})"));
             }
         }
+        sql.push_str(" WHERE ");
+        sql.push_str(&conditions.join(" AND "));
+
+        let mut stmt = self.anki_conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+        while let Some(row) = rows.next()? {
+            let flds: String = row.get(0)?;
+            let candidate = flds.split(ANKI_FIELD_SEPARATOR).next().unwrap_or("");
+            if strip_html_for_checksum(candidate) == first_field {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn can_add_note(
@@ -889,11 +869,13 @@ impl Collection {
         allow_duplicate: bool,
         scope: DuplicateScope,
     ) -> MataResult<Result<(), String>> {
-        let (_, sort_field, checksum) = self.validate_new_note_inputs(note)?;
-        if sort_field.trim().is_empty() {
+        let keys = self.validate_new_note_inputs(note)?;
+        if keys.first_field.trim().is_empty() {
             return Ok(Err("cannot create note because it is empty".to_string()));
         }
-        if !allow_duplicate && self.has_duplicate_for_scope(note, &sort_field, checksum, &scope)? {
+        if !allow_duplicate
+            && self.has_duplicate_for_scope(note, &keys.first_field, keys.checksum, &scope)?
+        {
             return Ok(Err(
                 "cannot create note because it is a duplicate".to_string()
             ));
@@ -924,14 +906,14 @@ impl Collection {
         clock: &dyn Clock,
         rng: &mut dyn Rng,
     ) -> MataResult<(NoteRecord, Vec<CardRecord>)> {
-        let (template_count, sort_field, checksum) = self.validate_new_note_inputs(input)?;
+        let keys = self.validate_new_note_inputs(input)?;
 
         if !input.allow_duplicate
-            && self.has_duplicate_for_scope(input, &sort_field, checksum, &scope)?
+            && self.has_duplicate_for_scope(input, &keys.first_field, keys.checksum, &scope)?
         {
             return Err(MataError::DuplicateNote {
                 deck_id: input.deck_id,
-                checksum,
+                checksum: keys.checksum,
             });
         }
 
@@ -942,11 +924,6 @@ impl Collection {
         let joined_fields = input.fields.join(&ANKI_FIELD_SEPARATOR.to_string());
         let formatted_tags = format_anki_tags(input.tags);
         let parsed_tags = parse_anki_tags(&formatted_tags);
-
-        let mut card_ids = Vec::with_capacity(template_count as usize);
-        for _ in 0..template_count {
-            card_ids.push(self.id_gen.next_id(clock));
-        }
 
         let tx = self.anki_conn.unchecked_transaction()?;
         tx.execute(
@@ -960,8 +937,8 @@ impl Collection {
                 usn,
                 &formatted_tags,
                 &joined_fields,
-                &sort_field,
-                checksum,
+                &keys.sort_field,
+                keys.checksum,
             ),
         )?;
 
@@ -981,37 +958,25 @@ impl Collection {
             }
         }
 
-        let mut cards = Vec::with_capacity(card_ids.len());
-        for (ord, card_id) in card_ids.into_iter().enumerate() {
-            let ord_i64 = ord as i64;
-            tx.execute(
-                "INSERT INTO cards
-                 (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?1, 0, 0, 0, 0, 0, 0, 0, 0, '')",
-                (card_id, note_id, input.deck_id, ord_i64, mod_secs, usn),
-            )?;
-            cards.push(CardRecord {
-                id: card_id,
+        let generated = generate_cards(
+            &tx,
+            &mut self.id_gen,
+            clock,
+            &CardGenRequest {
                 note_id,
-                deck_id: input.deck_id,
-                ord: ord_i64,
+                notetype_id: input.notetype_id,
+                fields: input.fields,
+                has_tags: !parsed_tags.is_empty(),
+                target_deck_id: Some(input.deck_id),
                 mod_secs,
-                usn,
-                card_type: 0,
-                queue: 0,
-                due: card_id,
-                ivl: 0,
-                factor: 0,
-                reps: 0,
-                lapses: 0,
-                left: 0,
-                odue: 0,
-                odid: 0,
-                flags: 0,
-                data: String::new(),
-            });
-        }
+            },
+        )?;
         tx.commit()?;
+        assert!(!generated.is_empty(), "a new note always gets at least one card");
+        let cards = generated
+            .into_iter()
+            .map(|card| new_card_record(note_id, mod_secs, card))
+            .collect();
 
         let note = NoteRecord {
             id: note_id,
@@ -1021,21 +986,9 @@ impl Collection {
             usn,
             tags: parsed_tags,
             fields: input.fields.to_vec(),
-            sort_field,
-            checksum,
+            sort_field: keys.sort_field,
+            checksum: keys.checksum,
         };
-
-        // Paired read-back assertion: verify the note and its cards persisted cleanly.
-        let persisted_cards: i64 = self.anki_conn.query_row(
-            "SELECT COUNT(*) FROM cards WHERE nid = ?1",
-            [note_id],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            persisted_cards, template_count,
-            "persisted card count must match notetype template count"
-        );
-
         Ok((note, cards))
     }
 
@@ -1097,15 +1050,29 @@ impl Collection {
         }
 
         let joined_fields = fields.join(&ANKI_FIELD_SEPARATOR.to_string());
-        let sort_field = strip_html_for_checksum(&fields[0]);
-        let checksum = compute_field_checksum(&fields[0]);
+        let keys = derive_note_keys(&self.anki_conn, existing.notetype_id, fields)?;
         let mod_secs = clock.now_epoch_secs();
         let mod_ms = clock.now_epoch_ms();
 
         let tx = self.anki_conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE notes SET flds = ?1, sfld = ?2, csum = ?3, mod = ?4, usn = -1 WHERE id = ?5",
-            (&joined_fields, &sort_field, checksum, mod_secs, note_id),
+            (&joined_fields, &keys.sort_field, keys.checksum, mod_secs, note_id),
+        )?;
+        // Upstream regenerates cards on every edit: newly non-empty templates or new
+        // cloze numbers get cards; existing cards are never removed.
+        generate_cards(
+            &tx,
+            &mut self.id_gen,
+            clock,
+            &CardGenRequest {
+                note_id,
+                notetype_id: existing.notetype_id,
+                fields,
+                has_tags: !existing.tags.is_empty(),
+                target_deck_id: None,
+                mod_secs,
+            },
         )?;
         tx.execute("UPDATE col SET mod = ?1 WHERE id = 1", [mod_ms])?;
         tx.commit()?;
@@ -1118,8 +1085,8 @@ impl Collection {
             usn: -1,
             tags: existing.tags,
             fields: fields.to_vec(),
-            sort_field,
-            checksum,
+            sort_field: keys.sort_field,
+            checksum: keys.checksum,
         })
     }
 
@@ -1750,6 +1717,67 @@ fn decode_single_entity(entity: &str) -> Option<char> {
         }
         _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
         _ => None,
+    }
+}
+
+/// A note's derived lookup columns, as upstream derives them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteKeys {
+    /// Stripped first field: what duplicate checks and "empty note" checks compare.
+    pub first_field: String,
+    /// `notes.sfld`: the stripped field at the notetype's sort index.
+    pub sort_field: String,
+    /// `notes.csum`: always the checksum of the *first* field, whatever the sort field.
+    pub checksum: i64,
+}
+
+/// Derives `sfld`/`csum` for a note of `notetype_id`. Used on add, edit, import and sync
+/// apply so every path stores the same bytes upstream would.
+pub fn derive_note_keys<S: AsRef<str>>(
+    conn: &Connection,
+    notetype_id: i64,
+    fields: &[S],
+) -> MataResult<NoteKeys> {
+    let config: Vec<u8> = conn
+        .query_row("SELECT config FROM notetypes WHERE id = ?1", [notetype_id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| MataError::NotFound(format!("notetype {notetype_id}")))?;
+    let sort_idx = decode_notetype_config(&config)?.sort_field_idx as usize;
+    let first_raw = fields.first().map_or("", AsRef::as_ref);
+    let first_field = strip_html_for_checksum(first_raw);
+    let sort_field = if sort_idx == 0 {
+        first_field.clone()
+    } else {
+        // Upstream tolerates an out-of-range sort index by sorting on "".
+        strip_html_for_checksum(fields.get(sort_idx).map_or("", AsRef::as_ref))
+    };
+    Ok(NoteKeys {
+        first_field,
+        sort_field,
+        checksum: compute_field_checksum(first_raw),
+    })
+}
+
+fn new_card_record(note_id: i64, mod_secs: i64, card: GeneratedCard) -> CardRecord {
+    CardRecord {
+        id: card.id,
+        note_id,
+        deck_id: card.deck_id,
+        ord: card.ord,
+        mod_secs,
+        usn: -1,
+        card_type: 0,
+        queue: 0,
+        due: card.due,
+        ivl: 0,
+        factor: 0,
+        reps: 0,
+        lapses: 0,
+        left: 0,
+        odue: 0,
+        odid: 0,
+        flags: 0,
+        data: String::new(),
     }
 }
 
@@ -2506,5 +2534,168 @@ mod tests {
         assert_eq!(remaining_tags_rows, 0);
         Ok(())
     }
-}
 
+    fn stock(col: &mut Collection, clock: &DeterministicClock, name: &str) -> MataResult<NotetypeRecord> {
+        col.add_stock_notetypes(clock)?
+            .into_iter()
+            .find(|nt| nt.name == name)
+            .ok_or_else(|| MataError::NotFound(name.to_string()))
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    fn card_ords(col: &Collection, note_id: i64) -> MataResult<Vec<(i64, i64, i64)>> {
+        let mut stmt =
+            col.anki_conn.prepare("SELECT ord, did, due FROM cards WHERE nid = ?1 ORDER BY ord")?;
+        let rows = stmt
+            .query_map([note_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn add(
+        col: &mut Collection,
+        clock: &DeterministicClock,
+        rng: &mut DeterministicRng,
+        deck_id: i64,
+        notetype_id: i64,
+        fields: &[String],
+    ) -> MataResult<(NoteRecord, Vec<CardRecord>)> {
+        col.add_note(
+            &NewNote {
+                deck_id,
+                notetype_id,
+                fields,
+                tags: &[],
+                allow_duplicate: true,
+            },
+            clock,
+            rng,
+        )
+    }
+
+    #[test]
+    fn cloze_notes_get_one_card_per_cloze_number_and_keep_cards_on_edit() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(7);
+        let mut col = Collection::open_in_memory(&clock)?;
+        let cloze = stock(&mut col, &clock, "Cloze")?;
+
+        let fields = strings(&["{{c1::犬}} and {{c2,3::猫}}", "{{c1::dup}}"]);
+        let (note, cards) = add(&mut col, &clock, &mut rng, 1, cloze.id, &fields)?;
+        assert_eq!(cards.iter().map(|c| c.ord).collect::<Vec<_>>(), vec![0, 1, 2]);
+        // Siblings added together share one new-queue position.
+        assert!(cards.iter().all(|c| c.due == cards[0].due));
+
+        // Adding c5 creates its card; dropping c2/c3 never deletes cards.
+        col.update_note_fields(note.id, &strings(&["{{c1::犬}} {{c5::鳥}}", ""]), &clock)?;
+        let after = card_ords(&col, note.id)?;
+        assert_eq!(after.iter().map(|c| c.0).collect::<Vec<_>>(), vec![0, 1, 2, 4]);
+        assert!(after.iter().all(|c| c.2 == cards[0].due), "new sibling reuses position");
+
+        // A cloze note without any cloze still gets card 0, as upstream does.
+        let (_, lone) = add(&mut col, &clock, &mut rng, 1, cloze.id, &strings(&["plain", ""]))?;
+        assert_eq!(lone.iter().map(|c| c.ord).collect::<Vec<_>>(), vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn standard_notes_skip_empty_fronts_and_gain_cards_on_edit() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(7);
+        let mut col = Collection::open_in_memory(&clock)?;
+        let stock_types = col.add_stock_notetypes(&clock)?;
+        let by_name = |name: &str| stock_types.iter().find(|nt| nt.name == name).map(|nt| nt.id);
+        let optional_id = by_name("Basic (optional reversed card)").ok_or_else(|| MataError::NotFound("optional".into()))?;
+        let basic_id = by_name("Basic").ok_or_else(|| MataError::NotFound("basic".into()))?;
+        let deck = col.create_deck("Mining", &clock)?;
+
+        let (note, cards) =
+            add(&mut col, &clock, &mut rng, deck.id, optional_id, &strings(&["食べる", "eat", "<br>"]))?;
+        assert_eq!(cards.iter().map(|c| (c.ord, c.deck_id)).collect::<Vec<_>>(), vec![(0, deck.id)]);
+
+        col.update_note_fields(note.id, &strings(&["食べる", "eat", "y"]), &clock)?;
+        let after = card_ords(&col, note.id)?;
+        assert_eq!(after, vec![(0, deck.id, cards[0].due), (1, deck.id, cards[0].due)]);
+
+        // Clearing the field again keeps the generated card.
+        col.update_note_fields(note.id, &strings(&["食べる", "eat", ""]), &clock)?;
+        assert_eq!(card_ords(&col, note.id)?.len(), 2);
+
+        // A note whose every front is empty still gets card 0.
+        let (_, empty) = add(&mut col, &clock, &mut rng, 1, basic_id, &strings(&["", "back"]))?;
+        assert_eq!(empty.iter().map(|c| c.ord).collect::<Vec<_>>(), vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn new_cards_take_positions_from_next_pos_and_template_deck_overrides() -> MataResult<()> {
+        let (mut col, clock, mut rng, nt) = setup_basic_collection()?;
+        let (_, first) = add(&mut col, &clock, &mut rng, 1, nt.id, &strings(&["a", "b"]))?;
+        let (_, second) = add(&mut col, &clock, &mut rng, 1, nt.id, &strings(&["c", "d"]))?;
+        assert_eq!((first[0].due, second[0].due), (1, 2));
+        let next: Vec<u8> = col.anki_conn.query_row(
+            "SELECT val FROM config WHERE KEY = 'nextPos'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(next, b"3");
+
+        let target = col.create_deck("Override", &clock)?;
+        let blob: Vec<u8> = col.anki_conn.query_row(
+            "SELECT config FROM templates WHERE ntid = ?1 AND ord = 0",
+            [nt.id],
+            |r| r.get(0),
+        )?;
+        let (mut cfg, _) = decode_template_config("Card 1", &blob)?;
+        cfg.target_deck_id = target.id;
+        col.anki_conn.execute(
+            "UPDATE templates SET config = ?1 WHERE ntid = ?2 AND ord = 0",
+            (crate::schema_proto::encode_template_config(&cfg), nt.id),
+        )?;
+        let (_, overridden) = add(&mut col, &clock, &mut rng, 1, nt.id, &strings(&["e", "f"]))?;
+        assert_eq!(overridden[0].deck_id, target.id);
+        Ok(())
+    }
+
+    #[test]
+    fn sort_field_follows_notetype_index_while_csum_and_dupes_use_first_field() -> MataResult<()> {
+        let (mut col, clock, mut rng, nt) = setup_basic_collection()?;
+        let blob: Vec<u8> =
+            col.anki_conn.query_row("SELECT config FROM notetypes WHERE id = ?1", [nt.id], |r| r.get(0))?;
+        let mut cfg = decode_notetype_config(&blob)?;
+        cfg.sort_field_idx = 1;
+        col.anki_conn.execute(
+            "UPDATE notetypes SET config = ?1 WHERE id = ?2",
+            (encode_notetype_config(&cfg), nt.id),
+        )?;
+
+        let (note, _) = add(&mut col, &clock, &mut rng, 1, nt.id, &strings(&["<b>犬</b>", "Zed"]))?;
+        assert_eq!(note.sort_field, "Zed");
+        assert_eq!(note.checksum, compute_field_checksum("犬"));
+        let stored: String = col.anki_conn.query_row(
+            "SELECT sfld FROM notes WHERE id = ?1",
+            [note.id],
+            |r| read_sort_field(r, 0),
+        )?;
+        assert_eq!(stored, "Zed");
+
+        let dup_fields = strings(&["犬", "other"]);
+        let candidate = NewNote {
+            deck_id: 1,
+            notetype_id: nt.id,
+            fields: &dup_fields,
+            tags: &[],
+            allow_duplicate: false,
+        };
+        let scope = DuplicateScope::Collection { check_all_models: false };
+        assert!(col.can_add_note(&candidate, false, scope)?.is_err());
+
+        let updated = col.update_note_fields(note.id, &strings(&["猫", "<i>Ant</i>"]), &clock)?;
+        assert_eq!(updated.sort_field, "Ant");
+        assert_eq!(updated.checksum, compute_field_checksum("猫"));
+        Ok(())
+    }
+}
