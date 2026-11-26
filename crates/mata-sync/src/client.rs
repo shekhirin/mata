@@ -39,11 +39,23 @@ pub enum TransportError {
     /// The request may or may not have reached the server.
     #[error("connection lost: {0}")]
     Disconnected(String),
+    /// The transport cannot (or will not) move to the redirect target.
+    #[error("cannot follow redirect: {0}")]
+    Redirect(String),
 }
 
 /// Carries one framed request to a sync server and returns its response.
 pub trait SyncTransport {
     fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError>;
+
+    /// Sends every later request to `endpoint` (a sync base URL). Upstream does this when
+    /// `meta` answers 308 Permanent Redirect: AnkiWeb moves an account to another sync host
+    /// that way. Transports without a base URL (in-memory, simulator) cannot follow.
+    fn redirect(&mut self, endpoint: &str) -> Result<(), TransportError> {
+        Err(TransportError::Redirect(format!(
+            "this transport has no base URL to move to {endpoint}"
+        )))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -52,6 +64,10 @@ pub enum ClientError {
     Transport(#[from] TransportError),
     #[error("server answered {status}: {message}")]
     Http { status: u16, message: String },
+    /// A 308 Permanent Redirect. Only `meta` follows one (as upstream); elsewhere it is an
+    /// error, because a moved account must re-run the sync from `meta` on the new host.
+    #[error("server moved this account to {location}")]
+    Redirected { location: String },
     #[error("server refused to sync: {0}")]
     Refused(String),
     #[error("schemas diverged; a full sync is required")]
@@ -117,6 +133,9 @@ fn has_pending_changes(col: &Collection) -> ClientResult<bool> {
     }
     Ok(false)
 }
+
+/// HTTP 308 Permanent Redirect (RFC 9110 §15.4.9): the only redirect the protocol uses.
+const PERMANENT_REDIRECT: u16 = 308;
 
 /// Upstream sends deletions in batches of at most 250 ids (`CHUNK_SIZE`).
 const GRAVES_PER_CHUNK_MAX: usize = 250;
@@ -194,6 +213,15 @@ impl SyncClient {
             )),
             body: encode_body(payload)?,
         })?;
+        if response.status == PERMANENT_REDIRECT {
+            return Err(match response.location {
+                Some(location) => ClientError::Redirected { location },
+                None => ClientError::Http {
+                    status: response.status,
+                    message: "redirect without a Location header".to_string(),
+                },
+            });
+        }
         if response.status != 200 {
             return Err(ClientError::Http {
                 status: response.status,
@@ -219,18 +247,23 @@ impl SyncClient {
         Ok(serde_json::from_slice(&raw).map_err(MataError::from)?)
     }
 
+    /// Fetches the server's `meta`, following one 308 redirect to the account's sync host
+    /// the way upstream's `meta_with_redirect` does: the transport moves to the new base
+    /// for the rest of the sync (and reports it so the app can persist it).
     pub fn meta(&self, transport: &mut dyn SyncTransport) -> ClientResult<SyncMeta> {
         let version = u8::try_from(ANKI_SYNC_PROTOCOL_VERSION)
             .map_err(|_| SyncError::Internal("sync version exceeds u8".to_string()))?;
-        self.call_json(
-            transport,
-            SyncEndpoint::Meta,
-            "",
-            &MetaRequest {
-                sync_version: version,
-                client_version: self.client_version.clone(),
-            },
-        )
+        let request = MetaRequest {
+            sync_version: version,
+            client_version: self.client_version.clone(),
+        };
+        match self.call_json(transport, SyncEndpoint::Meta, "", &request) {
+            Err(ClientError::Redirected { location }) => {
+                transport.redirect(&location)?;
+                self.call_json(transport, SyncEndpoint::Meta, "", &request)
+            }
+            other => other,
+        }
     }
 
     /// Incremental sync, following upstream's client: compare `meta`, then
@@ -562,5 +595,126 @@ impl SyncClient {
     ) -> ClientResult<T> {
         let raw = self.call(transport, endpoint, "", payload)?;
         Ok(serde_json::from_slice(&raw).map_err(MataError::from)?)
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use mata_core::{DeterministicClock, DeterministicRng};
+
+    use super::*;
+    use crate::memory::InMemorySyncServer;
+
+    const ENTRY: &str = "https://sync.ankiweb.net/";
+    const HOME: &str = "https://sync7.ankiweb.net/";
+
+    /// AnkiWeb's behaviour: until the client talks to the account's sync host, `meta`
+    /// answers 308 with that host as `Location`.
+    struct AnkiWebLike<'a> {
+        server: &'a mut InMemorySyncServer,
+        base: String,
+        location: Option<String>,
+        can_redirect: bool,
+        moves: Vec<String>,
+    }
+
+    impl<'a> AnkiWebLike<'a> {
+        fn new(server: &'a mut InMemorySyncServer) -> Self {
+            Self {
+                server,
+                base: ENTRY.to_string(),
+                location: Some(HOME.to_string()),
+                can_redirect: true,
+                moves: Vec::new(),
+            }
+        }
+    }
+
+    impl SyncTransport for AnkiWebLike<'_> {
+        fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+            if request.endpoint == SyncEndpoint::Meta && self.base != HOME {
+                return Ok(SyncResponse {
+                    status: PERMANENT_REDIRECT,
+                    body: Vec::new(),
+                    original_size: None,
+                    location: self.location.clone(),
+                });
+            }
+            self.server.send(request)
+        }
+
+        fn redirect(&mut self, endpoint: &str) -> Result<(), TransportError> {
+            if !self.can_redirect {
+                return Err(TransportError::Redirect(endpoint.to_string()));
+            }
+            self.moves.push(endpoint.to_string());
+            self.base = endpoint.to_string();
+            Ok(())
+        }
+    }
+
+    fn setup() -> ClientResult<(InMemorySyncServer, Collection, DeterministicClock, SyncClient)> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 3, 1);
+        server.add_user("alice", "pw")?;
+        let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
+        let col = Collection::open_in_memory(&clock)?;
+        client.full_upload(&mut server, &mut Collection::open_in_memory(&clock)?)?;
+        Ok((server, col, clock, client))
+    }
+
+    #[test]
+    fn meta_follows_one_permanent_redirect_and_sync_continues_there() -> ClientResult<()> {
+        let (mut server, mut col, clock, client) = setup()?;
+        client.full_download(&mut server, &mut col)?;
+        let mut transport = AnkiWebLike::new(&mut server);
+        let outcome = client.sync(&mut transport, &mut col, &clock, &mut DeterministicRng::from_seed(1))?;
+        assert_eq!(outcome, SyncOutcome::NoChanges);
+        assert_eq!(transport.moves, vec![HOME.to_string()]);
+        assert_eq!(transport.base, HOME);
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_without_location_is_an_http_error() -> ClientResult<()> {
+        let (mut server, _col, _clock, client) = setup()?;
+        let mut transport = AnkiWebLike::new(&mut server);
+        transport.location = None;
+        let err = client.meta(&mut transport).err();
+        assert!(
+            matches!(err, Some(ClientError::Http { status: 308, .. })),
+            "{err:?}"
+        );
+        assert!(transport.moves.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn transport_that_cannot_move_reports_a_redirect_error() -> ClientResult<()> {
+        let (mut server, _col, _clock, client) = setup()?;
+        let mut transport = AnkiWebLike::new(&mut server);
+        transport.can_redirect = false;
+        let err = client.meta(&mut transport).err();
+        assert!(
+            matches!(err, Some(ClientError::Transport(TransportError::Redirect(_)))),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_redirect_is_not_followed() -> ClientResult<()> {
+        let (mut server, _col, _clock, client) = setup()?;
+        let mut transport = AnkiWebLike::new(&mut server);
+        // The "home" keeps redirecting to an unrelated host: follow once, then give up
+        // rather than loop, as upstream does.
+        transport.location = Some("https://elsewhere.example/".to_string());
+        let err = client.meta(&mut transport).err();
+        assert!(
+            matches!(&err, Some(ClientError::Redirected { location }) if location == "https://elsewhere.example/"),
+            "{err:?}"
+        );
+        assert_eq!(transport.moves.len(), 1);
+        Ok(())
     }
 }

@@ -969,3 +969,131 @@ async fn ankiconnect_shares_the_collection_worker() -> Result<(), MataFfiError> 
     );
     Ok(())
 }
+
+// ---- AnkiWeb host redirect -------------------------------------------------------------
+
+/// AnkiWeb's behaviour: `meta` sent anywhere but the account's sync host answers 308
+/// Permanent Redirect with that host as `Location` (a base URL, not the meta URL).
+struct AnkiWebHttp {
+    inner: MemoryHttp,
+    home: String,
+    urls: Mutex<Vec<String>>,
+}
+
+impl SyncHttpTransport for AnkiWebHttp {
+    fn post(
+        &self,
+        url: String,
+        headers: Vec<HttpHeader>,
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, MataFfiError> {
+        if let Ok(mut urls) = self.urls.lock() {
+            urls.push(url.clone());
+        }
+        if url.ends_with("/sync/meta") && !url.starts_with(&self.home) {
+            return Ok(HttpResponse {
+                status: 308,
+                headers: vec![HttpHeader {
+                    name: "Location".to_string(),
+                    value: self.home.clone(),
+                }],
+                body: Vec::new(),
+            });
+        }
+        self.inner.post(url, headers, body)
+    }
+}
+
+#[tokio::test]
+async fn sync_follows_ankiweb_host_redirect_and_reports_it() -> Result<(), MataFfiError> {
+    const HOME: &str = "https://sync7.test/";
+    let dir = TempDir::new("redirect");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let col = open_at(dir.path("a"), &clock)?;
+    clock.advance_ms(1_000);
+    let web = Arc::new(AnkiWebHttp {
+        inner: MemoryHttp::new(&clock)?,
+        home: HOME.to_string(),
+        urls: Mutex::new(Vec::new()),
+    });
+    let http: Arc<dyn SyncHttpTransport> = web.clone();
+    let host_key =
+        crate::sync_login(ENDPOINT.into(), "alice".into(), "secret".into(), Some(http.clone()))
+            .await?;
+    let mut settings = SyncSettings {
+        endpoint: ENDPOINT.to_string(),
+        host_key,
+        sync_media: true,
+    };
+    let basic_id = notetype_id(&col, "Basic").await?;
+    col.add_note(basic(1, basic_id, "海", "sea")).await?;
+    col.store_media("sea.mp3".to_string(), vec![7]).await?;
+
+    // First contact: meta is redirected, the full-sync choice carries the new host.
+    let first = col.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    assert!(matches!(first.collection, CollectionSyncOutcome::FullSyncRequired { .. }));
+    assert_eq!(first.new_endpoint.as_deref(), Some(HOME));
+
+    // The app persists it; the full sync and its media sync then talk to the home host only.
+    settings.endpoint = HOME.to_string();
+    let mark = web.urls.lock().map(|u| u.len()).unwrap_or_default();
+    let up = col
+        .full_sync(settings.clone(), FullSyncDirection::Upload, Some(http.clone()), None, None)
+        .await?;
+    assert!(up.media_synced);
+    assert_eq!(up.new_endpoint, None);
+    let later: Vec<String> = web.urls.lock().map(|u| u[mark..].to_vec()).unwrap_or_default();
+    assert!(later.iter().any(|u| u.contains("/msync/")), "{later:?}");
+    assert!(later.iter().all(|u| u.starts_with(HOME)), "{later:?}");
+
+    // Within one sync, everything after the redirect (incl. media) goes to the new host.
+    settings.endpoint = ENDPOINT.to_string();
+    clock.advance_ms(1_000);
+    col.add_note(basic(1, basic_id, "山", "mountain")).await?;
+    let mark = web.urls.lock().map(|u| u.len()).unwrap_or_default();
+    let again = col.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    assert!(matches!(again.collection, CollectionSyncOutcome::Synced { .. }));
+    assert!(again.media_synced);
+    assert_eq!(again.new_endpoint.as_deref(), Some(HOME));
+    let later: Vec<String> = web.urls.lock().map(|u| u[mark..].to_vec()).unwrap_or_default();
+    assert!(later[0].starts_with(ENDPOINT) && later[0].ends_with("/sync/meta"));
+    assert!(later[1..].iter().all(|u| u.starts_with(HOME)), "{later:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_refuses_redirect_that_drops_tls() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("redirect-downgrade");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let col = open_at(dir.path("a"), &clock)?;
+    let http: Arc<dyn SyncHttpTransport> = Arc::new(AnkiWebHttp {
+        inner: MemoryHttp::new(&clock)?,
+        home: "http://sync7.test/".to_string(),
+        urls: Mutex::new(Vec::new()),
+    });
+    let host_key =
+        crate::sync_login(ENDPOINT.into(), "alice".into(), "secret".into(), Some(http.clone()))
+            .await?;
+    let settings = SyncSettings {
+        endpoint: ENDPOINT.to_string(),
+        host_key,
+        sync_media: false,
+    };
+    match col.sync(settings, Some(http), None, None).await {
+        Err(MataFfiError::Sync { message }) => assert!(message.contains("insecure"), "{message}"),
+        other => panic!("expected a refused redirect, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn http_errors_are_summarised_for_users() {
+    let nginx = "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>";
+    assert_eq!(crate::sync::http_summary(405, nginx), "Server answered 405 Not Allowed");
+    assert_eq!(crate::sync::http_summary(502, nginx), "Server error 502 — try again later");
+    assert_eq!(crate::sync::http_summary(409, "no session"), "Server answered 409: no session");
+    assert_eq!(crate::sync::http_summary(400, ""), "Server answered 400");
+    let long = "x".repeat(500);
+    let summary = crate::sync::http_summary(400, &long);
+    assert!(summary.ends_with('…') && summary.chars().count() < 240, "{summary}");
+}

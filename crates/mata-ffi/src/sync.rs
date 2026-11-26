@@ -130,10 +130,14 @@ pub enum CollectionSyncOutcome {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SyncReport {
     pub collection: CollectionSyncOutcome,
     pub media_synced: bool,
+    /// The server moved this account to another sync host (AnkiWeb answers `meta` with 308
+    /// Permanent Redirect). Persist it as the endpoint, together with the host key, and use
+    /// it for every later sync, including the full sync a `FullSyncRequired` asks for.
+    pub new_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -279,6 +283,8 @@ fn stage_of(endpoint: SyncEndpoint) -> SyncStage {
 struct Transport<'a> {
     http: &'a Http,
     base: String,
+    /// The endpoint the caller configured; `base` differs after a followed redirect.
+    configured: String,
     cancel: Option<&'a SyncCancellation>,
     listener: Option<&'a dyn SyncProgressListener>,
     stage: SyncStage,
@@ -297,9 +303,11 @@ impl<'a> Transport<'a> {
         cancel: Option<&'a SyncCancellation>,
         listener: Option<&'a dyn SyncProgressListener>,
     ) -> FfiResult<Self> {
+        let base = base_url(endpoint)?;
         Ok(Self {
             http,
-            base: base_url(endpoint)?,
+            configured: base.clone(),
+            base,
             cancel,
             listener,
             stage: SyncStage::Connecting,
@@ -324,6 +332,11 @@ impl<'a> Transport<'a> {
 
     fn cancelled(&self) -> bool {
         self.cancel.is_some_and(SyncCancellation::is_cancelled)
+    }
+
+    /// The redirect target the app should persist, if a redirect was followed.
+    fn new_endpoint(&self) -> Option<String> {
+        (self.base != self.configured).then(|| self.base.clone())
     }
 }
 
@@ -363,16 +376,35 @@ impl SyncTransport for Transport<'_> {
         }
         self.completed += 1;
         self.report(stage);
-        let original_size = response
-            .headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(ORIGINAL_SIZE_HEADER_NAME))
-            .and_then(|h| h.value.parse().ok());
+        let header = |name: &str| {
+            response
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(name))
+                .map(|h| h.value.clone())
+        };
+        let original_size = header(ORIGINAL_SIZE_HEADER_NAME).and_then(|v| v.parse().ok());
+        let location = header("location");
         Ok(SyncResponse {
             status: response.status,
             body: response.body,
             original_size,
+            location,
         })
+    }
+
+    fn redirect(&mut self, endpoint: &str) -> Result<(), TransportError> {
+        let target =
+            base_url(endpoint).map_err(|err| TransportError::Redirect(err.to_string()))?;
+        // The host key travels with every request: never let a redirect downgrade TLS.
+        if self.base.starts_with("https://") && !target.starts_with("https://") {
+            return Err(TransportError::Redirect(format!(
+                "refusing to move from {} to insecure {target}",
+                self.base
+            )));
+        }
+        self.base = target;
+        Ok(())
     }
 }
 
@@ -396,15 +428,58 @@ fn map_client_error(
             MataFfiError::Network { message }
         }
         ClientError::Http {
-            status: 401 | 403,
-            message,
+            status: 401 | 403, ..
         } => MataFfiError::Auth {
-            message: format!("server rejected the credentials: {message}"),
+            message: "Login expired or rejected — sign in again".to_string(),
+        },
+        ClientError::Http { status, message } => MataFfiError::Sync {
+            message: http_summary(status, &message),
         },
         ClientError::Core(core) => core.into(),
         other => MataFfiError::Sync {
             message: other.to_string(),
         },
+    }
+}
+
+/// Longest server text shown to the user; error pages (nginx, proxies) can be kilobytes.
+const HTTP_SUMMARY_CHARS_MAX: usize = 200;
+
+/// A one-line, user-facing description of a failed sync request. Servers and proxies
+/// answer errors with HTML pages, which must not be dumped into the UI verbatim: keep the
+/// page's `<title>` (or its text), collapse whitespace and cap the length.
+pub(crate) fn http_summary(status: u16, body: &str) -> String {
+    if (500..600).contains(&status) {
+        return format!("Server error {status} — try again later");
+    }
+    let title = body
+        .find("<title>")
+        .and_then(|start| {
+            let rest = &body[start + "<title>".len()..];
+            rest.find("</title>").map(|end| &rest[..end])
+        });
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in title.unwrap_or(body).chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reason: String = collapsed.chars().take(HTTP_SUMMARY_CHARS_MAX).collect();
+    let ellipsis = if collapsed.chars().count() > HTTP_SUMMARY_CHARS_MAX { "…" } else { "" };
+    if reason.is_empty() {
+        format!("Server answered {status}")
+    } else if reason.starts_with(&status.to_string()) {
+        format!("Server answered {reason}{ellipsis}")
+    } else {
+        format!("Server answered {status}: {reason}{ellipsis}")
     }
 }
 
@@ -509,6 +584,7 @@ pub(crate) fn sync(
                     download_ok: !server_empty,
                 },
                 media_synced: false,
+                new_endpoint: t.new_endpoint(),
             });
         }
         Err(err) => return Err(map_client_error(err, cancel, t.failure.take())),
@@ -518,6 +594,7 @@ pub(crate) fn sync(
     Ok(SyncReport {
         collection,
         media_synced,
+        new_endpoint: t.new_endpoint(),
     })
 }
 
@@ -544,6 +621,7 @@ pub(crate) fn full_sync(
     Ok(SyncReport {
         collection: CollectionSyncOutcome::FullSynced { direction },
         media_synced,
+        new_endpoint: t.new_endpoint(),
     })
 }
 

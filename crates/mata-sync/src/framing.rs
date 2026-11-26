@@ -207,6 +207,9 @@ pub struct SyncResponse {
     pub body: Vec<u8>,
     /// Uncompressed length for successful responses (`anki-original-size`).
     pub original_size: Option<usize>,
+    /// `Location` of a redirect. AnkiWeb answers `meta` with 308 Permanent Redirect to move
+    /// an account to another sync host; transports must hand it back, not follow it.
+    pub location: Option<String>,
 }
 
 impl SyncResponse {
@@ -216,6 +219,7 @@ impl SyncResponse {
                 status: 200,
                 body,
                 original_size: Some(payload.len()),
+                location: None,
             },
             Err(err) => Self::error(&err),
         }
@@ -234,6 +238,7 @@ impl SyncResponse {
             status: err.status(),
             body: err.to_string().into_bytes(),
             original_size: None,
+            location: None,
         }
     }
 
