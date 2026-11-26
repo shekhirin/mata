@@ -1,0 +1,103 @@
+//! `/sync/*` and `/msync/*` HTTP front end: framing, authentication, routing
+//! to the user's worker. Collection and media work happens on that worker.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME, decode_body};
+use mata_sync::protocol::{HostKeyRequest, HostKeyResponse, parse_json};
+use mata_sync::{SYNC_DB_BYTES_MAX, SyncEndpoint, SyncError, SyncHeader, SyncResponse};
+
+use crate::accounts::Accounts;
+use crate::users::Users;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub accounts: Arc<Accounts>,
+    pub users: Arc<Users>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/sync/{method}", post(sync_handler))
+        .route("/msync/{method}", post(media_handler))
+        .route("/health", get(|| async { StatusCode::OK }))
+        // A full upload may carry an uncompressed collection of the maximum size.
+        .layer(DefaultBodyLimit::max(SYNC_DB_BYTES_MAX))
+        .with_state(state)
+}
+
+async fn sync_handler(
+    State(state): State<AppState>,
+    Path(method): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(state, &format!("sync/{method}"), &headers, body).await
+}
+
+async fn media_handler(
+    State(state): State<AppState>,
+    Path(method): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(state, &format!("msync/{method}"), &headers, body).await
+}
+
+fn to_http(resp: SyncResponse) -> Response {
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut out = (status, resp.body).into_response();
+    if let Some(size) = resp.original_size
+        && let Ok(value) = HeaderValue::from_str(&size.to_string())
+    {
+        out.headers_mut().insert(ORIGINAL_SIZE_HEADER_NAME, value);
+    }
+    out
+}
+
+async fn handle(state: AppState, path: &str, headers: &HeaderMap, body: Bytes) -> Response {
+    let Some(endpoint) = SyncEndpoint::from_path(path) else {
+        return (StatusCode::NOT_FOUND, format!("unknown endpoint /{path}")).into_response();
+    };
+    let header = match headers
+        .get(SYNC_HEADER_NAME)
+        .ok_or_else(|| SyncError::BadRequest("missing anki-sync header".to_string()))
+        .and_then(|raw| {
+            raw.to_str()
+                .map_err(|_| SyncError::BadRequest("anki-sync header is not ASCII".to_string()))
+        })
+        .and_then(SyncHeader::parse)
+    {
+        Ok(header) => header,
+        Err(err) => return to_http(SyncResponse::error(&err)),
+    };
+
+    if endpoint == SyncEndpoint::HostKey {
+        return to_http(SyncResponse::from_result(host_key(&state, &body).await));
+    }
+    if header.host_key.is_empty() {
+        return to_http(SyncResponse::error(&SyncError::Unauthorized));
+    }
+    let Some(username) = state.accounts.user_for_host_key(&header.host_key) else {
+        return to_http(SyncResponse::error(&SyncError::Forbidden));
+    };
+    let user = state.users.get(&username);
+    to_http(user.sync(endpoint, header, body.to_vec()).await)
+}
+
+async fn host_key(state: &AppState, body: &[u8]) -> Result<SyncResponse, SyncError> {
+    let body = decode_body(body, SyncEndpoint::HostKey.body_bytes_max())?;
+    let req: HostKeyRequest = parse_json(&body)?;
+    let accounts = Arc::clone(&state.accounts);
+    let key =
+        tokio::task::spawn_blocking(move || accounts.login_blocking(&req.username, &req.password))
+            .await
+            .map_err(|err| SyncError::Internal(format!("login task failed: {err}")))??;
+    Ok(SyncResponse::ok_json(&HostKeyResponse { key }))
+}

@@ -33,8 +33,8 @@ pub use sync_support::{
     ChunkCursor, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
     SanityCheckCounts, SyncCardRow, SyncChunkData, SyncConfigRow, SyncDeckConfigRow, SyncDeckRow,
     SyncFieldRow, SyncNoteRow, SyncNotetypeRow, SyncRevlogRow, SyncTagRow, SyncTemplateRow,
-    apply_changes, apply_chunk, apply_graves, compute_sanity_counts, export_sqlite_bytes,
+    apply_changes, apply_chunk, apply_chunk_from_peer, apply_graves, compute_sanity_counts, export_sqlite_bytes,
     extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
-    replace_from_sqlite_bytes,
+    mark_modified, mark_synced_as_server, record_graves, replace_from_sqlite_bytes,
 };
 pub use template::{RenderContext, TEMPLATE_DEPTH_MAX, TEMPLATE_OUTPUT_BYTES_MAX, render_template};

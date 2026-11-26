@@ -1,40 +1,29 @@
-use serde::{Deserialize, Serialize};
+//! Anki Sync v11 (`/sync/*`) and Media Sync (`/msync/*`): wire framing, the
+//! server-side session state machines, and a transport-agnostic client.
+//!
+//! Everything here is deterministic and sans-IO: time and randomness are
+//! injected, and network I/O goes through [`SyncTransport`], so `mata-sim` can
+//! drive real client/server code over a fault-injecting in-memory transport.
+
+pub mod auth;
+pub mod client;
+pub mod collection;
+pub mod error;
+pub mod framing;
+pub mod media;
+pub mod memory;
+pub mod protocol;
+pub mod server;
 
 /// Official Anki Sync protocol version supported by Mata client & server.
 pub const ANKI_SYNC_PROTOCOL_VERSION: u32 = 11;
 
-/// Maximum uncompressed sync chunk payload size (4 MiB).
-pub const SYNC_CHUNK_BYTES_MAX: usize = 4 * 1024 * 1024;
+pub use mata_core::{SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX};
 
-/// Lifecycle state machine for an Anki Sync v11 session.
-/// Each variant carries only the data valid in that phase.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SyncSession {
-    Idle,
-    Authenticated {
-        host_key: String,
-    },
-    MetaExchanged {
-        host_key: String,
-        server_usn: i64,
-        client_usn: i64,
-        server_mod_ms: i64,
-        client_mod_ms: i64,
-    },
-    Chunking {
-        host_key: String,
-        session_key: String,
-        chunks_applied: u32,
-    },
-    SanityChecking {
-        host_key: String,
-        session_key: String,
-    },
-    Finished {
-        new_usn: i64,
-        synced_mod_ms: i64,
-    },
-    Aborted {
-        reason: String,
-    },
-}
+pub use auth::{AccountRegistry, RegistrationPolicy};
+pub use client::{SyncClient, SyncOutcome, SyncTransport, TransportError};
+pub use collection::CollectionSyncServer;
+pub use error::{SyncError, SyncResult};
+pub use framing::{SyncEndpoint, SyncHeader, SyncRequest, SyncResponse};
+pub use media::MediaIndex;
+pub use server::{UserContext, UserSyncState};

@@ -22,6 +22,7 @@ pub fn run_seed_sweep(seed_count: u64) -> Result<(), String> {
         run_review_undo_rwkv_scenario(seed)?;
         run_search_parity_scenario(seed)?;
         run_sync_delta_sanity_scenario(seed)?;
+        crate::sync_dst::run_multi_device_sync(seed)?;
     }
     Ok(())
 }
@@ -220,6 +221,9 @@ pub fn run_canaries() -> Result<(), String> {
     canary_undo_empty_rejected()?;
     canary_search_depth_bound()?;
     canary_sync_sanity_mismatch_detected()?;
+    canary_sync_swallowed_chunk_detected()?;
+    canary_sync_usn_regression_detected()?;
+    canary_sync_stale_finish_rejected()?;
     canary_apkg_zstd_bomb()?;
     canary_apkg_corrupt_media_sha1()?;
     Ok(())
@@ -905,4 +909,110 @@ fn canary_apkg_corrupt_media_sha1() -> Result<(), String> {
             "canary_apkg_corrupt_media_sha1 failed: expected InvalidInput, got {other:?}"
         )),
     }
+}
+
+/// A network that acknowledges `applyChunk` without delivering it loses data;
+/// the multi-device DST must notice (sanityCheck2 or convergence check).
+fn canary_sync_swallowed_chunk_detected() -> Result<(), String> {
+    use crate::sync_dst::{FaultRates, Mutation, run_scenario};
+    match run_scenario(1, FaultRates::NONE, Mutation::SwallowApplyChunk) {
+        Err(_) => Ok(()),
+        Ok(_) => Err("canary_sync_swallowed_chunk_detected failed: lost chunks went unnoticed".to_string()),
+    }
+}
+
+fn sim_collection_with_note(clock: &DeterministicClock, seed: u64) -> Result<Collection, String> {
+    let mut rng = DeterministicRng::from_seed(seed);
+    let mut col = Collection::open_in_memory(clock).map_err(|e| e.to_string())?;
+    let nt = col
+        .create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            clock,
+        )
+        .map_err(|e| e.to_string())?;
+    col.add_note(
+        &NewNote {
+            deck_id: 1,
+            notetype_id: nt.id,
+            fields: &["word".to_string(), "def".to_string()],
+            tags: &[],
+            allow_duplicate: false,
+        },
+        clock,
+        &mut rng,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(col)
+}
+
+/// A server whose usn moves backwards (restored from backup) must force a
+/// full sync instead of silently skipping rows the client thinks it has.
+fn canary_sync_usn_regression_detected() -> Result<(), String> {
+    use mata_sync::client::{ClientError, SyncClient};
+    use mata_sync::memory::InMemorySyncServer;
+
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut server = InMemorySyncServer::new(clock.clone(), 77, 1);
+    let mut rng = DeterministicRng::from_seed(78);
+    let client = SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
+    let mut col = sim_collection_with_note(&clock, 79)?;
+    client.full_upload(&mut server, &mut col).map_err(|e| e.to_string())?;
+    col.create_deck("Bump", &clock).map_err(|e| e.to_string())?;
+    client
+        .sync(&mut server, &mut col, &clock, &mut rng)
+        .map_err(|e| format!("canary_sync_usn_regression_detected setup sync: {e}"))?;
+
+    // Inject the regression: rewind the server's usn to 0.
+    let user = server.user_mut("canary").map_err(|e| e.to_string())?;
+    mark_synced(&mut user.col, 0, 1_700_000_000_000).map_err(|e| e.to_string())?;
+    match client.sync(&mut server, &mut col, &clock, &mut rng) {
+        Err(ClientError::FullSyncRequired { .. }) => Ok(()),
+        other => Err(format!(
+            "canary_sync_usn_regression_detected failed: regressed server usn accepted: {other:?}"
+        )),
+    }
+}
+
+/// A replayed `/sync/finish` from a completed session must be rejected (409),
+/// never committing anything a second time.
+fn canary_sync_stale_finish_rejected() -> Result<(), String> {
+    use mata_sync::framing::encode_body;
+    use mata_sync::memory::InMemorySyncServer;
+    use mata_sync::{SyncClient, SyncEndpoint, SyncHeader, SyncRequest};
+
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut server = InMemorySyncServer::new(clock.clone(), 91, 1);
+    let client = SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
+    let mut col = sim_collection_with_note(&clock, 92)?;
+    client.full_upload(&mut server, &mut col).map_err(|e| e.to_string())?;
+
+    let request = |endpoint, body: &[u8]| -> Result<SyncRequest, String> {
+        Ok(SyncRequest {
+            endpoint,
+            header: Some(SyncHeader::new(client.host_key(), "canary", "stale-session")),
+            body: encode_body(body).map_err(|e| e.to_string())?,
+        })
+    };
+    let start = server.handle(request(SyncEndpoint::Start, br#"{"minUsn":0}"#)?);
+    let finish = server.handle(request(SyncEndpoint::Finish, b"{}")?);
+    let replay = server.handle(request(SyncEndpoint::Finish, b"{}")?);
+    if start.status != 200 || finish.status != 200 {
+        return Err(format!(
+            "canary_sync_stale_finish_rejected setup failed: start {} finish {}",
+            start.status, finish.status
+        ));
+    }
+    if replay.status != 409 {
+        return Err(format!(
+            "canary_sync_stale_finish_rejected failed: replayed finish answered {}",
+            replay.status
+        ));
+    }
+    Ok(())
 }

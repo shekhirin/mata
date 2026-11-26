@@ -1,0 +1,213 @@
+//! Sans-IO request handler for one user's `/sync/*` and `/msync/*` traffic.
+//!
+//! The HTTP server (and the simulator's in-memory transport) authenticate the
+//! host key, then hand the framed request to the user's [`UserSyncState`] on
+//! the worker that owns that user's collection and media folder.
+
+use mata_core::{Clock, Collection, MediaStore, Rng, SanityCheckCounts, mark_modified};
+use serde_json::Value;
+
+use crate::collection::{CollectionSyncServer, change_counter};
+use crate::error::{SyncError, SyncResult};
+use crate::framing::{SyncEndpoint, SyncHeader, SyncResponse, decode_body};
+use crate::media::{
+    MEDIA_FILES_PER_ZIP_MAX, MediaIndex, unzip_uploaded_changes, validate_sync_media_filename,
+    zip_files_for_download,
+};
+use crate::protocol::{
+    MEDIA_SANITY_FAILED, MEDIA_SANITY_OK, MediaBeginData, MediaBeginResponse, MediaChangesResponse,
+    MediaDownloadRequest, MediaResult, MediaSanityResponse, MediaUploadData, MetaRequest,
+    StartRequest, integer_field, parse_json, parse_object,
+};
+
+/// Everything a user's sync request may touch, borrowed from the owning worker.
+pub struct UserContext<'a> {
+    pub col: &'a mut Collection,
+    pub media: &'a mut dyn MediaStore,
+    pub clock: &'a dyn Clock,
+    pub rng: &'a mut dyn Rng,
+}
+
+/// Per-user sync state: the collection session machine and the media index.
+pub struct UserSyncState {
+    pub collection: CollectionSyncServer,
+    pub media_index: MediaIndex,
+}
+
+impl UserSyncState {
+    pub fn new(media_index: MediaIndex) -> Self {
+        Self {
+            collection: CollectionSyncServer::new(),
+            media_index,
+        }
+    }
+
+    /// Runs a write that bypasses sync (e.g. an AnkiConnect request). If it
+    /// changed the collection, an in-flight session's working copy is stale and
+    /// is dropped, like upstream aborting a sync on any collection access.
+    ///
+    /// The collection's modification stamp is also advanced: devices skip a
+    /// sync when stamps match, and not every local write bumps it.
+    pub fn run_local_op<T>(
+        &mut self,
+        col: &mut Collection,
+        clock: &dyn Clock,
+        op: impl FnOnce(&mut Collection) -> T,
+    ) -> SyncResult<T> {
+        let before = change_counter(col);
+        let out = op(col);
+        if change_counter(col) != before {
+            self.collection.abort();
+            mark_modified(col, clock.now_epoch_ms())?;
+        }
+        Ok(out)
+    }
+
+    /// Handles an authenticated request. `header.host_key` must already have
+    /// been verified to belong to this user.
+    pub fn handle(
+        &mut self,
+        ctx: UserContext<'_>,
+        endpoint: SyncEndpoint,
+        header: &SyncHeader,
+        raw_body: &[u8],
+    ) -> SyncResponse {
+        SyncResponse::from_result(self.handle_inner(ctx, endpoint, header, raw_body))
+    }
+
+    fn handle_inner(
+        &mut self,
+        ctx: UserContext<'_>,
+        endpoint: SyncEndpoint,
+        header: &SyncHeader,
+        raw_body: &[u8],
+    ) -> SyncResult<SyncResponse> {
+        let body = decode_body(raw_body, endpoint.body_bytes_max())?;
+        let skey = header.session_key.as_str();
+        let col = ctx.col;
+        let null = Value::Null;
+        Ok(match endpoint {
+            SyncEndpoint::HostKey => {
+                return Err(SyncError::BadRequest(
+                    "hostKey is answered by the account layer".to_string(),
+                ));
+            }
+            SyncEndpoint::Meta => {
+                let req: MetaRequest = parse_json(&body)?;
+                let media_usn = self.media_index.last_usn()?;
+                let meta = self
+                    .collection
+                    .meta(col, &req, skey, media_usn, ctx.clock)?;
+                SyncResponse::ok_json(&meta)
+            }
+            SyncEndpoint::Start => {
+                let req = StartRequest::from_json(&body)?;
+                let resp = self.collection.start(col, req, skey, ctx.clock, ctx.rng)?;
+                SyncResponse::ok_json(&resp)
+            }
+            SyncEndpoint::ApplyGraves => {
+                self.collection.apply_graves(skey, &parse_json(&body)?)?;
+                SyncResponse::ok_json(&null)
+            }
+            SyncEndpoint::ApplyChanges => {
+                let theirs = self.collection.apply_changes(skey, parse_json(&body)?)?;
+                SyncResponse::ok_json(&theirs)
+            }
+            SyncEndpoint::Chunk => {
+                // The server tracks the cursor; the body only has to be JSON.
+                let _: Value = parse_json(&body)?;
+                SyncResponse::ok_json(&self.collection.chunk(skey)?)
+            }
+            SyncEndpoint::ApplyChunk => {
+                self.collection.apply_chunk(skey, parse_json(&body)?)?;
+                SyncResponse::ok_json(&null)
+            }
+            SyncEndpoint::SanityCheck2 => {
+                let client: SanityCheckCounts = parse_json(&body)?;
+                SyncResponse::ok_json(&self.collection.sanity_check(skey, client, ctx.clock)?)
+            }
+            SyncEndpoint::Finish => {
+                let _: Value = parse_json(&body)?;
+                SyncResponse::ok_json(&self.collection.finish(col, skey, ctx.clock)?)
+            }
+            SyncEndpoint::Abort => {
+                self.collection.abort();
+                SyncResponse::ok_json(&null)
+            }
+            SyncEndpoint::Upload => {
+                self.collection.upload(col, &body)?;
+                // The legacy protocol expects this exact bare string.
+                SyncResponse::ok(b"OK")
+            }
+            SyncEndpoint::Download => SyncResponse::ok(&self.collection.download(col)?),
+            SyncEndpoint::MediaBegin => {
+                self.media_index.reconcile(ctx.media)?;
+                let usn = self.media_index.last_usn()?;
+                SyncResponse::ok_json(&MediaBeginResponse {
+                    data: MediaBeginData {
+                        usn,
+                        host_key: header.host_key.clone(),
+                    },
+                    err: String::new(),
+                    usn,
+                    host_key: header.host_key.clone(),
+                })
+            }
+            SyncEndpoint::MediaChanges => {
+                let req = parse_object(&body)?;
+                let last_usn = integer_field(&req, &["lastUsn", "last_usn"])?.unwrap_or(0);
+                self.media_index.reconcile(ctx.media)?;
+                let changes = self.media_index.changes_since(last_usn)?;
+                SyncResponse::ok_json(&MediaChangesResponse {
+                    data: changes.clone(),
+                    err: String::new(),
+                    changes,
+                })
+            }
+            SyncEndpoint::MediaUploadChanges => {
+                let changes = unzip_uploaded_changes(&body)?;
+                self.media_index.reconcile(ctx.media)?;
+                let (processed, usn) = self.media_index.apply_upload(ctx.media, &changes)?;
+                SyncResponse::ok_json(&MediaResult {
+                    data: MediaUploadData(processed, usn),
+                    err: String::new(),
+                })
+            }
+            SyncEndpoint::MediaDownloadFiles => {
+                let req: MediaDownloadRequest = parse_json(&body)?;
+                if req.files.len() > MEDIA_FILES_PER_ZIP_MAX {
+                    return Err(SyncError::BadRequest(format!(
+                        "at most {MEDIA_FILES_PER_ZIP_MAX} files per download"
+                    )));
+                }
+                let mut files = Vec::with_capacity(req.files.len());
+                for fname in req.files {
+                    validate_sync_media_filename(&fname)?;
+                    let data = ctx
+                        .media
+                        .get_media(&fname)?
+                        .ok_or_else(|| SyncError::NotFound(format!("media file {fname}")))?;
+                    files.push((fname, data));
+                }
+                SyncResponse::ok(&zip_files_for_download(&files)?)
+            }
+            SyncEndpoint::MediaSanity => {
+                let req = parse_object(&body)?;
+                let local = integer_field(&req, &["local", "count", "local_count"])?
+                    .ok_or_else(|| SyncError::BadRequest("missing local file count".to_string()))?;
+                self.media_index.reconcile(ctx.media)?;
+                let ok = u64::try_from(local).ok() == Some(self.media_index.nonempty_count()?);
+                SyncResponse::ok_json(&MediaSanityResponse {
+                    data: if ok {
+                        MEDIA_SANITY_OK
+                    } else {
+                        MEDIA_SANITY_FAILED
+                    }
+                    .to_string(),
+                    err: String::new(),
+                    ok,
+                })
+            }
+        })
+    }
+}

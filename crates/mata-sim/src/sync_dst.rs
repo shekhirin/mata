@@ -1,0 +1,678 @@
+//! Multi-device Sync v11 + Media Sync DST.
+//!
+//! Several devices sync their own collections through the server's real
+//! request path (`mata_sync::memory::InMemorySyncServer`) over a
+//! fault-injecting [`SyncTransport`]: dropped requests and responses,
+//! duplicated deliveries, stale replays of session requests, and server
+//! restarts that lose in-flight sessions. The server's collection is also
+//! written through the AnkiConnect dispatcher, and devices interleave reviews
+//! and LIFO undo with syncs. Every seed must converge to identical state.
+
+use std::fmt::Write as _;
+
+use mata_ankiconnect::{
+    AnkiConnectConfig, AnkiConnectContext, AnkiConnectDispatcher, AnkiConnectRequest,
+    MockMediaSourceFetcher,
+};
+use mata_core::collection::TemplateSpec;
+use mata_core::{
+    Clock, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MediaStore,
+    NewNote, ReviewCommit, Rng,
+};
+use mata_sync::client::{ClientError, ClientMediaState, SyncClient, SyncTransport, TransportError};
+use mata_sync::collection::{CLOCK_SKEW_SECS_MAX, read_markers};
+use mata_sync::memory::InMemorySyncServer;
+use mata_sync::{SyncEndpoint, SyncRequest, SyncResponse};
+
+const USER: &str = "sim";
+const PASSWORD: &str = "sim-password";
+const CLIENT_VERSION: &str = "mata-sim";
+/// The DST exercises the protocol, not the KDF; one PBKDF2 round keeps it fast.
+const SIM_PASSWORD_ITERATIONS: u32 = 1;
+const DEVICES: usize = 3;
+const ROUNDS: usize = 36;
+/// Retries per sync under faults before the network is healed.
+const SYNC_ATTEMPTS_MAX: usize = 10;
+/// Simulated time per operation. Device clocks carry distinct millisecond
+/// offsets below this step, so their timestamp-derived ids never collide.
+const STEP_MS: i64 = 1_000;
+const BASE_MS: i64 = 1_700_000_000_000;
+const MS_PER_SEC: i64 = 1_000;
+/// Trailing trace lines included in a failure report.
+const TRACE_TAIL_LINES: usize = 80;
+
+/// Per-mille probabilities of each fault per request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaultRates {
+    pub drop_request: u64,
+    pub drop_response: u64,
+    pub duplicate: u64,
+    pub stale_replay: u64,
+    pub server_restart: u64,
+}
+
+impl FaultRates {
+    pub const NONE: Self = Self {
+        drop_request: 0,
+        drop_response: 0,
+        duplicate: 0,
+        stale_replay: 0,
+        server_restart: 0,
+    };
+    pub const HOSTILE: Self = Self {
+        drop_request: 50,
+        drop_response: 50,
+        duplicate: 40,
+        stale_replay: 60,
+        server_restart: 15,
+    };
+}
+
+fn roll(rng: &mut DeterministicRng, per_mille: u64) -> bool {
+    per_mille > 0 && rng.next_range_u64(1000) < per_mille
+}
+
+/// Requests that are safe to deliver again later: they are guarded by a
+/// session key or are read-only. Full uploads/downloads and media uploads are
+/// state-replacing and are never replayed (no client resends those either).
+fn replayable(endpoint: SyncEndpoint) -> bool {
+    !matches!(
+        endpoint,
+        SyncEndpoint::HostKey
+            | SyncEndpoint::Upload
+            | SyncEndpoint::Download
+            | SyncEndpoint::MediaUploadChanges
+    )
+}
+
+/// Which deliberate defect a canary run injects into the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mutation {
+    None,
+    /// Acknowledges `applyChunk` without delivering it (silent data loss).
+    SwallowApplyChunk,
+}
+
+pub struct FaultyNetwork<'a> {
+    pub server: &'a mut InMemorySyncServer,
+    pub rng: &'a mut DeterministicRng,
+    pub rates: FaultRates,
+    pub mutation: Mutation,
+    stale: Option<SyncRequest>,
+    /// Event log, reported only when a scenario fails.
+    pub trace: &'a mut Vec<String>,
+}
+
+impl<'a> FaultyNetwork<'a> {
+    pub fn new(
+        server: &'a mut InMemorySyncServer,
+        rng: &'a mut DeterministicRng,
+        rates: FaultRates,
+        mutation: Mutation,
+        trace: &'a mut Vec<String>,
+    ) -> Self {
+        Self {
+            server,
+            rng,
+            rates,
+            mutation,
+            stale: None,
+            trace,
+        }
+    }
+}
+
+impl SyncTransport for FaultyNetwork<'_> {
+    fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+        let skey = request
+            .header
+            .as_ref()
+            .map(|h| h.session_key.chars().take(6).collect::<String>())
+            .unwrap_or_default();
+        let label = format!("{} s={skey}", request.endpoint.path());
+        if self.mutation == Mutation::SwallowApplyChunk
+            && request.endpoint == SyncEndpoint::ApplyChunk
+        {
+            return Ok(SyncResponse::ok(b"null"));
+        }
+        if roll(self.rng, self.rates.server_restart) {
+            self.trace.push("  server restart".to_string());
+            self.server.restart();
+        }
+        if roll(self.rng, self.rates.stale_replay)
+            && let Some(old) = self.stale.take()
+        {
+            let status = self.server.handle(old.clone()).status;
+            self.trace.push(format!(
+                "  stale replay {} -> {status}",
+                old.endpoint.path()
+            ));
+        }
+        if replayable(request.endpoint) && roll(self.rng, self.rates.stale_replay) {
+            self.stale = Some(request.clone());
+        }
+        if roll(self.rng, self.rates.drop_request) {
+            self.trace.push(format!("  {label}: request dropped"));
+            return Err(TransportError::Disconnected("request dropped".to_string()));
+        }
+        let mut response = self.server.handle(request.clone());
+        if roll(self.rng, self.rates.duplicate) {
+            self.trace.push(format!(
+                "  {label}: duplicated (first -> {})",
+                response.status
+            ));
+            response = self.server.handle(request);
+        }
+        if roll(self.rng, self.rates.drop_response) {
+            self.trace
+                .push(format!("  {label}: -> {} response lost", response.status));
+            return Err(TransportError::Disconnected("response lost".to_string()));
+        }
+        self.trace
+            .push(format!("  {label}: -> {}", response.status));
+        Ok(response)
+    }
+}
+
+struct Device {
+    col: Collection,
+    clock: DeterministicClock,
+    skew_ms: i64,
+    rng: DeterministicRng,
+    client: Option<SyncClient>,
+    media: InMemoryMediaStore,
+    media_state: ClientMediaState,
+    notetype_id: i64,
+    reviewed_since_sync: bool,
+}
+
+struct World {
+    clock: DeterministicClock,
+    server: InMemorySyncServer,
+    net_rng: DeterministicRng,
+    op_rng: DeterministicRng,
+    devices: Vec<Device>,
+    rates: FaultRates,
+    mutation: Mutation,
+    words: u64,
+    trace: Vec<String>,
+}
+
+fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
+    move |e| format!("{ctx}: {e}")
+}
+
+impl World {
+    fn new(seed: u64, rates: FaultRates, mutation: Mutation) -> Result<Self, String> {
+        let clock = DeterministicClock::new(BASE_MS);
+        let server = InMemorySyncServer::new(clock.clone(), seed ^ 0x5eed, SIM_PASSWORD_ITERATIONS);
+        let mut devices = Vec::with_capacity(DEVICES);
+        for idx in 0..DEVICES {
+            // Distinct sub-step offsets (never 0, which is the server's). Anki ids
+            // are millisecond timestamps bumped past the largest id seen, so a
+            // device lagging whole seconds behind would mint ids that collide
+            // with peers' in this frozen-clock world; large skew is covered by
+            // `check_clock_skew_refused` instead.
+            let idx_i64 = i64::try_from(idx).map_err(err("device index"))?;
+            let skew_ms = (idx_i64 + 1) * 10;
+            let device_clock = DeterministicClock::new(clock.now_epoch_ms() + skew_ms);
+            devices.push(Device {
+                col: Collection::open_in_memory(&device_clock).map_err(err("open device"))?,
+                clock: device_clock,
+                skew_ms,
+                rng: DeterministicRng::from_seed(seed.wrapping_mul(31).wrapping_add(idx as u64)),
+                client: None,
+                media: InMemoryMediaStore::new(),
+                media_state: ClientMediaState::default(),
+                notetype_id: 0,
+                reviewed_since_sync: false,
+            });
+        }
+        Ok(Self {
+            clock,
+            server,
+            net_rng: DeterministicRng::from_seed(seed ^ 0xfa17),
+            op_rng: DeterministicRng::from_seed(seed ^ 0x0b5),
+            devices,
+            rates,
+            mutation,
+            words: 0,
+            trace: Vec::new(),
+        })
+    }
+
+    fn tick(&mut self) {
+        self.clock.advance_ms(STEP_MS);
+        self.server.clock = self.clock.clone();
+        for dev in &mut self.devices {
+            dev.clock = DeterministicClock::new(self.clock.now_epoch_ms() + dev.skew_ms);
+        }
+    }
+
+    fn next_word(&mut self) -> String {
+        self.words += 1;
+        format!("w{}", self.words)
+    }
+
+    /// Runs `op` under faults, retrying; then once more on a healed network,
+    /// where it must succeed.
+    fn with_retries<T>(
+        &mut self,
+        idx: usize,
+        what: &str,
+        mut op: impl FnMut(&mut Device, &mut dyn SyncTransport) -> Result<T, ClientError>,
+    ) -> Result<T, String> {
+        let Self {
+            server,
+            net_rng,
+            devices,
+            rates,
+            mutation,
+            trace,
+            ..
+        } = self;
+        trace.push(format!("device {idx} {what}"));
+        let dev = &mut devices[idx];
+        for _ in 0..SYNC_ATTEMPTS_MAX {
+            let mut net = FaultyNetwork::new(server, net_rng, *rates, *mutation, trace);
+            match op(dev, &mut net) {
+                Ok(v) => return Ok(v),
+                Err(ClientError::Refused(msg)) => return Err(format!("{what}: refused: {msg}")),
+                Err(ClientError::FullSyncRequired { .. }) => {
+                    return Err(format!("{what}: unexpected full sync requirement"));
+                }
+                Err(_) => continue,
+            }
+        }
+        let mut net = FaultyNetwork::new(server, net_rng, FaultRates::NONE, *mutation, trace);
+        op(dev, &mut net).map_err(|e| format!("device {idx} {what} on healed network: {e:?}"))
+    }
+
+    fn setup(&mut self) -> Result<(), String> {
+        for idx in 0..DEVICES {
+            let client = self.with_retries(idx, "login", |_, net| {
+                SyncClient::login(net, USER, PASSWORD, CLIENT_VERSION)
+            })?;
+            self.devices[idx].client = Some(client);
+        }
+
+        let dev0 = &mut self.devices[0];
+        let nt = dev0
+            .col
+            .create_notetype(
+                "Basic",
+                &["Front".to_string(), "Back".to_string()],
+                &[TemplateSpec {
+                    name: "Card 1".to_string(),
+                    qfmt: "{{Front}}".to_string(),
+                    afmt: "{{Back}}".to_string(),
+                }],
+                &dev0.clock,
+            )
+            .map_err(err("create notetype"))?;
+        dev0.notetype_id = nt.id;
+        for _ in 0..2 {
+            let word = self.next_word();
+            self.add_note(0, &word)?;
+            self.tick();
+        }
+        self.with_retries(0, "full upload", |dev, net| {
+            let client = dev.client.as_ref().ok_or(ClientError::MediaSanityFailed)?;
+            client.full_upload(net, &mut dev.col)
+        })?;
+        for idx in 1..DEVICES {
+            self.with_retries(idx, "full download", |dev, net| {
+                let client = dev.client.as_ref().ok_or(ClientError::MediaSanityFailed)?;
+                client.full_download(net, &mut dev.col)
+            })?;
+            self.devices[idx].notetype_id = nt.id;
+        }
+        Ok(())
+    }
+
+    fn add_note(&mut self, idx: usize, word: &str) -> Result<(), String> {
+        let dev = &mut self.devices[idx];
+        let fields = vec![word.to_string(), format!("dev{idx}")];
+        dev.col
+            .add_note(
+                &NewNote {
+                    deck_id: 1,
+                    notetype_id: dev.notetype_id,
+                    fields: &fields,
+                    tags: &[],
+                    allow_duplicate: true,
+                },
+                &dev.clock,
+                &mut dev.rng,
+            )
+            .map_err(err("add note"))?;
+        Ok(())
+    }
+
+    fn random_id(&mut self, idx: usize, sql: &str) -> Result<Option<i64>, String> {
+        let ids: Vec<i64> = {
+            let conn = self.devices[idx].col.anki_connection();
+            let mut stmt = conn.prepare(sql).map_err(err("prepare"))?;
+            let rows = stmt.query_map([], |r| r.get(0)).map_err(err("query"))?;
+            rows.collect::<Result<_, _>>().map_err(err("rows"))?
+        };
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let pick = self.op_rng.next_range_u64(ids.len() as u64);
+        Ok(usize::try_from(pick).ok().and_then(|i| ids.get(i).copied()))
+    }
+
+    fn review(&mut self, idx: usize, undo: bool) -> Result<(), String> {
+        let Some(card_id) = self.random_id(idx, "SELECT id FROM cards ORDER BY id")? else {
+            return Ok(());
+        };
+        let dev = &mut self.devices[idx];
+        let card = dev
+            .col
+            .get_card(card_id)
+            .map_err(err("get card"))?
+            .ok_or("card vanished")?;
+        dev.col
+            .commit_review(
+                ReviewCommit {
+                    card_id,
+                    now_epoch_ms: dev.clock.now_epoch_ms(),
+                    ease: 3,
+                    rev_type: 1,
+                    time_ms: 1_000,
+                    next_card_type: 2,
+                    next_queue: 2,
+                    next_due: card.due + 1,
+                    next_ivl: card.ivl + 1,
+                    next_factor: 2_500,
+                    next_reps: card.reps + 1,
+                    next_lapses: card.lapses,
+                    next_left: 0,
+                },
+                None,
+            )
+            .map_err(err("commit review"))?;
+        dev.reviewed_since_sync = true;
+        if undo {
+            let undone = dev.col.undo_last_review().map_err(err("undo"))?;
+            if undone.restored_card.id != card_id || undone.restored_card.reps != card.reps {
+                return Err(format!(
+                    "LIFO undo restored card {} (reps {}), expected {card_id} (reps {})",
+                    undone.restored_card.id, undone.restored_card.reps, card.reps
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn server_ankiconnect_add(&mut self) -> Result<(), String> {
+        let word = self.next_word();
+        let InMemorySyncServer {
+            clock, rng, users, ..
+        } = &mut self.server;
+        let Some(user) = users.get_mut(USER) else {
+            return Ok(());
+        };
+        let req = AnkiConnectRequest::from_value(
+            &serde_json::json!({
+                "action": "addNote",
+                "version": 6,
+                "params": {"note": {
+                    "deckName": "Default",
+                    "modelName": "Basic",
+                    "fields": {"Front": word, "Back": "server"},
+                    "options": {"allowDuplicate": true}
+                }}
+            }),
+            None,
+        )
+        .map_err(err("ankiconnect request"))?;
+        let fetcher = MockMediaSourceFetcher::new();
+        let config = AnkiConnectConfig::default();
+        let media = &mut user.media;
+        let resp = user
+            .sync
+            .run_local_op(&mut user.col, &*clock, |col| {
+                let mut ctx = AnkiConnectContext {
+                    col,
+                    media,
+                    clock: &*clock,
+                    rng,
+                    fetcher: &fetcher,
+                    gui_hooks: None,
+                    sync_trigger: None,
+                    config: &config,
+                };
+                AnkiConnectDispatcher::dispatch(&mut ctx, &req, None)
+            })
+            .map_err(err("ankiconnect local op"))?;
+        match resp.error {
+            None => Ok(()),
+            Some(e) => Err(format!("server AnkiConnect addNote failed: {e}")),
+        }
+    }
+
+    fn sync(&mut self, idx: usize) -> Result<(), String> {
+        self.with_retries(idx, "sync", |dev, net| {
+            let client = dev.client.as_ref().ok_or(ClientError::MediaSanityFailed)?;
+            client.sync(net, &mut dev.col, &dev.clock, &mut dev.rng)
+        })?;
+        let dev = &mut self.devices[idx];
+        // A sync is a hard undo boundary: reviews that reached peers can no
+        // longer be retracted locally.
+        if dev.reviewed_since_sync && dev.col.undo_last_review().is_ok() {
+            return Err(format!(
+                "device {idx}: undo succeeded across a sync boundary"
+            ));
+        }
+        dev.reviewed_since_sync = false;
+        self.with_retries(idx, "media sync", |dev, net| {
+            let client = dev.client.as_ref().ok_or(ClientError::MediaSanityFailed)?;
+            client.sync_media(net, &mut dev.media, &mut dev.media_state)
+        })
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        self.tick();
+        let idx =
+            usize::try_from(self.op_rng.next_range_u64(DEVICES as u64)).map_err(err("idx"))?;
+        let op = self.op_rng.next_range_u64(10);
+        self.trace.push(format!("op {op} device {idx}"));
+        match op {
+            0 | 1 => {
+                let word = self.next_word();
+                self.add_note(idx, &word)
+            }
+            2 => {
+                if let Some(nid) = self.random_id(idx, "SELECT id FROM notes ORDER BY id")? {
+                    let word = self.next_word();
+                    let dev = &mut self.devices[idx];
+                    dev.col
+                        .update_note_fields(nid, &[word, format!("edit{idx}")], &dev.clock)
+                        .map_err(err("edit note"))?;
+                }
+                Ok(())
+            }
+            3 => {
+                if let Some(nid) = self.random_id(idx, "SELECT id FROM notes ORDER BY id")? {
+                    self.trace.push(format!("  delete note {nid}"));
+                    let dev = &mut self.devices[idx];
+                    dev.col
+                        .delete_notes(&[nid], &dev.clock)
+                        .map_err(err("delete note"))?;
+                }
+                Ok(())
+            }
+            4 => {
+                let undo = self.op_rng.next_range_u64(3) == 0;
+                self.review(idx, undo)
+            }
+            5 => self.server_ankiconnect_add(),
+            6 => {
+                let n = self.op_rng.next_range_u64(4);
+                let dev = &mut self.devices[idx];
+                let fname = format!("m{n}.mp3");
+                if dev.media.get_media(&fname).map_err(err("media"))?.is_some()
+                    && n.is_multiple_of(2)
+                {
+                    dev.media
+                        .delete_media(&fname)
+                        .map_err(err("media delete"))?;
+                } else {
+                    let data = format!("dev{idx}-{}", self.words);
+                    dev.media
+                        .put_media(&fname, data.as_bytes())
+                        .map_err(err("media put"))?;
+                }
+                Ok(())
+            }
+            _ => self.sync(idx),
+        }
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        self.setup()?;
+        for _ in 0..ROUNDS {
+            self.step()?;
+        }
+        self.converge()
+    }
+
+    /// Heals the network and syncs everyone until changes have propagated.
+    fn converge(&mut self) -> Result<(), String> {
+        self.rates = FaultRates::NONE;
+        for _ in 0..2 {
+            for idx in 0..DEVICES {
+                self.tick();
+                self.sync(idx)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stable textual fingerprint of a collection's synced content.
+pub fn fingerprint(col: &Collection) -> Result<String, String> {
+    let conn = col.anki_connection();
+    let mut out = String::new();
+    for (label, sql) in [
+        (
+            "notes",
+            "SELECT id || ':' || guid || ':' || mid || ':' || flds || ':' || tags FROM notes ORDER BY id",
+        ),
+        (
+            "cards",
+            "SELECT id || ':' || nid || ':' || did || ':' || ord || ':' || type || ':' || queue || ':' || due || ':' || ivl || ':' || reps FROM cards ORDER BY id",
+        ),
+        (
+            "revlog",
+            "SELECT id || ':' || cid || ':' || ease FROM revlog ORDER BY id",
+        ),
+        ("decks", "SELECT id || ':' || name FROM decks ORDER BY id"),
+        (
+            "notetypes",
+            "SELECT id || ':' || name FROM notetypes ORDER BY id",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).map_err(err("fingerprint"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err("fingerprint"))?;
+        let _ = write!(out, "[{label}]");
+        for row in rows {
+            let _ = write!(out, "{};", row.map_err(err("fingerprint row"))?);
+        }
+    }
+    Ok(out)
+}
+
+fn media_fingerprint(store: &dyn MediaStore) -> Result<String, String> {
+    let mut out = String::new();
+    for name in store.list_media().map_err(err("list media"))? {
+        let data = store
+            .get_media(&name)
+            .map_err(err("get media"))?
+            .unwrap_or_default();
+        let _ = write!(out, "{name}={};", String::from_utf8_lossy(&data));
+    }
+    Ok(out)
+}
+
+/// Runs one seeded multi-device scenario; returns the converged fingerprint.
+pub fn run_scenario(seed: u64, rates: FaultRates, mutation: Mutation) -> Result<String, String> {
+    let mut world = World::new(seed, rates, mutation)?;
+    let outcome = world.run();
+    if let Err(e) = outcome {
+        let tail = world.trace.len().saturating_sub(TRACE_TAIL_LINES);
+        return Err(format!(
+            "seed {seed}: {e}\nlast events:\n{}",
+            world.trace[tail..].join("\n")
+        ));
+    }
+
+    let server_user = world
+        .server
+        .users
+        .get(USER)
+        .ok_or("server has no collection for the sim user")?;
+    let expected = fingerprint(&server_user.col)?;
+    let expected_media = media_fingerprint(&server_user.media)?;
+    for (idx, dev) in world.devices.iter().enumerate() {
+        let got = fingerprint(&dev.col)?;
+        if got != expected {
+            return Err(format!(
+                "seed {seed}: device {idx} diverged from server\n device: {got}\n server: {expected}"
+            ));
+        }
+        let got_media = media_fingerprint(&dev.media)?;
+        if got_media != expected_media {
+            return Err(format!(
+                "seed {seed}: device {idx} media diverged: {got_media} vs {expected_media}"
+            ));
+        }
+        let markers = read_markers(&dev.col).map_err(err("markers"))?;
+        let server_markers = read_markers(&server_user.col).map_err(err("markers"))?;
+        // A device's usn is the server usn it last synced at; it can lag but
+        // never lead.
+        if markers.usn > server_markers.usn {
+            return Err(format!(
+                "seed {seed}: device {idx} usn {} is ahead of server usn {}",
+                markers.usn, server_markers.usn
+            ));
+        }
+    }
+    Ok(format!("{expected}|{expected_media}"))
+}
+
+/// Seed-sweep entry: hostile network, convergence, determinism, and the
+/// clock-skew guard.
+pub fn run_multi_device_sync(seed: u64) -> Result<(), String> {
+    let first = run_scenario(seed, FaultRates::HOSTILE, Mutation::None)?;
+    let second = run_scenario(seed, FaultRates::HOSTILE, Mutation::None)?;
+    if first != second {
+        return Err(format!(
+            "seed {seed}: identical seeds produced different converged state"
+        ));
+    }
+    check_clock_skew_refused(seed)
+}
+
+/// A device whose clock is off by more than the protocol tolerance must be
+/// refused rather than allowed to stamp rows with a wrong time.
+fn check_clock_skew_refused(seed: u64) -> Result<(), String> {
+    let clock = DeterministicClock::new(BASE_MS);
+    let mut server = InMemorySyncServer::new(clock.clone(), seed, SIM_PASSWORD_ITERATIONS);
+    let client =
+        SyncClient::login(&mut server, USER, PASSWORD, CLIENT_VERSION).map_err(err("login"))?;
+    let mut skewed = clock.clone();
+    skewed.advance_ms((CLOCK_SKEW_SECS_MAX + 1) * MS_PER_SEC);
+    let mut col = Collection::open_in_memory(&skewed).map_err(err("open"))?;
+    let mut rng = DeterministicRng::from_seed(seed);
+    match client.sync(&mut server, &mut col, &skewed, &mut rng) {
+        Err(ClientError::Refused(_)) => Ok(()),
+        other => Err(format!(
+            "seed {seed}: skewed clock was not refused: {other:?}"
+        )),
+    }
+}

@@ -1,4 +1,5 @@
 mod scenarios;
+mod sync_dst;
 mod tidy;
 
 use std::path::PathBuf;

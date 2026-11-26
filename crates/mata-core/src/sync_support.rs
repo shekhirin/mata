@@ -740,6 +740,33 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
 }
 
 pub fn apply_chunk(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()> {
+    apply_chunk_with(col, chunk, |_existing_usn, existing_mod, incoming_mod| {
+        incoming_mod >= existing_mod
+    })
+}
+
+/// Applies a chunk received from a sync peer with Anki's merge rule: the
+/// peer's row replaces ours unless ours is still pending locally (its usn is
+/// in `local_pending_usns`) and at least as recent.
+///
+/// Unlike [`apply_chunk`]'s plain newest-`mod`-wins, this converges under
+/// clock skew: a row already synced is always superseded by the peer's newer
+/// revision, whatever its timestamp says.
+pub fn apply_chunk_from_peer(
+    col: &mut Collection,
+    chunk: &SyncChunkData,
+    local_pending_usns: &[i64],
+) -> MataResult<()> {
+    apply_chunk_with(col, chunk, |existing_usn, existing_mod, incoming_mod| {
+        !local_pending_usns.contains(&existing_usn) || existing_mod < incoming_mod
+    })
+}
+
+fn apply_chunk_with(
+    col: &mut Collection,
+    chunk: &SyncChunkData,
+    replace: impl Fn(i64, i64, i64) -> bool,
+) -> MataResult<()> {
     for card in &chunk.cards {
         let record = CardRecord {
             id: card.id,
@@ -767,12 +794,12 @@ pub fn apply_chunk(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()
     let tx = col.anki_connection_mut().unchecked_transaction()?;
 
     for note in &chunk.notes {
-        let existing_mod: Option<i64> = tx
-            .query_row("SELECT mod FROM notes WHERE id = ?1", [note.id], |r| {
-                r.get(0)
+        let existing: Option<(i64, i64)> = tx
+            .query_row("SELECT usn, mod FROM notes WHERE id = ?1", [note.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        if existing_mod.is_none_or(|m| note.mod_secs >= m) {
+        if existing.is_none_or(|(usn, m)| replace(usn, m, note.mod_secs)) {
             tx.execute(
                 "INSERT OR REPLACE INTO notes
                  (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
@@ -795,12 +822,12 @@ pub fn apply_chunk(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()
     }
 
     for card in &chunk.cards {
-        let existing_mod: Option<i64> = tx
-            .query_row("SELECT mod FROM cards WHERE id = ?1", [card.id], |r| {
-                r.get(0)
+        let existing: Option<(i64, i64)> = tx
+            .query_row("SELECT usn, mod FROM cards WHERE id = ?1", [card.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        if existing_mod.is_none_or(|m| card.mod_secs >= m) {
+        if existing.is_none_or(|(usn, m)| replace(usn, m, card.mod_secs)) {
             tx.execute(
                 "INSERT OR REPLACE INTO cards
                  (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
@@ -871,6 +898,71 @@ pub fn mark_synced(col: &mut Collection, new_usn: i64, synced_mod_ms: i64) -> Ma
     tx.commit()?;
 
     col.clear_undo_checkpoints()?;
+    Ok(())
+}
+
+/// Records deletions received from a sync peer as pending (`usn = -1`) graves.
+///
+/// A sync server must remember every deletion so that other devices learn about
+/// it on their next incremental sync; `apply_graves` alone only removes the rows.
+pub fn record_graves(col: &mut Collection, graves: &GraveBatch) -> MataResult<()> {
+    let tx = col.anki_connection_mut().unchecked_transaction()?;
+    // Grave `type` codes follow Anki: 0 = card, 1 = note, 2 = deck.
+    for (kind, ids) in [(0i64, &graves.cards), (1, &graves.notes), (2, &graves.decks)] {
+        for &oid in ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO graves (oid, type, usn) VALUES (?1, ?2, -1)",
+                (oid, kind),
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Server-side counterpart of [`mark_synced`]: stamps every pending (`usn = -1`)
+/// row with `new_usn` and advances the collection's sync markers.
+///
+/// Unlike a client, the server keeps its graves (re-stamped with `new_usn`)
+/// because other devices still have to download those deletions.
+pub fn mark_synced_as_server(
+    col: &mut Collection,
+    new_usn: i64,
+    synced_mod_ms: i64,
+) -> MataResult<()> {
+    assert!(new_usn >= 0, "server usn must be non-negative");
+    let tx = col.anki_connection_mut().unchecked_transaction()?;
+    for table in [
+        "notes",
+        "cards",
+        "revlog",
+        "decks",
+        "deck_config",
+        "notetypes",
+        "templates",
+        "config",
+        "tags",
+        "graves",
+    ] {
+        tx.execute(&format!("UPDATE {table} SET usn = ?1 WHERE usn = -1"), [new_usn])?;
+    }
+    tx.execute(
+        "UPDATE col SET usn = ?1, ls = ?2, mod = ?2, dty = 0 WHERE id = 1",
+        (new_usn, synced_mod_ms),
+    )?;
+    tx.commit()?;
+
+    col.clear_undo_checkpoints()?;
+    Ok(())
+}
+
+/// Advances the collection modification stamp (`col.mod`) past both its
+/// previous value and `now_ms`, so sync peers comparing stamps see a change.
+pub fn mark_modified(col: &mut Collection, now_ms: i64) -> MataResult<()> {
+    col.anki_connection_mut().execute(
+        "UPDATE col SET mod = MAX(mod + 1, ?1) WHERE id = 1",
+        [now_ms],
+    )?;
     Ok(())
 }
 

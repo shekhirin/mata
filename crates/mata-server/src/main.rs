@@ -1,44 +1,27 @@
+mod accounts;
+mod http;
+mod platform;
+mod users;
+
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::Router;
-use axum::http::StatusCode;
-use mata_ankiconnect::{
-    AnkiConnectConfig, AnkiConnectServerConfig, AnkiConnectWorkerHandle, HttpMediaSourceFetcher,
-};
-use mata_core::{Clock, Collection, DeterministicRng, FsMediaStore};
+use mata_ankiconnect::AnkiConnectServerConfig;
+use mata_sync::RegistrationPolicy;
+use mata_sync::auth::normalize_username;
 use tokio::net::TcpListener;
 
-/// Wall clock for the server process; deterministic crates only ever see it through `Clock`.
-struct SystemClock;
-
-impl SystemClock {
-    fn read() -> Result<i64, String> {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|err| format!("system clock is before the Unix epoch: {err}"))?;
-        i64::try_from(elapsed.as_millis())
-            .map_err(|err| format!("system clock overflows epoch milliseconds: {err}"))
-    }
-}
-
-impl Clock for SystemClock {
-    fn now_epoch_ms(&self) -> i64 {
-        match Self::read() {
-            Ok(ms) => ms,
-            // `main` validates the clock at startup, so this only fires if the host clock
-            // is moved before 1970 while running; continuing would corrupt mtimes and ids.
-            Err(msg) => panic!("{msg}"),
-        }
-    }
-}
+use crate::accounts::Accounts;
+use crate::http::AppState;
+use crate::platform::SystemClock;
+use crate::users::{AnkiConnectUser, Users};
 
 struct Args {
     bind: SocketAddr,
     data_dir: PathBuf,
+    registration: RegistrationPolicy,
     ankiconnect: Option<AnkiConnectArgs>,
 }
 
@@ -48,12 +31,17 @@ struct AnkiConnectArgs {
     api_key: Option<String>,
 }
 
-const USAGE: &str = "usage: mata-server --bind ADDR --data-dir DIR \
-[--ankiconnect [--ankiconnect-bind ADDR] [--ankiconnect-user NAME] [--ankiconnect-api-key KEY]]";
+const USAGE: &str = "usage: mata-server --bind ADDR --data-dir DIR [--closed-registration] \
+[--ankiconnect [--ankiconnect-bind ADDR] [--ankiconnect-user NAME] [--ankiconnect-api-key KEY]]
+
+  By default the first successful /sync/hostKey for an unknown username creates
+  that account. --closed-registration only admits accounts already in
+  DIR/accounts.json.";
 
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut bind = None;
     let mut data_dir = None;
+    let mut registration = RegistrationPolicy::Open;
     let mut ankiconnect = false;
     let mut ac_bind = None;
     let mut ac_user = None;
@@ -67,6 +55,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         match flag.as_str() {
             "--bind" => bind = Some(parse_addr(&value("--bind")?)?),
             "--data-dir" => data_dir = Some(PathBuf::from(value("--data-dir")?)),
+            "--closed-registration" => registration = RegistrationPolicy::Closed,
             "--ankiconnect" => ankiconnect = true,
             "--ankiconnect-bind" => ac_bind = Some(parse_addr(&value("--ankiconnect-bind")?)?),
             "--ankiconnect-user" => ac_user = Some(value("--ankiconnect-user")?),
@@ -83,6 +72,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(Args {
         bind: bind.ok_or_else(|| format!("--bind is required\n{USAGE}"))?,
         data_dir: data_dir.ok_or_else(|| format!("--data-dir is required\n{USAGE}"))?,
+        registration,
         ankiconnect: ankiconnect.then(|| AnkiConnectArgs {
             bind: ac_bind.unwrap_or_else(|| AnkiConnectServerConfig::default().bind_addr),
             user: ac_user.unwrap_or_else(|| "default".to_string()),
@@ -96,85 +86,42 @@ fn parse_addr(raw: &str) -> Result<SocketAddr, String> {
         .map_err(|err| format!("invalid socket address {raw:?}: {err}"))
 }
 
-/// Per-user storage root. Usernames become directory names, so reject anything that
-/// could escape `data_dir` or collide on case-insensitive filesystems.
-fn user_dir(data_dir: &Path, user: &str) -> Result<PathBuf, String> {
-    let valid = !user.is_empty()
-        && user
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-    if !valid {
-        return Err(format!(
-            "invalid user name {user:?}: use lowercase ASCII letters, digits, '_' or '-'"
-        ));
-    }
-    Ok(data_dir.join("users").join(user))
-}
-
-fn spawn_ankiconnect_worker(
-    data_dir: &Path,
-    args: &AnkiConnectArgs,
-) -> Result<AnkiConnectWorkerHandle, String> {
-    let dir = user_dir(data_dir, &args.user)?;
-    let media_dir = dir.join("collection.media");
-    std::fs::create_dir_all(&media_dir)
-        .map_err(|err| format!("create {}: {err}", media_dir.display()))?;
-
-    let clock = SystemClock;
-    let anki_db = dir.join("collection.anki2");
-    let is_new = !anki_db
-        .try_exists()
-        .map_err(|err| format!("stat {}: {err}", anki_db.display()))?;
-    let mut col = Collection::open_files(&anki_db, &dir.join("mata_state.db"), &clock)
-        .map_err(|err| format!("open collection for {:?}: {err}", args.user))?;
-    if is_new {
-        col.add_stock_notetypes(&clock)
-            .map_err(|err| format!("add stock notetypes for {:?}: {err}", args.user))?;
-    }
-    let media = FsMediaStore::open_dir(&media_dir)
-        .map_err(|err| format!("open media dir {}: {err}", media_dir.display()))?;
-    // Only seeds GUID/ID entropy; reproducibility is a non-goal for the live server.
-    let seed = clock.now_epoch_ms().cast_unsigned() ^ u64::from(std::process::id()).rotate_left(32);
-
-    let config = AnkiConnectConfig {
-        api_key: args.api_key.clone(),
-        ..AnkiConnectConfig::default()
-    };
-    Ok(AnkiConnectWorkerHandle::spawn(
-        col,
-        media,
-        clock,
-        DeterministicRng::from_seed(seed),
-        HttpMediaSourceFetcher::new(),
-        config,
-        None,
-        None,
-    ))
-}
-
-/// Sync v11 / Media Sync routes are not implemented yet (M4); answer explicitly rather
-/// than letting clients hang or misinterpret a 404.
-fn sync_router() -> Router {
-    Router::new().fallback(|| async {
-        (
-            StatusCode::NOT_IMPLEMENTED,
-            "mata-server: Anki Sync v11 is not implemented yet",
-        )
-    })
-}
-
 async fn run(args: Args) -> Result<(), String> {
-    std::fs::create_dir_all(&args.data_dir)
+    std::fs::create_dir_all(args.data_dir.join("users"))
         .map_err(|err| format!("create {}: {err}", args.data_dir.display()))?;
+    let accounts = Arc::new(Accounts::load(
+        args.data_dir.join("accounts.json"),
+        args.registration,
+    )?);
+    let ankiconnect_user = match &args.ankiconnect {
+        Some(ac) => Some(AnkiConnectUser {
+            username: normalize_username(&ac.user)
+                .map_err(|err| format!("--ankiconnect-user: {err}"))?,
+            api_key: ac.api_key.clone(),
+        }),
+        None => None,
+    };
+    let ankiconnect_username = ankiconnect_user.as_ref().map(|u| u.username.clone());
+    let users = Arc::new(Users::new(
+        args.data_dir.clone(),
+        Arc::clone(&accounts),
+        ankiconnect_user,
+    ));
 
     let sync_listener = TcpListener::bind(args.bind)
         .await
         .map_err(|err| format!("bind sync {}: {err}", args.bind))?;
-    let sync = tokio::spawn(async move { axum::serve(sync_listener, sync_router()).await });
+    let app = http::router(AppState {
+        accounts,
+        users: Arc::clone(&users),
+    });
+    let sync = tokio::spawn(async move { axum::serve(sync_listener, app).await });
+    println!("sync listening on {}", args.bind);
 
-    let ankiconnect = match &args.ankiconnect {
-        Some(ac) => {
-            let backend = Arc::new(spawn_ankiconnect_worker(&args.data_dir, ac)?);
+    let ankiconnect = match (&args.ankiconnect, ankiconnect_username) {
+        (Some(ac), Some(username)) => {
+            // Spawn eagerly so a broken collection is reported at startup.
+            let backend = Arc::new(users.get(&username));
             let server_config = AnkiConnectServerConfig {
                 bind_addr: ac.bind,
                 ..AnkiConnectServerConfig::default()
@@ -182,14 +129,13 @@ async fn run(args: Args) -> Result<(), String> {
             let listener = TcpListener::bind(ac.bind)
                 .await
                 .map_err(|err| format!("bind ankiconnect {}: {err}", ac.bind))?;
-            println!("ankiconnect listening on {}", ac.bind);
+            println!("ankiconnect listening on {} (user {username})", ac.bind);
             Some(tokio::spawn(async move {
                 mata_ankiconnect::serve(listener, backend, &server_config).await
             }))
         }
-        None => None,
+        _ => None,
     };
-    println!("sync listening on {}", args.bind);
 
     let result = match ankiconnect {
         Some(ac) => tokio::select! {
