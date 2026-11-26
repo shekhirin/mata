@@ -107,16 +107,31 @@ impl MediaStore for InMemoryMediaStore {
 #[derive(Debug, Clone)]
 pub struct FsMediaStore {
     root: PathBuf,
+    /// Distinguishes this handle's staging files from other handles on the same folder
+    /// (e.g. a background media sync next to the collection's own store); `write_seq`
+    /// alone is only unique per handle.
+    staging_tag: String,
     write_seq: u64,
 }
 
 impl FsMediaStore {
     pub fn open_dir(root: impl AsRef<Path>) -> MataResult<Self> {
+        Self::open_dir_tagged(root, "")
+    }
+
+    /// Opens a second handle on a folder another handle may be writing concurrently;
+    /// `tag` must differ between handles that write at the same time.
+    pub fn open_dir_tagged(root: impl AsRef<Path>, tag: &str) -> MataResult<Self> {
+        assert!(
+            tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "staging tag must be a plain file-name fragment"
+        );
         let root_ref = root.as_ref();
         fs::create_dir_all(root_ref)?;
         let canonical = fs::canonicalize(root_ref)?;
         Ok(Self {
             root: canonical,
+            staging_tag: tag.to_string(),
             write_seq: 0,
         })
     }
@@ -148,7 +163,7 @@ impl MediaStore for FsMediaStore {
         }
 
         self.write_seq = self.write_seq.wrapping_add(1);
-        let staging_name = format!("{TEMP_STAGING_PREFIX}{}", self.write_seq);
+        let staging_name = format!("{TEMP_STAGING_PREFIX}{}{}", self.staging_tag, self.write_seq);
         let staging_path = self.root.join(staging_name);
 
         let write_result = (|| -> MataResult<()> {

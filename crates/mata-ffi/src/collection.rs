@@ -406,16 +406,22 @@ impl MataCollection {
         listener: Option<Arc<dyn SyncProgressListener>>,
         cancellation: Option<Arc<SyncCancellation>>,
     ) -> FfiResult<SyncReport> {
-        self.worker
-            .call(move |state| {
-                sync::sync(
-                    state,
-                    &settings,
-                    transport,
-                    listener.as_deref(),
-                    cancellation.as_deref(),
-                )
-            })
+        let phase = {
+            let (settings, transport, listener, cancellation) =
+                (settings.clone(), transport.clone(), listener.clone(), cancellation.clone());
+            self.worker
+                .call(move |state| {
+                    sync::sync(
+                        state,
+                        &settings,
+                        transport,
+                        listener.as_deref(),
+                        cancellation.as_deref(),
+                    )
+                })
+                .await?
+        };
+        self.finish_media(phase, settings, transport, listener, cancellation)
             .await
     }
 
@@ -429,18 +435,64 @@ impl MataCollection {
         listener: Option<Arc<dyn SyncProgressListener>>,
         cancellation: Option<Arc<SyncCancellation>>,
     ) -> FfiResult<SyncReport> {
-        self.worker
-            .call(move |state| {
-                sync::full_sync(
-                    state,
-                    &settings,
-                    direction,
-                    transport,
-                    listener.as_deref(),
-                    cancellation.as_deref(),
-                )
-            })
+        let phase = {
+            let (settings, transport, listener, cancellation) =
+                (settings.clone(), transport.clone(), listener.clone(), cancellation.clone());
+            self.worker
+                .call(move |state| {
+                    sync::full_sync(
+                        state,
+                        &settings,
+                        direction,
+                        transport,
+                        listener.as_deref(),
+                        cancellation.as_deref(),
+                    )
+                })
+                .await?
+        };
+        self.finish_media(phase, settings, transport, listener, cancellation)
             .await
+    }
+}
+
+impl MataCollection {
+    /// Runs the media phase off the collection worker so the collection stays usable
+    /// (opening decks, reviewing) while files download; only loading and saving the
+    /// media sync state touch the worker.
+    async fn finish_media(
+        &self,
+        phase: sync::CollectionPhase,
+        settings: SyncSettings,
+        transport: Option<Arc<dyn SyncHttpTransport>>,
+        listener: Option<Arc<dyn SyncProgressListener>>,
+        cancellation: Option<Arc<SyncCancellation>>,
+    ) -> FfiResult<SyncReport> {
+        let sync::CollectionPhase { mut report, media } = phase;
+        let Some(mut plan) = media else {
+            return Ok(report);
+        };
+        let root = std::path::PathBuf::from(self.media_directory());
+        let (plan, result) = sync::on_thread("mata-media-sync", move || {
+            let result = sync::sync_media_detached(
+                &root,
+                &settings,
+                &mut plan,
+                transport,
+                listener.as_deref(),
+                cancellation.as_deref(),
+            );
+            Ok((plan, result))
+        })
+        .await?;
+        // Persist progress even on failure: the client only advances past completed batches.
+        let media_state = plan.state;
+        self.worker
+            .call(move |state| sync::store_media_state(state, &media_state))
+            .await?;
+        result?;
+        report.media_synced = true;
+        Ok(report)
     }
 }
 

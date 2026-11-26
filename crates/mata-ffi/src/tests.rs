@@ -1097,3 +1097,89 @@ fn http_errors_are_summarised_for_users() {
     let summary = crate::sync::http_summary(400, &long);
     assert!(summary.ends_with('…') && summary.chars().count() < 240, "{summary}");
 }
+
+/// Wraps [`MemoryHttp`] and blocks the first media download until released, like a
+/// large media folder on a slow connection.
+struct StallingMediaHttp {
+    inner: MemoryHttp,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl SyncHttpTransport for StallingMediaHttp {
+    fn post(
+        &self,
+        url: String,
+        headers: Vec<HttpHeader>,
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, MataFfiError> {
+        if url.ends_with("msync/downloadFiles") {
+            let entered = self.entered.lock().ok().and_then(|mut e| e.take());
+            if let Some(entered) = entered {
+                let _ = entered.send(());
+                if let Ok(release) = self.release.lock() {
+                    let _ = release.recv();
+                }
+            }
+        }
+        self.inner.post(url, headers, body)
+    }
+}
+
+/// Regression: opening a deck while media syncs (e.g. after a full download from
+/// AnkiWeb) hung until every media file had arrived, because media sync held the
+/// collection worker for its whole duration.
+#[tokio::test]
+async fn collection_stays_usable_while_media_syncs() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("media-busy");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let a = open_at(dir.path("a"), &clock)?;
+    clock.advance_ms(1_000);
+    let b = Arc::new(open_at(dir.path("b"), &clock)?);
+    clock.advance_ms(1_000);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let stalling = Arc::new(StallingMediaHttp {
+        inner: MemoryHttp::new(&clock)?,
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+    });
+    let http: Arc<dyn SyncHttpTransport> = stalling.clone();
+    let host_key =
+        crate::sync_login(ENDPOINT.into(), "alice".into(), "secret".into(), Some(http.clone())).await?;
+    let settings = SyncSettings { endpoint: ENDPOINT.to_string(), host_key, sync_media: true };
+
+    let basic_id = notetype_id(&a, "Basic").await?;
+    a.add_note(basic(1, basic_id, "猫", "cat")).await?;
+    a.store_media("cat.mp3".to_string(), vec![7; 16]).await?;
+    a.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    a.full_sync(settings.clone(), FullSyncDirection::Upload, Some(http.clone()), None, None)
+        .await?;
+
+    clock.advance_ms(1_000);
+    let downloading = {
+        let (b, settings, http) = (b.clone(), settings.clone(), http.clone());
+        tokio::spawn(async move {
+            b.full_sync(settings, FullSyncDirection::Download, Some(http), None, None).await
+        })
+    };
+    // Wait (off the runtime) until B's sync is stuck fetching media.
+    tokio::task::spawn_blocking(move || entered_rx.recv())
+        .await
+        .map_err(|e| MataFfiError::unavailable(e.to_string()))?
+        .map_err(|e| MataFfiError::unavailable(e.to_string()))?;
+
+    // The collection part is done: decks and the downloaded note must be readable now.
+    let decks = tokio::time::timeout(std::time::Duration::from_secs(2), b.decks()).await;
+    let notes = tokio::time::timeout(std::time::Duration::from_secs(2), b.find_notes("猫".into())).await;
+    let _ = release_tx.send(());
+    let report = downloading.await.map_err(|e| MataFfiError::unavailable(e.to_string()))??;
+
+    assert!(decks.is_ok(), "decks() blocked while media was syncing");
+    assert!(!decks.map_err(|_| MataFfiError::unavailable("timeout"))??.is_empty());
+    assert_eq!(notes.map_err(|_| MataFfiError::unavailable("timeout"))??.len(), 1);
+    assert!(report.media_synced);
+    assert_eq!(b.media("cat.mp3".to_string()).await?, Some(vec![7; 16]));
+    Ok(())
+}

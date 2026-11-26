@@ -501,7 +501,7 @@ fn load_media_state(state: &State) -> FfiResult<ClientMediaState> {
     Ok(ClientMediaState { last_usn, synced })
 }
 
-fn store_media_state(state: &State, media: &ClientMediaState) -> FfiResult<()> {
+pub(crate) fn store_media_state(state: &State, media: &ClientMediaState) -> FfiResult<()> {
     let value = serde_json::json!({ "last_usn": media.last_usn, "synced": media.synced });
     state
         .col
@@ -534,22 +534,55 @@ fn after_collection_change(state: &mut State) -> FfiResult<()> {
     Ok(())
 }
 
-fn sync_media_if_requested(
-    state: &mut State,
+/// What a collection sync leaves for the media phase. Media runs off the collection
+/// worker (see [`sync_media_detached`]): a large media folder can take minutes, and the
+/// app must stay usable meanwhile — upstream likewise syncs media separately.
+pub(crate) struct MediaPlan {
+    /// Sync base for media: the account's host after any redirect `meta` followed.
+    pub base: String,
+    pub state: ClientMediaState,
+}
+
+/// The collection part of a sync, run on the collection worker.
+pub(crate) struct CollectionPhase {
+    pub report: SyncReport,
+    pub media: Option<MediaPlan>,
+}
+
+fn media_plan(
+    state: &State,
     settings: &SyncSettings,
-    client: &SyncClient,
-    t: &mut Transport<'_>,
-    cancel: Option<&SyncCancellation>,
-) -> FfiResult<bool> {
+    t: &Transport<'_>,
+) -> FfiResult<Option<MediaPlan>> {
     if !settings.sync_media {
-        return Ok(false);
+        return Ok(None);
     }
-    let mut media_state = load_media_state(state)?;
-    let result = client.sync_media(t, &mut state.media, &mut media_state);
-    // Persist progress even on failure: the client only advances past completed batches.
-    store_media_state(state, &media_state)?;
-    result.map_err(|err| map_client_error(err, cancel, t.failure.take()))?;
-    Ok(true)
+    Ok(Some(MediaPlan {
+        base: t.base.clone(),
+        state: load_media_state(state)?,
+    }))
+}
+
+/// Media sync, off the collection worker, through its own handle on the media folder.
+/// `plan.state` reflects every completed batch even when this fails, so callers persist
+/// it either way.
+pub(crate) fn sync_media_detached(
+    media_root: &std::path::Path,
+    settings: &SyncSettings,
+    plan: &mut MediaPlan,
+    transport: Option<Arc<dyn SyncHttpTransport>>,
+    listener: Option<&dyn SyncProgressListener>,
+    cancel: Option<&SyncCancellation>,
+) -> FfiResult<()> {
+    let http = Http::new(transport)?;
+    let mut t = Transport::new(&http, &plan.base, cancel, listener)?;
+    let mut media = mata_core::FsMediaStore::open_dir_tagged(media_root, "sync")?;
+    let client = SyncClient::from_host_key(&settings.host_key, client_version());
+    client
+        .sync_media(&mut t, &mut media, &mut plan.state)
+        .map_err(|err| map_client_error(err, cancel, t.failure.take()))?;
+    t.report(SyncStage::Finished);
+    Ok(())
 }
 
 pub(crate) fn sync(
@@ -558,7 +591,7 @@ pub(crate) fn sync(
     transport: Option<Arc<dyn SyncHttpTransport>>,
     listener: Option<&dyn SyncProgressListener>,
     cancel: Option<&SyncCancellation>,
-) -> FfiResult<SyncReport> {
+) -> FfiResult<CollectionPhase> {
     let http = Http::new(transport)?;
     let mut t = Transport::new(&http, &settings.endpoint, cancel, listener)?;
     t.report(SyncStage::Connecting);
@@ -581,23 +614,31 @@ pub(crate) fn sync(
         }) => {
             // Media follows a full sync, which the user has to choose first.
             t.report(SyncStage::Finished);
-            return Ok(SyncReport {
-                collection: CollectionSyncOutcome::FullSyncRequired {
-                    upload_ok: !local_empty,
-                    download_ok: !server_empty,
+            return Ok(CollectionPhase {
+                report: SyncReport {
+                    collection: CollectionSyncOutcome::FullSyncRequired {
+                        upload_ok: !local_empty,
+                        download_ok: !server_empty,
+                    },
+                    media_synced: false,
+                    new_endpoint: t.new_endpoint(),
                 },
-                media_synced: false,
-                new_endpoint: t.new_endpoint(),
+                media: None,
             });
         }
         Err(err) => return Err(map_client_error(err, cancel, t.failure.take())),
     };
-    let media_synced = sync_media_if_requested(state, settings, &client, &mut t, cancel)?;
-    t.report(SyncStage::Finished);
-    Ok(SyncReport {
-        collection,
-        media_synced,
-        new_endpoint: t.new_endpoint(),
+    let media = media_plan(state, settings, &t)?;
+    if media.is_none() {
+        t.report(SyncStage::Finished);
+    }
+    Ok(CollectionPhase {
+        report: SyncReport {
+            collection,
+            media_synced: false,
+            new_endpoint: t.new_endpoint(),
+        },
+        media,
     })
 }
 
@@ -608,7 +649,7 @@ pub(crate) fn full_sync(
     transport: Option<Arc<dyn SyncHttpTransport>>,
     listener: Option<&dyn SyncProgressListener>,
     cancel: Option<&SyncCancellation>,
-) -> FfiResult<SyncReport> {
+) -> FfiResult<CollectionPhase> {
     let http = Http::new(transport)?;
     let mut t = Transport::new(&http, &settings.endpoint, cancel, listener)?;
     t.report(SyncStage::Connecting);
@@ -619,12 +660,17 @@ pub(crate) fn full_sync(
     };
     result.map_err(|err| map_client_error(err, cancel, t.failure.take()))?;
     after_collection_change(state)?;
-    let media_synced = sync_media_if_requested(state, settings, &client, &mut t, cancel)?;
-    t.report(SyncStage::Finished);
-    Ok(SyncReport {
-        collection: CollectionSyncOutcome::FullSynced { direction },
-        media_synced,
-        new_endpoint: t.new_endpoint(),
+    let media = media_plan(state, settings, &t)?;
+    if media.is_none() {
+        t.report(SyncStage::Finished);
+    }
+    Ok(CollectionPhase {
+        report: SyncReport {
+            collection: CollectionSyncOutcome::FullSynced { direction },
+            media_synced: false,
+            new_endpoint: t.new_endpoint(),
+        },
+        media,
     })
 }
 
