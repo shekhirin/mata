@@ -710,8 +710,12 @@ dependencies = [
 name = "mata-ffi"
 version = "0.1.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mata-ankiconnect",
  "mata-core",
+ "mata-metal",
  "mata-scheduler",
  "mata-sync",
  "serde_json",

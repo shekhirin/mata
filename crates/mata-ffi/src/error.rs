@@ -24,9 +24,31 @@ pub enum MataFfiError {
     /// The collection worker or AnkiConnect server has stopped (or panicked).
     #[error("unavailable: {message}")]
     Unavailable { message: String },
-    /// The capability exists in the API but is not implemented yet (e.g. sync before M4).
+    /// The capability is unavailable in this configuration (e.g. HTTPS without an app
+    /// transport).
     #[error("unsupported: {message}")]
     Unsupported { message: String },
+    /// No HTTP response: offline, DNS, TLS or connection failure. Safe to retry.
+    #[error("network error: {message}")]
+    Network { message: String },
+    /// The sync server rejected the credentials or host key; log in again.
+    #[error("authentication failed: {message}")]
+    Auth { message: String },
+    /// The sync server refused or the protocol failed; the collection was rolled back.
+    #[error("sync failed: {message}")]
+    Sync { message: String },
+    #[error("cancelled: {message}")]
+    Cancelled { message: String },
+}
+
+/// Raised when a Swift callback (e.g. `SyncHttpTransport.post`) throws an error that is not
+/// a `MataFfiError`.
+impl From<uniffi::UnexpectedUniFFICallbackError> for MataFfiError {
+    fn from(err: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Network {
+            message: err.reason,
+        }
+    }
 }
 
 impl MataFfiError {

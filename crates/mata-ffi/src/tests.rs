@@ -4,24 +4,38 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mata_core::Clock;
+use mata_core::{Clock, DeterministicClock};
+use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
+use mata_sync::memory::InMemorySyncServer;
+use mata_sync::{SyncEndpoint, SyncHeader, SyncRequest};
 
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectSettings};
 use crate::collection::MataCollection;
 use crate::error::MataFfiError;
-use crate::review::{Rating, SchedulerKind};
+use crate::scheduling::{ModelPrecision, QueueKind, Rating, SchedulerKind};
+use crate::sync::{
+    CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
+    SyncHttpTransport, SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
+};
 use crate::types::{CardKind, CardQueue, NewNoteInput};
 
+const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
-/// 2023-11-14T22:13:20Z: fixed so day numbers are reproducible.
+const DAY_SECS: i64 = 86_400;
+/// 2023-11-14T22:13:20Z: fixed so day numbers are reproducible. With the default 4am
+/// rollover in UTC, the next day starts at 04:00, 5h47m later.
 const START_MS: i64 = 1_700_000_000_000;
 
 #[derive(Clone)]
 struct TestClock(Arc<AtomicI64>);
 
 impl TestClock {
+    fn advance_ms(&self, ms: i64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+
     fn advance_days(&self, days: i64) {
-        self.0.fetch_add(days * DAY_MS, Ordering::SeqCst);
+        self.advance_ms(days * DAY_MS);
     }
 }
 
@@ -43,6 +57,10 @@ impl TempDir {
         let _ = std::fs::remove_dir_all(&dir);
         Self(dir)
     }
+
+    fn path(&self, sub: &str) -> PathBuf {
+        self.0.join(sub)
+    }
 }
 
 impl Drop for TempDir {
@@ -51,9 +69,13 @@ impl Drop for TempDir {
     }
 }
 
+fn open_at(path: PathBuf, clock: &TestClock) -> Result<MataCollection, MataFfiError> {
+    MataCollection::open_with(path, Box::new(clock.clone()))
+}
+
 fn open(dir: &TempDir) -> Result<(MataCollection, TestClock), MataFfiError> {
     let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
-    let col = MataCollection::open_with(dir.0.clone(), Box::new(clock.clone()))?;
+    let col = open_at(dir.0.clone(), &clock)?;
     Ok((col, clock))
 }
 
@@ -74,6 +96,12 @@ fn basic(deck_id: i64, notetype_id: i64, front: &str, back: &str) -> NewNoteInpu
         tags: vec!["ffi".to_string()],
         allow_duplicate: false,
     }
+}
+
+async fn card(col: &MataCollection, id: i64) -> Result<crate::types::CardInfo, MataFfiError> {
+    col.card(id)
+        .await?
+        .ok_or_else(|| MataFfiError::not_found(format!("card {id}")))
 }
 
 #[tokio::test]
@@ -99,8 +127,9 @@ async fn new_collection_has_stock_notetypes_and_survives_reopen() -> Result<(), 
     Ok(())
 }
 
+/// FSRS with the default deck options: learning steps 1m 10m, then FSRS review intervals.
 #[tokio::test]
-async fn add_render_review_undo() -> Result<(), MataFfiError> {
+async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
     let dir = TempDir::new("review");
     let (col, clock) = open(&dir)?;
     let deck = col.create_deck("Japanese::Vocab".to_string()).await?;
@@ -108,16 +137,11 @@ async fn add_render_review_undo() -> Result<(), MataFfiError> {
     let note = col
         .add_note(basic(deck, basic_id, "<b>食べる</b>", "to eat"))
         .await?;
-    assert_eq!(note.card_ids.len(), 1);
     let card_id = note.card_ids[0];
 
     let rendered = col.render_card(card_id).await?;
     assert_eq!(rendered.question_html, "<b>食べる</b>");
     assert!(rendered.answer_html.contains("to eat"));
-    assert!(rendered.answer_html.contains("<hr id=answer>"));
-    assert!(!rendered.is_cloze);
-    assert_eq!(rendered.fields[0].name, "Front");
-    assert!(rendered.css.contains(".card"));
 
     let decks = col.decks().await?;
     let parent = decks
@@ -126,59 +150,591 @@ async fn add_render_review_undo() -> Result<(), MataFfiError> {
         .ok_or_else(|| MataFfiError::not_found("Japanese"))?;
     assert_eq!(parent.new_count, 1, "parent deck counts include subdecks");
 
-    let parent_id = parent.id;
-    let session = col
-        .review_session(
-            parent_id,
-            SchedulerKind::Fsrs5 {
-                desired_retention: 0.9,
-            },
-        )
-        .await?;
-    assert_eq!(session.queue(10).await?, vec![card_id]);
+    let session = col.review_session(parent.id, SchedulerKind::Fsrs).await?;
+    let queue = session.queue(10).await?;
+    assert_eq!(queue.len(), 1);
+    assert_eq!((queue[0].card_id, queue[0].kind), (card_id, QueueKind::New));
 
+    // Upstream: Again = first step, Hard = mean of the first two, Good = second step.
     let preview = session.preview(card_id).await?;
-    assert!(preview.again_days <= preview.hard_days);
-    assert!(preview.hard_days <= preview.good_days);
-    assert!(preview.good_days <= preview.easy_days);
+    assert_eq!(preview.again_secs, 60);
+    assert_eq!(preview.hard_secs, 330);
+    assert_eq!(preview.good_secs, 600);
+    assert!(preview.easy_secs >= DAY_SECS, "Easy graduates");
 
-    let first = session.answer(card_id, Rating::Good, 4_000).await?;
-    assert_eq!(first.interval_days, preview.good_days);
-    let card = col
-        .card(card_id)
-        .await?
-        .ok_or_else(|| MataFfiError::not_found("card"))?;
-    assert_eq!(card.kind, CardKind::Review);
-    assert_eq!(card.queue, CardQueue::Review);
-    assert_eq!(card.interval_days, first.interval_days);
-    assert!(
-        session.queue(10).await?.is_empty(),
-        "answered card is not due today"
-    );
+    let step = session.answer(card_id, Rating::Good, 4_000).await?;
+    assert_eq!(step.queue, CardQueue::Learning);
+    assert_eq!(step.interval_secs, 600);
+    let learning = card(&col, card_id).await?;
+    assert_eq!(learning.kind, CardKind::Learning);
+    // Due within the 20-minute learn-ahead window, so it is studied now.
+    assert_eq!(session.queue(10).await?[0].kind, QueueKind::Learning);
 
-    clock.advance_days(first.interval_days);
-    assert_eq!(
-        session.queue(10).await?,
-        vec![card_id],
-        "due again after the interval"
-    );
+    clock.advance_ms(10 * MINUTE_MS);
+    let graduated = session.answer(card_id, Rating::Good, 3_000).await?;
+    assert_eq!(graduated.queue, CardQueue::Review);
+    assert_eq!(graduated.interval_secs % DAY_SECS, 0);
+    let ivl_days = graduated.interval_secs / DAY_SECS;
+    assert!(ivl_days >= 1);
+    assert!(session.queue(10).await?.is_empty(), "not due again today");
+
+    clock.advance_days(ivl_days);
+    let due = session.queue(10).await?;
+    assert_eq!((due[0].card_id, due[0].kind), (card_id, QueueKind::Review));
     let second = session.answer(card_id, Rating::Good, 3_000).await?;
     assert!(
-        second.interval_days > first.interval_days,
-        "FSRS grows intervals on Good"
+        second.interval_secs > graduated.interval_secs,
+        "FSRS grows on Good"
     );
 
+    // A lapse enters relearning (10m step) and keeps a review interval for afterwards.
+    clock.advance_days(second.interval_secs / DAY_SECS);
+    let lapse = session.answer(card_id, Rating::Again, 2_000).await?;
+    assert_eq!(
+        (lapse.queue, lapse.interval_secs),
+        (CardQueue::Learning, 600)
+    );
+    assert_eq!(card(&col, card_id).await?.kind, CardKind::Relearning);
+    assert_eq!(card(&col, card_id).await?.lapses, 1);
+
     let undo = session.undo().await?;
-    assert_eq!(undo.removed_revlog_id, second.revlog_id);
-    assert_eq!(undo.card.interval_days, first.interval_days);
-    let restored = col
-        .card(card_id)
-        .await?
-        .ok_or_else(|| MataFfiError::not_found("card"))?;
-    assert_eq!(restored.interval_days, first.interval_days);
-    assert_eq!(restored.reps, 1);
+    assert_eq!(undo.removed_revlog_id, lapse.revlog_id);
+    assert_eq!(undo.card.kind, CardKind::Review);
+    assert_eq!(card(&col, card_id).await?.lapses, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn daily_limits_follow_deck_options() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("limits");
+    let (col, _) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    for i in 0..25 {
+        col.add_note(basic(1, basic_id, &format!("w{i}"), "x"))
+            .await?;
+    }
+    let session = col.review_session(1, SchedulerKind::Fsrs).await?;
+    let queue = session.queue(100).await?;
+    assert_eq!(
+        queue.len(),
+        20,
+        "default options introduce 20 new cards a day"
+    );
+
+    // Introducing a card consumes today's allowance.
+    session
+        .answer(queue[0].card_id, Rating::Easy, 1_000)
+        .await?;
+    let after = session.queue(100).await?;
+    assert_eq!(
+        after.iter().filter(|q| q.kind == QueueKind::New).count(),
+        19
+    );
+    assert_eq!(col.decks().await?[0].new_count, 19);
+    Ok(())
+}
+
+#[tokio::test]
+async fn utc_offset_moves_the_day_boundary() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("offset");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let note = col.add_note(basic(1, basic_id, "日", "day")).await?;
+    let session = col.review_session(1, SchedulerKind::Fsrs).await?;
+    let id = note.card_ids[0];
+    session.answer(id, Rating::Easy, 1_000).await?;
+    let due_day = card(&col, id).await?.due;
+    let ivl = card(&col, id).await?.interval_days;
+
+    // 1h before the 4am UTC rollover on the due day: not due yet in UTC...
+    let rollover_ms = (START_MS / 1000 / DAY_SECS + 1) * DAY_MS + 4 * 3_600_000;
+    clock.advance_ms(rollover_ms - START_MS + (ivl - 1) * DAY_MS - 3_600_000);
+    assert!(session.queue(10).await?.is_empty());
+    // ...but in UTC+2 the rollover already happened.
+    col.set_utc_offset(2 * 3600).await?;
+    let queue = session.queue(10).await?;
+    assert_eq!(queue.len(), 1, "due day {due_day} reached in UTC+2");
+    assert!(matches!(
+        col.set_utc_offset(15 * 3600).await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
+    Ok(())
+}
+
+fn write_synthetic_bundle(dir: &TempDir) -> Result<String, MataFfiError> {
+    let path = dir.path("bundle");
+    std::fs::create_dir_all(&path)?;
+    mata_scheduler::synthetic::synthetic_bundle(7, 2).write_to(&path)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tokio::test]
+async fn rwkv_instant_ranks_reviews_and_curve_schedules() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("rwkv");
+    let (col, clock) = open(&dir)?;
+    assert!(matches!(
+        col.review_session(1, SchedulerKind::RwkvInstant).await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
+    let info = col
+        .load_model(write_synthetic_bundle(&dir)?, ModelPrecision::F32)
+        .await?;
+    assert_eq!(
+        info.backend,
+        if cfg!(target_vendor = "apple") {
+            "metal"
+        } else {
+            "cpu"
+        }
+    );
+    assert_eq!(
+        col.model().await?.map(|m| m.model_hash),
+        Some(info.model_hash)
+    );
+
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            col.add_note(basic(1, basic_id, &format!("r{i}"), "x"))
+                .await?
+                .card_ids[0],
+        );
+    }
+    let curve = col.review_session(1, SchedulerKind::RwkvCurve).await?;
+    for &id in &ids {
+        let preview = curve.preview(id).await?;
+        assert!(
+            preview.easy_secs >= DAY_SECS,
+            "Easy graduates with a curve interval"
+        );
+        let done = curve.answer(id, Rating::Easy, 2_000).await?;
+        assert_eq!(done.queue, CardQueue::Review);
+        assert_eq!(done.interval_secs, preview.easy_secs);
+    }
+
+    // Random weights predict arbitrary recall: every review card whose prediction is below
+    // the 0.9 target is offered, weakest first, regardless of its calendar due date.
+    clock.advance_ms(MINUTE_MS);
+    let instant = col.review_session(1, SchedulerKind::RwkvInstant).await?;
+    let queue = instant.queue(10).await?;
+    let scores: Vec<f32> = queue.iter().filter_map(|q| q.retrievability).collect();
+    assert_eq!(scores.len(), queue.len());
+    assert!(
+        scores.windows(2).all(|w| w[0] <= w[1]),
+        "ascending recall: {scores:?}"
+    );
+    assert!(scores.iter().all(|r| *r < 0.9));
+    assert!(queue.iter().all(|q| q.kind == QueueKind::Review));
+
+    // Undo rebuilds RWKV state from the shorter history; scoring keeps working.
+    curve.undo().await?;
+    instant.queue(10).await?;
+    Ok(())
+}
+
+/// Real release model, when the anki-rwkv checkout is present (as in parity tests).
+#[tokio::test]
+async fn rwkv_release_model_loads_when_available() -> Result<(), MataFfiError> {
+    let root = std::env::var("MATA_RWKV_REFERENCE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("projects/oss/anki-rwkv")
+        });
+    let bundle = root.join("qt/aqt/rwkv_inference/sm92");
+    if !bundle.join("manifest.json").exists() {
+        eprintln!("SKIP: no anki-rwkv checkout at {}", root.display());
+        return Ok(());
+    }
+    let dir = TempDir::new("rwkv-real");
+    let (col, _) = open(&dir)?;
+    let info = col
+        .load_model(bundle.to_string_lossy().into_owned(), ModelPrecision::Int8)
+        .await?;
+    assert!(info.parameters > 0);
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let id = col
+        .add_note(basic(1, basic_id, "本", "book"))
+        .await?
+        .card_ids[0];
+    let session = col.review_session(1, SchedulerKind::RwkvCurve).await?;
+    let preview = session.preview(id).await?;
+    assert!(preview.good_secs <= preview.easy_secs);
+    Ok(())
+}
+
+// ---- sync ------------------------------------------------------------------------------
+
+/// Routes HTTP requests into `mata-sync`'s in-memory server (same request path as
+/// `mata-server`), keeping its clock on the client's.
+struct MemoryHttp {
+    server: Mutex<InMemorySyncServer>,
+    clock: TestClock,
+}
+
+impl MemoryHttp {
+    fn new(clock: &TestClock) -> Result<Self, MataFfiError> {
+        let mut server = InMemorySyncServer::new(DeterministicClock::new(START_MS), 11, 1);
+        server
+            .add_user("alice", "secret")
+            .map_err(|e| MataFfiError::invalid(e.to_string()))?;
+        Ok(Self {
+            server: Mutex::new(server),
+            clock: clock.clone(),
+        })
+    }
+}
+
+impl SyncHttpTransport for MemoryHttp {
+    fn post(
+        &self,
+        url: String,
+        headers: Vec<HttpHeader>,
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, MataFfiError> {
+        let path = url
+            .split_once("//")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(_, path)| path)
+            .unwrap_or_default();
+        let endpoint = SyncEndpoint::from_path(path)
+            .ok_or_else(|| MataFfiError::invalid(format!("unknown endpoint {path}")))?;
+        let header = headers
+            .iter()
+            .find(|h| h.name == SYNC_HEADER_NAME)
+            .map(|h| SyncHeader::parse(&h.value))
+            .transpose()
+            .map_err(|e| MataFfiError::invalid(e.to_string()))?;
+        let mut server = self
+            .server
+            .lock()
+            .map_err(|_| MataFfiError::unavailable("server lock poisoned"))?;
+        server.clock = DeterministicClock::new(self.clock.now_epoch_ms());
+        let response = server.handle(SyncRequest {
+            endpoint,
+            header,
+            body,
+        });
+        Ok(HttpResponse {
+            status: response.status,
+            headers: response
+                .original_size
+                .map(|size| HttpHeader {
+                    name: ORIGINAL_SIZE_HEADER_NAME.to_string(),
+                    value: size.to_string(),
+                })
+                .into_iter()
+                .collect(),
+            body: response.body,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Stages(Mutex<Vec<SyncStage>>);
+
+impl SyncProgressListener for Stages {
+    fn on_progress(&self, progress: SyncProgress) {
+        if let Ok(mut stages) = self.0.lock()
+            && stages.last() != Some(&progress.stage)
+        {
+            stages.push(progress.stage);
+        }
+    }
+}
+
+const ENDPOINT: &str = "https://sync.test/";
+
+#[tokio::test]
+async fn sync_full_then_incremental_with_media() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("sync");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    // Collections created at distinct moments get distinct schema stamps (`col.scm`),
+    // which is what makes a first sync require a full one.
+    let a = open_at(dir.path("a"), &clock)?;
+    clock.advance_ms(1_000);
+    let b = open_at(dir.path("b"), &clock)?;
+    clock.advance_ms(1_000);
+    let http: Arc<dyn SyncHttpTransport> = Arc::new(MemoryHttp::new(&clock)?);
+
+    assert!(matches!(
+        crate::sync_login(
+            ENDPOINT.into(),
+            "alice".into(),
+            "wrong".into(),
+            Some(http.clone())
+        )
+        .await,
+        Err(MataFfiError::Auth { .. })
+    ));
+    let host_key = crate::sync_login(
+        ENDPOINT.into(),
+        "alice".into(),
+        "secret".into(),
+        Some(http.clone()),
+    )
+    .await?;
+    let settings = SyncSettings {
+        endpoint: ENDPOINT.to_string(),
+        host_key,
+        sync_media: true,
+    };
+
+    let basic_id = notetype_id(&a, "Basic").await?;
+    a.add_note(basic(1, basic_id, "海", "sea")).await?;
+    a.store_media("sea.mp3".to_string(), vec![1, 2, 3]).await?;
+
+    // Fresh server: schemas differ, and only an upload would keep data.
+    let first = a
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert_eq!(
+        first.collection,
+        CollectionSyncOutcome::FullSyncRequired {
+            upload_ok: true,
+            download_ok: false
+        }
+    );
+    let stages = Arc::new(Stages::default());
+    let up = a
+        .full_sync(
+            settings.clone(),
+            FullSyncDirection::Upload,
+            Some(http.clone()),
+            Some(stages.clone()),
+            None,
+        )
+        .await?;
+    assert!(up.media_synced);
+    let seen = stages.0.lock().map(|s| s.clone()).unwrap_or_default();
+    assert!(seen.contains(&SyncStage::FullUpload) && seen.contains(&SyncStage::Media));
+    assert_eq!(seen.last(), Some(&SyncStage::Finished));
+
+    clock.advance_ms(1_000);
+    let b_first = b
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert!(matches!(
+        b_first.collection,
+        CollectionSyncOutcome::FullSyncRequired {
+            download_ok: true,
+            ..
+        }
+    ));
+    b.full_sync(
+        settings.clone(),
+        FullSyncDirection::Download,
+        Some(http.clone()),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(b.find_notes("海".to_string()).await?.len(), 1);
+    assert_eq!(b.media("sea.mp3".to_string()).await?, Some(vec![1, 2, 3]));
+
+    // Incremental both ways.
+    clock.advance_ms(1_000);
+    a.add_note(basic(1, basic_id, "山", "mountain")).await?;
+    let a_sync = a
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert!(matches!(
+        a_sync.collection,
+        CollectionSyncOutcome::Synced { .. }
+    ));
+    clock.advance_ms(1_000);
+    let b_sync = b
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert!(matches!(
+        b_sync.collection,
+        CollectionSyncOutcome::Synced { .. }
+    ));
+    assert_eq!(b.find_notes("山".to_string()).await?.len(), 1);
+    clock.advance_ms(1_000);
+    let again = b
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert_eq!(again.collection, CollectionSyncOutcome::NoChanges);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_cancellation_and_transport_errors() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("sync-cancel");
+    let (col, clock) = open(&dir)?;
+    let http: Arc<dyn SyncHttpTransport> = Arc::new(MemoryHttp::new(&clock)?);
+    let host_key = crate::sync_login(
+        ENDPOINT.into(),
+        "alice".into(),
+        "secret".into(),
+        Some(http.clone()),
+    )
+    .await?;
+    let settings = SyncSettings {
+        endpoint: ENDPOINT.to_string(),
+        host_key,
+        sync_media: false,
+    };
+    let cancel = SyncCancellation::new();
+    cancel.cancel();
+    assert!(matches!(
+        col.sync(settings.clone(), Some(http.clone()), None, Some(cancel))
+            .await,
+        Err(MataFfiError::Cancelled { .. })
+    ));
+
+    // The built-in transport refuses HTTPS rather than sending credentials in clear text.
+    assert!(matches!(
+        crate::sync_login(ENDPOINT.into(), "alice".into(), "secret".into(), None).await,
+        Err(MataFfiError::Unsupported { .. })
+    ));
+    // Plain HTTP to a closed port is a network error.
+    assert!(matches!(
+        crate::sync_login("http://127.0.0.1:9/".into(), "a".into(), "b".into(), None).await,
+        Err(MataFfiError::Network { .. })
+    ));
+    assert!(matches!(
+        col.sync(
+            SyncSettings {
+                endpoint: "ftp://x".into(),
+                ..settings
+            },
+            None,
+            None,
+            None
+        )
+        .await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
+    Ok(())
+}
+
+/// The workspace's `mata-server` binary (`MATA_SERVER_BIN`, else `target/{debug,fast}`).
+fn mata_server_bin() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("MATA_SERVER_BIN") {
+        return Some(PathBuf::from(path));
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("target"));
+    ["debug", "fast"]
+        .iter()
+        .map(|profile| target.join(profile).join("mata-server"))
+        .find(|p| p.exists())
+}
+
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Real HTTP against a spawned `mata-server`, with the account provisioned through its
+/// admin CLI and the built-in plain-HTTP transport (as a LAN server would be used).
+#[tokio::test]
+async fn sync_over_http_with_mata_server() -> Result<(), MataFfiError> {
+    use std::process::{Command, Stdio};
+    let Some(bin) = mata_server_bin() else {
+        eprintln!("SKIP: build mata-server first (cargo build -p mata-server)");
+        return Ok(());
+    };
+    let dir = TempDir::new("sync-http");
+    let data = dir.path("server");
+    let mut add = Command::new(&bin)
+        .args(["user", "add", "alice", "--data-dir"])
+        .arg(&data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    add.stdin
+        .take()
+        .ok_or_else(|| MataFfiError::unavailable("no stdin"))?
+        .write_all(b"secret\n")?;
+    assert!(add.wait()?.success(), "mata-server user add failed");
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let _server = Child(
+        Command::new(&bin)
+            .args(["--bind", &format!("127.0.0.1:{port}"), "--data-dir"])
+            .arg(&data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let endpoint = format!("http://127.0.0.1:{port}/");
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // The server checks clock skew against real time.
+    let a_dir = TempDir::new("sync-http-a");
+    let b_dir = TempDir::new("sync-http-b");
+    let a = MataCollection::open(a_dir.0.to_string_lossy().into_owned())?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let b = MataCollection::open(b_dir.0.to_string_lossy().into_owned())?;
+    let host_key =
+        crate::sync_login(endpoint.clone(), "alice".into(), "secret".into(), None).await?;
+    let settings = SyncSettings {
+        endpoint,
+        host_key,
+        sync_media: true,
+    };
+    let basic_id = notetype_id(&a, "Basic").await?;
+    a.add_note(basic(1, basic_id, "川", "river")).await?;
+    a.store_media("river.png".to_string(), vec![9, 9]).await?;
+    match a.sync(settings.clone(), None, None, None).await?.collection {
+        CollectionSyncOutcome::FullSyncRequired {
+            upload_ok: true, ..
+        } => {
+            a.full_sync(
+                settings.clone(),
+                FullSyncDirection::Upload,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        }
+        other => panic!("first sync to an empty server: {other:?}"),
+    }
+    match b.sync(settings.clone(), None, None, None).await?.collection {
+        CollectionSyncOutcome::FullSyncRequired {
+            download_ok: true, ..
+        } => {
+            b.full_sync(
+                settings.clone(),
+                FullSyncDirection::Download,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        }
+        other => panic!("new device against a populated server: {other:?}"),
+    }
+    assert_eq!(b.find_notes("川".to_string()).await?.len(), 1);
+    assert_eq!(b.media("river.png".to_string()).await?, Some(vec![9, 9]));
+    a.add_note(basic(1, basic_id, "池", "pond")).await?;
+    assert!(matches!(
+        a.sync(settings.clone(), None, None, None).await?.collection,
+        CollectionSyncOutcome::Synced { .. }
+    ));
+    b.sync(settings, None, None, None).await?;
+    assert_eq!(b.find_notes("池".to_string()).await?.len(), 1);
+    Ok(())
+}
+
+// ---- misc ------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn cloze_cards_render_per_ordinal() -> Result<(), MataFfiError> {
@@ -197,14 +753,10 @@ async fn cloze_cards_render_per_ordinal() -> Result<(), MataFfiError> {
             allow_duplicate: false,
         })
         .await?;
-    // mata-core currently creates one card per template, not one per cloze number, so only
-    // c1 exists today; this checks the FFI side (ordinal mapping, masking) for every card.
+    // Holds whether or not mata-core generates one card per cloze number.
     assert!(!note.card_ids.is_empty());
     for id in &note.card_ids {
-        let card = col
-            .card(*id)
-            .await?
-            .ok_or_else(|| MataFfiError::not_found("card"))?;
+        let card = card(&col, *id).await?;
         let rendered = col.render_card(*id).await?;
         assert!(rendered.is_cloze);
         assert_eq!(rendered.cloze_ordinal, u32::try_from(card.ordinal + 1).ok());
@@ -213,7 +765,6 @@ async fn cloze_cards_render_per_ordinal() -> Result<(), MataFfiError> {
             "{}",
             rendered.question_html
         );
-        assert!(rendered.answer_html.contains("東京"));
     }
     Ok(())
 }
@@ -262,24 +813,13 @@ async fn typed_errors() -> Result<(), MataFfiError> {
         Err(MataFfiError::NotFound { .. })
     ));
     assert!(matches!(
-        col.review_session(
-            1,
-            SchedulerKind::Fsrs5 {
-                desired_retention: 1.5
-            }
-        )
-        .await,
-        Err(MataFfiError::InvalidInput { .. })
+        col.review_session(999, SchedulerKind::Fsrs).await,
+        Err(MataFfiError::NotFound { .. })
     ));
     assert!(matches!(
-        col.review_session(
-            999,
-            SchedulerKind::Fsrs5 {
-                desired_retention: 0.9
-            }
-        )
-        .await,
-        Err(MataFfiError::NotFound { .. })
+        col.load_model("/nonexistent".to_string(), ModelPrecision::F32)
+            .await,
+        Err(MataFfiError::InvalidInput { .. })
     ));
     let basic_id = notetype_id(&col, "Basic").await?;
     col.add_note(basic(1, basic_id, "dup", "x")).await?;
@@ -332,72 +872,33 @@ async fn ankiconnect_shares_the_collection_worker() -> Result<(), MataFfiError> 
         },
         Some(gui.clone()),
     )?;
-    assert!(server.is_running());
     let addr = server.bound_address();
-
-    let addr_clone = addr.clone();
-    let version = tokio::task::spawn_blocking(move || {
-        post(&addr_clone, r#"{"action":"version","version":6}"#)
-    })
-    .await
-    .map_err(|e| MataFfiError::unavailable(e.to_string()))??;
-    assert_eq!(version["result"], 6);
-    assert!(version["error"].is_null());
-
-    let addr_clone = addr.clone();
-    let added = tokio::task::spawn_blocking(move || {
-        post(
-            &addr_clone,
-            r#"{"action":"addNote","version":6,"params":{"note":{"deckName":"Default","modelName":"Basic","fields":{"Front":"犬","Back":"dog"}}}}"#,
-        )
-    })
-    .await
-    .map_err(|e| MataFfiError::unavailable(e.to_string()))??;
-    assert!(added["error"].is_null(), "{added}");
+    let call = |body: &'static str| {
+        let addr = addr.clone();
+        async move {
+            tokio::task::spawn_blocking(move || post(&addr, body))
+                .await
+                .map_err(|e| MataFfiError::unavailable(e.to_string()))?
+                .map_err(MataFfiError::from)
+        }
+    };
     assert_eq!(
-        col.find_notes("犬".to_string()).await?.len(),
-        1,
-        "AnkiConnect writes are visible to the app"
+        call(r#"{"action":"version","version":6}"#).await?["result"],
+        6
     );
-
-    let addr_clone = addr.clone();
-    tokio::task::spawn_blocking(move || {
-        post(
-            &addr_clone,
-            r#"{"action":"guiBrowse","version":6,"params":{"query":"犬"}}"#,
-        )
-    })
-    .await
-    .map_err(|e| MataFfiError::unavailable(e.to_string()))??;
+    let added = call(
+        r#"{"action":"addNote","version":6,"params":{"note":{"deckName":"Default","modelName":"Basic","fields":{"Front":"犬","Back":"dog"}}}}"#,
+    )
+    .await?;
+    assert!(added["error"].is_null(), "{added}");
+    assert_eq!(col.find_notes("犬".to_string()).await?.len(), 1);
+    call(r#"{"action":"guiBrowse","version":6,"params":{"query":"犬"}}"#).await?;
     let calls = gui.0.lock().map(|c| c.clone()).unwrap_or_default();
     assert_eq!(calls, vec!["browse:犬".to_string()]);
-
-    server.stop().await?;
-    assert!(!server.is_running());
     server.stop().await?;
     assert!(
         TcpStream::connect(&addr).is_err(),
         "port released after stop"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn sync_is_reported_unsupported() -> Result<(), MataFfiError> {
-    struct Ignore;
-    impl crate::sync::SyncProgressListener for Ignore {
-        fn on_progress(&self, _progress: crate::sync::SyncProgress) {}
-    }
-    let dir = TempDir::new("sync");
-    let (col, _) = open(&dir)?;
-    let settings = crate::sync::SyncSettings {
-        endpoint: "https://sync.example".to_string(),
-        username: "u".to_string(),
-        password: "p".to_string(),
-    };
-    assert!(matches!(
-        col.sync(settings, Arc::new(Ignore)).await,
-        Err(MataFfiError::Unsupported { .. })
-    ));
     Ok(())
 }

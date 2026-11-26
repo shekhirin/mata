@@ -11,8 +11,12 @@ use mata_core::{
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
 use crate::clock::{SystemClock, entropy_seed};
 use crate::error::{FfiResult, MataFfiError};
-use crate::review::{ReviewSession, SchedulerKind, deck_with_children};
-use crate::sync::{SyncProgressListener, SyncSettings};
+use crate::review::ReviewSession;
+use crate::scheduling::{self, ModelInfo, ModelPrecision, QueueKind, SchedulerKind};
+use crate::sync::{
+    self, FullSyncDirection, SyncCancellation, SyncHttpTransport, SyncProgressListener, SyncReport,
+    SyncSettings,
+};
 use crate::types::{
     CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
     NotetypeInfo, RenderedCard,
@@ -36,22 +40,27 @@ pub struct MataCollection {
 impl MataCollection {
     pub(crate) fn open_with(directory: PathBuf, clock: Box<dyn Clock + Send>) -> FfiResult<Self> {
         std::fs::create_dir_all(&directory)?;
-        let anki_db = directory.join(ANKI_DB_FILE);
-        let is_new = !anki_db.try_exists()?;
-        let mut col = Collection::open_files(&anki_db, &directory.join(SIDECAR_DB_FILE), &*clock)?;
-        if is_new {
-            col.add_stock_notetypes(&*clock)?;
-        }
-        let media = FsMediaStore::open_dir(directory.join(MEDIA_DIR))?;
-        let rng = Box::new(DeterministicRng::from_seed(entropy_seed(
-            clock.now_epoch_ms(),
-        )));
-        let worker = Worker::spawn(State {
-            col,
-            media,
-            clock,
-            rng,
-            notetype_styles: None,
+        let dir = directory.clone();
+        let worker = Worker::spawn(move || {
+            let anki_db = dir.join(ANKI_DB_FILE);
+            let is_new = !anki_db.try_exists()?;
+            let mut col = Collection::open_files(&anki_db, &dir.join(SIDECAR_DB_FILE), &*clock)?;
+            if is_new {
+                col.add_stock_notetypes(&*clock)?;
+            }
+            let media = FsMediaStore::open_dir(dir.join(MEDIA_DIR))?;
+            let rng = Box::new(DeterministicRng::from_seed(entropy_seed(
+                clock.now_epoch_ms(),
+            )));
+            Ok(State {
+                col,
+                media,
+                clock,
+                rng,
+                notetype_styles: None,
+                model: None,
+                utc_offset_secs: 0,
+            })
         })?;
         Ok(Self { worker, directory })
     }
@@ -79,53 +88,48 @@ impl MataCollection {
 
     // ---- decks -------------------------------------------------------------------------
 
-    /// All decks with today's counts (each including its subdecks), sorted by name.
+    /// All decks with today's counts (each including its subdecks, after deck-options daily
+    /// limits), sorted by name. Review counts are calendar-due: ranking every review card
+    /// by the model for a deck list would be needlessly expensive.
     pub async fn decks(&self) -> FfiResult<Vec<DeckInfo>> {
         self.worker
             .call(|state| {
-                let col = &state.col;
-                let clock = state.clock.as_ref();
-                let mut per_deck: BTreeMap<i64, (u32, u32, u32)> = BTreeMap::new();
-                for id in col.find_cards("is:new", clock)? {
-                    if let Some(card) = col.get_card(id)?
-                        && card.queue == 0
-                    {
-                        per_deck.entry(card.deck_id).or_default().0 += 1;
-                    }
-                }
-                for id in col.find_cards("is:due", clock)? {
-                    if let Some(card) = col.get_card(id)? {
-                        let entry = per_deck.entry(card.deck_id).or_default();
-                        if card.queue == 2 {
-                            entry.2 += 1;
-                        } else {
-                            entry.1 += 1;
-                        }
-                    }
-                }
-                let decks = col.list_decks()?;
+                let now = state.clock.now_epoch_ms();
+                let decks = state.col.list_decks()?;
                 let mut out = Vec::with_capacity(decks.len());
                 for deck in &decks {
-                    let prefix = format!("{}::", deck.name);
-                    let (mut n, mut l, mut r) = (0, 0, 0);
-                    for other in &decks {
-                        if other.id == deck.id || other.name.starts_with(&prefix) {
-                            let (dn, dl, dr) = per_deck.get(&other.id).copied().unwrap_or_default();
-                            n += dn;
-                            l += dl;
-                            r += dr;
-                        }
-                    }
+                    let queue =
+                        scheduling::build_queue(state, deck.id, SchedulerKind::Fsrs, false, now)?;
+                    let count = |kind: QueueKind| -> u32 {
+                        queue.iter().filter(|q| q.kind == kind).count() as u32
+                    };
                     out.push(DeckInfo {
                         id: deck.id,
                         name: deck.name.clone(),
-                        new_count: n,
-                        learn_count: l,
-                        review_count: r,
+                        new_count: count(QueueKind::New),
+                        learn_count: count(QueueKind::Learning),
+                        review_count: count(QueueKind::Review),
                     });
                 }
                 out.sort_by(|a, b| a.name.cmp(&b.name));
                 Ok(out)
+            })
+            .await
+    }
+
+    /// Sets the device's UTC offset (seconds east of UTC), which with the collection's
+    /// rollover hour defines when Anki's study day starts. Call at launch and whenever the
+    /// time zone changes; defaults to UTC.
+    pub async fn set_utc_offset(&self, seconds_east: i32) -> FfiResult<()> {
+        if !(-14 * 3600..=14 * 3600).contains(&seconds_east) {
+            return Err(MataFfiError::invalid(format!(
+                "UTC offset {seconds_east}s is outside ±14h"
+            )));
+        }
+        self.worker
+            .call(move |state| {
+                state.utc_offset_secs = seconds_east;
+                Ok(())
             })
             .await
     }
@@ -288,21 +292,54 @@ impl MataCollection {
 
     // ---- reviews -----------------------------------------------------------------------
 
-    /// Starts a study session over `deck_id` and its subdecks.
+    /// Starts a study session over `deck_id` and its subdecks. RWKV schedulers need a model
+    /// installed with [`Self::load_model`].
     pub async fn review_session(
         &self,
         deck_id: i64,
         scheduler: SchedulerKind,
     ) -> FfiResult<Arc<ReviewSession>> {
-        let deck_ids = self
-            .worker
-            .call(move |state| deck_with_children(&state.col, deck_id))
+        self.worker
+            .call(move |state| {
+                if state.col.get_deck(deck_id)?.is_none() {
+                    return Err(MataFfiError::not_found(format!("deck {deck_id}")));
+                }
+                if scheduler != SchedulerKind::Fsrs && state.model.is_none() {
+                    return Err(MataFfiError::invalid(
+                        "RWKV schedulers need a model: call load_model first",
+                    ));
+                }
+                Ok(())
+            })
             .await?;
         Ok(Arc::new(ReviewSession::new(
             self.worker.clone(),
-            deck_ids,
+            deck_id,
             scheduler,
-        )?))
+        )))
+    }
+
+    // ---- RWKV model --------------------------------------------------------------------
+
+    /// Installs the anki-rwkv export bundle in `bundle_dir` (`manifest.json`,
+    /// `architecture.json`, `weights.<precision>.bin`), replacing any previous model. Runs
+    /// on Metal when the device has it, the CPU reference otherwise.
+    pub async fn load_model(
+        &self,
+        bundle_dir: String,
+        precision: ModelPrecision,
+    ) -> FfiResult<ModelInfo> {
+        self.worker
+            .call(move |state| {
+                scheduling::install_model(state, std::path::Path::new(&bundle_dir), precision)
+            })
+            .await
+    }
+
+    pub async fn model(&self) -> FfiResult<Option<ModelInfo>> {
+        self.worker
+            .call(|state| Ok(scheduling::model_info(state)))
+            .await
     }
 
     // ---- media -------------------------------------------------------------------------
@@ -356,18 +393,54 @@ impl MataCollection {
 
     // ---- sync --------------------------------------------------------------------------
 
-    /// Anki Sync v11 collection + media sync. Not implemented yet.
-    // TODO(sync): drive mata-sync's client state machine once M4 lands, reporting progress
-    // through `listener` and clearing undo checkpoints on success.
+    /// Incremental Anki Sync v11, then media if `settings.sync_media`. When the server
+    /// demands a full sync the result says so and nothing changes locally: ask the user,
+    /// then call [`Self::full_sync`]. Other collection calls wait while a sync runs; on any
+    /// failure (including cancellation) the collection is restored to its pre-sync state.
+    /// `transport` is required for HTTPS servers (e.g. AnkiWeb); `None` uses the built-in
+    /// plain-HTTP client.
     pub async fn sync(
         &self,
         settings: SyncSettings,
-        listener: Arc<dyn SyncProgressListener>,
-    ) -> FfiResult<()> {
-        let _ = (settings, listener);
-        Err(MataFfiError::Unsupported {
-            message: "Anki Sync v11 is not implemented yet".to_string(),
-        })
+        transport: Option<Arc<dyn SyncHttpTransport>>,
+        listener: Option<Arc<dyn SyncProgressListener>>,
+        cancellation: Option<Arc<SyncCancellation>>,
+    ) -> FfiResult<SyncReport> {
+        self.worker
+            .call(move |state| {
+                sync::sync(
+                    state,
+                    &settings,
+                    transport,
+                    listener.as_deref(),
+                    cancellation.as_deref(),
+                )
+            })
+            .await
+    }
+
+    /// Replaces the server's collection with ours (`Upload`) or ours with the server's
+    /// (`Download`), then syncs media if requested. Clears undo history.
+    pub async fn full_sync(
+        &self,
+        settings: SyncSettings,
+        direction: FullSyncDirection,
+        transport: Option<Arc<dyn SyncHttpTransport>>,
+        listener: Option<Arc<dyn SyncProgressListener>>,
+        cancellation: Option<Arc<SyncCancellation>>,
+    ) -> FfiResult<SyncReport> {
+        self.worker
+            .call(move |state| {
+                sync::full_sync(
+                    state,
+                    &settings,
+                    direction,
+                    transport,
+                    listener.as_deref(),
+                    cancellation.as_deref(),
+                )
+            })
+            .await
     }
 }
 

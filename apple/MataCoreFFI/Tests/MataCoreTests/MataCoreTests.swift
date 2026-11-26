@@ -42,22 +42,48 @@ private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64
     #expect(rendered.answerHtml.contains("to eat"))
     #expect(rendered.fields.map(\.name) == ["Front", "Back"])
 
-    let session = try await collection.reviewSession(
-        deckId: deck,
-        scheduler: .fsrs5(desiredRetention: 0.9)
-    )
-    #expect(try await session.queue(limit: 10) == [cardId])
+    let session = try await collection.reviewSession(deckId: deck, scheduler: .fsrs)
+    let queue = try await session.queue(limit: 10)
+    #expect(queue.map(\.cardId) == [cardId])
+    #expect(queue.first?.kind == .new)
+    // Default deck options: learning steps 1m 10m.
     let preview = try await session.preview(cardId: cardId)
-    let result = try await session.answer(cardId: cardId, rating: .good, answerTimeMs: 2_500)
-    #expect(result.intervalDays == preview.goodDays)
-    let reviewed = try #require(try await collection.card(cardId: cardId))
-    #expect(reviewed.kind == .review)
+    #expect(preview.againSecs == 60)
+    #expect(preview.goodSecs == 600)
+    let step = try await session.answer(cardId: cardId, rating: .good, answerTimeMs: 2_500)
+    #expect(step.intervalSecs == preview.goodSecs)
+    #expect(step.queue == .learning)
+    #expect(try #require(try await collection.card(cardId: cardId)).kind == .learning)
+
+    let easy = try await session.answer(cardId: cardId, rating: .easy, answerTimeMs: 1_000)
+    #expect(easy.queue == .review)
     #expect(try await session.queue(limit: 10).isEmpty)
 
     let undo = try await session.undo()
-    #expect(undo.removedRevlogId == result.revlogId)
-    #expect(undo.card.kind == .new)
-    #expect(try await session.queue(limit: 10) == [cardId])
+    #expect(undo.removedRevlogId == easy.revlogId)
+    #expect(undo.card.kind == .learning)
+}
+
+@Test func rwkvNeedsAModelAndSyncNeedsTLSTransport() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let collection = try MataCollection.open(directory: dir)
+    await #expect {
+        _ = try await collection.reviewSession(deckId: 1, scheduler: .rwkvInstant)
+    } throws: { error in
+        if case MataFfiError.InvalidInput = error { return true }
+        return false
+    }
+    #expect(try await collection.model() == nil)
+    // Without an app transport, HTTPS is refused instead of attempted.
+    await #expect {
+        _ = try await syncLogin(
+            endpoint: "https://sync.ankiweb.net/", username: "u", password: "p", transport: nil
+        )
+    } throws: { error in
+        if case MataFfiError.Unsupported = error { return true }
+        return false
+    }
 }
 
 @Test func errorsAreTyped() async throws {

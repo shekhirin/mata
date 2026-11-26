@@ -1,0 +1,967 @@
+//! Scheduling policy shared by the study queue, deck counts and answering.
+//!
+//! Follows upstream Anki's v3 scheduler where Mata has no reason to differ: the day
+//! boundary comes from the collection's `rollover` hour, deck options set daily limits and
+//! learning/relearning steps, and limits of the studied deck and every subdeck in between
+//! apply. Review intervals come from the selected engine: FSRS-5, RWKV-Curve (forgetting
+//! curve at the target retention), or RWKV-Instant, whose `due`/`ivl` are an FSRS shadow so
+//! official Anki clients see a coherent calendar while Mata orders reviews by live recall.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use mata_core::schema_proto::{DeckConfigProto, deck_kind, decode_deck_config, decode_deck_kind};
+use mata_core::{CardRecord, Collection, MataError, ReviewCommit};
+use mata_scheduler::{
+    ANKI_IVL_MAX_DAYS, BundleSummary, CARD_TYPE_LEARNING_START, ComputeBackend, CpuBackend,
+    FsrsMemoryState, FsrsScheduler, ModelBundle, Rating as CoreRating, RwkvEngine, SchedTiming,
+    SchedulerConfig, WeightPrecision, answer_intervals, canonical_history, query_card,
+    rank_instant, round_interval,
+};
+
+use crate::error::{FfiResult, MataFfiError};
+use crate::worker::State;
+
+const SECS_PER_DAY: i64 = 86_400;
+
+const CARD_TYPE_NEW: i64 = 0;
+const CARD_TYPE_LEARNING: i64 = 1;
+const CARD_TYPE_REVIEW: i64 = 2;
+const CARD_TYPE_RELEARNING: i64 = 3;
+const QUEUE_NEW: i64 = 0;
+const QUEUE_LEARNING: i64 = 1;
+const QUEUE_REVIEW: i64 = 2;
+const QUEUE_DAY_LEARNING: i64 = 3;
+const REVLOG_LEARN: i64 = 0;
+const REVLOG_REVIEW: i64 = 1;
+const REVLOG_RELEARN: i64 = 2;
+
+/// Upstream's defaults when the collection config lacks `rollover` / `collapseTime`.
+const DEFAULT_ROLLOVER_HOUR: i64 = 4;
+const DEFAULT_LEARN_AHEAD_SECS: i64 = 1200;
+/// Upstream stores `left` as `today_remaining * 1000 + remaining`; only `remaining` matters.
+const LEFT_REMAINING_MODULUS: i64 = 1000;
+/// Upstream caps a single-step Hard delay at one day more than the step.
+const HARD_SINGLE_STEP_EXTRA_SECS: i64 = SECS_PER_DAY;
+
+/// Scheduler selection for a review session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SchedulerKind {
+    /// Default: reviews ordered by lowest live recall probability (needs a loaded model).
+    RwkvInstant,
+    /// Calendar intervals from the model's forgetting curve (needs a loaded model).
+    RwkvCurve,
+    /// FSRS-5 with default weights; works without a model.
+    Fsrs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Rating {
+    Again,
+    Hard,
+    Good,
+    Easy,
+}
+
+impl Rating {
+    pub(crate) const ALL: [Rating; 4] = [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy];
+
+    pub(crate) fn to_core(self) -> CoreRating {
+        match self {
+            Rating::Again => CoreRating::Again,
+            Rating::Hard => CoreRating::Hard,
+            Rating::Good => CoreRating::Good,
+            Rating::Easy => CoreRating::Easy,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ModelPrecision {
+    F32,
+    Int8,
+}
+
+impl From<ModelPrecision> for WeightPrecision {
+    fn from(p: ModelPrecision) -> Self {
+        match p {
+            ModelPrecision::F32 => WeightPrecision::F32,
+            ModelPrecision::Int8 => WeightPrecision::Int8,
+        }
+    }
+}
+
+/// The installed anki-rwkv model.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ModelInfo {
+    pub label: String,
+    pub architecture: String,
+    pub parameters: u64,
+    /// SHA-256 of the weight file; identifies the model in persisted RWKV state.
+    pub model_hash: String,
+    /// `"metal"` or `"cpu"`.
+    pub backend: String,
+}
+
+pub(crate) struct LoadedModel {
+    pub engine: RwkvEngine,
+    pub backend: Box<dyn ComputeBackend>,
+    pub summary: BundleSummary,
+}
+
+impl LoadedModel {
+    pub(crate) fn load(dir: &Path, precision: ModelPrecision) -> FfiResult<Self> {
+        let bundle = ModelBundle::load_dir(dir, precision.into()).map_err(MataError::from)?;
+        Ok(Self {
+            engine: RwkvEngine::new(&bundle)?,
+            backend: new_backend(&bundle)?,
+            summary: bundle.summary(),
+        })
+    }
+
+    pub(crate) fn info(&self) -> ModelInfo {
+        ModelInfo {
+            label: self.summary.label.clone(),
+            architecture: self.summary.architecture.clone(),
+            parameters: self.summary.parameters as u64,
+            model_hash: self.summary.model_hash.clone(),
+            backend: self.backend.name().to_string(),
+        }
+    }
+}
+
+/// Metal on Apple devices; the CPU reference where the device has no Metal GPU (reported
+/// through [`ModelInfo::backend`], never hidden). Any other Metal failure is an error.
+#[cfg(target_vendor = "apple")]
+fn new_backend(bundle: &ModelBundle) -> FfiResult<Box<dyn ComputeBackend>> {
+    match mata_metal::MetalBackend::new(bundle) {
+        Ok(backend) => Ok(Box::new(backend)),
+        Err(MataError::NotFound(_)) => Ok(Box::new(CpuBackend::new(bundle)?)),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn new_backend(bundle: &ModelBundle) -> FfiResult<Box<dyn ComputeBackend>> {
+    Ok(Box::new(CpuBackend::new(bundle)?))
+}
+
+// ---- collection settings ---------------------------------------------------------------
+
+fn config_json(col: &Collection, key: &str) -> FfiResult<Option<serde_json::Value>> {
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT CAST(val AS BLOB) FROM config WHERE key = ?1")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([key], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(MataError::from)?;
+    match rows.into_iter().next() {
+        Some(row) => {
+            let bytes = row.map_err(MataError::from)?;
+            Ok(Some(
+                serde_json::from_slice(&bytes).map_err(MataError::from)?,
+            ))
+        }
+        None => Ok(None),
+    }
+}
+
+fn config_i64(col: &Collection, key: &str, default: i64) -> FfiResult<i64> {
+    match config_json(col, key)? {
+        None => Ok(default),
+        Some(value) => value.as_i64().ok_or_else(|| {
+            MataFfiError::invalid(format!(
+                "collection config {key} is not an integer: {value}"
+            ))
+        }),
+    }
+}
+
+fn rollover_hour(col: &Collection) -> FfiResult<u8> {
+    let rollover = config_i64(col, "rollover", DEFAULT_ROLLOVER_HOUR)?;
+    u8::try_from(rollover)
+        .ok()
+        .filter(|h| *h <= 23)
+        .ok_or_else(|| MataFfiError::invalid(format!("rollover hour {rollover} is not 0..=23")))
+}
+
+/// Anki's day boundary at `now_ms`: the collection's rollover hour in the device's zone.
+pub(crate) fn timing(state: &State, now_ms: i64) -> FfiResult<SchedTiming> {
+    Ok(SchedTiming::for_collection(
+        &state.col,
+        now_ms,
+        rollover_hour(&state.col)?,
+        state.utc_offset_secs,
+    )?)
+}
+
+fn deck_config_id(col: &Collection, deck_id: i64) -> FfiResult<Option<i64>> {
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT kind FROM decks WHERE id = ?1")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([deck_id], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(MataError::from)?;
+    let row = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| MataFfiError::not_found(format!("deck {deck_id}")))?;
+    let kind = decode_deck_kind(&row.map_err(MataError::from)?)?;
+    Ok(match kind.kind {
+        Some(deck_kind::Kind::Normal(normal)) => Some(normal.config_id),
+        // Filtered decks have no options of their own.
+        _ => None,
+    })
+}
+
+/// Deck options by deck id, read once per operation.
+#[derive(Default)]
+pub(crate) struct DeckConfigs {
+    by_config: BTreeMap<i64, DeckConfigProto>,
+    by_deck: BTreeMap<i64, Option<i64>>,
+}
+
+impl DeckConfigs {
+    /// Options for a normal deck; `None` for filtered decks.
+    pub(crate) fn for_deck(
+        &mut self,
+        col: &Collection,
+        deck_id: i64,
+    ) -> FfiResult<Option<&DeckConfigProto>> {
+        let config_id = match self.by_deck.get(&deck_id) {
+            Some(id) => *id,
+            None => {
+                let id = deck_config_id(col, deck_id)?;
+                self.by_deck.insert(deck_id, id);
+                id
+            }
+        };
+        let Some(config_id) = config_id else {
+            return Ok(None);
+        };
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.by_config.entry(config_id) {
+            let blob: Vec<u8> = col
+                .anki_connection()
+                .query_row(
+                    "SELECT config FROM deck_config WHERE id = ?1",
+                    [config_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| {
+                    MataFfiError::not_found(format!("options {config_id} of deck {deck_id}"))
+                })?;
+            slot.insert(decode_deck_config(&blob)?);
+        }
+        Ok(self.by_config.get(&config_id))
+    }
+
+    /// Options that govern answering `card`: its home deck's (cards in filtered decks keep
+    /// their home deck's options, as upstream).
+    pub(crate) fn for_card(
+        &mut self,
+        col: &Collection,
+        card: &CardRecord,
+    ) -> FfiResult<DeckConfigProto> {
+        let home = if card.odid != 0 {
+            card.odid
+        } else {
+            card.deck_id
+        };
+        self.for_deck(col, home)?.cloned().ok_or_else(|| {
+            MataFfiError::invalid(format!("card {} home deck {home} is filtered", card.id))
+        })
+    }
+}
+
+fn retention(config: &DeckConfigProto) -> FfiResult<f32> {
+    let r = config.desired_retention;
+    if r.is_finite() && r > 0.0 && r < 1.0 {
+        Ok(r)
+    } else {
+        Err(MataFfiError::invalid(format!(
+            "deck options desired retention {r} is not within (0, 1)"
+        )))
+    }
+}
+
+fn max_interval(config: &DeckConfigProto) -> u32 {
+    // 0 means unset in upstream's proto; Anki's ceiling applies.
+    match config.maximum_review_interval {
+        0 => ANKI_IVL_MAX_DAYS,
+        days => days.min(ANKI_IVL_MAX_DAYS),
+    }
+}
+
+// ---- learning steps --------------------------------------------------------------------
+
+enum StepOutcome {
+    Step { index: usize, delay_secs: i64 },
+    Graduate,
+}
+
+fn step_secs(minutes: f32) -> i64 {
+    (f64::from(minutes) * 60.0).round().max(1.0) as i64
+}
+
+/// Upstream's learning-step transitions for a card currently at step `index`.
+fn next_step(steps: &[f32], index: usize, rating: Rating) -> StepOutcome {
+    if steps.is_empty() {
+        return StepOutcome::Graduate;
+    }
+    let index = index.min(steps.len() - 1);
+    match rating {
+        Rating::Again => StepOutcome::Step {
+            index: 0,
+            delay_secs: step_secs(steps[0]),
+        },
+        Rating::Hard => {
+            let delay_secs = if index == 0 {
+                match steps.get(1) {
+                    Some(&next) => (step_secs(steps[0]) + step_secs(next)) / 2,
+                    None => {
+                        let step = step_secs(steps[0]);
+                        (step * 3 / 2).min(step + HARD_SINGLE_STEP_EXTRA_SECS)
+                    }
+                }
+            } else {
+                step_secs(steps[index])
+            };
+            StepOutcome::Step { index, delay_secs }
+        }
+        Rating::Good => match steps.get(index + 1) {
+            Some(&next) => StepOutcome::Step {
+                index: index + 1,
+                delay_secs: step_secs(next),
+            },
+            None => StepOutcome::Graduate,
+        },
+        Rating::Easy => StepOutcome::Graduate,
+    }
+}
+
+/// Current step of a (re)learning card from upstream's `left` encoding.
+fn current_step(steps: &[f32], left: i64) -> usize {
+    let remaining = usize::try_from(left.rem_euclid(LEFT_REMAINING_MODULUS)).unwrap_or(0);
+    steps.len().saturating_sub(remaining.max(1))
+}
+
+// ---- intervals -------------------------------------------------------------------------
+
+/// FSRS-5 intervals (days) for the four answers, replaying the card's canonical history.
+fn fsrs_intervals(
+    col: &Collection,
+    card_id: i64,
+    desired_retention: f32,
+    max_days: u32,
+    now_ms: i64,
+    timing: &SchedTiming,
+) -> FfiResult<[i64; 4]> {
+    let fsrs = FsrsScheduler::default_with_retention(desired_retention);
+    let mut memory: Option<FsrsMemoryState> = None;
+    let mut previous: Option<i64> = None;
+    for row in canonical_history(col)?
+        .into_iter()
+        .filter(|row| row.card_id == card_id)
+    {
+        let Some(grade) = CoreRating::from_ease(i64::from(row.ease)) else {
+            continue;
+        };
+        let elapsed = previous.map_or(0, |prev| {
+            (timing.day_offset(row.review_id) - timing.day_offset(prev)).max(0)
+        });
+        memory = Some(fsrs.step(memory, grade, elapsed as f32)?.memory_state);
+        previous = Some(row.review_id);
+    }
+    let elapsed = previous.map_or(0, |prev| {
+        (timing.day_offset(now_ms) - timing.day_offset(prev)).max(0)
+    });
+    let mut out = [1i64; 4];
+    for rating in Rating::ALL {
+        let step = fsrs.step(memory, rating.to_core(), elapsed as f32)?;
+        out[rating.index()] = (step.interval_days as i64).clamp(1, i64::from(max_days));
+    }
+    Ok(out)
+}
+
+/// The RWKV `card_type` input for answering `card` now (0 = learning start, else
+/// `revlog.type + 1`).
+fn rwkv_card_type(card: &CardRecord) -> i64 {
+    match card.card_type {
+        CARD_TYPE_NEW => CARD_TYPE_LEARNING_START,
+        CARD_TYPE_LEARNING => REVLOG_LEARN + 1,
+        CARD_TYPE_RELEARNING => REVLOG_RELEARN + 1,
+        _ => REVLOG_REVIEW + 1,
+    }
+}
+
+fn model_mut(state: &mut State) -> FfiResult<&mut LoadedModel> {
+    state.model.as_mut().ok_or_else(|| {
+        MataFfiError::invalid("no RWKV model is loaded; call load_model or use SchedulerKind.fsrs")
+    })
+}
+
+/// Review intervals (days) the four answers would get under `kind`.
+fn review_intervals(
+    state: &mut State,
+    kind: SchedulerKind,
+    card: &CardRecord,
+    config: &DeckConfigProto,
+    now_ms: i64,
+    answer_ms: i64,
+    timing: &SchedTiming,
+) -> FfiResult<[i64; 4]> {
+    let max_days = max_interval(config);
+    let target = retention(config)?;
+    match kind {
+        SchedulerKind::Fsrs | SchedulerKind::RwkvInstant => {
+            fsrs_intervals(&state.col, card.id, target, max_days, now_ms, timing)
+        }
+        SchedulerKind::RwkvCurve => {
+            let col = &state.col;
+            let model = state
+                .model
+                .as_mut()
+                .ok_or_else(|| MataFfiError::invalid("RWKV-Curve needs a loaded RWKV model"))?;
+            model.engine.sync(col, timing)?;
+            let (_, query) = query_card(col, card.id)?;
+            let heads = model.engine.answer_previews(
+                col,
+                &query,
+                now_ms,
+                answer_ms,
+                rwkv_card_type(card),
+                timing,
+            )?;
+            let curves = [
+                &heads[0].curve,
+                &heads[1].curve,
+                &heads[2].curve,
+                &heads[3].curve,
+            ];
+            let days = answer_intervals(curves, target, max_days).ok_or_else(|| {
+                MataFfiError::invalid("the model's curves give no interval at this retention")
+            })?;
+            Ok(days.map(|d| i64::from(round_interval(d, max_days)).max(1)))
+        }
+    }
+}
+
+// ---- answering -------------------------------------------------------------------------
+
+/// What answering a card with one rating does to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Planned {
+    pub card_type: i64,
+    pub queue: i64,
+    pub due: i64,
+    pub ivl: i64,
+    pub left: i64,
+    pub rev_type: i64,
+    pub lapse: bool,
+    /// Delay until the card is shown again: seconds for steps, whole days for reviews.
+    pub interval_secs: i64,
+}
+
+/// A (re)learning step the card moves to.
+struct StepTarget {
+    card_type: i64,
+    rev_type: i64,
+    /// Steps still ahead, including the one being scheduled (upstream's `left`).
+    remaining: usize,
+    delay_secs: i64,
+    lapse: bool,
+    ivl: i64,
+}
+
+/// Intraday steps are due at a timestamp; steps crossing the day boundary become
+/// day-learning cards due on a day number, as upstream.
+fn planned_step(target: StepTarget, now_ms: i64, timing: &SchedTiming) -> Planned {
+    let due_secs = now_ms.div_euclid(1000) + target.delay_secs;
+    let (queue, due) = if due_secs < timing.next_day_at_secs {
+        (QUEUE_LEARNING, due_secs)
+    } else {
+        let days_ahead = 1 + (due_secs - timing.next_day_at_secs) / SECS_PER_DAY;
+        (QUEUE_DAY_LEARNING, timing.days_elapsed + days_ahead)
+    };
+    Planned {
+        card_type: target.card_type,
+        queue,
+        due,
+        ivl: target.ivl,
+        left: target.remaining as i64,
+        rev_type: target.rev_type,
+        lapse: target.lapse,
+        interval_secs: target.delay_secs,
+    }
+}
+
+fn planned_review(ivl: i64, rev_type: i64, lapse: bool, timing: &SchedTiming) -> Planned {
+    Planned {
+        card_type: CARD_TYPE_REVIEW,
+        queue: QUEUE_REVIEW,
+        due: timing.days_elapsed + ivl,
+        ivl,
+        left: 0,
+        rev_type,
+        lapse,
+        interval_secs: ivl * SECS_PER_DAY,
+    }
+}
+
+/// Outcomes of all four answers to `card` at `now_ms`; nothing is written.
+pub(crate) fn plan_answers(
+    state: &mut State,
+    kind: SchedulerKind,
+    card: &CardRecord,
+    now_ms: i64,
+    answer_ms: i64,
+) -> FfiResult<[Planned; 4]> {
+    let timing = timing(state, now_ms)?;
+    let config = DeckConfigs::default().for_card(&state.col, card)?;
+    let intervals = review_intervals(state, kind, card, &config, now_ms, answer_ms, &timing)?;
+    let plan = |rating: Rating| -> Planned {
+        let ivl = intervals[rating.index()];
+        match card.card_type {
+            CARD_TYPE_NEW | CARD_TYPE_LEARNING => {
+                let steps = &config.learn_steps;
+                let index = if card.card_type == CARD_TYPE_NEW {
+                    0
+                } else {
+                    current_step(steps, card.left)
+                };
+                match next_step(steps, index, rating) {
+                    StepOutcome::Step { index, delay_secs } => planned_step(
+                        StepTarget {
+                            card_type: CARD_TYPE_LEARNING,
+                            rev_type: REVLOG_LEARN,
+                            remaining: steps.len() - index,
+                            delay_secs,
+                            lapse: false,
+                            ivl: card.ivl,
+                        },
+                        now_ms,
+                        &timing,
+                    ),
+                    StepOutcome::Graduate => planned_review(ivl, REVLOG_LEARN, false, &timing),
+                }
+            }
+            CARD_TYPE_RELEARNING => {
+                let steps = &config.relearn_steps;
+                match next_step(steps, current_step(steps, card.left), rating) {
+                    StepOutcome::Step { index, delay_secs } => planned_step(
+                        StepTarget {
+                            card_type: CARD_TYPE_RELEARNING,
+                            rev_type: REVLOG_RELEARN,
+                            remaining: steps.len() - index,
+                            delay_secs,
+                            lapse: false,
+                            ivl: card.ivl,
+                        },
+                        now_ms,
+                        &timing,
+                    ),
+                    StepOutcome::Graduate => planned_review(ivl, REVLOG_RELEARN, false, &timing),
+                }
+            }
+            _ => {
+                let steps = &config.relearn_steps;
+                if rating == Rating::Again && !steps.is_empty() {
+                    // The lapse interval is kept for when relearning graduates.
+                    planned_step(
+                        StepTarget {
+                            card_type: CARD_TYPE_RELEARNING,
+                            rev_type: REVLOG_REVIEW,
+                            remaining: steps.len(),
+                            delay_secs: step_secs(steps[0]),
+                            lapse: true,
+                            ivl,
+                        },
+                        now_ms,
+                        &timing,
+                    )
+                } else {
+                    planned_review(ivl, REVLOG_REVIEW, rating == Rating::Again, &timing)
+                }
+            }
+        }
+    };
+    Ok(Rating::ALL.map(plan))
+}
+
+/// Commits `rating` for `card_id` at `now_ms`; returns the plan applied and the revlog id.
+pub(crate) fn answer(
+    state: &mut State,
+    kind: SchedulerKind,
+    card_id: i64,
+    rating: Rating,
+    now_ms: i64,
+    answer_ms: i64,
+) -> FfiResult<(Planned, i64)> {
+    let card = state
+        .col
+        .get_card(card_id)?
+        .ok_or_else(|| MataFfiError::not_found(format!("card {card_id}")))?;
+    if card.queue < 0 {
+        return Err(MataFfiError::invalid(format!(
+            "card {card_id} is suspended or buried"
+        )));
+    }
+    let planned = plan_answers(state, kind, &card, now_ms, answer_ms)?[rating.index()];
+    let revlog = state.col.commit_review(
+        ReviewCommit {
+            card_id,
+            now_epoch_ms: now_ms,
+            ease: rating.to_core().ease(),
+            rev_type: planned.rev_type,
+            time_ms: answer_ms,
+            next_card_type: planned.card_type,
+            next_queue: planned.queue,
+            next_due: planned.due,
+            next_ivl: planned.ivl,
+            next_factor: card.factor,
+            next_reps: card.reps + 1,
+            next_lapses: card.lapses + i64::from(planned.lapse),
+            next_left: planned.left,
+        },
+        // RWKV states are validated against the revlog fingerprint, not undo snapshots:
+        // an undo removes the revlog row and the next engine sync rebuilds.
+        None,
+    )?;
+    Ok((planned, revlog.id))
+}
+
+// ---- queue -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum QueueKind {
+    Learning,
+    Review,
+    New,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct QueuedCard {
+    pub card_id: i64,
+    pub kind: QueueKind,
+    /// RWKV-Instant's predicted recall now, for reviews ordered by the model.
+    pub retrievability: Option<f32>,
+}
+
+struct CardRow {
+    id: i64,
+    deck_id: i64,
+    home_deck_id: i64,
+    queue: i64,
+    due: i64,
+}
+
+fn tree_cards(col: &Collection, decks: &BTreeSet<i64>) -> FfiResult<Vec<CardRow>> {
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT id, did, odid, queue, due FROM cards WHERE queue >= 0 ORDER BY id")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CardRow {
+                id: row.get(0)?,
+                deck_id: row.get(1)?,
+                home_deck_id: {
+                    let odid: i64 = row.get(2)?;
+                    if odid != 0 { odid } else { row.get(1)? }
+                },
+                queue: row.get(3)?,
+                due: row.get(4)?,
+            })
+        })
+        .map_err(MataError::from)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let row = row.map_err(MataError::from)?;
+        if decks.contains(&row.deck_id) {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// Deck tree under `root`: every deck id with its chain of ancestors up to `root`.
+struct DeckTree {
+    chains: BTreeMap<i64, Vec<i64>>,
+}
+
+impl DeckTree {
+    fn new(col: &Collection, root: i64) -> FfiResult<Self> {
+        let decks = col.list_decks()?;
+        let root_name = decks
+            .iter()
+            .find(|d| d.id == root)
+            .map(|d| d.name.clone())
+            .ok_or_else(|| MataFfiError::not_found(format!("deck {root}")))?;
+        let by_name: BTreeMap<&str, i64> = decks.iter().map(|d| (d.name.as_str(), d.id)).collect();
+        let prefix = format!("{root_name}::");
+        let mut chains = BTreeMap::new();
+        for deck in &decks {
+            if deck.id != root && !deck.name.starts_with(&prefix) {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut name = deck.name.as_str();
+            loop {
+                if let Some(&id) = by_name.get(name) {
+                    chain.push(id);
+                }
+                if name == root_name {
+                    break;
+                }
+                match name.rfind("::") {
+                    Some(cut) => name = &name[..cut],
+                    None => break,
+                }
+            }
+            chains.insert(deck.id, chain);
+        }
+        Ok(Self { chains })
+    }
+
+    fn ids(&self) -> BTreeSet<i64> {
+        self.chains.keys().copied().collect()
+    }
+}
+
+/// Remaining daily allowance per deck, consumed along a card's deck chain.
+struct Limits {
+    new: BTreeMap<i64, i64>,
+    review: BTreeMap<i64, i64>,
+}
+
+impl Limits {
+    fn new(
+        col: &Collection,
+        tree: &DeckTree,
+        configs: &mut DeckConfigs,
+        timing: &SchedTiming,
+    ) -> FfiResult<Self> {
+        let day_start_ms = (timing.next_day_at_secs - SECS_PER_DAY) * 1000;
+        // Studied today, attributed to each card's current deck.
+        let mut new_done: BTreeMap<i64, i64> = BTreeMap::new();
+        let mut review_done: BTreeMap<i64, i64> = BTreeMap::new();
+        let mut stmt = col
+            .anki_connection()
+            .prepare(
+                "SELECT c.did, r.type,
+                        r.id = (SELECT MIN(r2.id) FROM revlog r2 WHERE r2.cid = r.cid)
+                 FROM revlog r JOIN cards c ON c.id = r.cid
+                 WHERE r.id >= ?1",
+            )
+            .map_err(MataError::from)?;
+        let rows = stmt
+            .query_map([day_start_ms], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })
+            .map_err(MataError::from)?;
+        for row in rows {
+            let (deck, rev_type, first_answer) = row.map_err(MataError::from)?;
+            if rev_type == REVLOG_LEARN && first_answer {
+                *new_done.entry(deck).or_default() += 1;
+            } else if rev_type == REVLOG_REVIEW {
+                *review_done.entry(deck).or_default() += 1;
+            }
+        }
+
+        let mut new = BTreeMap::new();
+        let mut review = BTreeMap::new();
+        for &deck in tree.chains.keys() {
+            // A deck's limit counts what was studied anywhere in its subtree.
+            let subtree: Vec<i64> = tree
+                .chains
+                .iter()
+                .filter(|(_, chain)| chain.contains(&deck))
+                .map(|(id, _)| *id)
+                .collect();
+            let sum = |done: &BTreeMap<i64, i64>| -> i64 {
+                subtree
+                    .iter()
+                    .map(|id| done.get(id).copied().unwrap_or(0))
+                    .sum()
+            };
+            let (new_limit, review_limit) = match configs.for_deck(col, deck)? {
+                Some(cfg) => (i64::from(cfg.new_per_day), i64::from(cfg.reviews_per_day)),
+                // Filtered decks are bounded by their search, not daily limits.
+                None => (i64::MAX, i64::MAX),
+            };
+            new.insert(deck, (new_limit - sum(&new_done)).max(0));
+            review.insert(deck, (review_limit - sum(&review_done)).max(0));
+        }
+        Ok(Self { new, review })
+    }
+
+    fn take(map: &mut BTreeMap<i64, i64>, chain: &[i64]) -> bool {
+        if chain.iter().any(|d| map.get(d).copied().unwrap_or(0) <= 0) {
+            return false;
+        }
+        for d in chain {
+            if let Some(left) = map.get_mut(d) {
+                *left -= 1;
+            }
+        }
+        true
+    }
+
+    fn take_review(&mut self, chain: &[i64]) -> bool {
+        Self::take(&mut self.review, chain)
+    }
+
+    /// New cards also consume the review allowance (upstream v3 default).
+    fn take_new(&mut self, chain: &[i64]) -> bool {
+        let fits = chain.iter().all(|d| {
+            self.new.get(d).copied().unwrap_or(0) > 0
+                && self.review.get(d).copied().unwrap_or(0) > 0
+        });
+        fits && Self::take(&mut self.new, chain) && Self::take(&mut self.review, chain)
+    }
+}
+
+/// Today's study queue for the deck tree under `root`, in study order. With
+/// `rank_by_model` (RWKV-Instant), reviews are every review card whose predicted recall is
+/// below its deck's desired retention, weakest first; otherwise reviews are calendar-due.
+pub(crate) fn build_queue(
+    state: &mut State,
+    root: i64,
+    kind: SchedulerKind,
+    rank_by_model: bool,
+    now_ms: i64,
+) -> FfiResult<Vec<QueuedCard>> {
+    let timing = timing(state, now_ms)?;
+    let learn_ahead = config_i64(&state.col, "collapseTime", DEFAULT_LEARN_AHEAD_SECS)?;
+    let tree = DeckTree::new(&state.col, root)?;
+    let mut configs = DeckConfigs::default();
+    let mut limits = Limits::new(&state.col, &tree, &mut configs, &timing)?;
+    let cards = tree_cards(&state.col, &tree.ids())?;
+    let chain = |deck: i64| -> &[i64] { tree.chains.get(&deck).map_or(&[], Vec::as_slice) };
+    let now_secs = now_ms.div_euclid(1000);
+
+    let mut intraday: Vec<&CardRow> = cards
+        .iter()
+        .filter(|c| c.queue == QUEUE_LEARNING && c.due <= now_secs + learn_ahead)
+        .collect();
+    intraday.sort_by_key(|c| (c.due, c.id));
+    let mut out: Vec<QueuedCard> = intraday
+        .iter()
+        .map(|c| QueuedCard {
+            card_id: c.id,
+            kind: QueueKind::Learning,
+            retrievability: None,
+        })
+        .collect();
+
+    let mut interday: Vec<&CardRow> = cards
+        .iter()
+        .filter(|c| c.queue == QUEUE_DAY_LEARNING && c.due <= timing.days_elapsed)
+        .collect();
+    interday.sort_by_key(|c| (c.due, c.id));
+    for c in interday {
+        if limits.take_review(chain(c.deck_id)) {
+            out.push(QueuedCard {
+                card_id: c.id,
+                kind: QueueKind::Learning,
+                retrievability: None,
+            });
+        }
+    }
+
+    let reviews: Vec<&CardRow> = cards.iter().filter(|c| c.queue == QUEUE_REVIEW).collect();
+    if kind == SchedulerKind::RwkvInstant && rank_by_model {
+        let by_id: BTreeMap<i64, &CardRow> = reviews.iter().map(|c| (c.id, *c)).collect();
+        let ids: Vec<i64> = by_id.keys().copied().collect();
+        // The day boundary feeds the model's features, so it must be the collection's; the
+        // retention/interval fields are unused by ranking (filtering below is per deck).
+        let config = SchedulerConfig {
+            rollover_hour: rollover_hour(&state.col)?,
+            utc_offset_secs: state.utc_offset_secs,
+            ..SchedulerConfig::default()
+        };
+        let col = &state.col;
+        let model = state
+            .model
+            .as_mut()
+            .ok_or_else(|| MataFfiError::invalid("RWKV-Instant needs a loaded RWKV model"))?;
+        let ranked = rank_instant(
+            col,
+            &mut model.engine,
+            model.backend.as_ref(),
+            &ids,
+            now_ms,
+            &config,
+        )?;
+        for score in ranked {
+            let Some(card) = by_id.get(&score.card_id) else {
+                continue;
+            };
+            let target = match configs.for_deck(&state.col, card.home_deck_id)? {
+                Some(cfg) => retention(cfg)?,
+                None => continue,
+            };
+            if score.retrievability < target && limits.take_review(chain(card.deck_id)) {
+                out.push(QueuedCard {
+                    card_id: card.id,
+                    kind: QueueKind::Review,
+                    retrievability: Some(score.retrievability),
+                });
+            }
+        }
+    } else {
+        let mut due: Vec<&CardRow> = reviews
+            .into_iter()
+            .filter(|c| c.due <= timing.days_elapsed)
+            .collect();
+        due.sort_by_key(|c| (c.due, c.id));
+        for c in due {
+            if limits.take_review(chain(c.deck_id)) {
+                out.push(QueuedCard {
+                    card_id: c.id,
+                    kind: QueueKind::Review,
+                    retrievability: None,
+                });
+            }
+        }
+    }
+
+    let mut new: Vec<&CardRow> = cards.iter().filter(|c| c.queue == QUEUE_NEW).collect();
+    new.sort_by_key(|c| (c.due, c.id));
+    for c in new {
+        if limits.take_new(chain(c.deck_id)) {
+            out.push(QueuedCard {
+                card_id: c.id,
+                kind: QueueKind::New,
+                retrievability: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Loads (or replaces) the model; returns its description.
+pub(crate) fn install_model(
+    state: &mut State,
+    dir: &Path,
+    precision: ModelPrecision,
+) -> FfiResult<ModelInfo> {
+    let model = LoadedModel::load(dir, precision)?;
+    let info = model.info();
+    state.model = Some(model);
+    Ok(info)
+}
+
+pub(crate) fn model_info(state: &mut State) -> Option<ModelInfo> {
+    model_mut(state).ok().map(|m| m.info())
+}

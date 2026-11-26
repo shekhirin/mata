@@ -35,10 +35,14 @@ todo = "warn"
 mata-ankiconnect.workspace = true
 mata-core.workspace = true
 mata-scheduler.workspace = true
+mata-metal = { path = "../mata-metal" }
 mata-sync.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
+# Built-in plain-HTTP sync transport (tests, LAN servers); apps pass URLSession for HTTPS.
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 
-[dev-dependencies]
-serde_json.workspace = true

@@ -4,11 +4,14 @@
 //! [`worker`]), so Swift may call from any thread and the embedded AnkiConnect server shares
 //! the same owner as the UI.
 
+use std::sync::Arc;
+
 mod ankiconnect;
 mod clock;
 mod collection;
 mod error;
 mod review;
+mod scheduling;
 mod sync;
 mod types;
 mod worker;
@@ -16,8 +19,12 @@ mod worker;
 pub use ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
 pub use collection::MataCollection;
 pub use error::MataFfiError;
-pub use review::{IntervalPreview, Rating, ReviewResult, ReviewSession, SchedulerKind, UndoInfo};
-pub use sync::{SyncProgress, SyncProgressListener, SyncSettings, SyncStage};
+pub use review::{IntervalPreview, ReviewResult, ReviewSession, UndoInfo};
+pub use scheduling::{ModelInfo, ModelPrecision, QueueKind, QueuedCard, Rating, SchedulerKind};
+pub use sync::{
+    CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
+    SyncHttpTransport, SyncProgress, SyncProgressListener, SyncReport, SyncSettings, SyncStage,
+};
 pub use types::{
     CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, FieldValue,
     ImportSummary, MataVersions, NewNoteInput, NoteInfo, NotetypeInfo, PackageKind, RenderedCard,
@@ -39,6 +46,21 @@ pub fn mata_versions() -> MataVersions {
 #[uniffi::export]
 pub fn core_schema_version() -> i64 {
     mata_core::ANKI_SCHEMA_VERSION
+}
+
+/// Logs in to a sync server and returns the host key to store (e.g. in the Keychain) and
+/// pass in [`SyncSettings`]. `transport` is required for HTTPS servers such as AnkiWeb.
+#[uniffi::export]
+pub async fn sync_login(
+    endpoint: String,
+    username: String,
+    password: String,
+    transport: Option<Arc<dyn SyncHttpTransport>>,
+) -> Result<String, MataFfiError> {
+    sync::on_thread("mata-sync-login", move || {
+        sync::login(&endpoint, &username, &password, transport)
+    })
+    .await
 }
 
 #[cfg(test)]

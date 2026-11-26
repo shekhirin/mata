@@ -5,6 +5,7 @@ use mata_core::{Clock, Collection, FsMediaStore, Rng};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{FfiResult, MataFfiError};
+use crate::scheduling::LoadedModel;
 
 /// Everything the collection worker owns. Only the worker thread ever touches it, so no
 /// locks are needed and SQLite connections never cross threads.
@@ -20,8 +21,14 @@ pub(crate) struct State {
     pub clock: Box<dyn Clock + Send>,
     pub rng: Box<dyn Rng + Send>,
     /// Notetype styling keyed by notetype id; rebuilt lazily after anything that can add or
-    /// restyle notetypes (imports, AnkiConnect `createModel`).
+    /// restyle notetypes (imports, AnkiConnect `createModel`, sync).
     pub notetype_styles: Option<BTreeMap<i64, NotetypeStyle>>,
+    /// The installed RWKV model. Built on this thread and never moved: the Metal backend
+    /// holds GPU objects that are not `Send`.
+    pub model: Option<LoadedModel>,
+    /// Device time zone, seconds east of UTC; with the collection's rollover hour it sets
+    /// Anki's day boundary. Swift reports it because Rust has no time zone database here.
+    pub utc_offset_secs: i32,
 }
 
 type Job = Box<dyn FnOnce(&mut State) + Send>;
@@ -36,17 +43,35 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn spawn(state: State) -> FfiResult<Self> {
+    /// Spawns the worker and builds its [`State`] on the worker thread itself (so the state
+    /// may hold thread-bound resources), returning once `init` has succeeded or failed.
+    pub(crate) fn spawn<F>(init: F) -> FfiResult<Self>
+    where
+        F: FnOnce() -> FfiResult<State> + Send + 'static,
+    {
         // Shared with AnkiConnect traffic, so reuse its queue policy rather than a new cap.
         let (tx, mut rx) = mpsc::channel::<Job>(mata_ankiconnect::ANKICONNECT_QUEUE_CAPACITY_MAX);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<FfiResult<()>>(1);
         thread::Builder::new()
             .name("mata-collection".to_string())
             .spawn(move || {
-                let mut state = state;
+                let mut state = match init() {
+                    Ok(state) => {
+                        let _ = ready_tx.send(Ok(()));
+                        state
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
                 while let Some(job) = rx.blocking_recv() {
                     job(&mut state);
                 }
             })?;
+        ready_rx
+            .recv()
+            .map_err(|_| MataFfiError::unavailable("collection worker exited during startup"))??;
         Ok(Self { tx })
     }
 
