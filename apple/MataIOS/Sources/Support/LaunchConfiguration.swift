@@ -20,7 +20,7 @@ struct LaunchConfiguration {
             try? fileManager.removeItem(at: dir)
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
             let fixture = env["MATA_UITEST_IMPORT_B64"].flatMap { Data(base64Encoded: $0) }
-            let suite = "dev.mata.ios.uitest"
+            let suite = "com.shekhirin.mata.uitest"
             let defaults = UserDefaults(suiteName: suite) ?? .standard
             defaults.removePersistentDomain(forName: suite)
             return LaunchConfiguration(

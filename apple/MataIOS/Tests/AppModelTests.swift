@@ -23,7 +23,7 @@ import Testing
         )
         let model = AppModel(
             configuration: configuration,
-            keychain: KeychainStore(service: "dev.mata.ios.tests.\(UUID().uuidString)"),
+            keychain: KeychainStore(service: "com.shekhirin.mata.tests.\(UUID().uuidString)"),
             models: models
         )
         return (model, dir)
@@ -130,7 +130,7 @@ import Testing
     }
 
     @Test func keychainRoundTrip() throws {
-        let store = KeychainStore(service: "dev.mata.ios.tests.\(UUID().uuidString)")
+        let store = KeychainStore(service: "com.shekhirin.mata.tests.\(UUID().uuidString)")
         #expect(try store.read(account: "https://a") == nil)
         try store.write("key1", account: "https://a")
         try store.write("key2", account: "https://a")

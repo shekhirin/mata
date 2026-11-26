@@ -48,7 +48,7 @@ final class AppModel {
 
     init(
         configuration: LaunchConfiguration,
-        keychain: KeychainStore = KeychainStore(service: "dev.mata.ios.sync"),
+        keychain: KeychainStore = KeychainStore(service: "com.shekhirin.mata.sync"),
         models: ModelLocator = .bundled
     ) {
         self.configuration = configuration
