@@ -165,10 +165,11 @@ def test_apkg_fixtures_and_schema_v18_oracle(ctx: E2EContext) -> None:
             assert len(blob) == entry["size"]
             assert hashlib.sha1(blob).digest() == entry["sha1"]
 
-    # 3. Verify Anki SHA-1 csum oracle strips HTML/sound tags properly.
-    assert oracles.compute_anki_csum("<b>食</b>べる<img src='x.png'>[sound:a.mp3]") == (
-        oracles.compute_anki_csum("食べる")
-    )
+    # 3. Verify the csum oracle follows upstream: tags stripped, media filenames and
+    #    [sound:] references kept.
+    assert oracles.strip_html("<b>食</b>べる<img src='x.png'>[sound:a.mp3]") == "食べる x.png [sound:a.mp3]"
+    assert oracles.strip_html("a&amp;b&nbsp;c<!-- x --><style>p{}</style>") == "a&b c"
+    assert oracles.compute_anki_csum("<b>食べる</b>") == oracles.compute_anki_csum("食べる")
 
 
 @e2e_case(

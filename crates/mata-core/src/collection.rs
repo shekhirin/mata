@@ -1598,126 +1598,10 @@ pub(crate) fn card_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CardRec
     })
 }
 
-/// Strips `<style>...</style>`, `<script>...</script>`, HTML tags, and `[sound:...]` tags,
-/// then decodes standard HTML entities for Anki `sfld` normalization and `csum`.
+/// Normalises a field for `sfld`, `csum`, duplicate and empty-note checks exactly as
+/// upstream Anki does; see [`crate::html_text`] for the rules.
 pub fn strip_html_for_checksum(input: &str) -> String {
-    let without_blocks = strip_block_tag(&strip_block_tag(input, "style"), "script");
-    let mut no_tags = String::with_capacity(without_blocks.len());
-    let mut in_tag = false;
-    for ch in without_blocks.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => no_tags.push(ch),
-            _ => {}
-        }
-    }
-    let no_sound = strip_sound_tags(&no_tags);
-    decode_html_entities(&no_sound)
-}
-
-fn strip_sound_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    let bytes = input.as_bytes();
-
-    while cursor < input.len() {
-        let Some(rel_open) = input[cursor..].find('[') else {
-            out.push_str(&input[cursor..]);
-            break;
-        };
-        let open = cursor + rel_open;
-        out.push_str(&input[cursor..open]);
-
-        if bytes[open..].len() >= 7
-            && bytes[open..open + 7].eq_ignore_ascii_case(b"[sound:")
-            && let Some(rel_close) = input[open + 7..].find(']')
-        {
-            cursor = open + 7 + rel_close + 1;
-            continue;
-        }
-
-        out.push('[');
-        cursor = open + 1;
-    }
-
-    out
-}
-
-fn strip_block_tag(input: &str, tag_name: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let open_pat = format!("<{tag_name}");
-    let close_pat = format!("</{tag_name}>");
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-
-    while cursor < input.len() {
-        let Some(rel_start) = lower[cursor..].find(&open_pat) else {
-            out.push_str(&input[cursor..]);
-            break;
-        };
-        let start = cursor + rel_start;
-        out.push_str(&input[cursor..start]);
-
-        let after_name = start + open_pat.len();
-        let next_byte = lower.as_bytes().get(after_name).copied();
-        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
-            out.push_str(&input[start..after_name]);
-            cursor = after_name;
-            continue;
-        }
-
-        if let Some(rel_end) = lower[after_name..].find(&close_pat) {
-            cursor = after_name + rel_end + close_pat.len();
-        } else {
-            break;
-        }
-    }
-
-    out
-}
-
-fn decode_html_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    while cursor < input.len() {
-        let Some(rel_amp) = input[cursor..].find('&') else {
-            out.push_str(&input[cursor..]);
-            break;
-        };
-        let amp = cursor + rel_amp;
-        out.push_str(&input[cursor..amp]);
-        let rest = &input[amp + 1..];
-        if let Some(semi) = rest.find(';').filter(|&idx| idx <= 10) {
-            let entity = &rest[..semi];
-            if let Some(decoded) = decode_single_entity(entity) {
-                out.push(decoded);
-                cursor = amp + 1 + semi + 1;
-                continue;
-            }
-        }
-        out.push('&');
-        cursor = amp + 1;
-    }
-    out
-}
-
-fn decode_single_entity(entity: &str) -> Option<char> {
-    match entity {
-        "nbsp" => Some(' '),
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-            u32::from_str_radix(&entity[2..], 16)
-                .ok()
-                .and_then(char::from_u32)
-        }
-        _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
-        _ => None,
-    }
+    crate::html_text::strip_html_preserving_media_filenames(input)
 }
 
 /// A note's derived lookup columns, as upstream derives them.
@@ -2412,26 +2296,27 @@ mod tests {
     }
 
     #[test]
-    fn strip_html_for_checksum_strips_sound_tags_and_preserves_surrounding_text() -> MataResult<()> {
-        assert_eq!(strip_html_for_checksum("食べる[sound:eat.mp3]"), "食べる");
+    fn strip_html_for_checksum_keeps_sound_tags_like_upstream() -> MataResult<()> {
+        // Upstream treats `[sound:...]` as plain text for sfld/csum/dupe/empty checks.
         assert_eq!(
-            strip_html_for_checksum("[sound:pre.mp3]Hello [sound:mid.wav]World[SOUND:post.ogg]"),
-            "Hello World"
+            strip_html_for_checksum("食べる[sound:eat.mp3]"),
+            "食べる[sound:eat.mp3]"
         );
         assert_eq!(
             strip_html_for_checksum("<b>alpha</b> &amp; [sound:a.mp3]beta"),
-            "alpha & beta"
+            "alpha & [sound:a.mp3]beta"
         );
         assert_eq!(
-            strip_html_for_checksum("keep [other:tag] and [sound:unclosed"),
-            "keep [other:tag] and [sound:unclosed"
+            compute_field_checksum("<b>食べる</b>"),
+            compute_field_checksum("食べる")
         );
-        assert_eq!(
+        assert_ne!(
             compute_field_checksum("<b>食べる</b>[sound:eat.mp3]"),
             compute_field_checksum("食べる")
         );
+        // Media filenames survive (padded), so image-only fields are not empty.
+        assert_eq!(strip_html_for_checksum("<img src=\"cat.jpg\">"), " cat.jpg ");
 
-        // Duplicate detection treats [sound:...] as ignored in sort field & csum
         let (mut col, clock, mut rng, nt) = setup_basic_collection()?;
         col.add_note(
             &NewNote {
@@ -2448,7 +2333,7 @@ mod tests {
             &NewNote {
                 deck_id: 1,
                 notetype_id: nt.id,
-                fields: &["<b>食べる</b>[sound:eat.mp3]".to_string(), "eat2".to_string()],
+                fields: &["<b>食べる</b>".to_string(), "eat2".to_string()],
                 tags: &[],
                 allow_duplicate: false,
             },
@@ -2457,7 +2342,22 @@ mod tests {
                 check_all_models: false,
             },
         )?;
-        assert!(dup.is_err());
+        assert!(dup.is_err(), "formatting-only difference is a duplicate");
+
+        let with_sound = col.can_add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &["食べる[sound:eat.mp3]".to_string(), "eat3".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            false,
+            DuplicateScope::Collection {
+                check_all_models: false,
+            },
+        )?;
+        assert_eq!(with_sound, Ok(()), "a sound tag makes the first field differ");
 
         let sound_only = col.can_add_note(
             &NewNote {
@@ -2472,10 +2372,7 @@ mod tests {
                 check_all_models: false,
             },
         )?;
-        assert_eq!(
-            sound_only,
-            Err("cannot create note because it is empty".to_string())
-        );
+        assert_eq!(sound_only, Ok(()), "a sound-only first field is not empty upstream");
         Ok(())
     }
 

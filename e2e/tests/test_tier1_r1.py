@@ -959,7 +959,9 @@ def test_r1_7_notes_csum_sha1_html_stripped(ctx: E2EContext) -> None:
     raw_sfld = '<b>食</b>べる<img src="a.png">[sound:x.mp3]'
     note, _ = _add_note(anki_db, sidecar_db, did, ntid, [raw_sfld, "to eat"])
     expected = oracles.compute_anki_csum(raw_sfld)
-    assert expected == oracles.compute_anki_csum("食べる")
+    # Upstream keeps the padded image filename and the [sound:] reference.
+    assert oracles.strip_html(raw_sfld) == "食べる a.png [sound:x.mp3]"
+    assert expected == int(hashlib.sha1("食べる a.png [sound:x.mp3]".encode("utf-8")).hexdigest()[:8], 16)
     assert note["checksum"] == expected
     conn = oracles.open_sqlite_readonly(anki_db)
     try:

@@ -164,8 +164,20 @@ FSRS5_DEFAULT_WEIGHTS: Tuple[float, ...] = (
 FSRS5_DECAY = -0.5
 FSRS5_FACTOR = 19.0 / 81.0
 
-_HTML_TAG_RE = re.compile(r"<[^>]*>")
-_SOUND_TAG_RE = re.compile(r"\[sound:[^\]]+\]")
+# Upstream Anki's sfld/csum normalisation (strip_html_preserving_media_filenames): media
+# tags become their padded filename, then comments, style/script blocks and all other tags
+# are removed, then entities are decoded. `[sound:...]` is plain text and kept.
+_HTML_TAG_RE = re.compile(
+    r"(<!--.*?-->)|(<style.*?>.*?</style>)|(<script.*?>.*?</script>)|(<.*?>)",
+    re.S | re.I,
+)
+_MEDIA_TAG_RE = re.compile(
+    r"<\b(?:img|audio|video|object|source)\b"
+    r"(?:[^>]|\"[^\"]+?\"|'[^']+?')+?"
+    r"\b(?:src|data)\b="
+    r"(?:\"([^\"]+?)\"[^>]*>|'([^']+?)'[^>]*>|([^ >]+?)(?: [^>]*>|>))",
+    re.S | re.I,
+)
 
 
 class OracleAssertionError(AssertionError):
@@ -345,10 +357,16 @@ def assert_sidecar_isolated(anki_db_path: Path, sidecar_db_path: Path) -> Dict[s
 
 
 def strip_html(text: str) -> str:
-    """Strips HTML tags & sound refs and unescapes entities matching Anki field_checksum."""
-    no_sound = _SOUND_TAG_RE.sub("", text)
-    no_tags = _HTML_TAG_RE.sub("", no_sound)
-    return html.unescape(no_tags)
+    """Upstream Anki's field text for `sfld`/`csum`: keeps media filenames and `[sound:]`.
+
+    Entities decode with Python's lenient `html.unescape`; upstream's decoder leaves text
+    with a malformed entity untouched, so oracle inputs must only use valid entities.
+    """
+    with_names = _MEDIA_TAG_RE.sub(lambda m: f" {m.group(1) or m.group(2) or m.group(3)} ", text)
+    no_tags = _HTML_TAG_RE.sub("", with_names)
+    if "&" not in no_tags:
+        return no_tags
+    return html.unescape(no_tags).replace("\xa0", " ")
 
 
 def compute_anki_csum(sfld: str) -> int:

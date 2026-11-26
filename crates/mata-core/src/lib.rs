@@ -1,6 +1,7 @@
 pub mod cardgen;
 pub mod collection;
 pub mod error;
+pub mod html_text;
 pub mod media;
 pub mod package;
 pub mod platform;
