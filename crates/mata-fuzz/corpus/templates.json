@@ -1,0 +1,36 @@
+{
+  "about": "Reference vectors for Anki's card template language as Mata renders it. Expected outputs follow upstream Anki's semantics (rslib/src/template.rs, rslib/src/cloze.rs, template_filters.rs). Markup-level differences from upstream are listed in known_divergences and are not asserted either way.",
+  "known_divergences": [
+    "furigana: upstream emits <ruby><rb>base</rb><rt>reading</rt></ruby> and swallows the space before a ruby group; Mata emits <ruby>base<rt>reading</rt></ruby> and keeps spaces",
+    "cloze: upstream wraps deletions in <span class=\"cloze\" data-cloze=... data-ordinal=...>; Mata emits <span class=\"cloze\">",
+    "unknown fields: upstream renders an error notice; Mata renders an empty string"
+  ],
+  "cases": [
+    {"name": "field substitution", "template": "Q: {{Front}}", "fields": {"Front": "猫"}, "expect": "Q: 猫"},
+    {"name": "html passes through", "template": "{{Back}}", "fields": {"Back": "<b>bold</b> &amp;"}, "expect": "<b>bold</b> &amp;"},
+    {"name": "conditional present", "template": "{{#Front}}has {{Front}}{{/Front}}", "fields": {"Front": "x"}, "expect": "has x"},
+    {"name": "conditional empty", "template": "a{{#Front}}hidden{{/Front}}b", "fields": {"Front": ""}, "expect": "ab"},
+    {"name": "whitespace-only field counts as empty", "template": "{{#Front}}hidden{{/Front}}", "fields": {"Front": "  \t "}, "expect": ""},
+    {"name": "negated section on empty", "template": "{{^Back}}no back{{/Back}}", "fields": {"Back": ""}, "expect": "no back"},
+    {"name": "negated section on present", "template": "{{^Back}}no back{{/Back}}", "fields": {"Back": "b"}, "expect": ""},
+    {"name": "nested sections", "template": "{{#A}}[{{#B}}{{A}}{{B}}{{/B}}]{{/A}}", "fields": {"A": "1", "B": "2"}, "expect": "[12]"},
+    {"name": "nested inner empty", "template": "{{#A}}[{{#B}}{{B}}{{/B}}]{{/A}}", "fields": {"A": "1", "B": ""}, "expect": "[]"},
+    {"name": "front side on answer", "template": "{{FrontSide}}<hr id=answer>{{Back}}", "fields": {"Back": "B"}, "front_side": "Q", "expect": "Q<hr id=answer>B"},
+    {"name": "text filter strips html", "template": "{{text:Back}}", "fields": {"Back": "<b>x</b> <i>y</i>"}, "expect": "x y"},
+    {"name": "cloze question hides active deletion", "template": "{{cloze:Text}}", "fields": {"Text": "{{c1::Tokyo}} is big"}, "cloze": 1, "reveal": false, "expect": "<span class=\"cloze\">[...]</span> is big"},
+    {"name": "cloze question shows hint", "template": "{{cloze:Text}}", "fields": {"Text": "{{c1::Tokyo::city}}"}, "cloze": 1, "reveal": false, "expect": "<span class=\"cloze\">[city]</span>"},
+    {"name": "cloze answer reveals", "template": "{{cloze:Text}}", "fields": {"Text": "{{c1::Tokyo::city}} is big"}, "cloze": 1, "reveal": true, "expect": "<span class=\"cloze\">Tokyo</span> is big"},
+    {"name": "cloze other ordinal shown plainly", "template": "{{cloze:Text}}", "fields": {"Text": "{{c1::a}} {{c2::b}}"}, "cloze": 2, "reveal": false, "expect": "a <span class=\"cloze\">[...]</span>"},
+    {"name": "cloze same ordinal twice", "template": "{{cloze:Text}}", "fields": {"Text": "{{c1::a}}-{{c1::b}}"}, "cloze": 1, "reveal": true, "expect": "<span class=\"cloze\">a</span>-<span class=\"cloze\">b</span>"},
+    {"name": "furigana single", "template": "{{furigana:F}}", "fields": {"F": "日本語[にほんご]"}, "expect": "<ruby>日本語<rt>にほんご</rt></ruby>"},
+    {"name": "furigana adjacent groups", "template": "{{furigana:F}}", "fields": {"F": "読[どく]書[しょ]"}, "expect": "<ruby>読<rt>どく</rt></ruby><ruby>書<rt>しょ</rt></ruby>"},
+    {"name": "furigana okurigana", "template": "{{furigana:F}}", "fields": {"F": "食[た]べる"}, "expect": "<ruby>食<rt>た</rt></ruby>べる"},
+    {"name": "kana filter", "template": "{{kana:F}}", "fields": {"F": "食[た]べる"}, "expect": "たべる"},
+    {"name": "kanji filter", "template": "{{kanji:F}}", "fields": {"F": "食[た]べる"}, "expect": "食べる"},
+    {"name": "furigana without reading is literal", "template": "{{furigana:F}}", "fields": {"F": "plain text"}, "expect": "plain text"},
+    {"name": "unclosed section is an error", "template": "{{#Front}}x", "fields": {"Front": "1"}, "expect_error": "unclosed"},
+    {"name": "mismatched close is an error", "template": "{{#A}}x{{/B}}", "fields": {"A": "1"}, "expect_error": "mismatched"},
+    {"name": "stray close is an error", "template": "x{{/A}}", "fields": {}, "expect_error": "unexpected closing"},
+    {"name": "unterminated tag is an error", "template": "{{Front", "fields": {"Front": "1"}, "expect_error": "unterminated"}
+  ]
+}

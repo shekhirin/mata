@@ -1,0 +1,31 @@
+{
+  "about": "Upstream Anki Sync v11 message shapes (rslib/src/sync/{login.rs,collection/*.rs,media/*.rs} at the rev the compat golden vectors came from). Keys are JSON object keys; tuples are positional arrays (Serialize_tuple upstream). Binary bodies (upload, download, uploadChanges, downloadFiles responses) are not JSON and are checked elsewhere.",
+  "requests": {
+    "sync/hostKey": {"required": ["p", "u"]},
+    "sync/meta": {"required": ["cv", "v"]},
+    "sync/start": {"required": ["lnewer", "minUsn"], "optional": ["graves"]},
+    "sync/applyGraves": {"required": ["chunk"], "objects": {"chunk": {"required": ["cards", "decks", "notes"]}}},
+    "sync/applyChanges": {"required": ["changes"], "objects": {"changes": {"required": ["decks", "models", "tags"], "optional": ["conf", "crt"]}}},
+    "sync/chunk": {"required": []},
+    "sync/applyChunk": {"required": ["chunk"], "objects": {"chunk": {"required": ["done"], "optional": ["cards", "notes", "revlog"]}}},
+    "sync/sanityCheck2": {"required": ["client"]},
+    "sync/finish": {"required": []},
+    "sync/abort": {"required": []},
+    "msync/begin": {"required": ["v"]},
+    "msync/mediaChanges": {"required": ["lastUsn"]},
+    "msync/downloadFiles": {"required": ["files"]},
+    "msync/mediaSanity": {"required": ["local"]}
+  },
+  "responses": {
+    "sync/hostKey": {"required": ["key"]},
+    "sync/meta": {"required": ["cont", "empty", "hostNum", "media_usn", "mod", "msg", "scm", "ts", "usn"]},
+    "sync/start": {"required": ["cards", "decks", "notes"]},
+    "sync/applyChanges": {"required": ["decks", "models", "tags"], "optional": ["conf", "crt"]},
+    "sync/chunk": {"required": ["done"], "optional": ["cards", "notes", "revlog"]},
+    "sync/sanityCheck2": {"required": ["status"], "optional": ["c", "s"]},
+    "msync/begin": {"required": ["data", "err"], "objects": {"data": {"required": ["sk", "usn"]}}},
+    "msync/mediaChanges": {"required": ["data", "err"]},
+    "msync/mediaSanity": {"required": ["data", "err"]}
+  },
+  "tuples": {"notes": 11, "cards": 18, "revlog": 9, "sanity_counts": 8, "due_counts": 3, "decks_and_config": 2, "media_change": 3}
+}

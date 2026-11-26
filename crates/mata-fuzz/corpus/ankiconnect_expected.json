@@ -1,0 +1,35 @@
+{
+  "about": "Scripted AnkiConnect v6 session against a fresh Mata collection (stock notetypes), with the response AnkiConnect clients rely on. Result shapes follow upstream AnkiConnect (FooSoft/anki-connect plugin/__init__.py); error texts are Mata's.",
+  "steps": [
+    {"name": "version v6", "request": {"action": "version", "version": 6}, "result": 6},
+    {"name": "version v5 answers 6", "request": {"action": "version", "version": 5}, "result": 6},
+    {"name": "fresh deck list", "request": {"action": "deckNames", "version": 6, "params": {}}, "result": ["Default"]},
+    {"name": "stock notetypes", "request": {"action": "modelNames", "version": 6}, "result_sorted": ["Basic", "Basic (and reversed card)", "Basic (optional reversed card)", "Basic (type in the answer)", "Cloze"]},
+    {"name": "basic fields", "request": {"action": "modelFieldNames", "version": 6, "params": {"modelName": "Basic"}}, "result": ["Front", "Back"]},
+    {"name": "cloze fields", "request": {"action": "modelFieldNames", "version": 6, "params": {"modelName": "Cloze"}}, "result": ["Text", "Back Extra"]},
+    {"name": "nested deck", "request": {"action": "createDeck", "version": 6, "params": {"deck": "Mining::Novels"}}},
+    {"name": "deck list after nesting", "request": {"action": "deckNames", "version": 6}, "result_sorted": ["Default", "Mining", "Mining::Novels"]},
+    {"name": "unknown action", "request": {"action": "fooBar", "version": 6}, "error_contains": "unsupported action"},
+    {"name": "unsupported version", "request": {"action": "version", "version": 99}, "error_contains": "unsupported API version"},
+    {"name": "params must be an object", "request": {"action": "deckNames", "version": 6, "params": [1, 2]}, "error_contains": "params"},
+    {"name": "add note", "request": {"action": "addNote", "version": 6, "params": {"note": {"deckName": "Mining::Novels", "modelName": "Basic", "fields": {"Front": "猫", "Back": "cat"}, "tags": ["animal"]}}}},
+    {"name": "duplicate rejected", "request": {"action": "addNote", "version": 6, "params": {"note": {"deckName": "Mining::Novels", "modelName": "Basic", "fields": {"Front": "猫", "Back": "dup"}}}}, "error_contains": "duplicate"},
+    {"name": "can add batch", "request": {"action": "canAddNotes", "version": 6, "params": {"notes": [
+      {"deckName": "Mining::Novels", "modelName": "Basic", "fields": {"Front": "猫", "Back": "x"}},
+      {"deckName": "Mining::Novels", "modelName": "Basic", "fields": {"Front": "犬", "Back": "dog"}}
+    ]}}, "result": [false, true]},
+    {"name": "find by deck and tag", "request": {"action": "findNotes", "version": 6, "params": {"query": "deck:Mining::Novels tag:animal"}}, "result_len": 1},
+    {"name": "tags", "request": {"action": "getTags", "version": 6}, "result": ["animal"]},
+    {"name": "missing notetype", "request": {"action": "addNote", "version": 6, "params": {"note": {"deckName": "Default", "modelName": "Nope", "fields": {"Front": "x"}}}}, "error_contains": "Nope"},
+    {"name": "store media", "request": {"action": "storeMediaFile", "version": 6, "params": {"filename": "_fuzz.mp3", "data": "aGVsbG8="}}, "result": "_fuzz.mp3"},
+    {"name": "retrieve media", "request": {"action": "retrieveMediaFile", "version": 6, "params": {"filename": "_fuzz.mp3"}}, "result": "aGVsbG8="},
+    {"name": "list media", "request": {"action": "getMediaFilesNames", "version": 6, "params": {"pattern": "*.mp3"}}, "result": ["_fuzz.mp3"]},
+    {"name": "delete media", "request": {"action": "deleteMediaFile", "version": 6, "params": {"filename": "_fuzz.mp3"}}, "result": null},
+    {"name": "retrieve deleted media", "request": {"action": "retrieveMediaFile", "version": 6, "params": {"filename": "_fuzz.mp3"}}, "result": false},
+    {"name": "media path traversal", "request": {"action": "storeMediaFile", "version": 6, "params": {"filename": "../evil.mp3", "data": "aGVsbG8="}}, "error_contains": "evil"},
+    {"name": "multi", "request": {"action": "multi", "version": 6, "params": {"actions": [
+      {"action": "version", "version": 6},
+      {"action": "fooBar", "version": 6}
+    ]}}, "result": [{"result": 6, "error": null}, {"result": null, "error": "unsupported action: fooBar"}]}
+  ]
+}
