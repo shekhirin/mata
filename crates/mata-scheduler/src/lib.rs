@@ -30,14 +30,14 @@ pub use bundle::{
 };
 pub use engine::{
     CardMemory, HistoryCursor, QueryCard, QueryRow, RWKV_SCOPE_CARD, RWKV_SCOPE_DECK,
-    RWKV_SCOPE_GLOBAL, RWKV_SCOPE_NOTE, RWKV_SCOPE_PRESET, RwkvEngine, SyncOutcome,
+    RWKV_SCOPE_GLOBAL, RWKV_SCOPE_NOTE, RWKV_SCOPE_PRESET, Rebuild, RwkvEngine, SyncOutcome, SyncStart,
 };
 pub use features::{CARD_TYPE_LEARNING_START, FeatureState, ReviewInput};
 pub use fsrs::{
     FSRS_STABILITY_MIN_DAYS, FSRS5_DECAY, FSRS5_DEFAULT_WEIGHTS, FSRS5_FACTOR, FSRS5_WEIGHT_COUNT,
     FsrsMemoryState, FsrsScheduler, FsrsStep,
 };
-pub use history::{HistoryRow, SchedTiming, canonical_history, review_inputs};
+pub use history::{HistoryRow, SchedTiming, canonical_history, card_history, review_inputs};
 pub use intervals::{
     S90_TARGET_RETENTION, answer_intervals, interval_days, round_interval, unrounded_interval,
 };

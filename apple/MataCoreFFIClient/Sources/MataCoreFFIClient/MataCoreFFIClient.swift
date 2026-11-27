@@ -44,7 +44,17 @@ public actor MataCoreFFIClient: MataCoreClient {
         }
         scheduler = .rwkvInstant
         session = nil
+        prepareSchedulerInBackground()
         return info
+    }
+
+    /// Replays the review history through the model in the background (seconds after a
+    /// full download or model change). The core slices the work so study calls interleave;
+    /// until it finishes RWKV-Instant queues use calendar order instead of blocking.
+    private func prepareSchedulerInBackground() {
+        Task.detached(priority: .utility) { [collection] in
+            try? await collection.prepareScheduler(listener: nil)
+        }
     }
 
     public func setScheduler(_ kind: SchedulerKind) {
@@ -300,6 +310,7 @@ public actor MataCoreFFIClient: MataCoreClient {
     private func invalidateAfterSync() {
         notetypeCache = [:]
         session = nil
+        prepareSchedulerInBackground()
     }
 
     // MARK: Errors

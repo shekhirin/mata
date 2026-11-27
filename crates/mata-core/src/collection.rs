@@ -132,6 +132,15 @@ pub struct NotetypeRecord {
     pub templates: Vec<TemplateSpec>,
 }
 
+/// See [`Collection::change_token`]. Equal tokens mean no row changed in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeToken {
+    total_changes: u64,
+    modified: i64,
+    reviews: i64,
+    newest_review: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateSpec {
     pub name: String,
@@ -316,6 +325,29 @@ impl Collection {
         };
         col.refresh_id_floor()?;
         Ok(col)
+    }
+
+    /// A cheap fingerprint that changes whenever the collection's rows may have changed,
+    /// for caches derived from it (the RWKV state cache, a session's ranked queue).
+    ///
+    /// `total_changes` counts every row this connection has written — the collection is
+    /// owned by a single connection, so that covers every edit, answer, undo and sync
+    /// write — and `col.mod` plus the review log's size and newest id also catch a
+    /// collection replaced wholesale (full download) behind a fresh counter.
+    pub fn change_token(&self) -> MataResult<ChangeToken> {
+        let (modified, reviews, newest_review) = self.anki_conn.query_row(
+            "SELECT (SELECT mod FROM col WHERE id = 1),
+                    (SELECT COUNT(*) FROM revlog),
+                    (SELECT COALESCE(MAX(id), 0) FROM revlog)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(ChangeToken {
+            total_changes: self.anki_conn.total_changes(),
+            modified,
+            reviews,
+            newest_review,
+        })
     }
 
     pub fn sidecar(&self) -> &SidecarStore {

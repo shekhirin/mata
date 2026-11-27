@@ -20,7 +20,9 @@ pub use ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSet
 pub use collection::MataCollection;
 pub use error::MataFfiError;
 pub use review::{IntervalPreview, ReviewResult, ReviewSession, UndoInfo};
-pub use scheduling::{ModelInfo, ModelPrecision, QueueKind, QueuedCard, Rating, SchedulerKind};
+pub use scheduling::{
+    ModelInfo, ModelPrecision, QueueKind, QueuedCard, Rating, SchedulerKind, SchedulerPrepareListener,
+};
 pub use sync::{
     CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncReport, SyncSettings, SyncStage,

@@ -29,6 +29,12 @@ pub(crate) struct State {
     /// Device time zone, seconds east of UTC; with the collection's rollover hour it sets
     /// Anki's day boundary. Swift reports it because Rust has no time zone database here.
     pub utc_offset_secs: i32,
+    /// RWKV-Instant ranking of the last queue build, reused while still valid (see
+    /// `scheduling::RankingCache`).
+    pub instant_ranking: Option<crate::scheduling::RankingCache>,
+    /// A full RWKV history replay in progress, advanced in slices between other requests
+    /// (see `scheduling::advance_rwkv_rebuild`).
+    pub rwkv_rebuild: Option<mata_scheduler::Rebuild>,
 }
 
 type Job = Box<dyn FnOnce(&mut State) + Send>;

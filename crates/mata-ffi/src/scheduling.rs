@@ -11,11 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use mata_core::schema_proto::{DeckConfigProto, deck_kind, decode_deck_config, decode_deck_kind};
-use mata_core::{CardRecord, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval};
+use mata_core::{CardRecord, ChangeToken, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval};
 use mata_scheduler::{
-    ANKI_IVL_MAX_DAYS, BundleSummary, CARD_TYPE_LEARNING_START, ComputeBackend, CpuBackend,
+    ANKI_IVL_MAX_DAYS, BundleSummary, CARD_TYPE_LEARNING_START, CardScore, ComputeBackend, CpuBackend,
     FsrsMemoryState, FsrsScheduler, ModelBundle, Rating as CoreRating, RwkvEngine, SchedTiming,
-    SchedulerConfig, WeightPrecision, answer_intervals, canonical_history, query_card,
+    SchedulerConfig, SyncStart, WeightPrecision, answer_intervals, card_history, query_card,
     rank_instant, round_interval,
 };
 
@@ -365,10 +365,7 @@ fn fsrs_intervals(
     let fsrs = FsrsScheduler::default_with_retention(desired_retention);
     let mut memory: Option<FsrsMemoryState> = None;
     let mut previous: Option<i64> = None;
-    for row in canonical_history(col)?
-        .into_iter()
-        .filter(|row| row.card_id == card_id)
-    {
+    for row in card_history(col, card_id)? {
         let Some(grade) = CoreRating::from_ease(i64::from(row.ease)) else {
             continue;
         };
@@ -423,6 +420,8 @@ fn review_intervals(
             fsrs_intervals(&state.col, card.id, target, max_days, now_ms, timing)
         }
         SchedulerKind::RwkvCurve => {
+            // Every Curve interval needs the model, so finish a pending replay now.
+            complete_rwkv_rebuild(state)?;
             let col = &state.col;
             let model = state
                 .model
@@ -623,6 +622,7 @@ pub(crate) fn answer(
         )));
     }
     let planned = plan_answers(state, kind, &card, now_ms, answer_ms)?[rating.index()];
+    let before = state.col.change_token()?;
     let last_ivl = state
         .col
         .answered_state_interval(&card)?
@@ -649,6 +649,16 @@ pub(crate) fn answer(
         // an undo removes the revlog row and the next engine sync rebuilds.
         None,
     )?;
+    // This answer is the only write since `before`: a ranking that was current stays
+    // current without the answered card (its new state is far from due).
+    let after = state.col.change_token()?;
+    state.instant_ranking = state.instant_ranking.take().and_then(|mut cache| {
+        (cache.token == before).then(|| {
+            cache.token = after;
+            cache.answered.insert(card_id);
+            cache
+        })
+    });
     Ok((planned, revlog.id))
 }
 
@@ -847,6 +857,109 @@ impl Limits {
     }
 }
 
+/// Progress of [`crate::MataCollection::prepare_scheduler`].
+#[uniffi::export(with_foreign)]
+pub trait SchedulerPrepareListener: Send + Sync {
+    /// `replayed` of `total` reviews have been fed through the model.
+    fn on_progress(&self, replayed: u64, total: u64);
+}
+
+/// How long one replay slice may hold the collection worker: short enough that a request
+/// queued behind it (opening a card, rendering) still feels immediate, long enough that
+/// the replay finishes in a few seconds of slices.
+pub(crate) const REBUILD_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Replays processed per check of the slice deadline (each takes ~0.1 ms on an M-series
+/// Mac); only bounds how far a slice can overrun its deadline.
+const REBUILD_ROWS_PER_CHECK: usize = 64;
+
+/// Whether the loaded model's engine is synced with the collection. Cheap cases sync on
+/// the spot; a full replay is started or advanced by one `slice` and reports not ready.
+fn rwkv_ready(state: &mut State, timing: &SchedTiming, slice: std::time::Duration) -> FfiResult<bool> {
+    Ok(advance_rwkv_rebuild_with(state, timing, slice)?.is_none())
+}
+
+/// Advances (starting if needed) the replay that brings the engine in sync with the
+/// collection for up to `slice`. `None` when the engine is synced; otherwise the replay's
+/// progress as (reviews replayed, total).
+pub(crate) fn advance_rwkv_rebuild(
+    state: &mut State,
+    now_ms: i64,
+    slice: std::time::Duration,
+) -> FfiResult<Option<(u64, u64)>> {
+    if state.model.is_none() {
+        return Ok(None);
+    }
+    let timing = timing(state, now_ms)?;
+    advance_rwkv_rebuild_with(state, &timing, slice)
+}
+
+fn advance_rwkv_rebuild_with(
+    state: &mut State,
+    timing: &SchedTiming,
+    slice: std::time::Duration,
+) -> FfiResult<Option<(u64, u64)>> {
+    let deadline = std::time::Instant::now() + slice;
+    let col = &state.col;
+    let model = state
+        .model
+        .as_mut()
+        .ok_or_else(|| MataFfiError::invalid("RWKV-Instant needs a loaded RWKV model"))?;
+    let mut rebuild = match state.rwkv_rebuild.take() {
+        Some(rebuild) => rebuild,
+        None => match model.engine.start_sync(col, timing)? {
+            SyncStart::Done(_) => return Ok(None),
+            SyncStart::Rebuild(rebuild) => rebuild,
+        },
+    };
+    loop {
+        if model.engine.continue_rebuild(&mut rebuild, REBUILD_ROWS_PER_CHECK)? {
+            model.engine.finish_rebuild(col, rebuild)?;
+            return Ok(None);
+        }
+        if std::time::Instant::now() >= deadline {
+            let (done, total) = rebuild.progress();
+            state.rwkv_rebuild = Some(rebuild);
+            return Ok(Some((done as u64, total as u64)));
+        }
+    }
+}
+
+/// Runs a pending replay to the end (for callers that cannot do without the model).
+fn complete_rwkv_rebuild(state: &mut State) -> FfiResult<()> {
+    let col = &state.col;
+    if let (Some(model), Some(mut rebuild)) = (state.model.as_mut(), state.rwkv_rebuild.take()) {
+        while !model.engine.continue_rebuild(&mut rebuild, usize::MAX)? {}
+        model.engine.finish_rebuild(col, rebuild)?;
+    }
+    Ok(())
+}
+
+/// An RWKV-Instant ranking of a deck tree's review cards, reused across queue builds.
+///
+/// Ranking scores every review card (thousands), so rebuilding it per card made opening
+/// each card slow. Like upstream's cached `CardQueues`, a session keeps it and pops from
+/// it: it stays valid while no other write touched the collection (the session's own
+/// answers keep it current — the answered card leaves it) and for one learn-ahead window
+/// (`collapseTime`), the span within which Anki already treats cards as due "now".
+pub(crate) struct RankingCache {
+    root: i64,
+    token: ChangeToken,
+    timing: SchedTiming,
+    built_at_ms: i64,
+    scores: Vec<CardScore>,
+    answered: BTreeSet<i64>,
+}
+
+impl RankingCache {
+    fn valid_for(&self, root: i64, token: ChangeToken, timing: SchedTiming, now_ms: i64, window_ms: i64) -> bool {
+        self.root == root
+            && self.token == token
+            && self.timing == timing
+            && (self.built_at_ms..self.built_at_ms.saturating_add(window_ms)).contains(&now_ms)
+    }
+}
+
 /// Today's study queue for the deck tree under `root`, in study order. With
 /// `rank_by_model` (RWKV-Instant), reviews are every review card whose predicted recall is
 /// below its deck's desired retention, weakest first; otherwise reviews are calendar-due.
@@ -900,7 +1013,20 @@ pub(crate) fn build_queue(
     }
 
     let reviews: Vec<&CardRow> = cards.iter().filter(|c| c.queue == QUEUE_REVIEW).collect();
-    if kind == SchedulerKind::RwkvInstant && rank_by_model {
+    // A still-valid ranking needs no model work at all (see `RankingCache`). Otherwise,
+    // until the model has replayed the history (seconds on a large, freshly downloaded
+    // collection) reviews come in calendar order instead of blocking: a queue build only
+    // starts the replay, and `MataCollection::prepare_scheduler` advances it in slices.
+    let token = state.col.change_token()?;
+    let window_ms = learn_ahead.saturating_mul(1000);
+    let cache_valid = state
+        .instant_ranking
+        .as_ref()
+        .is_some_and(|c| c.valid_for(root, token, timing, now_ms, window_ms));
+    let model_ready = kind == SchedulerKind::RwkvInstant
+        && rank_by_model
+        && (cache_valid || rwkv_ready(state, &timing, std::time::Duration::ZERO)?);
+    if model_ready {
         let by_id: BTreeMap<i64, &CardRow> = reviews.iter().map(|c| (c.id, *c)).collect();
         let ids: Vec<i64> = by_id.keys().copied().collect();
         // The day boundary feeds the model's features, so it must be the collection's; the
@@ -910,19 +1036,38 @@ pub(crate) fn build_queue(
             utc_offset_secs: state.utc_offset_secs,
             ..SchedulerConfig::default()
         };
-        let col = &state.col;
-        let model = state
-            .model
-            .as_mut()
-            .ok_or_else(|| MataFfiError::invalid("RWKV-Instant needs a loaded RWKV model"))?;
-        let ranked = rank_instant(
-            col,
-            &mut model.engine,
-            model.backend.as_ref(),
-            &ids,
-            now_ms,
-            &config,
-        )?;
+        let cached = state.instant_ranking.as_ref().filter(|_| cache_valid);
+        let ranked: Vec<CardScore> = if let Some(cache) = cached {
+            cache
+                .scores
+                .iter()
+                .filter(|s| !cache.answered.contains(&s.card_id))
+                .cloned()
+                .collect()
+        } else {
+            let col = &state.col;
+            let model = state
+                .model
+                .as_mut()
+                .ok_or_else(|| MataFfiError::invalid("RWKV-Instant needs a loaded RWKV model"))?;
+            let scores = rank_instant(
+                col,
+                &mut model.engine,
+                model.backend.as_ref(),
+                &ids,
+                now_ms,
+                &config,
+            )?;
+            state.instant_ranking = Some(RankingCache {
+                root,
+                token,
+                timing,
+                built_at_ms: now_ms,
+                scores: scores.clone(),
+                answered: BTreeSet::new(),
+            });
+            scores
+        };
         for score in ranked {
             let Some(card) = by_id.get(&score.card_id) else {
                 continue;
@@ -980,6 +1125,8 @@ pub(crate) fn install_model(
     let model = LoadedModel::load(dir, precision)?;
     let info = model.info();
     state.model = Some(model);
+    state.rwkv_rebuild = None;
+    state.instant_ranking = None;
     Ok(info)
 }
 

@@ -60,6 +60,8 @@ impl MataCollection {
                 notetype_styles: None,
                 model: None,
                 utc_offset_secs: 0,
+                instant_ranking: None,
+                rwkv_rebuild: None,
             })
         })?;
         Ok(Self { worker, directory })
@@ -334,6 +336,33 @@ impl MataCollection {
                 scheduling::install_model(state, std::path::Path::new(&bundle_dir), precision)
             })
             .await
+    }
+
+    /// Brings the loaded RWKV model in sync with the collection's review history ahead of
+    /// study. After a full download or a model change that means replaying every review —
+    /// seconds on a large collection — so it runs in short slices on the collection worker,
+    /// letting other calls (opening decks and cards) through in between. Call it after
+    /// `load_model` and after syncs; RWKV-Instant queues use calendar order until it is
+    /// done. Returns at once when the model is already in sync or none is loaded.
+    pub async fn prepare_scheduler(
+        &self,
+        listener: Option<Arc<dyn scheduling::SchedulerPrepareListener>>,
+    ) -> FfiResult<()> {
+        loop {
+            let progress = self
+                .worker
+                .call(|state| {
+                    let now = state.clock.now_epoch_ms();
+                    scheduling::advance_rwkv_rebuild(state, now, scheduling::REBUILD_SLICE)
+                })
+                .await?;
+            let Some((replayed, total)) = progress else {
+                return Ok(());
+            };
+            if let Some(listener) = &listener {
+                listener.on_progress(replayed, total);
+            }
+        }
     }
 
     pub async fn model(&self) -> FfiResult<Option<ModelInfo>> {

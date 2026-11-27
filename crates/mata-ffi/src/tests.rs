@@ -12,7 +12,7 @@ use mata_sync::{SyncEndpoint, SyncHeader, SyncRequest};
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectSettings};
 use crate::collection::MataCollection;
 use crate::error::MataFfiError;
-use crate::scheduling::{ModelPrecision, QueueKind, Rating, SchedulerKind};
+use crate::scheduling::{ModelPrecision, QueueKind, QueuedCard, Rating, SchedulerKind};
 use crate::sync::{
     CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
@@ -1181,5 +1181,78 @@ async fn collection_stays_usable_while_media_syncs() -> Result<(), MataFfiError>
     assert_eq!(notes.map_err(|_| MataFfiError::unavailable("timeout"))??.len(), 1);
     assert!(report.media_synced);
     assert_eq!(b.media("cat.mp3".to_string()).await?, Some(vec![7; 16]));
+    Ok(())
+}
+
+#[derive(Default)]
+struct PrepareProgress(Mutex<Vec<(u64, u64)>>);
+
+impl crate::scheduling::SchedulerPrepareListener for PrepareProgress {
+    fn on_progress(&self, replayed: u64, total: u64) {
+        if let Ok(mut seen) = self.0.lock() {
+            seen.push((replayed, total));
+        }
+    }
+}
+
+/// Opening cards on a freshly downloaded collection must not wait for the RWKV replay:
+/// RWKV-Instant serves calendar order until `prepare_scheduler` finishes, then ranks, and
+/// keeps its ranking across the session's own answers (the answered card leaves it).
+#[tokio::test]
+async fn instant_queue_falls_back_until_prepared_and_reuses_its_ranking() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("rwkv-cold");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut ids = Vec::new();
+    for i in 0..30 {
+        ids.push(col.add_note(basic(1, basic_id, &format!("c{i}"), "x")).await?.card_ids[0]);
+    }
+    // Enough history that the replay spans several slices (more than one deadline check).
+    let fsrs = col.review_session(1, SchedulerKind::Fsrs).await?;
+    for round in 0..3 {
+        for &id in &ids {
+            fsrs.answer(id, if round == 0 { Rating::Easy } else { Rating::Good }, 1_500).await?;
+        }
+        clock.advance_ms(40 * DAY_SECS * 1_000);
+    }
+    // Past every interval so far, so all of them are due by the calendar too.
+    clock.advance_ms(3 * 365 * DAY_MS);
+
+    col.load_model(write_synthetic_bundle(&dir)?, ModelPrecision::F32).await?;
+    let instant = col.review_session(1, SchedulerKind::RwkvInstant).await?;
+    let cold = instant.queue(100).await?;
+    assert!(!cold.is_empty());
+    assert!(
+        cold.iter().filter(|q| q.kind == QueueKind::Review).all(|q| q.retrievability.is_none()),
+        "reviews come in calendar order while the replay is pending"
+    );
+
+    let progress = Arc::new(PrepareProgress::default());
+    col.prepare_scheduler(Some(progress.clone())).await?;
+    if let Ok(seen) = progress.0.lock() {
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 == w[1].1));
+    }
+    col.prepare_scheduler(None).await?;
+
+    let ranked = instant.queue(100).await?;
+    let reviews: Vec<&QueuedCard> = ranked.iter().filter(|q| q.kind == QueueKind::Review).collect();
+    assert!(reviews.iter().all(|q| q.retrievability.is_some()));
+    let Some(first) = reviews.first() else {
+        return Ok(()); // random weights may predict everything above target
+    };
+    let answered = first.card_id;
+    instant.answer(answered, Rating::Good, 1_000).await?;
+    let after: Vec<QueuedCard> = instant
+        .queue(100)
+        .await?
+        .into_iter()
+        .filter(|q| q.kind == QueueKind::Review)
+        .collect();
+    let expected: Vec<i64> = reviews.iter().skip(1).map(|q| q.card_id).collect();
+    assert_eq!(
+        after.iter().map(|q| q.card_id).collect::<Vec<_>>(),
+        expected,
+        "the cached ranking is reused without the answered card"
+    );
     Ok(())
 }

@@ -91,30 +91,16 @@ impl SidecarStore {
     }
 
     pub fn put_rwkv_state(&self, record: &RwkvStateRecord) -> MataResult<()> {
-        if record.state_blob.len() > RWKV_STATE_BYTES_MAX {
-            return Err(MataError::BoundExceeded {
-                name: "rwkv_state_bytes",
-                limit: RWKV_STATE_BYTES_MAX,
-            });
-        }
-        assert!(record.last_revlog_id >= 0, "last_revlog_id must be non-negative");
+        put_rwkv_state_on(&self.conn, record)
+    }
 
-        self.conn.execute(
-            "INSERT INTO rwkv_states (scope_kind, scope_id, model_hash, last_revlog_id, state_blob)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
-                 model_hash = excluded.model_hash,
-                 last_revlog_id = excluded.last_revlog_id,
-                 state_blob = excluded.state_blob",
-            (
-                record.scope_kind,
-                record.scope_id,
-                &record.model_hash,
-                record.last_revlog_id,
-                &record.state_blob,
-            ),
-        )?;
-        Ok(())
+    /// Writes many records in one transaction. A cache rebuild rewrites every card, note,
+    /// deck and preset record (thousands); committing each separately costs one fsync per
+    /// record, which dominated cold rebuilds on device.
+    pub fn rwkv_state_batch(&self) -> MataResult<RwkvStateBatch<'_>> {
+        Ok(RwkvStateBatch {
+            tx: self.conn.unchecked_transaction()?,
+        })
     }
 
     pub fn get_rwkv_state(&self, scope_kind: i64, scope_id: i64) -> MataResult<Option<RwkvStateRecord>> {
@@ -325,6 +311,82 @@ impl SidecarStore {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Pending RWKV state writes; nothing is visible until [`RwkvStateBatch::commit`], and
+/// dropping the batch rolls it back.
+pub struct RwkvStateBatch<'a> {
+    tx: rusqlite::Transaction<'a>,
+}
+
+impl RwkvStateBatch<'_> {
+    pub fn put(&self, record: &RwkvStateRecord) -> MataResult<()> {
+        put_rwkv_state_on(&self.tx, record)
+    }
+
+    pub fn commit(self) -> MataResult<()> {
+        self.tx.commit()?;
+        Ok(())
+    }
+}
+
+fn put_rwkv_state_on(conn: &Connection, record: &RwkvStateRecord) -> MataResult<()> {
+    if record.state_blob.len() > RWKV_STATE_BYTES_MAX {
+        return Err(MataError::BoundExceeded {
+            name: "rwkv_state_bytes",
+            limit: RWKV_STATE_BYTES_MAX,
+        });
+    }
+    assert!(record.last_revlog_id >= 0, "last_revlog_id must be non-negative");
+
+    conn.execute(
+        "INSERT INTO rwkv_states (scope_kind, scope_id, model_hash, last_revlog_id, state_blob)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
+             model_hash = excluded.model_hash,
+             last_revlog_id = excluded.last_revlog_id,
+             state_blob = excluded.state_blob",
+        (
+        record.scope_kind,
+        record.scope_id,
+        &record.model_hash,
+        record.last_revlog_id,
+        &record.state_blob,
+    ))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn record(scope_id: i64) -> RwkvStateRecord {
+        RwkvStateRecord {
+            scope_kind: 1,
+            scope_id,
+            model_hash: "m".to_string(),
+            last_revlog_id: 7,
+            state_blob: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn batch_writes_appear_only_on_commit() -> MataResult<()> {
+        let sidecar = SidecarStore::open_in_memory()?;
+        {
+            let batch = sidecar.rwkv_state_batch()?;
+            batch.put(&record(1))?;
+            // Dropped without commit: rolled back.
+        }
+        assert_eq!(sidecar.get_rwkv_state(1, 1)?, None);
+        let batch = sidecar.rwkv_state_batch()?;
+        batch.put(&record(1))?;
+        batch.put(&record(2))?;
+        batch.commit()?;
+        assert_eq!(sidecar.get_rwkv_state(1, 1)?, Some(record(1)));
+        assert_eq!(sidecar.get_rwkv_state(1, 2)?, Some(record(2)));
         Ok(())
     }
 }

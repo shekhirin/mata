@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use mata_core::{Collection, MataError, MataResult, RwkvStateRecord, SidecarStore};
+use mata_core::{ChangeToken, Collection, MataError, MataResult, RwkvStateRecord, SidecarStore};
 
 use crate::bundle::ModelBundle;
 use crate::features::{CardFeatures, FeatureState, IdKind, ReviewInput, TorchIdRng};
@@ -108,6 +108,32 @@ pub struct RwkvEngine {
     resident: [BTreeMap<i64, ()>; 4],
     dirty: [BTreeMap<i64, ()>; 4],
     synced: bool,
+    /// Collection fingerprint and day boundary of the last completed sync. While both are
+    /// unchanged the history cannot have changed, so `sync` skips re-reading and re-hashing
+    /// the whole review log (the dominant cost of every scheduling call otherwise).
+    synced_at: Option<(ChangeToken, SchedTiming)>,
+}
+
+/// Result of [`RwkvEngine::start_sync`].
+pub enum SyncStart {
+    Done(SyncOutcome),
+    Rebuild(Rebuild),
+}
+
+/// A full replay of the history in progress (see [`RwkvEngine::start_sync`]).
+pub struct Rebuild {
+    rows: Vec<HistoryRow>,
+    inputs: Vec<ReviewInput>,
+    next: usize,
+    token: ChangeToken,
+    timing: SchedTiming,
+}
+
+impl Rebuild {
+    /// Reviews replayed so far and in total.
+    pub fn progress(&self) -> (usize, usize) {
+        (self.next, self.rows.len())
+    }
 }
 
 fn ids_of(input: &ReviewInput) -> [i64; 4] {
@@ -128,6 +154,7 @@ impl RwkvEngine {
             resident: Default::default(),
             dirty: Default::default(),
             synced: false,
+            synced_at: None,
         })
     }
 
@@ -157,6 +184,7 @@ impl RwkvEngine {
         self.last_touch = Default::default();
         self.resident = Default::default();
         self.dirty = Default::default();
+        self.synced_at = None;
     }
 
     fn states_for(&self, input: &ReviewInput) -> StreamStates<'_> {
@@ -211,6 +239,25 @@ impl RwkvEngine {
     /// Brings the engine up to date with the collection's history, reusing and refreshing
     /// the sidecar cache.
     pub fn sync(&mut self, col: &Collection, timing: &SchedTiming) -> MataResult<SyncOutcome> {
+        match self.start_sync(col, timing)? {
+            SyncStart::Done(outcome) => Ok(outcome),
+            SyncStart::Rebuild(mut rebuild) => {
+                while !self.continue_rebuild(&mut rebuild, usize::MAX)? {}
+                self.finish_rebuild(col, rebuild)
+            }
+        }
+    }
+
+    /// The first half of [`Self::sync`]: everything cheap (nothing changed, reviews were
+    /// appended, the cache is current) completes here; a full replay of the history is
+    /// handed back as a [`Rebuild`] for the caller to advance in slices — on a large
+    /// collection it takes seconds, and the caller can keep serving other requests between
+    /// slices. Until the rebuild finishes the engine is not synced and refuses predictions.
+    pub fn start_sync(&mut self, col: &Collection, timing: &SchedTiming) -> MataResult<SyncStart> {
+        let token = col.change_token()?;
+        if self.synced && self.synced_at == Some((token, *timing)) {
+            return Ok(SyncStart::Done(SyncOutcome::UpToDate));
+        }
         let rows = canonical_history(col)?;
         let inputs = review_inputs(&rows, timing);
         if !self.synced {
@@ -239,7 +286,7 @@ impl RwkvEngine {
                 self.apply(row.review_id, input)?;
             }
             if !complete {
-                self.rebuild(&rows, &inputs)?
+                return Ok(SyncStart::Rebuild(self.begin_rebuild(rows, inputs, token, *timing)));
             } else if count == rows.len() {
                 SyncOutcome::UpToDate
             } else {
@@ -248,13 +295,53 @@ impl RwkvEngine {
         } else if rows.is_empty() && count == 0 {
             SyncOutcome::UpToDate
         } else {
-            self.rebuild(&rows, &inputs)?
+            return Ok(SyncStart::Rebuild(self.begin_rebuild(rows, inputs, token, *timing)));
         };
         if outcome != SyncOutcome::UpToDate {
             self.persist(col.sidecar())?;
         }
         self.synced = true;
-        Ok(outcome)
+        self.synced_at = Some((token, *timing));
+        Ok(SyncStart::Done(outcome))
+    }
+
+    fn begin_rebuild(
+        &mut self,
+        rows: Vec<HistoryRow>,
+        inputs: Vec<ReviewInput>,
+        token: ChangeToken,
+        timing: SchedTiming,
+    ) -> Rebuild {
+        self.reset();
+        self.synced = false;
+        Rebuild { rows, inputs, next: 0, token, timing }
+    }
+
+    /// Replays up to `max_rows` more reviews of `rebuild`; true once all are replayed.
+    pub fn continue_rebuild(&mut self, rebuild: &mut Rebuild, max_rows: usize) -> MataResult<bool> {
+        let end = rebuild.next.saturating_add(max_rows).min(rebuild.rows.len());
+        for index in rebuild.next..end {
+            self.apply(rebuild.rows[index].review_id, &rebuild.inputs[index])?;
+        }
+        rebuild.next = end;
+        Ok(end == rebuild.rows.len())
+    }
+
+    /// Persists a fully replayed rebuild and marks the engine synced to the history it
+    /// replayed. Anything written to the collection meanwhile changed the change token, so
+    /// the next [`Self::sync`] re-checks and appends it.
+    pub fn finish_rebuild(&mut self, col: &Collection, rebuild: Rebuild) -> MataResult<SyncOutcome> {
+        if rebuild.next != rebuild.rows.len() {
+            return Err(MataError::InvalidInput(format!(
+                "RWKV rebuild finished after {} of {} reviews",
+                rebuild.next,
+                rebuild.rows.len()
+            )));
+        }
+        self.persist(col.sidecar())?;
+        self.synced = true;
+        self.synced_at = Some((rebuild.token, rebuild.timing));
+        Ok(SyncOutcome::Rebuilt(rebuild.rows.len()))
     }
 
     fn rebuild(&mut self, rows: &[HistoryRow], inputs: &[ReviewInput]) -> MataResult<SyncOutcome> {
@@ -270,7 +357,9 @@ impl RwkvEngine {
         let rows = canonical_history(col)?;
         let inputs = review_inputs(&rows, timing);
         self.rebuild(&rows, &inputs)?;
-        self.persist(col.sidecar())
+        self.persist(col.sidecar())?;
+        self.synced_at = Some((col.change_token()?, *timing));
+        Ok(())
     }
 
     fn require_synced(&self) -> MataResult<()> {
@@ -383,6 +472,7 @@ impl RwkvEngine {
     }
 
     fn persist(&mut self, sidecar: &SidecarStore) -> MataResult<()> {
+        let batch = sidecar.rwkv_state_batch()?;
         for (slot, (kind, id_kind)) in SLOTS.iter().enumerate() {
             for id in std::mem::take(&mut self.dirty[slot]).into_keys() {
                 let state = &self.streams[slot][&id];
@@ -409,7 +499,7 @@ impl RwkvEngine {
                     }
                 }
                 let last = self.last_touch[slot][&id];
-                sidecar.put_rwkv_state(&self.record(*kind, id, last, blob.0))?;
+                batch.put(&self.record(*kind, id, last, blob.0))?;
             }
         }
         let f = &self.features;
@@ -431,7 +521,8 @@ impl RwkvEngine {
             blob.raw(&word.to_le_bytes());
         }
         let record = self.record(RWKV_SCOPE_GLOBAL, 0, self.cursor.last_review_id, blob.0);
-        sidecar.put_rwkv_state(&record)
+        batch.put(&record)?;
+        batch.commit()
     }
 
     /// Restores the global record if this model wrote it; otherwise the engine starts empty

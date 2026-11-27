@@ -108,6 +108,27 @@ WHERE r.ease BETWEEN 1 AND 4
   AND r.id > COALESCE(z.reset_id, 0)
 ORDER BY r.id";
 
+/// [`HISTORY_SQL`] restricted to one card: the same rows the full history holds for it,
+/// read through upstream's `ix_revlog_cid` instead of scanning every review.
+const CARD_HISTORY_SQL: &str = "
+WITH latest_resets AS (
+  SELECT cid, MAX(id) AS reset_id FROM revlog
+  WHERE cid = ?1 AND type = 4 AND ease = 0 AND factor = 0 GROUP BY cid
+)
+SELECT r.id, r.cid, c.nid,
+       CASE WHEN c.odid != 0 THEN c.odid ELSE c.did END,
+       r.ease, r.time, r.type
+FROM revlog r
+JOIN cards c ON c.id = r.cid
+LEFT JOIN latest_resets z ON z.cid = r.cid
+WHERE r.cid = ?1
+  AND r.ease BETWEEN 1 AND 4
+  AND r.type IN (0, 1, 2, 3, 4, 5)
+  AND NOT (r.type = 3 AND r.factor = 0)
+  AND c.type != 0
+  AND r.id > COALESCE(z.reset_id, 0)
+ORDER BY r.id";
+
 /// Preset (deck options id) of every normal deck; filtered decks have none.
 fn deck_presets(col: &Collection) -> MataResult<BTreeMap<i64, i64>> {
     let mut stmt = col.anki_connection().prepare("SELECT id, kind FROM decks")?;
@@ -122,21 +143,49 @@ fn deck_presets(col: &Collection) -> MataResult<BTreeMap<i64, i64>> {
     Ok(presets)
 }
 
+/// Reads one [`HISTORY_SQL`]-shaped row (a macro so `rusqlite`'s row type is inferred).
+macro_rules! raw_history_row {
+    () => {
+        |row| -> Result<RawHistoryRow, _> {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        }
+    };
+}
+
 /// The canonical history of the whole collection, in review order.
 pub fn canonical_history(col: &Collection) -> MataResult<Vec<HistoryRow>> {
     let presets = deck_presets(col)?;
     let mut stmt = col.anki_connection().prepare(HISTORY_SQL)?;
-    let raw = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, i64>(6)?,
-        ))
-    })?;
+    let raw = stmt.query_map([], raw_history_row!())?;
+    history_rows(&presets, raw)
+}
+
+/// The canonical history of one card, in review order: exactly the rows of
+/// [`canonical_history`] whose `card_id` is `card_id` (every filter there is per card).
+pub fn card_history(col: &Collection, card_id: i64) -> MataResult<Vec<HistoryRow>> {
+    let presets = deck_presets(col)?;
+    let mut stmt = col.anki_connection().prepare(CARD_HISTORY_SQL)?;
+    let raw = stmt.query_map([card_id], raw_history_row!())?;
+    history_rows(&presets, raw)
+}
+
+type RawHistoryRow = (i64, i64, i64, i64, i64, i64, i64);
+
+fn history_rows<E>(
+    presets: &BTreeMap<i64, i64>,
+    raw: impl Iterator<Item = Result<RawHistoryRow, E>>,
+) -> MataResult<Vec<HistoryRow>>
+where
+    MataError: From<E>,
+{
     let mut rows = Vec::new();
     for row in raw {
         let (review_id, card_id, note_id, deck_id, ease, duration_ms, review_kind) = row?;

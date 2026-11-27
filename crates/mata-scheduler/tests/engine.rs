@@ -5,8 +5,8 @@ use mata_core::{Collection, DeterministicClock, DeterministicRng, NewNote, Templ
 use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
     BundleErrorKind, ComputeBackend, CpuBackend, ModelBundle, Rating, RwkvEngine, SchedTiming,
-    SchedulerConfig, SchedulingMode, SyncOutcome, WeightPrecision, canonical_history,
-    query_card, rank_instant, review_card,
+    SchedulerConfig, SchedulingMode, SyncOutcome, SyncStart, WeightPrecision, canonical_history,
+    card_history, query_card, rank_instant, review_card,
 };
 
 const T0: i64 = 1_700_000_000_000;
@@ -222,4 +222,89 @@ fn corrupt_cache_records_heal_by_rebuilding() {
         let ranked = rank_instant(&col, &mut fresh, &backend, &cards, now, &config()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(ranked, expected, "after corrupting {kind}/{id}");
     }
+}
+
+#[test]
+fn card_history_matches_the_full_history_per_card() {
+    let b = bundle(31, 1, WeightPrecision::F32);
+    let (mut col, cards) = collection(5);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    col.undo_last_review().unwrap_or_else(|e| panic!("{e}"));
+    // A manual "forget" reset row: earlier answers of that card leave its history.
+    col.anki_connection()
+        .execute(
+            "INSERT INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type)
+             VALUES (?1, ?2, -1, 0, 0, 0, 0, 0, 4)",
+            (T0 + 9 * DAY, cards[1]),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    let full = canonical_history(&col).unwrap_or_else(|e| panic!("{e}"));
+    for &card in &cards {
+        let per_card = card_history(&col, card).unwrap_or_else(|e| panic!("{e}"));
+        let expected: Vec<_> = full.iter().filter(|r| r.card_id == card).cloned().collect();
+        assert_eq!(per_card, expected, "card {card}");
+    }
+}
+
+#[test]
+fn sliced_rebuild_equals_one_shot_sync() {
+    let b = bundle(41, 2, WeightPrecision::F32);
+    let (mut col, cards) = collection(5);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    let now = T0 + 20 * DAY;
+    let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+
+    let rows = canonical_history(&col).unwrap_or_else(|e| panic!("{e}"));
+
+    // A different model has no usable cache, so this engine must replay everything.
+    let other = bundle(42, 2, WeightPrecision::F32);
+    let mut sliced = RwkvEngine::new(&other).unwrap_or_else(|e| panic!("{e}"));
+    let mut reference = RwkvEngine::new(&other).unwrap_or_else(|e| panic!("{e}"));
+    reference.replay(&rows, &timing).unwrap_or_else(|e| panic!("{e}"));
+    let SyncStart::Rebuild(mut rebuild) = sliced.start_sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")) else {
+        panic!("expected a rebuild for an uncached model");
+    };
+    assert_eq!(rebuild.progress(), (0, rows.len()));
+    let mut slices = 0;
+    while !sliced.continue_rebuild(&mut rebuild, 3).unwrap_or_else(|e| panic!("{e}")) {
+        slices += 1;
+    }
+    assert!(slices > 1, "the rebuild should take several slices");
+    assert_eq!(
+        sliced.finish_rebuild(&col, rebuild).unwrap_or_else(|e| panic!("{e}")),
+        SyncOutcome::Rebuilt(rows.len())
+    );
+    assert_eq!(sliced.cursor(), reference.cursor());
+    for &card in &cards {
+        let (_, q) = query_card(&col, card).unwrap_or_else(|e| panic!("{e}"));
+        let a = sliced.query(&col, &q, now, &timing).unwrap_or_else(|e| panic!("{e}"));
+        let r = reference.query(&col, &q, now, &timing).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(a, r, "card {card}");
+    }
+}
+
+#[test]
+fn sync_fast_path_still_sees_new_reviews() {
+    let b = bundle(51, 1, WeightPrecision::F32);
+    let (mut col, cards) = collection(3);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    let now = T0 + 30 * DAY;
+    let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+    engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::UpToDate);
+    review_card(&mut col, &mut engine, SchedulingMode::RwkvInstant, cards[0], Rating::Good, now, 2_000, &config())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let later = SchedTiming::for_collection(&col, now + 60_000, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+    let outcome = engine.sync(&col, &later).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        matches!(outcome, SyncOutcome::Appended(1) | SyncOutcome::UpToDate),
+        "unexpected {outcome:?}"
+    );
+    let rows = canonical_history(&col).unwrap_or_else(|e| panic!("{e}"));
+    let mut replayed = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    replayed.replay(&rows, &later).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(engine.cursor(), replayed.cursor());
 }
