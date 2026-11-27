@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use regex::{Regex, RegexBuilder};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::collection::{ANKI_FIELD_SEPARATOR, Collection, parse_anki_tags, strip_html_for_checksum};
+use crate::collection::{ANKI_FIELD_SEPARATOR, Collection, parse_anki_tags};
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
 use crate::schema_proto::{deck_kind, decode_deck_kind};
@@ -24,6 +24,7 @@ enum Token {
     LParen,
     RParen,
     Not,
+    And,
     Or,
     Term(Vec<Atom>),
 }
@@ -39,9 +40,11 @@ enum StackOp {
 impl StackOp {
     fn precedence(self) -> u8 {
         match self {
+            // Upstream writes the terms into SQL verbatim, so SQL's precedence applies:
+            // `a OR b c` is `a OR (b AND c)`.
             StackOp::Not => 3,
-            StackOp::Or => 2,
-            StackOp::And => 1,
+            StackOp::And => 2,
+            StackOp::Or => 1,
             StackOp::LParen => 0,
         }
     }
@@ -107,23 +110,26 @@ enum Predicate {
     TagWildcard(Vec<PatternUnit>),
     NoteType(PatternMatch),
     CardTemplate(PatternMatch),
+    CardOrdinal(i64),
     IdList(IdTarget, BTreeSet<i64>),
     IsState(CardIsState),
     Flag(i64),
     Prop(PropField, PropOp, f64),
     AddedDays(i64),
-    RatedDays { days: i64, ease: Option<i64> },
+    RatedDays {
+        days: i64,
+        ease: Option<i64>,
+    },
     EditedDays(i64),
     IntroducedDays(i64),
     Regex(Regex),
     Word(Regex),
-    NoCombining(String),
-    FieldExact {
+    NoCombining(Vec<PatternUnit>),
+    FieldLike {
         field_lower: String,
-        pattern: PatternMatch,
+        pattern: Vec<PatternUnit>,
     },
-    BareSubstring(String),
-    BareWildcard(Vec<PatternUnit>),
+    Unqualified(Vec<PatternUnit>),
 }
 
 #[derive(Debug, Clone)]
@@ -162,9 +168,10 @@ struct NoteSnap {
     mod_secs: i64,
     tags_lower: Vec<String>,
     raw_fields: Vec<String>,
-    stripped_fields: Vec<String>,
-    stripped_fields_lower: Vec<String>,
-    nc_fields_lower: Vec<String>,
+    sfld: String,
+    flds: String,
+    /// `sfld` and `flds` without combining marks, for `nc:`.
+    nc_texts: Vec<String>,
 }
 
 struct CardSnap {
@@ -386,7 +393,8 @@ fn load_snapshot(
 
     let mut notes = BTreeMap::new();
     {
-        let mut stmt = conn.prepare("SELECT id, mid, mod, tags, flds FROM notes")?;
+        let mut stmt =
+            conn.prepare("SELECT id, mid, mod, tags, flds, CAST(sfld AS TEXT) FROM notes")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -394,10 +402,11 @@ fn load_snapshot(
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         for row in rows {
-            let (id, mid, mod_secs, tags_raw, flds_raw) = row?;
+            let (id, mid, mod_secs, tags_raw, flds_raw, sfld) = row?;
             let tags_lower: Vec<String> = parse_anki_tags(&tags_raw)
                 .into_iter()
                 .map(|t| t.to_lowercase())
@@ -406,17 +415,11 @@ fn load_snapshot(
                 .split(ANKI_FIELD_SEPARATOR)
                 .map(str::to_string)
                 .collect();
-            let stripped_fields: Vec<String> = raw_fields
-                .iter()
-                .map(|f| strip_html_for_checksum(f))
-                .collect();
-            let stripped_fields_lower: Vec<String> =
-                stripped_fields.iter().map(|f| f.to_lowercase()).collect();
-            let nc_fields_lower = if needs_nc {
-                stripped_fields
-                    .iter()
-                    .map(|f| strip_combining_marks(f).to_lowercase())
-                    .collect()
+            let nc_texts = if needs_nc {
+                vec![
+                    strip_combining_marks(&sfld),
+                    strip_combining_marks(&flds_raw),
+                ]
             } else {
                 Vec::new()
             };
@@ -427,9 +430,9 @@ fn load_snapshot(
                     mod_secs,
                     tags_lower,
                     raw_fields,
-                    stripped_fields,
-                    stripped_fields_lower,
-                    nc_fields_lower,
+                    sfld,
+                    flds: flds_raw,
+                    nc_texts,
                 },
             );
         }
@@ -488,12 +491,14 @@ fn lex_query(query: &str) -> MataResult<Vec<Token>> {
                       had_quotes: &mut bool|
      -> MataResult<()> {
         if !current.is_empty() || *had_quotes {
-            let is_or = !*had_quotes
-                && current.len() == 2
-                && current[0] == (Atom { ch: 'O', escaped: false })
-                && current[1] == (Atom { ch: 'R', escaped: false });
-            if is_or {
+            // Upstream takes bare `and`/`or` in any case as operators; quoting or
+            // escaping makes them words.
+            let word: Option<String> = (!*had_quotes && current.iter().all(|a| !a.escaped))
+                .then(|| current.iter().map(|a| a.ch.to_ascii_lowercase()).collect());
+            if word.as_deref() == Some("or") {
                 tokens.push(Token::Or);
+            } else if word.as_deref() == Some("and") {
+                tokens.push(Token::And);
             } else {
                 tokens.push(Token::Term(std::mem::take(current)));
             }
@@ -590,9 +595,10 @@ fn lex_query(query: &str) -> MataResult<Vec<Token>> {
             }
             '\\' => {
                 i += 1;
-                if i >= chars.len() {
+                // Whitespace ends an unquoted term, so upstream has nothing to escape.
+                if i >= chars.len() || chars[i].is_whitespace() {
                     return Err(MataError::InvalidInput(
-                        "trailing backslash in search query".to_string(),
+                        "undefined escape sequence in search query".to_string(),
                     ));
                 }
                 current.push(Atom {
@@ -676,13 +682,18 @@ fn parse_rpn(tokens: &[Token]) -> MataResult<Vec<RpnOp>> {
                 op_stack.push(StackOp::Not);
                 expect_operator = false;
             }
-            Token::Or => {
+            Token::And | Token::Or => {
                 if !expect_operator {
                     return Err(MataError::InvalidInput(
-                        "unexpected 'OR' operator in search query".to_string(),
+                        "'and'/'or' must connect two search terms".to_string(),
                     ));
                 }
-                push_binary_op(StackOp::Or, &mut op_stack, &mut output)?;
+                let op = if matches!(token, Token::And) {
+                    StackOp::And
+                } else {
+                    StackOp::Or
+                };
+                push_binary_op(op, &mut op_stack, &mut output)?;
                 expect_operator = false;
             }
         }
@@ -724,9 +735,9 @@ fn push_binary_op(
         if top == StackOp::LParen || top.precedence() < incoming.precedence() {
             break;
         }
-        let popped = op_stack.pop().ok_or_else(|| {
-            MataError::InvalidInput("operator stack underflow".to_string())
-        })?;
+        let popped = op_stack
+            .pop()
+            .ok_or_else(|| MataError::InvalidInput("operator stack underflow".to_string()))?;
         match popped {
             StackOp::Not => output.push(RpnOp::Not),
             StackOp::And => output.push(RpnOp::And),
@@ -783,11 +794,61 @@ fn compile_pattern_match(atoms: &[Atom]) -> PatternMatch {
     }
 }
 
+/// Upstream defines escapes only for characters with a meaning to its parser or its
+/// wildcards; any other `\x` is a search error, not a literal.
+fn check_escapes(atoms: &[Atom]) -> MataResult<()> {
+    match atoms
+        .iter()
+        .find(|a| a.escaped && !matches!(a.ch, '\\' | '"' | ':' | '*' | '_' | '(' | ')' | '-'))
+    {
+        Some(a) => Err(MataError::InvalidInput(format!(
+            "undefined escape sequence '\\{}' in search query",
+            a.ch
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// SQLite `LIKE` units, as upstream's `to_sql` produces them: `*` any run, `_` one
+/// character, everything else literal and folded for ASCII only (SQLite's default).
+fn compile_like_units(atoms: &[Atom]) -> Vec<PatternUnit> {
+    atoms
+        .iter()
+        .map(|a| match (a.escaped, a.ch) {
+            (false, '*') => PatternUnit::Star,
+            (false, '_') => PatternUnit::Any,
+            (_, ch) => PatternUnit::Lit(ch.to_ascii_lowercase()),
+        })
+        .collect()
+}
+
+fn like_match(units: &[PatternUnit], text: &str) -> bool {
+    wildcard_match(units, &text.to_ascii_lowercase())
+}
+
+/// Upstream wraps unqualified text in `%…%`.
+fn like_contains(units: &[PatternUnit]) -> Vec<PatternUnit> {
+    let mut out = Vec::with_capacity(units.len() + 2);
+    out.push(PatternUnit::Star);
+    out.extend_from_slice(units);
+    out.push(PatternUnit::Star);
+    out
+}
+
 fn compile_predicate(atoms: &[Atom]) -> MataResult<Predicate> {
     if let Some(colon_pos) = atoms.iter().position(|a| !a.escaped && a.ch == ':') {
+        if colon_pos == 0 {
+            return Err(MataError::InvalidInput(
+                "a ':' in a search needs a keyword before it".to_string(),
+            ));
+        }
         let qual = atoms_to_string(&atoms[..colon_pos]).to_ascii_lowercase();
         let val_atoms = &atoms[colon_pos + 1..];
         let val_plain = atoms_to_string(val_atoms);
+        // Only regexes keep their escapes for the regex engine.
+        if qual != "re" {
+            check_escapes(atoms)?;
+        }
 
         return match qual.as_str() {
             "deck" => {
@@ -797,7 +858,9 @@ fn compile_predicate(atoms: &[Atom]) -> MataResult<Predicate> {
                 } else if lower == "filtered" && !atoms_has_unescaped_wildcard(val_atoms) {
                     Ok(Predicate::DeckFiltered)
                 } else if atoms_has_unescaped_wildcard(val_atoms) {
-                    Ok(Predicate::DeckWildcard(compile_pattern_units_lower(val_atoms)))
+                    Ok(Predicate::DeckWildcard(compile_pattern_units_lower(
+                        val_atoms,
+                    )))
                 } else {
                     Ok(Predicate::DeckHierarchy(lower))
                 }
@@ -807,13 +870,21 @@ fn compile_predicate(atoms: &[Atom]) -> MataResult<Predicate> {
                 if lower == "none" && !atoms_has_unescaped_wildcard(val_atoms) {
                     Ok(Predicate::TagNone)
                 } else if atoms_has_unescaped_wildcard(val_atoms) {
-                    Ok(Predicate::TagWildcard(compile_pattern_units_lower(val_atoms)))
+                    Ok(Predicate::TagWildcard(compile_pattern_units_lower(
+                        val_atoms,
+                    )))
                 } else {
                     Ok(Predicate::TagHierarchy(lower))
                 }
             }
             "note" => Ok(Predicate::NoteType(compile_pattern_match(val_atoms))),
-            "card" => Ok(Predicate::CardTemplate(compile_pattern_match(val_atoms))),
+            // Upstream reads a number as a 1-based template ordinal (0 counts as 1).
+            "card" => match val_plain.parse::<u16>() {
+                Ok(n) if atoms_to_regex_string(val_atoms) == val_plain => {
+                    Ok(Predicate::CardOrdinal(i64::from(n.max(1) - 1)))
+                }
+                _ => Ok(Predicate::CardTemplate(compile_pattern_match(val_atoms))),
+            },
             "mid" => Ok(Predicate::IdList(IdTarget::Mid, parse_id_list(&val_plain)?)),
             "cid" => Ok(Predicate::IdList(IdTarget::Cid, parse_id_list(&val_plain)?)),
             "nid" => Ok(Predicate::IdList(IdTarget::Nid, parse_id_list(&val_plain)?)),
@@ -909,21 +980,34 @@ fn compile_predicate(atoms: &[Atom]) -> MataResult<Predicate> {
                     })?;
                 Ok(Predicate::Word(regex))
             }
-            "nc" => Ok(Predicate::NoCombining(
-                strip_combining_marks(&val_plain).to_lowercase(),
-            )),
-            _ => Ok(Predicate::FieldExact {
-                field_lower: qual,
-                pattern: compile_pattern_match(val_atoms),
+            "nc" => {
+                let stripped: Vec<Atom> = val_atoms
+                    .iter()
+                    .flat_map(|a| {
+                        strip_combining_marks(&a.ch.to_string())
+                            .chars()
+                            .map(|ch| Atom {
+                                ch,
+                                escaped: a.escaped,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                Ok(Predicate::NoCombining(like_contains(&compile_like_units(
+                    &stripped,
+                ))))
+            }
+            _ => Ok(Predicate::FieldLike {
+                field_lower: atoms_to_string(&atoms[..colon_pos]).to_lowercase(),
+                pattern: compile_like_units(val_atoms),
             }),
         };
     }
 
-    if atoms_has_unescaped_wildcard(atoms) {
-        Ok(Predicate::BareWildcard(compile_pattern_units_lower(atoms)))
-    } else {
-        Ok(Predicate::BareSubstring(atoms_to_string(atoms).to_lowercase()))
-    }
+    check_escapes(atoms)?;
+    Ok(Predicate::Unqualified(like_contains(&compile_like_units(
+        atoms,
+    ))))
 }
 
 fn parse_id_list(raw: &str) -> MataResult<BTreeSet<i64>> {
@@ -943,9 +1027,9 @@ fn parse_id_list(raw: &str) -> MataResult<BTreeSet<i64>> {
 }
 
 fn parse_positive_days(raw: &str, name: &str) -> MataResult<i64> {
-    let days: i64 = raw.parse().map_err(|_| {
-        MataError::InvalidInput(format!("invalid {name}: day count '{raw}'"))
-    })?;
+    let days: i64 = raw
+        .parse()
+        .map_err(|_| MataError::InvalidInput(format!("invalid {name}: day count '{raw}'")))?;
     if days < 1 {
         return Err(MataError::InvalidInput(format!(
             "{name}: day count must be >= 1, got {days}"
@@ -1008,10 +1092,7 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
             }
             false
         }
-        Predicate::DeckFiltered => snap
-            .decks
-            .get(&card.did)
-            .is_some_and(|d| d.is_filtered),
+        Predicate::DeckFiltered => snap.decks.get(&card.did).is_some_and(|d| d.is_filtered),
         Predicate::DeckHierarchy(target) => snap.decks.get(&card.did).is_some_and(|d| {
             d.name_lower == *target
                 || (d.name_lower.starts_with(target)
@@ -1039,6 +1120,7 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
                 .get(&n.mid)
                 .is_some_and(|nt| pattern_matches(pat, &nt.name_lower))
         }),
+        Predicate::CardOrdinal(ord) => card.ord == *ord,
         Predicate::CardTemplate(pat) => snap.notes.get(&card.nid).is_some_and(|n| {
             snap.notetypes.get(&n.mid).is_some_and(|nt| {
                 nt.template_names_lower
@@ -1074,9 +1156,11 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
             card.id >= cutoff_ms
         }
         Predicate::EditedDays(days) => {
-            let cutoff_secs = snap
-                .col_crt
-                .saturating_add(snap.today_day.saturating_sub(days.saturating_sub(1)).saturating_mul(86_400));
+            let cutoff_secs = snap.col_crt.saturating_add(
+                snap.today_day
+                    .saturating_sub(days.saturating_sub(1))
+                    .saturating_mul(86_400),
+            );
             snap.notes
                 .get(&card.nid)
                 .is_some_and(|n| n.mod_secs >= cutoff_secs)
@@ -1086,10 +1170,9 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
                 .today_start_ms
                 .saturating_sub(days.saturating_sub(1).saturating_mul(86_400_000));
             snap.revlog.get(&card.id).is_some_and(|stats| {
-                stats
-                    .entries
-                    .iter()
-                    .any(|&(rev_id, r_ease)| rev_id >= cutoff_ms && ease.is_none_or(|e| e == r_ease))
+                stats.entries.iter().any(|&(rev_id, r_ease)| {
+                    rev_id >= cutoff_ms && ease.is_none_or(|e| e == r_ease)
+                })
             })
         }
         Predicate::IntroducedDays(days) => {
@@ -1100,19 +1183,17 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
                 .get(&card.id)
                 .is_some_and(|stats| stats.min_id >= cutoff_ms)
         }
-        Predicate::Regex(re) => snap.notes.get(&card.nid).is_some_and(|n| {
-            n.stripped_fields.iter().any(|f| re.is_match(f))
-                || n.raw_fields.iter().any(|f| re.is_match(f))
-        }),
-        Predicate::Word(re) => snap
+        // Upstream runs regexes over the raw `flds` column: HTML included, fields joined
+        // by the 0x1f separator.
+        Predicate::Regex(re) | Predicate::Word(re) => snap
             .notes
             .get(&card.nid)
-            .is_some_and(|n| n.stripped_fields.iter().any(|f| re.is_match(f))),
-        Predicate::NoCombining(needle) => snap
+            .is_some_and(|n| re.is_match(&n.flds)),
+        Predicate::NoCombining(units) => snap
             .notes
             .get(&card.nid)
-            .is_some_and(|n| n.nc_fields_lower.iter().any(|f| f.contains(needle))),
-        Predicate::FieldExact {
+            .is_some_and(|n| n.nc_texts.iter().any(|t| like_match(units, t))),
+        Predicate::FieldLike {
             field_lower,
             pattern,
         } => snap.notes.get(&card.nid).is_some_and(|n| {
@@ -1120,23 +1201,16 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
                 nt.field_names_lower
                     .iter()
                     .position(|name| name == field_lower)
-                    .and_then(|idx| n.stripped_fields_lower.get(idx))
-                    .is_some_and(|val| pattern_matches(pat_ref(pattern), val))
+                    .and_then(|idx| n.raw_fields.get(idx))
+                    .is_some_and(|val| like_match(pattern, val))
             })
         }),
-        Predicate::BareSubstring(needle) => snap
+        // `sfld LIKE … OR flds LIKE …`, on the stored columns.
+        Predicate::Unqualified(units) => snap
             .notes
             .get(&card.nid)
-            .is_some_and(|n| n.stripped_fields_lower.iter().any(|f| f.contains(needle))),
-        Predicate::BareWildcard(units) => snap
-            .notes
-            .get(&card.nid)
-            .is_some_and(|n| n.stripped_fields_lower.iter().any(|f| wildcard_match(units, f))),
+            .is_some_and(|n| like_match(units, &n.sfld) || like_match(units, &n.flds)),
     }
-}
-
-fn pat_ref(pat: &PatternMatch) -> &PatternMatch {
-    pat
 }
 
 fn eval_prop(card: &CardSnap, today_day: i64, field: PropField, op: PropOp, rhs: f64) -> bool {
@@ -1215,9 +1289,10 @@ fn wildcard_match(units: &[PatternUnit], text: &str) -> bool {
     p == units.len()
 }
 
+/// Upstream's `without_combining`: compatibility decomposition, marks dropped.
 fn strip_combining_marks(input: &str) -> String {
     input
-        .nfd()
+        .nfkd()
         .filter(|ch| !unicode_normalization::char::is_combining_mark(*ch))
         .collect()
 }
@@ -1312,14 +1387,32 @@ mod tests {
         assert_eq!(col.find_notes("tag:none", &clock)?, vec![n2.id]);
 
         // Note / card / IDs / flags / is / prop / time anchors
-        assert_eq!(col.find_cards("note:Basic card:Recognition", &clock)?, vec![c1[0].id, c2[0].id]);
-        assert_eq!(col.find_cards(&format!("cid:{}", c2[0].id), &clock)?, vec![c2[0].id]);
-        assert_eq!(col.find_notes(&format!("nid:{}", n1.id), &clock)?, vec![n1.id]);
-        assert_eq!(col.find_notes(&format!("mid:{}", nt_basic.id), &clock)?, vec![n1.id, n2.id]);
+        assert_eq!(
+            col.find_cards("note:Basic card:Recognition", &clock)?,
+            vec![c1[0].id, c2[0].id]
+        );
+        assert_eq!(
+            col.find_cards(&format!("cid:{}", c2[0].id), &clock)?,
+            vec![c2[0].id]
+        );
+        assert_eq!(
+            col.find_notes(&format!("nid:{}", n1.id), &clock)?,
+            vec![n1.id]
+        );
+        assert_eq!(
+            col.find_notes(&format!("mid:{}", nt_basic.id), &clock)?,
+            vec![n1.id, n2.id]
+        );
         assert_eq!(col.find_cards("is:review flag:3", &clock)?, vec![c1[0].id]);
         assert_eq!(col.find_cards("is:new", &clock)?, vec![c2[0].id]);
-        assert_eq!(col.find_cards("prop:ivl>=5 prop:ease=2.5", &clock)?, vec![c1[0].id]);
-        assert_eq!(col.find_cards("rated:1:3 introduced:1 added:1", &clock)?, vec![c1[0].id]);
+        assert_eq!(
+            col.find_cards("prop:ivl>=5 prop:ease=2.5", &clock)?,
+            vec![c1[0].id]
+        );
+        assert_eq!(
+            col.find_cards("rated:1:3 introduced:1 added:1", &clock)?,
+            vec![c1[0].id]
+        );
         assert_eq!(col.find_notes("edited:1", &clock)?, vec![n1.id, n2.id]);
 
         // Field exact vs wildcard vs bare substring vs escaping vs nc vs re vs w
@@ -1329,7 +1422,9 @@ mod tests {
         assert_eq!(col.find_notes(r"foo\:bar", &clock)?, vec![n2.id]);
         assert_eq!(col.find_notes(r"100\*", &clock)?, vec![n2.id]);
         assert_eq!(col.find_notes("nc:cafe", &clock)?, vec![n1.id]);
-        assert_eq!(col.find_notes("re:^hot.*g$", &clock)?, vec![n2.id]);
+        // Regexes see the raw `flds` column, fields joined by 0x1f, as upstream's do.
+        assert!(col.find_notes("re:^hot.*g$", &clock)?.is_empty());
+        assert_eq!(col.find_notes("re:^hot.*bar$", &clock)?, vec![n2.id]);
         assert_eq!(col.find_notes("w:coffee", &clock)?, vec![n1.id]);
 
         // Boolean OR / negation / grouping
@@ -1340,10 +1435,17 @@ mod tests {
         assert_eq!(col.find_notes("-tag:jlpt", &clock)?, vec![n2.id]);
 
         // Depth and syntax bounds
-        let too_deep = format!("{}a{}", "(".repeat(SEARCH_DEPTH_MAX + 1), ")".repeat(SEARCH_DEPTH_MAX + 1));
+        let too_deep = format!(
+            "{}a{}",
+            "(".repeat(SEARCH_DEPTH_MAX + 1),
+            ")".repeat(SEARCH_DEPTH_MAX + 1)
+        );
         assert!(matches!(
             col.find_cards(&too_deep, &clock),
-            Err(MataError::BoundExceeded { name: "search_depth", .. })
+            Err(MataError::BoundExceeded {
+                name: "search_depth",
+                ..
+            })
         ));
         assert!(matches!(
             col.find_cards("flag:9", &clock),
@@ -1419,10 +1521,14 @@ mod tests {
         assert_eq!(col.find_notes(r"re:foo\.bar", &clock)?, vec![n_a_only.id]);
         assert_eq!(col.find_notes(r"re:\bword\b", &clock)?, vec![n_a_and_c.id]);
 
-        // Anki precedence: OR binds tighter than implicit AND: `alpha OR beta gamma` == `(alpha OR beta) AND gamma`
-        // Under AND > OR, n_a_only would falsely match `alpha`. Under OR > AND, only n_b_and_c and n_a_and_c match.
+        // Upstream emits the terms into SQL as written, so AND binds tighter:
+        // `alpha OR beta gamma` is `alpha OR (beta AND gamma)` (checked against 26.9.4).
         assert_eq!(
             col.find_notes("alpha OR beta gamma", &clock)?,
+            vec![n_a_only.id, n_b_and_c.id, n_a_and_c.id]
+        );
+        assert_eq!(
+            col.find_notes("(alpha OR beta) gamma", &clock)?,
             vec![n_b_and_c.id, n_a_and_c.id]
         );
         Ok(())
@@ -1492,10 +1598,7 @@ mod tests {
             col.find_notes(r#""re:\\""#, &clock)?,
             vec![n_path.id, n_lit_d.id]
         );
-        assert_eq!(
-            col.find_notes(r"re:\\to\\", &clock)?,
-            vec![n_path.id]
-        );
+        assert_eq!(col.find_notes(r"re:\\to\\", &clock)?, vec![n_path.id]);
 
         // Escaped backslash followed by 'd' matches literal "\d", not digits
         assert_eq!(col.find_notes(r"re:\\d", &clock)?, vec![n_lit_d.id]);
@@ -1509,4 +1612,3 @@ mod tests {
         Ok(())
     }
 }
-

@@ -512,6 +512,23 @@ pub const SEARCH_TOKENS: &[&str] = &[
     "日本語",
     "::",
     " ",
+    "or",
+    "AND",
+    "b",
+    "bold",
+    "Back:*",
+    "Front:_*",
+    "card:2",
+    "card:Card*",
+    "\"padded  \"",
+    "\\*",
+    "\\_",
+    "%",
+    "&amp;",
+    "re:^plain",
+    "w:c*",
+    "nc:ANGSTROM",
+    "café",
 ];
 
 /// Random queries through Anki's search grammar: no panics, results deterministic and
