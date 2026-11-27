@@ -1,12 +1,38 @@
 import SwiftUI
 
-/// Calm, typography-first design tokens shared by macOS and iOS.
-public enum MataTheme: String, Sendable, CaseIterable, Identifiable {
+/// The appearance the user picks; stored by raw value. `system` follows the device's light
+/// or dark mode, live.
+public enum Appearance: String, Sendable, CaseIterable, Identifiable {
+    case system
     case light
     case dark
-    case sepia
 
     public var id: String { rawValue }
+
+    /// `nil` leaves the scheme to the system.
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    /// The theme to draw with when the effective scheme is `scheme`.
+    public func theme(for scheme: ColorScheme) -> MataTheme {
+        switch self {
+        case .light: .light
+        case .dark: .dark
+        case .system: scheme == .dark ? .dark : .light
+        }
+    }
+}
+
+/// Calm, typography-first design tokens shared by macOS and iOS: the resolved light or
+/// dark theme views draw with.
+public enum MataTheme: Sendable, Hashable {
+    case light
+    case dark
 
     public var palette: Palette {
         switch self {
@@ -30,23 +56,11 @@ public enum MataTheme: String, Sendable, CaseIterable, Identifiable {
                 divider: Color.white.opacity(0.10),
                 pitchHigh: Color(red: 0.95, green: 0.55, blue: 0.45)
             )
-        case .sepia:
-            Palette(
-                background: Color(red: 0.96, green: 0.93, blue: 0.86),
-                surface: Color(red: 0.98, green: 0.96, blue: 0.91),
-                text: Color(red: 0.26, green: 0.21, blue: 0.15),
-                secondaryText: Color(red: 0.50, green: 0.43, blue: 0.34),
-                accent: Color(red: 0.55, green: 0.35, blue: 0.18),
-                divider: Color(red: 0.26, green: 0.21, blue: 0.15).opacity(0.12),
-                pitchHigh: Color(red: 0.70, green: 0.30, blue: 0.20)
-            )
         }
     }
 
-    /// Anki templates key dark styling off `.nightMode`; sepia is a light theme.
+    /// Anki templates key dark styling off `.nightMode`.
     public var isNightMode: Bool { self == .dark }
-
-    public var colorScheme: ColorScheme { self == .dark ? .dark : .light }
 }
 
 public struct Palette: Sendable, Hashable {
@@ -90,11 +104,24 @@ extension EnvironmentValues {
     }
 }
 
-extension View {
-    public func mataTheme(_ theme: MataTheme) -> some View {
-        environment(\.mataTheme, theme)
-            .preferredColorScheme(theme.colorScheme)
+/// Resolves `appearance` against the scheme the system actually applies, so `system`
+/// switches palettes (and Anki's `.nightMode`) when the device changes mode.
+private struct AppearanceModifier: ViewModifier {
+    var appearance: Appearance
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        let theme = appearance.theme(for: scheme)
+        content
+            .environment(\.mataTheme, theme)
             .tint(theme.palette.accent)
+            .preferredColorScheme(appearance.colorScheme)
+    }
+}
+
+extension View {
+    public func mataAppearance(_ appearance: Appearance) -> some View {
+        modifier(AppearanceModifier(appearance: appearance))
     }
 }
 

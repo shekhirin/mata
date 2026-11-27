@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import MataUI
 
@@ -253,5 +254,21 @@ private actor PhaseProbeClient: MataCoreClient {
         }
         guard case .advancing(let held, .answer) = seen[1] else { Issue.record("answer holds its answer side"); return }
         #expect(held.id == 1)
+    }
+}
+
+@Suite struct AppearanceTests {
+    @Test func systemFollowsTheDeviceAndExplicitChoicesOverrideIt() {
+        for scheme in [ColorScheme.light, .dark] {
+            #expect(Appearance.light.theme(for: scheme) == .light)
+            #expect(Appearance.dark.theme(for: scheme) == .dark)
+        }
+        #expect(Appearance.system.theme(for: .light) == .light)
+        #expect(Appearance.system.theme(for: .dark) == .dark)
+        #expect(Appearance.system.colorScheme == nil)
+        #expect(Appearance.allCases == [.system, .light, .dark])
+        // A theme stored before sepia was dropped falls back to the default.
+        #expect(Appearance(rawValue: "sepia") == nil)
+        #expect(MataTheme.dark.isNightMode && !MataTheme.light.isNightMode)
     }
 }

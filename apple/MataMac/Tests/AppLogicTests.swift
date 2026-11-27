@@ -58,11 +58,11 @@ import MataUI
         first.scheduler = .fsrs
         first.ankiConnectPort = 9000
         first.ankiConnectAllowedOrigins = ["chrome-extension://abc"]
-        first.theme = .sepia
+        first.theme = .dark
         let second = Preferences(defaults: defaults)
         #expect(second.scheduler == .fsrs)
         #expect(second.ankiConnect == AnkiConnectConfiguration(enabled: true, port: 9000, allowedOrigins: ["chrome-extension://abc"]))
-        #expect(second.theme == .sepia)
+        #expect(second.theme == .dark)
     }
 }
 

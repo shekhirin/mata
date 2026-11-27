@@ -11,7 +11,7 @@ struct MataApp: App {
         WindowGroup("Mata", id: WindowRequest.Target.main.rawValue) {
             MainWindow()
                 .environment(model)
-                .mataTheme(model.preferences.theme)
+                .mataAppearance(model.preferences.theme)
                 .frame(minWidth: 760, minHeight: 480)
         }
         .commands { MataCommands(model: model) }
@@ -19,14 +19,14 @@ struct MataApp: App {
         Window("Browse", id: WindowRequest.Target.browser.rawValue) {
             BrowserWindow()
                 .environment(model)
-                .mataTheme(model.preferences.theme)
+                .mataAppearance(model.preferences.theme)
         }
         .keyboardShortcut("b", modifiers: [.command, .shift])
 
         Window("Add Note", id: WindowRequest.Target.addNote.rawValue) {
             AddNoteWindow()
                 .environment(model)
-                .mataTheme(model.preferences.theme)
+                .mataAppearance(model.preferences.theme)
         }
 
         Settings {

@@ -8,7 +8,7 @@ import MataUI
 final class Preferences {
     private let defaults: UserDefaults
 
-    var theme: MataTheme { didSet { defaults.set(theme.rawValue, forKey: Key.theme) } }
+    var theme: Appearance { didSet { defaults.set(theme.rawValue, forKey: Key.theme) } }
     var scheduler: SchedulingMode { didSet { defaults.set(scheduler.rawValue, forKey: Key.scheduler) } }
     var answerButtons: AnswerButtons { didSet { defaults.set(answerButtons.rawValue, forKey: Key.answerButtons) } }
     var syncEndpoint: String { didSet { defaults.set(syncEndpoint, forKey: Key.syncEndpoint) } }
@@ -22,7 +22,7 @@ final class Preferences {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        theme = defaults.string(forKey: Key.theme).flatMap(MataTheme.init(rawValue:)) ?? .light
+        theme = defaults.string(forKey: Key.theme).flatMap(Appearance.init(rawValue:)) ?? .system
         scheduler = defaults.string(forKey: Key.scheduler).flatMap(SchedulingMode.init(rawValue:)) ?? .rwkvInstant
         answerButtons = defaults.string(forKey: Key.answerButtons).flatMap(AnswerButtons.init(rawValue:)) ?? .two
         syncEndpoint = defaults.string(forKey: Key.syncEndpoint) ?? ""

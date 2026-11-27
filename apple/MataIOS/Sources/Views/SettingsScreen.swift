@@ -3,7 +3,7 @@ import SwiftUI
 
 struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
-    @AppStorage("theme") private var theme: MataTheme = .light
+    @AppStorage("theme") private var theme: Appearance = .system
     @AppStorage("answerButtons") private var answerButtons: AnswerButtons = .two
 
     var body: some View {
@@ -36,7 +36,7 @@ struct SettingsScreen: View {
 
             Section("Appearance") {
                 Picker("Theme", selection: $theme) {
-                    ForEach(MataTheme.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                    ForEach(Appearance.allCases) { Text($0.rawValue.capitalized).tag($0) }
                 }
             }
         }

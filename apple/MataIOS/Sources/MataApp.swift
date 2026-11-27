@@ -5,7 +5,7 @@ import SwiftUI
 struct MataApp: App {
     @State private var app: AppModel?
     @State private var launchError: String?
-    @AppStorage("theme") private var theme: MataTheme = .light
+    @AppStorage("theme") private var theme: Appearance = .system
     @AppStorage("answerButtons") private var answerButtons: AnswerButtons = .two
     @Environment(\.scenePhase) private var scenePhase
 
@@ -34,9 +34,8 @@ struct MataApp: App {
                     ContentUnavailableView("Mata cannot start", systemImage: "exclamationmark.triangle", description: Text(launchError ?? ""))
                 }
             }
-            .mataTheme(theme)
+            .mataAppearance(theme)
             .environment(\.answerButtons, answerButtons)
-            .preferredColorScheme(theme.colorScheme)
         }
     }
 }

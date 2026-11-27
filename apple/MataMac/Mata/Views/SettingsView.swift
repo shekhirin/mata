@@ -20,7 +20,7 @@ struct GeneralSettings: View {
         @Bindable var preferences = model.preferences
         Form {
             Picker("Theme", selection: $preferences.theme) {
-                ForEach(MataTheme.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                ForEach(Appearance.allCases) { Text($0.rawValue.capitalized).tag($0) }
             }
             Picker("Scheduler", selection: schedulerBinding) {
                 Text("RWKV-Instant (recommended)").tag(SchedulingMode.rwkvInstant)
