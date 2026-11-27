@@ -56,25 +56,42 @@ public struct AnkiWebCardView: View {
     var html: String
     var client: any MataCoreClient
     var onPlaySound: @MainActor (String) -> Void
+    var onTap: (@MainActor (Double) -> Void)?
 
-    public init(html: String, client: any MataCoreClient, onPlaySound: @escaping @MainActor (String) -> Void) {
+    public init(
+        html: String,
+        client: any MataCoreClient,
+        onPlaySound: @escaping @MainActor (String) -> Void,
+        onTap: (@MainActor (Double) -> Void)? = nil
+    ) {
         self.html = html
         self.client = client
         self.onPlaySound = onPlaySound
+        self.onTap = onTap
     }
 
     public var body: some View {
-        WebViewRepresentable(html: html, client: client, onPlaySound: onPlaySound)
+        WebViewRepresentable(html: html, client: client, onPlaySound: onPlaySound, onTap: onTap)
     }
 }
 
 @MainActor
-final class WebCardCoordinator: NSObject, WKNavigationDelegate {
+final class WebCardCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var onPlaySound: @MainActor (String) -> Void
+    var onTap: (@MainActor (Double) -> Void)?
     var loadedHTML: String?
 
-    init(onPlaySound: @escaping @MainActor (String) -> Void) {
+    init(onPlaySound: @escaping @MainActor (String) -> Void, onTap: (@MainActor (Double) -> Void)?) {
         self.onPlaySound = onPlaySound
+        self.onTap = onTap
+    }
+
+    /// Taps the card's own scripts and links did not claim (see `AnkiHTMLDocument.tapScript`).
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == AnkiHTMLDocument.tapMessage,
+              let x = (message.body as? NSNumber)?.doubleValue, x.isFinite
+        else { return }
+        onTap?(min(max(x, 0), 1))
     }
 
     static func makeWebView(client: any MataCoreClient, coordinator: WebCardCoordinator) -> WKWebView {
@@ -82,6 +99,7 @@ final class WebCardCoordinator: NSObject, WKNavigationDelegate {
         // Cards must not persist cookies/storage or share them across collections.
         config.websiteDataStore = .nonPersistent()
         config.setURLSchemeHandler(MediaSchemeHandler(client: client), forURLScheme: MediaURL.scheme)
+        config.userContentController.add(coordinator, name: AnkiHTMLDocument.tapMessage)
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = coordinator
         #if os(macOS)
@@ -125,8 +143,9 @@ struct WebViewRepresentable: NSViewRepresentable {
     var html: String
     var client: any MataCoreClient
     var onPlaySound: @MainActor (String) -> Void
+    var onTap: (@MainActor (Double) -> Void)?
 
-    func makeCoordinator() -> WebCardCoordinator { WebCardCoordinator(onPlaySound: onPlaySound) }
+    func makeCoordinator() -> WebCardCoordinator { WebCardCoordinator(onPlaySound: onPlaySound, onTap: onTap) }
 
     func makeNSView(context: Context) -> WKWebView {
         WebCardCoordinator.makeWebView(client: client, coordinator: context.coordinator)
@@ -134,6 +153,7 @@ struct WebViewRepresentable: NSViewRepresentable {
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onPlaySound = onPlaySound
+        context.coordinator.onTap = onTap
         context.coordinator.load(html, into: webView)
     }
 }
@@ -142,8 +162,9 @@ struct WebViewRepresentable: UIViewRepresentable {
     var html: String
     var client: any MataCoreClient
     var onPlaySound: @MainActor (String) -> Void
+    var onTap: (@MainActor (Double) -> Void)?
 
-    func makeCoordinator() -> WebCardCoordinator { WebCardCoordinator(onPlaySound: onPlaySound) }
+    func makeCoordinator() -> WebCardCoordinator { WebCardCoordinator(onPlaySound: onPlaySound, onTap: onTap) }
 
     func makeUIView(context: Context) -> WKWebView {
         WebCardCoordinator.makeWebView(client: client, coordinator: context.coordinator)
@@ -151,6 +172,7 @@ struct WebViewRepresentable: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onPlaySound = onPlaySound
+        context.coordinator.onTap = onTap
         context.coordinator.load(html, into: webView)
     }
 }

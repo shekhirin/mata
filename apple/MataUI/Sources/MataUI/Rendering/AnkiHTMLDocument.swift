@@ -59,6 +59,21 @@ public enum AnkiHTMLDocument {
     /// Links with this scheme are intercepted to play audio natively; WebKit never loads them.
     public static let soundScheme = "mata-sound"
 
+    /// Script message carrying a tap's horizontal position (fraction of the width).
+    public static let tapMessage = "mataTap"
+
+    /// Reports taps on non-interactive card content to native code for the study tap
+    /// zones. Runs after the card's own handlers (bubble phase) and ignores taps they
+    /// claimed (`preventDefault`) or that hit links, controls and Lapis' tappable areas.
+    static let tapScript = """
+    document.addEventListener('click', function (e) {
+      if (e.defaultPrevented) return;
+      if (e.target.closest && e.target.closest('a, button, input, select, textarea, label, summary, details, audio, video, [onclick], [role="button"], .tappable')) return;
+      var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(tapMessage);
+      if (handler) handler.postMessage(e.clientX / Math.max(1, window.innerWidth));
+    });
+    """
+
     /// Content Security Policy: inline template CSS/JS keeps working (Anki decks rely
     /// on it), but nothing can reach the network — every subresource must come from
     /// the media scheme or be inline.
@@ -101,6 +116,7 @@ public enum AnkiHTMLDocument {
         </head>
         <body class="\(bodyClass)">
         <div id="qa">\(replacingSoundTags(bodyHTML))</div>
+        <script>\(tapScript)</script>
         </body>
         </html>
         """

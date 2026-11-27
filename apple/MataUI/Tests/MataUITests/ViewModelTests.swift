@@ -106,6 +106,20 @@ import Testing
         #expect(StudySwipe.up.command(phase: .finished) == nil)
     }
 
+    /// AnkiMobile tap zones: anywhere reveals; left half fails, right half passes.
+    @Test func tapZones() {
+        #expect(StudyTapZone.command(x: 0.1, phase: question) == .reveal)
+        #expect(StudyTapZone.command(x: 0.9, phase: question) == .reveal)
+        #expect(StudyTapZone.command(x: 0.2, phase: answer) == .answer(.again))
+        #expect(StudyTapZone.command(x: 0.49, phase: answer) == .answer(.again))
+        #expect(StudyTapZone.command(x: 0.5, phase: answer) == .answer(.good))
+        #expect(StudyTapZone.command(x: 0.8, phase: answer) == .answer(.good))
+        #expect(StudyTapZone.command(x: 0.5, phase: .finished) == nil)
+        let doc = AnkiHTMLDocument.build(bodyHTML: "x", css: "", ord: 0, nightMode: false, platformClasses: "")
+        #expect(doc.contains("messageHandlers.\(AnkiHTMLDocument.tapMessage)"))
+        #expect(doc.contains(".tappable"))
+    }
+
     /// Pass/fail: only Again and Good exist; 1 fails, 2 (the second button) and 3 pass,
     /// and the Hard/Easy shortcuts do nothing rather than logging grades the user hid.
     @Test func twoButtonMode() {

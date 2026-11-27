@@ -166,6 +166,19 @@ public enum StudyKeyMap {
     }
 }
 
+/// Tap zones (iOS), as in AnkiMobile: a tap anywhere on the question shows the answer;
+/// on the answer the left half fails (Again) and the right half passes (Good).
+/// `x` is the tap's horizontal position as a fraction of the card width.
+public enum StudyTapZone {
+    public static func command(x: Double, phase: StudyPhase) -> StudyCommand? {
+        switch phase {
+        case .question: .reveal
+        case .answer: x < 0.5 ? .answer(.again) : .answer(.good)
+        default: nil
+        }
+    }
+}
+
 /// Swipe mapping (iOS): horizontal swipes are the two most common answers.
 public enum StudySwipe: Sendable, Hashable {
     case left

@@ -60,6 +60,16 @@ final class StudyFlowUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts[secondQuestion].exists)
         XCTAssertFalse(app.buttons["study.undo"].isEnabled)
 
+        // Tap zones (AnkiMobile): tapping the card shows the answer, tapping its right
+        // half answers Good and moves on.
+        let cardArea = app.staticTexts[firstQuestion]
+        cardArea.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons.containing(NSPredicate(format: "label CONTAINS 'Good'")).firstMatch.waitForExistence(timeout: 10),
+                      "tapping the question should show the answer")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.45)).tap()
+        XCTAssertTrue(show.waitForExistence(timeout: 10), "tapping the right half should answer Good")
+        XCTAssertTrue(app.buttons["study.undo"].isEnabled)
+
         // Browser lists the imported notes.
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.tabBars.buttons["Browse"].tap()

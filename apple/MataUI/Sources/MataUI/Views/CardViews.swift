@@ -6,26 +6,36 @@ public struct CardView: View {
     var side: CardSide
     var registry: CardRendererRegistry
     var client: any MataCoreClient
+    /// Tap on empty card space, with the horizontal position as a fraction of the width.
+    /// Interactive content (buttons, links, audio) keeps its own taps.
+    var onTap: (@MainActor (Double) -> Void)?
     @Environment(\.mataTheme) private var theme
     @Environment(AudioPlaybackController.self) private var audio
 
-    public init(card: StudyCard, side: CardSide, registry: CardRendererRegistry, client: any MataCoreClient) {
+    public init(
+        card: StudyCard,
+        side: CardSide,
+        registry: CardRendererRegistry,
+        client: any MataCoreClient,
+        onTap: (@MainActor (Double) -> Void)? = nil
+    ) {
         self.card = card
         self.side = side
         self.registry = registry
         self.client = client
+        self.onTap = onTap
     }
 
     public var body: some View {
         switch registry.renderer(for: card) {
         case .kaishi(let fields):
-            NativeCardScroll { KaishiCardView(card: card, fields: fields, side: side, client: client) }
+            NativeCardScroll(onTap: onTap) { KaishiCardView(card: card, fields: fields, side: side, client: client) }
         case .lapis(let fields):
-            NativeCardScroll { LapisCardView(card: card, fields: fields, side: side, client: client) }
+            NativeCardScroll(onTap: onTap) { LapisCardView(card: card, fields: fields, side: side, client: client) }
         case .basic(let front, let back):
-            NativeCardScroll { BasicCardView(card: card, front: front, back: back, side: side, client: client) }
+            NativeCardScroll(onTap: onTap) { BasicCardView(card: card, front: front, back: back, side: side, client: client) }
         case .cloze(let text, let extra):
-            NativeCardScroll { ClozeCardView(card: card, text: text, extra: extra, side: side, client: client) }
+            NativeCardScroll(onTap: onTap) { ClozeCardView(card: card, text: text, extra: extra, side: side, client: client) }
         case .web:
             AnkiWebCardView(
                 html: AnkiHTMLDocument.build(
@@ -36,14 +46,22 @@ public struct CardView: View {
                     platformClasses: AnkiHTMLDocument.platformClasses
                 ),
                 client: client,
-                onPlaySound: { name in Task { await audio.play(name) } }
+                onPlaySound: { name in Task { await audio.play(name) } },
+                onTap: onTap
             )
         }
     }
 }
 
 struct NativeCardScroll<Content: View>: View {
+    var onTap: (@MainActor (Double) -> Void)?
     @ViewBuilder var content: Content
+    @State private var width: CGFloat = 0
+
+    init(onTap: (@MainActor (Double) -> Void)? = nil, @ViewBuilder content: () -> Content) {
+        self.onTap = onTap
+        self.content = content()
+    }
 
     var body: some View {
         ScrollView {
@@ -52,6 +70,14 @@ struct NativeCardScroll<Content: View>: View {
                 .padding(.horizontal, Spacing.l)
                 .padding(.vertical, Spacing.xl)
                 .frame(maxWidth: .infinity)
+        }
+        // The whole card area, including blank space below short cards, is a tap target;
+        // child buttons and links take precedence over this parent gesture.
+        .contentShape(Rectangle())
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onTapGesture(coordinateSpace: .local) { location in
+            guard let onTap, width > 0 else { return }
+            onTap(Double(location.x / width))
         }
     }
 }

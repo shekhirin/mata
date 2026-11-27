@@ -158,9 +158,9 @@ public struct StudyView: View {
         case .idle, .loading:
             ProgressView()
         case .question(let card, _):
-            CardView(card: card, side: .question, registry: registry, client: client).id("q\(card.id)")
+            CardView(card: card, side: .question, registry: registry, client: client, onTap: tap).id("q\(card.id)")
         case .answer(let card, _):
-            CardView(card: card, side: .answer, registry: registry, client: client).id("a\(card.id)")
+            CardView(card: card, side: .answer, registry: registry, client: client, onTap: tap).id("a\(card.id)")
         case .finished:
             VStack(spacing: Spacing.s) {
                 Image(systemName: "checkmark.circle").font(.system(size: 40))
@@ -197,6 +197,12 @@ public struct StudyView: View {
         case .idle, .loading, .finished, .failed:
             EmptyView()
         }
+    }
+
+    /// AnkiMobile-style tap zones; see `StudyTapZone`.
+    private func tap(_ x: Double) {
+        guard let command = StudyTapZone.command(x: x, phase: model.phase) else { return }
+        Task { await model.handle(command) }
     }
 
     private var swipe: some Gesture {
