@@ -428,6 +428,10 @@ public struct AudioButton: View {
         self.filenames = AnkiFieldText.soundFilenames(in: field)
     }
 
+    init(filenames: [String]) {
+        self.filenames = filenames
+    }
+
     public var body: some View {
         if !filenames.isEmpty {
             Button {
