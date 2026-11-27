@@ -13,12 +13,10 @@ public protocol MataCoreClient: Sendable {
     // Notetypes (`Collection::list_notetypes`).
     func notetypes() async throws -> [Notetype]
 
-    // Per-template rendering choices (`mata_state.db`, local to this device).
-    func templateRenderings() async throws -> [TemplateKey: TemplateRendering]
-    /// Stores `rendering`, or reverts the template to automatic when nil.
-    func setTemplateRendering(_ rendering: TemplateRendering?, for key: TemplateKey) async throws
-    /// A rendered card of the template to preview layouts with; nil when it has none.
-    func sampleCard(for key: TemplateKey) async throws -> StudyCard?
+    // Notetypes shown with their own HTML instead of the native view (`mata_state.db`,
+    // local to this device).
+    func htmlNotetypes() async throws -> Set<NotetypeID>
+    func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws
 
     // Study (`mata-scheduler` queue + `Collection::commit_review` / `undo_last_review`).
     /// Next card to show in `deckID` (including child decks), or `nil` when done.

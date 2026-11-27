@@ -38,19 +38,15 @@ public actor FakeMataCoreClient: MataCoreClient {
 
     public func notetypes() async throws -> [Notetype] { notetypeList }
 
-    private var renderings: [TemplateKey: TemplateRendering] = [:]
+    private var htmlNotetypeIDs: Set<NotetypeID> = []
 
-    public func templateRenderings() async throws -> [TemplateKey: TemplateRendering] { renderings }
+    public func htmlNotetypes() async throws -> Set<NotetypeID> { htmlNotetypeIDs }
 
-    public func setTemplateRendering(_ rendering: TemplateRendering?, for key: TemplateKey) async throws {
-        guard let notetype = notetypeList.first(where: { $0.id == key.notetypeID }),
-              notetype.templates.indices.contains(key.templateIndex)
-        else { throw MataCoreError.notFound("template \(key.templateIndex) of notetype \(key.notetypeID)") }
-        renderings[key] = rendering
-    }
-
-    public func sampleCard(for key: TemplateKey) async throws -> StudyCard? {
-        allCards.first { $0.notetype.id == key.notetypeID && $0.templateIndex == key.templateIndex }
+    public func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws {
+        guard notetypeList.contains(where: { $0.id == notetypeID }) else {
+            throw MataCoreError.notFound("notetype \(notetypeID)")
+        }
+        if html { htmlNotetypeIDs.insert(notetypeID) } else { htmlNotetypeIDs.remove(notetypeID) }
     }
 
     public func nextCard(in deckID: DeckID) async throws -> StudyCard? {

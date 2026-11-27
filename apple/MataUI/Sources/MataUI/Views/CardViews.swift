@@ -31,30 +31,18 @@ public struct CardView: View {
         if let block = renderer.blocks(for: card, side: side) {
             NativeCardScroll(onTap: onTap) { NativeCardView(block: block, client: client) }
         } else {
-            VStack(spacing: 0) {
-                if case .web(.missingFields(let names)) = renderer {
-                    // The user's layout broke (a field was deleted or replaced); say so instead
-                    // of quietly showing the HTML they opted out of.
-                    Label("This card type's layout uses removed fields (\(names.joined(separator: ", "))). Fix it in Settings › Note Types.",
-                          systemImage: "exclamationmark.triangle")
-                        .font(TypeScale.caption)
-                        .foregroundStyle(theme.palette.secondaryText)
-                        .padding(Spacing.s)
-                        .accessibilityIdentifier("card.layoutBroken")
-                }
-                AnkiWebCardView(
-                    html: AnkiHTMLDocument.build(
-                        bodyHTML: side == .question ? card.questionHTML : card.answerHTML,
-                        css: card.notetype.css,
-                        ord: card.ord,
-                        nightMode: theme.isNightMode,
-                        platformClasses: AnkiHTMLDocument.platformClasses
-                    ),
-                    client: client,
-                    onPlaySound: { name in Task { await audio.play(name) } },
-                    onTap: onTap
-                )
-            }
+            AnkiWebCardView(
+                html: AnkiHTMLDocument.build(
+                    bodyHTML: side == .question ? card.questionHTML : card.answerHTML,
+                    css: card.notetype.css,
+                    ord: card.ord,
+                    nightMode: theme.isNightMode,
+                    platformClasses: AnkiHTMLDocument.platformClasses
+                ),
+                client: client,
+                onPlaySound: { name in Task { await audio.play(name) } },
+                onTap: onTap
+            )
         }
     }
 }

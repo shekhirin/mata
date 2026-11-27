@@ -39,7 +39,7 @@ enum Fixtures {
     let registry = CardRendererRegistry()
 
     func presetName(_ card: StudyCard) -> String? {
-        if case .native(_, .preset(let name)) = registry.renderer(for: card) { name } else { nil }
+        if case .native(_, let name) = registry.renderer(for: card) { name } else { nil }
     }
 
     func blocks(_ card: StudyCard, _ side: CardSide, _ registry: CardRendererRegistry? = nil) -> [CardBlock] {
@@ -128,42 +128,22 @@ enum Fixtures {
         #expect(registry.renderer(for: card) == .web(.unsupportedMarkup(field: "Front")))
     }
 
-    @Test func userChoicesOverridePresets() {
-        let key = TemplateKey(notetypeID: Fixtures.basic.id, templateIndex: 0)
+    @Test func htmlChoiceOverridesThePreset() {
         let card = Fixtures.card(Fixtures.basic, ["猫", "cat"])
-        #expect(CardRendererRegistry(renderings: [key: .web]).renderer(for: card) == .web(.chosen))
-
-        let backOnly = TemplateLayout(base: NativeLayout([
-            LayoutNode(.text(field: FieldRef(Fixtures.basic, 1), font: .title, tone: .primary, alignment: .center)),
-        ]), markup: .simple)
-        let custom = CardRendererRegistry(renderings: [key: .native(backOnly)])
-        #expect(custom.renderer(for: card) == .native(backOnly, source: .custom))
-        #expect(blocks(card, .question, custom) == [.text("cat", .title, .primary, .center)])
+        #expect(CardRendererRegistry(htmlNotetypes: [Fixtures.basic.id]).renderer(for: card) == .web(.chosen))
+        #expect(presetName(card) == "Basic")
     }
 
-    /// Layouts follow a field through renames by its Anki id, and refuse to bind to a
+    /// Field references follow a field through renames by its Anki id, and refuse a
     /// different field that took a deleted field's name.
-    @Test func fieldIdsSurviveRenamesAndCatchImpostors() {
-        let original = Notetype(id: 20, name: "Vocab", fields: ["Word", "Meaning"], fieldIDs: [101, 102], templates: [TemplateSpec(name: "C", qfmt: "{{Word}}", afmt: "")])
-        let layout = TemplateLayout(base: NativeLayout([
-            LayoutNode(.text(field: FieldRef(original, 1), font: .body, tone: .primary, alignment: .leading)),
-        ]), markup: .simple)
-        let registry = CardRendererRegistry(renderings: [TemplateKey(notetypeID: 20, templateIndex: 0): .native(layout)])
-
-        let renamed = Notetype(id: 20, name: "Vocab", fields: ["Definition", "Word"], fieldIDs: [102, 101], templates: original.templates)
-        #expect(blocks(Fixtures.card(renamed, ["dog", "犬"]), .question, registry) == [.text("dog", .body, .primary, .leading)])
-
-        let replaced = Notetype(id: 20, name: "Vocab", fields: ["Word", "Meaning"], fieldIDs: [101, 999], templates: original.templates)
-        #expect(registry.renderer(for: Fixtures.card(replaced, ["犬", "dog"])) == .web(.missingFields(["Meaning"])))
-    }
-
-    @Test func renderingsRoundTripThroughStorage() throws {
-        let kaishi = try #require(LayoutPresets.preset(for: Fixtures.kaishi, templateIndex: 0))
-        let lapis = try #require(LayoutPresets.preset(for: Fixtures.lapis, templateIndex: 0))
-        for rendering in [TemplateRendering.web, .native(kaishi.layout), .native(lapis.layout)] {
-            #expect(try TemplateRendering(storedJSON: rendering.storedJSON()) == rendering)
-        }
-        #expect(throws: (any Error).self) { try TemplateRendering(storedJSON: #"{"version":2,"rendering":{"web":{}}}"#) }
+    @Test func fieldRefsMatchByIdBeforeName() {
+        let original = Notetype(id: 20, name: "Vocab", fields: ["Word", "Meaning"], fieldIDs: [101, 102], templates: [])
+        let meaning = FieldRef(original, 1)
+        let renamed = Notetype(id: 20, name: "Vocab", fields: ["Definition", "Word"], fieldIDs: [102, 101], templates: [])
+        #expect(meaning.index(in: renamed) == 0)
+        let replaced = Notetype(id: 20, name: "Vocab", fields: ["Word", "Meaning"], fieldIDs: [101, 999], templates: [])
+        #expect(meaning.index(in: replaced) == nil)
+        #expect(FieldRef(id: nil, name: "Meaning").index(in: replaced) == 1)
     }
 }
 
@@ -220,36 +200,3 @@ enum Fixtures {
     }
 }
 
-@Suite struct LayoutEditingTests {
-    @Test func everyKindMakesItsOwnKind() {
-        let field = FieldRef(Fixtures.basic, 0)
-        for kind in LayoutElementKind.allCases {
-            #expect(kind.make(field: field).kind == kind)
-        }
-    }
-
-    /// Without a preset, a custom layout starts from what the template mentions: the
-    /// question's fields up top, the answer's below the divider, nothing else.
-    @Test func starterFollowsTheTemplate() {
-        let notetype = Notetype(id: 30, name: "Vocab", fields: ["Word", "Meaning", "Private"], templates: [
-            TemplateSpec(name: "C", qfmt: "{{Word}}", afmt: "{{FrontSide}}<hr id=answer>{{Meaning}}"),
-        ])
-        let starter = TemplateLayout.starter(for: notetype, templateIndex: 0)
-        #expect(starter.referencedFields.map(\.name) == ["Word", "Meaning"])
-        let card = Fixtures.card(notetype, ["犬", "dog", "secret"])
-        let registry = CardRendererRegistry(renderings: [TemplateKey(notetypeID: 30, templateIndex: 0): .native(starter)])
-        guard case .column(_, _, _, let answer)? = registry.renderer(for: card).blocks(for: card, side: .answer) else {
-            Issue.record("expected a native answer")
-            return
-        }
-        #expect(answer.count == 3)
-        #expect(answer[1] == .divider)
-    }
-
-    @Test func childrenEditsKeepContainerOptions() {
-        let column = LayoutElement.column(alignment: .leading, spacing: .s, fill: true, children: [])
-        let child = LayoutNode(.divider)
-        #expect(column.withChildren([child]) == .column(alignment: .leading, spacing: .s, fill: true, children: [child]))
-        #expect(LayoutElement.divider.withChildren([child]) == .divider)
-    }
-}

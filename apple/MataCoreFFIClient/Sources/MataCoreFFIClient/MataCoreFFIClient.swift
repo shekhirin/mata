@@ -109,50 +109,12 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     // MARK: Rendering choices
 
-    public func templateRenderings() async throws -> [TemplateKey: MataUI.TemplateRendering] {
-        let stored = try await mapped { try await collection.templateRenderings() }
-        var out: [TemplateKey: MataUI.TemplateRendering] = [:]
-        for row in stored {
-            let key = TemplateKey(notetypeID: row.notetypeId, templateIndex: Int(row.templateOrd))
-            do {
-                out[key] = try MataUI.TemplateRendering(storedJSON: row.renderingJson)
-            } catch {
-                throw MataCoreError.invalidInput(
-                    "stored rendering of template \(row.templateOrd) of notetype \(row.notetypeId) is unreadable: \(error)"
-                )
-            }
-        }
-        return out
+    public func htmlNotetypes() async throws -> Set<NotetypeID> {
+        Set(try await mapped { try await collection.htmlNotetypes() })
     }
 
-    public func setTemplateRendering(_ rendering: MataUI.TemplateRendering?, for key: TemplateKey) async throws {
-        let json = try rendering?.storedJSON()
-        try await mapped {
-            try await collection.setTemplateRendering(
-                notetypeId: key.notetypeID, templateOrd: Int64(key.templateIndex), renderingJson: json
-            )
-        }
-    }
-
-    public func sampleCard(for key: TemplateKey) async throws -> StudyCard? {
-        let info = try await notetype(key.notetypeID)
-        // Cloze notetypes have one template shared by every cloze number.
-        let query = info.templates.count == 1 ? "mid:\(key.notetypeID)" : "mid:\(key.notetypeID) card:\(key.templateIndex + 1)"
-        guard let cardID = try await mapped({ try await collection.findCards(query: query) }).first,
-              let card = try await mapped({ try await collection.card(cardId: cardID) })
-        else { return nil }
-        let rendered = try await mapped { try await collection.renderCard(cardId: cardID) }
-        return StudyCard(
-            id: card.id,
-            noteID: card.noteId,
-            deckID: card.deckId,
-            ord: Int(card.ordinal),
-            notetype: Notetype(info: info, css: rendered.css),
-            fields: rendered.fields.map(\.value),
-            tags: rendered.tags,
-            questionHTML: rendered.questionHtml,
-            answerHTML: rendered.answerHtml
-        )
+    public func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws {
+        try await mapped { try await collection.setNotetypeHtml(notetypeId: notetypeID, html: html) }
     }
 
     private func loadNotetypes() async throws -> [NotetypeID: NotetypeInfo] {

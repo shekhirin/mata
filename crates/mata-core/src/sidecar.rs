@@ -30,12 +30,13 @@ CREATE TABLE IF NOT EXISTS undo_checkpoints (
     snapshot_json   TEXT NOT NULL
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS template_renderings (
-    notetype_id     INTEGER NOT NULL,
-    template_ord    INTEGER NOT NULL,
-    rendering_json  TEXT NOT NULL,
-    PRIMARY KEY (notetype_id, template_ord)
-) WITHOUT ROWID, STRICT;
+-- Notetypes the user wants shown with their own HTML instead of Mata's native view.
+CREATE TABLE IF NOT EXISTS html_notetypes (
+    notetype_id     INTEGER NOT NULL PRIMARY KEY
+) STRICT;
+
+-- Superseded by html_notetypes; held per-template layouts from an earlier build.
+DROP TABLE IF EXISTS template_renderings;
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,15 +54,6 @@ pub struct UndoCheckpoint {
     pub revlog_id: i64,
     pub card_id: i64,
     pub snapshot_json: String,
-}
-
-/// How the apps render one card template, as JSON the apps own (renderer choice and native
-/// layout). Local to this device: Anki sync never sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemplateRenderingRecord {
-    pub notetype_id: i64,
-    pub template_ord: i64,
-    pub rendering_json: String,
 }
 
 /// Separate local SQLite sidecar (`mata_state.db`) holding RWKV recurrent states
@@ -210,49 +202,27 @@ impl SidecarStore {
         Ok(top)
     }
 
-    /// Rejects JSON that does not parse so a corrupt write fails here, not when the apps
-    /// next read it.
-    pub fn put_template_rendering(&self, record: &TemplateRenderingRecord) -> MataResult<()> {
-        if record.template_ord < 0 {
-            return Err(MataError::InvalidInput(format!(
-                "template ordinal {} is negative",
-                record.template_ord
-            )));
+    /// Marks (`true`) or unmarks a notetype as shown with its own HTML. Local to this device:
+    /// Anki sync never sees it.
+    pub fn set_notetype_html(&self, notetype_id: i64, html: bool) -> MataResult<()> {
+        if html {
+            self.conn.execute(
+                "INSERT INTO html_notetypes (notetype_id) VALUES (?1) ON CONFLICT DO NOTHING",
+                [notetype_id],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM html_notetypes WHERE notetype_id = ?1", [notetype_id])?;
         }
-        serde_json::from_str::<serde_json::Value>(&record.rendering_json).map_err(|e| {
-            MataError::InvalidInput(format!("template rendering is not JSON: {e}"))
-        })?;
-        self.conn.execute(
-            "INSERT INTO template_renderings (notetype_id, template_ord, rendering_json)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(notetype_id, template_ord) DO UPDATE SET rendering_json = excluded.rendering_json",
-            (record.notetype_id, record.template_ord, &record.rendering_json),
-        )?;
         Ok(())
     }
 
-    /// Whether a rendering was stored.
-    pub fn delete_template_rendering(&self, notetype_id: i64, template_ord: i64) -> MataResult<bool> {
-        let deleted = self.conn.execute(
-            "DELETE FROM template_renderings WHERE notetype_id = ?1 AND template_ord = ?2",
-            (notetype_id, template_ord),
-        )?;
-        Ok(deleted > 0)
-    }
-
-    /// Every stored rendering, ordered by notetype then template.
-    pub fn template_renderings(&self) -> MataResult<Vec<TemplateRenderingRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT notetype_id, template_ord, rendering_json FROM template_renderings
-             ORDER BY notetype_id, template_ord",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(TemplateRenderingRecord {
-                notetype_id: row.get(0)?,
-                template_ord: row.get(1)?,
-                rendering_json: row.get(2)?,
-            })
-        })?;
+    /// Notetypes shown with their own HTML, ascending.
+    pub fn html_notetypes(&self) -> MataResult<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT notetype_id FROM html_notetypes ORDER BY notetype_id")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -458,45 +428,19 @@ mod batch_tests {
 }
 
 #[cfg(test)]
-mod template_rendering_tests {
+mod html_notetype_tests {
     use super::*;
 
-    fn record(notetype_id: i64, template_ord: i64, json: &str) -> TemplateRenderingRecord {
-        TemplateRenderingRecord {
-            notetype_id,
-            template_ord,
-            rendering_json: json.to_string(),
-        }
-    }
-
     #[test]
-    fn upserts_lists_in_key_order_and_deletes() -> MataResult<()> {
+    fn marks_are_idempotent_and_listed_in_order() -> MataResult<()> {
         let store = SidecarStore::open_in_memory()?;
-        store.put_template_rendering(&record(2, 0, r#"{"a":1}"#))?;
-        store.put_template_rendering(&record(1, 1, r#"{"b":2}"#))?;
-        store.put_template_rendering(&record(2, 0, r#"{"a":3}"#))?;
-        assert_eq!(
-            store.template_renderings()?,
-            vec![record(1, 1, r#"{"b":2}"#), record(2, 0, r#"{"a":3}"#)]
-        );
-        assert!(store.delete_template_rendering(2, 0)?);
-        assert!(!store.delete_template_rendering(2, 0)?);
-        assert_eq!(store.template_renderings()?, vec![record(1, 1, r#"{"b":2}"#)]);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_non_json_and_negative_ordinals() -> MataResult<()> {
-        let store = SidecarStore::open_in_memory()?;
-        assert!(matches!(
-            store.put_template_rendering(&record(1, 0, "{")),
-            Err(MataError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            store.put_template_rendering(&record(1, -1, "{}")),
-            Err(MataError::InvalidInput(_))
-        ));
-        assert!(store.template_renderings()?.is_empty());
+        store.set_notetype_html(2, true)?;
+        store.set_notetype_html(1, true)?;
+        store.set_notetype_html(2, true)?;
+        assert_eq!(store.html_notetypes()?, vec![1, 2]);
+        store.set_notetype_html(2, false)?;
+        store.set_notetype_html(3, false)?;
+        assert_eq!(store.html_notetypes()?, vec![1]);
         Ok(())
     }
 }

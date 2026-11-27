@@ -200,49 +200,6 @@ public struct TemplateLayout: Sendable, Hashable, Codable {
     }
 }
 
-/// How the user wants one card template rendered. No stored value means automatic: a
-/// built-in preset when the notetype matches one, else the notetype's HTML.
-public enum TemplateRendering: Sendable, Hashable, Codable {
-    case web
-    case native(TemplateLayout)
-}
-
-/// One card template of one notetype.
-public struct TemplateKey: Sendable, Hashable, Codable {
-    public var notetypeID: NotetypeID
-    public var templateIndex: Int
-
-    public init(notetypeID: NotetypeID, templateIndex: Int) {
-        self.notetypeID = notetypeID
-        self.templateIndex = templateIndex
-    }
-}
-
-extension TemplateRendering {
-    /// Stored format; bump `version` when the shape changes incompatibly.
-    private struct Stored: Codable {
-        var version: Int
-        var rendering: TemplateRendering
-    }
-
-    static let storageVersion = 1
-
-    public func storedJSON() throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(Stored(version: Self.storageVersion, rendering: self))
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    public init(storedJSON json: String) throws {
-        let stored = try JSONDecoder().decode(Stored.self, from: Data(json.utf8))
-        guard stored.version == Self.storageVersion else {
-            throw MataCoreError.invalidInput("template rendering version \(stored.version) is not supported")
-        }
-        self = stored.rendering
-    }
-}
-
 extension StudyCard {
     /// The template this card renders with: cloze notetypes have one for every cloze.
     var templateIndex: Int {

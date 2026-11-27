@@ -32,9 +32,8 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
     func decks() async throws -> [DeckSummary] { [] }
     func createDeck(named name: String) async throws -> DeckSummary { throw MataCoreError.invalidInput("unused") }
     func notetypes() async throws -> [Notetype] { [] }
-    func templateRenderings() async throws -> [TemplateKey: TemplateRendering] { [:] }
-    func setTemplateRendering(_ rendering: TemplateRendering?, for key: TemplateKey) async throws {}
-    func sampleCard(for key: TemplateKey) async throws -> StudyCard? { nil }
+    func htmlNotetypes() async throws -> Set<NotetypeID> { [] }
+    func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws {}
     func nextCard(in deckID: DeckID) async throws -> StudyCard? { nil }
     func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome { throw MataCoreError.invalidInput("unused") }
     func undoLastReview() async throws -> UndoOutcome { throw MataCoreError.nothingToUndo }

@@ -92,31 +92,20 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(IntervalLabel.format(seconds: 730 * 86_400) == "2y")
 }
 
-@Test func renderingChoicesPersistAndPreviewRealCards() async throws {
+@Test func htmlNotetypeChoicesPersist() async throws {
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
-    let key: TemplateKey
-    let custom: MataUI.TemplateRendering
+    let basicID: NotetypeID
     do {
         let client = try await MataCoreFFIClient.open(directory: dir, timeZone: TimeZone(secondsFromGMT: 0)!)
         let basic = try #require(try await client.notetypes().first { $0.name == "Basic" })
         #expect(basic.fieldIDs.allSatisfy { $0 != nil }, "stock notetypes carry Anki field ids")
-        key = TemplateKey(notetypeID: basic.id, templateIndex: 0)
-        #expect(try await client.sampleCard(for: key) == nil)
-
-        let deck = try await client.createDeck(named: "Vocab")
-        _ = try await addBasic(client, deck: deck.id, front: "水", back: "water")
-        let sample = try #require(try await client.sampleCard(for: key))
-        #expect(sample.fields == ["水", "water"])
-
-        custom = .native(.starter(for: basic, templateIndex: 0))
-        try await client.setTemplateRendering(custom, for: key)
-        await #expect(throws: MataCoreError.self) {
-            try await client.setTemplateRendering(.web, for: TemplateKey(notetypeID: basic.id, templateIndex: 1))
-        }
+        basicID = basic.id
+        try await client.setNotetypeHTML(basicID, true)
+        await #expect(throws: MataCoreError.self) { try await client.setNotetypeHTML(-1, true) }
     }
     let reopened = try await MataCoreFFIClient.open(directory: dir, timeZone: TimeZone(secondsFromGMT: 0)!)
-    #expect(try await reopened.templateRenderings() == [key: custom])
-    try await reopened.setTemplateRendering(nil, for: key)
-    #expect(try await reopened.templateRenderings().isEmpty)
+    #expect(try await reopened.htmlNotetypes() == [basicID])
+    try await reopened.setNotetypeHTML(basicID, false)
+    #expect(try await reopened.htmlNotetypes().isEmpty)
 }

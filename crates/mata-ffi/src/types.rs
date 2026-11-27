@@ -248,12 +248,3 @@ impl From<ImportReport> for ImportSummary {
         }
     }
 }
-
-/// How the apps render one card template (`mata_state.db`, never synced).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct TemplateRendering {
-    pub notetype_id: i64,
-    pub template_ord: i64,
-    /// JSON owned by the apps.
-    pub rendering_json: String,
-}

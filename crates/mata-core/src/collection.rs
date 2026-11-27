@@ -19,7 +19,7 @@ use crate::schema_proto::{
     encode_field_config, encode_notetype_config, encode_template_config, template_config_from_spec,
 };
 use crate::template::renders_with_fields;
-use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore, TemplateRenderingRecord};
+use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
 /// clients use to decide which cards a note generates: upstream's
@@ -791,36 +791,14 @@ impl Collection {
         })
     }
 
-    /// Stores (`Some`) or clears (`None`) how the apps render template `template_ord` of
-    /// `notetype_id`, in the sidecar. The template must exist now; renderings of notetypes
-    /// later removed by sync stay behind unused, since ids are never reused.
-    pub fn set_template_rendering(
-        &self,
-        notetype_id: i64,
-        template_ord: i64,
-        rendering_json: Option<&str>,
-    ) -> MataResult<()> {
-        let notetype = self
-            .get_notetype(notetype_id)?
-            .ok_or_else(|| MataError::NotFound(format!("notetype {notetype_id}")))?;
-        let exists = usize::try_from(template_ord).is_ok_and(|ord| ord < notetype.templates.len());
-        if !exists {
-            return Err(MataError::NotFound(format!(
-                "template {template_ord} of notetype {}",
-                notetype.name
-            )));
+    /// Whether `notetype_id` shows its own HTML instead of Mata's native view; kept in the
+    /// sidecar. The notetype must exist now; marks of notetypes later removed by sync stay
+    /// behind unused, since ids are never reused.
+    pub fn set_notetype_html(&self, notetype_id: i64, html: bool) -> MataResult<()> {
+        if self.get_notetype(notetype_id)?.is_none() {
+            return Err(MataError::NotFound(format!("notetype {notetype_id}")));
         }
-        match rendering_json {
-            Some(json) => self.sidecar.put_template_rendering(&TemplateRenderingRecord {
-                notetype_id,
-                template_ord,
-                rendering_json: json.to_string(),
-            }),
-            None => self
-                .sidecar
-                .delete_template_rendering(notetype_id, template_ord)
-                .map(|_| ()),
-        }
+        self.sidecar.set_notetype_html(notetype_id, html)
     }
 
     pub fn get_notetype(&self, notetype_id: i64) -> MataResult<Option<NotetypeRecord>> {
@@ -1980,22 +1958,18 @@ mod tests {
     }
 
     #[test]
-    fn field_ids_survive_reload_and_renderings_need_a_real_template() -> MataResult<()> {
+    fn field_ids_survive_reload_and_html_marks_need_a_real_notetype() -> MataResult<()> {
         let (col, _, _, nt) = setup_basic_collection()?;
         assert_eq!(nt.field_ids.len(), nt.fields.len());
         assert!(nt.field_ids.iter().all(Option::is_some));
         let loaded = col.get_notetype(nt.id)?.ok_or_else(|| MataError::NotFound("nt".into()))?;
         assert_eq!(loaded.field_ids, nt.field_ids);
 
-        col.set_template_rendering(nt.id, 0, Some(r#"{"mode":"web"}"#))?;
-        let missing = i64::try_from(nt.templates.len()).map_err(|_| MataError::NotFound("ord".into()))?;
-        assert!(matches!(
-            col.set_template_rendering(nt.id, missing, Some("{}")),
-            Err(MataError::NotFound(_))
-        ));
-        assert_eq!(col.sidecar().template_renderings()?.len(), 1);
-        col.set_template_rendering(nt.id, 0, None)?;
-        assert!(col.sidecar().template_renderings()?.is_empty());
+        col.set_notetype_html(nt.id, true)?;
+        assert!(matches!(col.set_notetype_html(-nt.id, true), Err(MataError::NotFound(_))));
+        assert_eq!(col.sidecar().html_notetypes()?, vec![nt.id]);
+        col.set_notetype_html(nt.id, false)?;
+        assert!(col.sidecar().html_notetypes()?.is_empty());
         verify_schema_v18(col.anki_connection())?;
         Ok(())
     }

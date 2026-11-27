@@ -205,11 +205,10 @@ private actor PhaseProbeClient: MataCoreClient {
     func decks() async throws -> [DeckSummary] { try await inner.decks() }
     func createDeck(named name: String) async throws -> DeckSummary { try await inner.createDeck(named: name) }
     func notetypes() async throws -> [Notetype] { try await inner.notetypes() }
-    func templateRenderings() async throws -> [TemplateKey: TemplateRendering] { try await inner.templateRenderings() }
-    func setTemplateRendering(_ rendering: TemplateRendering?, for key: TemplateKey) async throws {
-        try await inner.setTemplateRendering(rendering, for: key)
+    func htmlNotetypes() async throws -> Set<NotetypeID> { try await inner.htmlNotetypes() }
+    func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws {
+        try await inner.setNotetypeHTML(notetypeID, html)
     }
-    func sampleCard(for key: TemplateKey) async throws -> StudyCard? { try await inner.sampleCard(for: key) }
     func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome {
         try await inner.answer(card: cardID, rating: rating, timeTakenMs: timeTakenMs)
     }

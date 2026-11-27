@@ -19,7 +19,7 @@ use crate::sync::{
 };
 use crate::types::{
     CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
-    NotetypeInfo, RenderedCard, TemplateRendering,
+    NotetypeInfo, RenderedCard,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
 
@@ -162,40 +162,17 @@ impl MataCollection {
             .await
     }
 
-    /// Every stored template rendering (see [`TemplateRendering`]).
-    pub async fn template_renderings(&self) -> FfiResult<Vec<TemplateRendering>> {
+    /// Notetypes the user shows with their own HTML (`mata_state.db`, never synced), ascending.
+    pub async fn html_notetypes(&self) -> FfiResult<Vec<i64>> {
         self.worker
-            .call(|state| {
-                Ok(state
-                    .col
-                    .sidecar()
-                    .template_renderings()?
-                    .into_iter()
-                    .map(|r| TemplateRendering {
-                        notetype_id: r.notetype_id,
-                        template_ord: r.template_ord,
-                        rendering_json: r.rendering_json,
-                    })
-                    .collect())
-            })
+            .call(|state| Ok(state.col.sidecar().html_notetypes()?))
             .await
     }
 
-    /// Stores (`Some`) or clears (`None`) the rendering of one existing template.
-    pub async fn set_template_rendering(
-        &self,
-        notetype_id: i64,
-        template_ord: i64,
-        rendering_json: Option<String>,
-    ) -> FfiResult<()> {
+    /// Shows an existing notetype with its own HTML (`true`) or Mata's native view.
+    pub async fn set_notetype_html(&self, notetype_id: i64, html: bool) -> FfiResult<()> {
         self.worker
-            .call(move |state| {
-                Ok(state.col.set_template_rendering(
-                    notetype_id,
-                    template_ord,
-                    rendering_json.as_deref(),
-                )?)
-            })
+            .call(move |state| Ok(state.col.set_notetype_html(notetype_id, html)?))
             .await
     }
 

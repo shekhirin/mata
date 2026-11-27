@@ -114,8 +114,8 @@ pub const CANARIES: &[Canary] = &[
         run: canary_apkg_corrupt_media_sha1,
     },
     Canary {
-        name: "template_rendering_rejects_unknown_targets",
-        run: canary_template_rendering_rejects_unknown_targets,
+        name: "html_notetype_rejects_unknown_notetypes",
+        run: canary_html_notetype_rejects_unknown_notetypes,
     },
 ];
 
@@ -317,73 +317,61 @@ fn run_sidecar_isolation(seed: u64) -> Result<(), String> {
 
     // Anki Schema v18 must remain completely untouched by sidecar writes.
     verify_schema_v18(col.anki_connection()).map_err(|e| e.to_string())?;
-    run_template_rendering_isolation(seed)
+    run_html_notetype_isolation(seed)
 }
 
-/// Per-template rendering settings live only in the sidecar: they round-trip, survive a
-/// full-sync download replacing the Anki DB, and never change Anki's bytes.
-fn run_template_rendering_isolation(seed: u64) -> Result<(), String> {
+/// Which notetypes show their own HTML lives only in the sidecar: the marks round-trip,
+/// survive a full-sync download replacing the Anki DB, and never change Anki's bytes.
+fn run_html_notetype_isolation(seed: u64) -> Result<(), String> {
     let clock = DeterministicClock::new(1_700_000_000_000);
     let mut rng = DeterministicRng::from_seed(seed ^ 0x7E3A_11C0_5EED_0001);
     let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
     let fields = vec!["Front".to_string(), "Back".to_string()];
-    let templates = vec![
-        TemplateSpec {
-            name: "Card 1".to_string(),
-            qfmt: "{{Front}}".to_string(),
-            afmt: "{{FrontSide}}<hr id=answer>{{Back}}".to_string(),
-        },
-        TemplateSpec {
-            name: "Card 2".to_string(),
-            qfmt: "{{Back}}".to_string(),
-            afmt: "{{FrontSide}}<hr id=answer>{{Front}}".to_string(),
-        },
-    ];
-    let notetype = col
-        .create_notetype("Basic (and reversed card)", &fields, &templates, &clock)
-        .map_err(|e| e.to_string())?;
+    let templates = vec![TemplateSpec {
+        name: "Card 1".to_string(),
+        qfmt: "{{Front}}".to_string(),
+        afmt: "{{FrontSide}}<hr id=answer>{{Back}}".to_string(),
+    }];
+    let mut notetypes = Vec::new();
+    for name in ["Kaishi 1.5k", "Lapis", "Vocab"] {
+        let nt = col
+            .create_notetype(name, &fields, &templates, &clock)
+            .map_err(|e| e.to_string())?;
+        notetypes.push(nt.id);
+    }
     let anki_before = export_sqlite_bytes(&col).map_err(|e| e.to_string())?;
 
-    let mut expected = BTreeMap::new();
-    for step in 0..8 {
-        let ord = rng.next_range_u64(2) as i64;
-        if rng.next_range_u64(4) == 0 {
-            col.set_template_rendering(notetype.id, ord, None)
-                .map_err(|e| e.to_string())?;
-            expected.remove(&ord);
+    let mut expected = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        let id = notetypes[rng.next_range_u64(notetypes.len() as u64) as usize];
+        let html = rng.next_range_u64(2) == 0;
+        col.set_notetype_html(id, html).map_err(|e| e.to_string())?;
+        if html {
+            expected.insert(id);
         } else {
-            let json = format!(r#"{{"mode":"custom","seed":{seed},"step":{step}}}"#);
-            col.set_template_rendering(notetype.id, ord, Some(&json))
-                .map_err(|e| e.to_string())?;
-            expected.insert(ord, json);
+            expected.remove(&id);
         }
     }
-    let stored = |col: &Collection| -> Result<BTreeMap<i64, String>, String> {
-        Ok(col
-            .sidecar()
-            .template_renderings()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|r| (r.template_ord, r.rendering_json))
-            .collect())
+    let stored = |col: &Collection| -> Result<Vec<i64>, String> {
+        col.sidecar().html_notetypes().map_err(|e| e.to_string())
     };
+    let expected: Vec<i64> = expected.into_iter().collect();
     if stored(&col)? != expected {
-        return Err(format!("seed {seed}: template renderings did not round-trip"));
+        return Err(format!("seed {seed}: HTML notetype marks did not round-trip"));
     }
     if export_sqlite_bytes(&col).map_err(|e| e.to_string())? != anki_before {
-        return Err(format!("seed {seed}: template renderings changed the Anki DB"));
+        return Err(format!("seed {seed}: HTML notetype marks changed the Anki DB"));
     }
     replace_from_sqlite_bytes(&mut col, &anki_before).map_err(|e| e.to_string())?;
     if stored(&col)? != expected {
-        return Err(format!("seed {seed}: full sync dropped template renderings"));
+        return Err(format!("seed {seed}: full sync dropped HTML notetype marks"));
     }
     verify_schema_v18(col.anki_connection()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// A rendering for a template that does not exist, or that is not JSON, must be refused
-/// rather than stored where the apps would later fail to apply it.
-fn canary_template_rendering_rejects_unknown_targets() -> Result<(), String> {
+/// Marking a notetype that does not exist must be refused rather than stored.
+fn canary_html_notetype_rejects_unknown_notetypes() -> Result<(), String> {
     let clock = DeterministicClock::new(1_700_000_000_000);
     let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
     let notetype = col
@@ -398,29 +386,18 @@ fn canary_template_rendering_rejects_unknown_targets() -> Result<(), String> {
             &clock,
         )
         .map_err(|e| e.to_string())?;
-    let attempts = [
-        (notetype.id, 1, "{}"),
-        (notetype.id, -1, "{}"),
-        (notetype.id + 1, 0, "{}"),
-        (notetype.id, 0, "{not json"),
-    ];
-    for (ntid, ord, json) in attempts {
-        match col.set_template_rendering(ntid, ord, Some(json)) {
-            Err(MataError::NotFound(_) | MataError::InvalidInput(_)) => {}
-            other => {
-                return Err(format!(
-                    "canary_template_rendering_rejects_unknown_targets: ({ntid}, {ord}, {json}) gave {other:?}"
-                ));
-            }
+    match col.set_notetype_html(-notetype.id, true) {
+        Err(MataError::NotFound(_)) => {}
+        other => {
+            return Err(format!(
+                "canary_html_notetype_rejects_unknown_notetypes: unknown notetype gave {other:?}"
+            ));
         }
     }
-    let stored = col
-        .sidecar()
-        .template_renderings()
-        .map_err(|e| e.to_string())?;
+    let stored = col.sidecar().html_notetypes().map_err(|e| e.to_string())?;
     if !stored.is_empty() {
         return Err(format!(
-            "canary_template_rendering_rejects_unknown_targets: stored {stored:?}"
+            "canary_html_notetype_rejects_unknown_notetypes: stored {stored:?}"
         ));
     }
     Ok(())

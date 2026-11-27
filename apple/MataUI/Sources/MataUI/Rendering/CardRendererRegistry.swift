@@ -2,63 +2,47 @@ import Foundation
 
 /// How one card renders.
 public enum CardRenderer: Sendable, Hashable {
-    case native(TemplateLayout, source: LayoutSource)
+    /// Mata's native view, with the built-in layout named `preset`.
+    case native(TemplateLayout, preset: String)
     /// Anki-compatible `WKWebView` rendering of the template HTML.
     case web(WebReason)
 }
 
-/// Where a native layout came from.
-public enum LayoutSource: Sendable, Hashable {
-    case preset(name: String)
-    case custom
-}
-
 /// Why a card uses its notetype's HTML.
 public enum WebReason: Sendable, Hashable {
-    /// The user chose the notetype's own HTML for this card type.
+    /// The user chose the notetype's own HTML.
     case chosen
     /// Automatic, and no built-in layout matches the notetype.
     case noPreset
     /// This card's `field` holds markup the native layout cannot reproduce.
     case unsupportedMarkup(field: String)
-    /// The custom layout reads fields the notetype no longer has.
-    case missingFields([String])
 }
 
-/// Picks a renderer per card from the user's per-template choices, falling back to
-/// built-in presets for templates the user has not configured.
+/// Picks a renderer per card: the built-in layout of a notetype Mata recognises, unless the
+/// user chose the notetype's own HTML.
 public struct CardRendererRegistry: Sendable {
-    public var renderings: [TemplateKey: TemplateRendering]
+    public var htmlNotetypes: Set<NotetypeID>
 
-    public init(renderings: [TemplateKey: TemplateRendering] = [:]) {
-        self.renderings = renderings
+    public init(htmlNotetypes: Set<NotetypeID> = []) {
+        self.htmlNotetypes = htmlNotetypes
     }
 
     /// How a template renders before any card's content is considered.
     public func renderer(for notetype: Notetype, templateIndex: Int) -> CardRenderer {
-        let layout: TemplateLayout
-        let source: LayoutSource
-        switch renderings[TemplateKey(notetypeID: notetype.id, templateIndex: templateIndex)] {
-        case .web:
+        if htmlNotetypes.contains(notetype.id) {
             return .web(.chosen)
-        case .native(let custom):
-            (layout, source) = (custom, .custom)
-        case nil:
-            guard let preset = LayoutPresets.preset(for: notetype, templateIndex: templateIndex) else {
-                return .web(.noPreset)
-            }
-            (layout, source) = (preset.layout, .preset(name: preset.name))
         }
-        let missing = layout.referencedFields.filter { $0.index(in: notetype) == nil }
-        guard missing.isEmpty else { return .web(.missingFields(missing.map(\.name))) }
-        return .native(layout, source: source)
+        guard let preset = LayoutPresets.preset(for: notetype, templateIndex: templateIndex) else {
+            return .web(.noPreset)
+        }
+        return .native(preset.layout, preset: preset.name)
     }
 
     public func renderer(for card: StudyCard) -> CardRenderer {
         switch renderer(for: card.notetype, templateIndex: card.templateIndex) {
         case .web(let reason):
             return .web(reason)
-        case .native(let layout, let source):
+        case .native(let layout, let preset):
             // Mining notetypes render natively through `RichHTML` (Yomitan glossaries, HTML
             // ruby, tag chips, examples); only markup it cannot reproduce (scripts, embeds)
             // falls back to the notetype's own HTML, per card.
@@ -71,7 +55,7 @@ public struct CardRendererRegistry: Sendable {
                     return .web(.unsupportedMarkup(field: ref.name))
                 }
             }
-            return .native(layout, source: source)
+            return .native(layout, preset: preset)
         }
     }
 }

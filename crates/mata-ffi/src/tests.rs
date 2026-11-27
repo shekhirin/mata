@@ -977,8 +977,9 @@ async fn ankiconnect_shares_the_collection_worker() -> Result<(), MataFfiError> 
 }
 
 #[tokio::test]
-async fn template_renderings_persist_across_reopen() -> Result<(), MataFfiError> {
-    let dir = TempDir::new("renderings");
+async fn html_notetypes_persist_across_reopen() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("html-notetypes");
+    let basic_id;
     {
         let (col, _) = open(&dir)?;
         let basic = col
@@ -988,22 +989,17 @@ async fn template_renderings_persist_across_reopen() -> Result<(), MataFfiError>
             .find(|nt| nt.name == "Basic")
             .ok_or_else(|| MataFfiError::not_found("Basic"))?;
         assert_eq!(basic.field_ids.len(), basic.fields.len());
-        col.set_template_rendering(basic.id, 0, Some(r#"{"mode":"web"}"#.to_string()))
-            .await?;
+        basic_id = basic.id;
+        col.set_notetype_html(basic_id, true).await?;
         assert!(
-            col.set_template_rendering(basic.id, 1, Some("{}".to_string()))
-                .await
-                .is_err(),
-            "Basic has one template"
+            col.set_notetype_html(-1, true).await.is_err(),
+            "unknown notetype"
         );
     }
     let (col, _) = open(&dir)?;
-    let stored = col.template_renderings().await?;
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].rendering_json, r#"{"mode":"web"}"#);
-    col.set_template_rendering(stored[0].notetype_id, 0, None)
-        .await?;
-    assert!(col.template_renderings().await?.is_empty());
+    assert_eq!(col.html_notetypes().await?, vec![basic_id]);
+    col.set_notetype_html(basic_id, false).await?;
+    assert!(col.html_notetypes().await?.is_empty());
     Ok(())
 }
 
