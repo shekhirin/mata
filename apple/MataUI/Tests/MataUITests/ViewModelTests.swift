@@ -105,6 +105,23 @@ import Testing
         #expect(StudySwipe.right.command(phase: answer) == .answer(.good))
         #expect(StudySwipe.up.command(phase: .finished) == nil)
     }
+
+    /// Pass/fail: only Again and Good exist; 1 fails, 2 (the second button) and 3 pass,
+    /// and the Hard/Easy shortcuts do nothing rather than logging grades the user hid.
+    @Test func twoButtonMode() {
+        #expect(AnswerButtons.two.ratings == [.again, .good])
+        #expect(AnswerButtons.four.ratings == Rating.allCases)
+        let key = { (k: String) in StudyKeyMap.command(forKey: k, command: false, phase: answer, buttons: .two) }
+        #expect(key("1") == .answer(.again))
+        #expect(key("2") == .answer(.good))
+        #expect(key("3") == .answer(.good))
+        #expect(key("4") == nil)
+        #expect(key(" ") == .answer(.good))
+        #expect(StudySwipe.left.command(phase: answer, buttons: .two) == .answer(.again))
+        #expect(StudySwipe.right.command(phase: answer, buttons: .two) == .answer(.good))
+        #expect(StudySwipe.up.command(phase: answer, buttons: .two) == nil)
+        #expect(StudySwipe.down.command(phase: answer, buttons: .two) == nil)
+    }
 }
 
 @MainActor

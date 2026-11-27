@@ -128,9 +128,15 @@ public final class StudySessionViewModel {
 }
 
 /// Keyboard mapping (macOS): Space reveals then answers Good, 1–4 rate, ⌘Z undoes,
-/// E edits — the same keys Anki desktop uses so muscle memory carries over.
+/// E edits — the same keys Anki desktop uses so muscle memory carries over. With two
+/// buttons, 1 fails and 2/3 pass (the second button is Good).
 public enum StudyKeyMap {
-    public static func command(forKey key: String, command commandModifier: Bool, phase: StudyPhase) -> StudyCommand? {
+    public static func command(
+        forKey key: String,
+        command commandModifier: Bool,
+        phase: StudyPhase,
+        buttons: AnswerButtons = .four
+    ) -> StudyCommand? {
         let key = key.lowercased()
         if commandModifier {
             return key == "z" ? .undo : nil
@@ -143,8 +149,17 @@ public enum StudyKeyMap {
         case ("e", .question), ("e", .answer):
             return .edit
         case (_, .answer):
-            guard let digit = Int(key), let rating = Rating(rawValue: digit) else { return nil }
-            return .answer(rating)
+            guard let digit = Int(key) else { return nil }
+            switch buttons {
+            case .four:
+                return Rating(rawValue: digit).map(StudyCommand.answer)
+            case .two:
+                switch digit {
+                case 1: return .answer(.again)
+                case 2, 3: return .answer(.good)
+                default: return nil
+                }
+            }
         default:
             return nil
         }
@@ -158,13 +173,13 @@ public enum StudySwipe: Sendable, Hashable {
     case up
     case down
 
-    public func command(phase: StudyPhase) -> StudyCommand? {
+    public func command(phase: StudyPhase, buttons: AnswerButtons = .four) -> StudyCommand? {
         switch (self, phase) {
         case (_, .question): .reveal
         case (.left, .answer): .answer(.again)
         case (.right, .answer): .answer(.good)
-        case (.up, .answer): .answer(.easy)
-        case (.down, .answer): .answer(.hard)
+        case (.up, .answer): buttons == .four ? .answer(.easy) : nil
+        case (.down, .answer): buttons == .four ? .answer(.hard) : nil
         default: nil
         }
     }

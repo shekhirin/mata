@@ -10,6 +10,7 @@ final class Preferences {
 
     var theme: MataTheme { didSet { defaults.set(theme.rawValue, forKey: Key.theme) } }
     var scheduler: SchedulingMode { didSet { defaults.set(scheduler.rawValue, forKey: Key.scheduler) } }
+    var answerButtons: AnswerButtons { didSet { defaults.set(answerButtons.rawValue, forKey: Key.answerButtons) } }
     var syncEndpoint: String { didSet { defaults.set(syncEndpoint, forKey: Key.syncEndpoint) } }
     var syncUsername: String { didSet { defaults.set(syncUsername, forKey: Key.syncUsername) } }
     var syncMedia: Bool { didSet { defaults.set(syncMedia, forKey: Key.syncMedia) } }
@@ -23,6 +24,7 @@ final class Preferences {
         self.defaults = defaults
         theme = defaults.string(forKey: Key.theme).flatMap(MataTheme.init(rawValue:)) ?? .light
         scheduler = defaults.string(forKey: Key.scheduler).flatMap(SchedulingMode.init(rawValue:)) ?? .rwkvInstant
+        answerButtons = defaults.string(forKey: Key.answerButtons).flatMap(AnswerButtons.init(rawValue:)) ?? .two
         syncEndpoint = defaults.string(forKey: Key.syncEndpoint) ?? ""
         syncUsername = defaults.string(forKey: Key.syncUsername) ?? ""
         syncMedia = defaults.object(forKey: Key.syncMedia) as? Bool ?? true
@@ -42,6 +44,7 @@ final class Preferences {
     private enum Key {
         static let theme = "theme"
         static let scheduler = "scheduler"
+        static let answerButtons = "answerButtons"
         static let syncEndpoint = "sync.endpoint"
         static let syncUsername = "sync.username"
         static let syncMedia = "sync.media"

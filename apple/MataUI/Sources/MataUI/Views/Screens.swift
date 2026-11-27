@@ -70,6 +70,7 @@ public struct StudyView: View {
     /// Held strongly here because the view model only keeps a weak reference.
     @State private var feedback: (any StudyFeedback)?
     @Environment(\.mataTheme) private var theme
+    @Environment(\.answerButtons) private var answerButtons
 
     public init(
         deckID: DeckID,
@@ -142,7 +143,9 @@ public struct StudyView: View {
         .focusEffectDisabled()
         .onKeyPress { press in
             let commandDown = press.modifiers.contains(.command)
-            guard let command = StudyKeyMap.command(forKey: press.characters, command: commandDown, phase: model.phase) else {
+            guard let command = StudyKeyMap.command(
+                forKey: press.characters, command: commandDown, phase: model.phase, buttons: answerButtons
+            ) else {
                 return .ignored
             }
             Task { await model.handle(command) }
@@ -178,7 +181,7 @@ public struct StudyView: View {
                 .buttonStyle(.borderedProminent)
         case .answer(let card, _):
             HStack(spacing: Spacing.s) {
-                ForEach(Rating.allCases, id: \.self) { rating in
+                ForEach(answerButtons.ratings, id: \.self) { rating in
                     Button {
                         Task { await model.answer(rating) }
                     } label: {
@@ -201,7 +204,7 @@ public struct StudyView: View {
             let dx = value.translation.width
             let dy = value.translation.height
             let direction: StudySwipe = abs(dx) > abs(dy) ? (dx < 0 ? .left : .right) : (dy < 0 ? .up : .down)
-            guard let command = direction.command(phase: model.phase) else { return }
+            guard let command = direction.command(phase: model.phase, buttons: answerButtons) else { return }
             Task { await model.handle(command) }
         }
     }

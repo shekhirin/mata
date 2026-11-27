@@ -97,3 +97,15 @@ extension View {
             .tint(theme.palette.accent)
     }
 }
+
+private struct AnswerButtonsKey: EnvironmentKey {
+    static let defaultValue: AnswerButtons = .two
+}
+
+extension EnvironmentValues {
+    /// Answer buttons study shows; apps set it from their settings.
+    public var answerButtons: AnswerButtons {
+        get { self[AnswerButtonsKey.self] }
+        set { self[AnswerButtonsKey.self] = newValue }
+    }
+}

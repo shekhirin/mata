@@ -253,3 +253,25 @@ public enum MataCoreError: Error, Sendable, Hashable {
     case sync(String)
     case nothingToUndo
 }
+
+/// Which answer buttons study shows. Two buttons (pass/fail) log only Again (ease 1) and
+/// Good (ease 3) — clean failure/success signals for RWKV and FSRS that official Anki
+/// clients read unchanged; four buttons expose Hard/Easy as in stock Anki.
+public enum AnswerButtons: String, Sendable, CaseIterable, Hashable, Codable {
+    case two
+    case four
+
+    public var ratings: [Rating] {
+        switch self {
+        case .two: [.again, .good]
+        case .four: Rating.allCases
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .two: "Again / Good"
+        case .four: "Again / Hard / Good / Easy"
+        }
+    }
+}

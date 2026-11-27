@@ -54,7 +54,8 @@ struct MacStudyView: View {
             let command = StudyKeyMap.command(
                 forKey: press.characters,
                 command: press.modifiers.contains(.command),
-                phase: session.phase
+                phase: session.phase,
+                buttons: model.preferences.answerButtons
             )
             guard let command else { return .ignored }
             Task { await session.handle(command) }
@@ -118,13 +119,15 @@ struct MacStudyView: View {
                 .accessibilityIdentifier("study.reveal")
         case .answer(let card, _):
             HStack(spacing: Spacing.s) {
-                ForEach(Rating.allCases, id: \.self) { rating in
+                let buttons = model.preferences.answerButtons
+                ForEach(Array(buttons.ratings.enumerated()), id: \.element) { index, rating in
                     Button {
                         Task { await session.answer(rating) }
                     } label: {
                         VStack(spacing: 2) {
                             Text(card.nextIntervals[rating] ?? " ").font(.caption)
-                            Text("\(rating.label) (\(rating.rawValue))")
+                            // The key that answers with this button (1–2 or 1–4).
+                            Text("\(rating.label) (\(buttons == .two ? index + 1 : rating.rawValue))")
                         }
                         .frame(maxWidth: .infinity)
                     }

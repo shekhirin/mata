@@ -6,6 +6,7 @@ struct MataApp: App {
     @State private var app: AppModel?
     @State private var launchError: String?
     @AppStorage("theme") private var theme: MataTheme = .light
+    @AppStorage("answerButtons") private var answerButtons: AnswerButtons = .two
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -32,6 +33,7 @@ struct MataApp: App {
                 }
             }
             .mataTheme(theme)
+            .environment(\.answerButtons, answerButtons)
             .preferredColorScheme(theme.colorScheme)
         }
     }

@@ -37,12 +37,15 @@ final class StudyFlowUITests: XCTestCase {
         snapshot("02-question")
         show.tap()
 
-        // Easy graduates the new card straight to review, so the next card is another
-        // note whatever the learn-ahead window is.
-        let easy = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Easy'")).firstMatch
-        XCTAssertTrue(easy.waitForExistence(timeout: 10))
+        // Default pass/fail mode: only Again and Good. Good puts the new card in its
+        // first learning step, which waits behind the other new cards (learn-ahead
+        // cards come last), so the next card is another note.
+        let good = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Good'")).firstMatch
+        XCTAssertTrue(good.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons.containing(NSPredicate(format: "label CONTAINS 'Easy'")).firstMatch.exists)
+        XCTAssertFalse(app.buttons.containing(NSPredicate(format: "label CONTAINS 'Hard'")).firstMatch.exists)
         snapshot("03-answer")
-        easy.tap()
+        good.tap()
 
         // The next card is a different note.
         XCTAssertTrue(show.waitForExistence(timeout: 10))

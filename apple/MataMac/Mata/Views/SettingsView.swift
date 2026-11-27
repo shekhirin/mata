@@ -28,6 +28,9 @@ struct GeneralSettings: View {
                 Text("FSRS-5").tag(SchedulingMode.fsrs)
             }
             LabeledContent("Model", value: model.modelStatus)
+            Picker("Answer buttons", selection: $preferences.answerButtons) {
+                ForEach(AnswerButtons.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
         }
         .formStyle(.grouped)
     }

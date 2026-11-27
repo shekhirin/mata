@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
     @AppStorage("theme") private var theme: MataTheme = .light
+    @AppStorage("answerButtons") private var answerButtons: AnswerButtons = .two
 
     var body: some View {
         Form {
@@ -19,8 +20,14 @@ struct SettingsScreen: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 modelStatus
+                Picker("Answer buttons", selection: $answerButtons) {
+                    ForEach(AnswerButtons.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .accessibilityIdentifier("settings.answerButtons")
             } header: {
                 Text("Scheduling")
+            } footer: {
+                Text("Two buttons grade each review as pass or fail, which RWKV and FSRS learn from cleanly.")
             }
 
             Section("Sync") {
