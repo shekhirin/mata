@@ -2,7 +2,7 @@
 
 use crate::error::{FfiResult, MataFfiError};
 use crate::scheduling::{self, QueueCounts, QueuedCard, Rating, SchedulerKind};
-use crate::types::{CardInfo, CardQueue};
+use crate::types::{CardInfo, CardQueue, RenderedCard};
 use crate::worker::Worker;
 
 /// Delay until the card is shown again for each answer, in seconds (learning steps are
@@ -25,6 +25,18 @@ pub struct ReviewResult {
     /// `cards.due` after the answer: epoch seconds (intraday learning) or day number.
     pub due: i64,
     pub revlog_id: i64,
+}
+
+/// Everything the study screen needs to show the next card, gathered in one worker call:
+/// a transition costs one queue build and one round trip instead of five.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct NextCard {
+    pub queued: QueuedCard,
+    pub card: CardInfo,
+    pub rendered: RenderedCard,
+    pub preview: IntervalPreview,
+    /// What is left of today's queue, this card included.
+    pub counts: QueueCounts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -95,6 +107,41 @@ impl ReviewSession {
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
                 QueueCounts::of(&scheduling::build_queue(state, deck_id, kind, true, now)?)
+            })
+            .await
+    }
+
+    /// The first card of [`Self::queue`] with its render, interval preview and the counts
+    /// of the whole queue; `None` when the session is done.
+    pub async fn next_card(&self) -> FfiResult<Option<NextCard>> {
+        let (deck_id, kind) = (self.deck_id, self.kind);
+        self.worker
+            .call(move |state| {
+                let now = state.clock.now_epoch_ms();
+                let queue = scheduling::build_queue(state, deck_id, kind, true, now)?;
+                let counts = QueueCounts::of(&queue)?;
+                let Some(queued) = queue.into_iter().next() else {
+                    return Ok(None);
+                };
+                let record = state
+                    .col
+                    .get_card(queued.card_id)?
+                    .ok_or_else(|| MataFfiError::not_found(format!("card {}", queued.card_id)))?;
+                // As `preview`: the answer time is unknown before answering.
+                let plans = scheduling::plan_answers(state, kind, &record, now, 0)?;
+                let rendered = crate::collection::render_card(state, queued.card_id)?;
+                Ok(Some(NextCard {
+                    queued,
+                    card: CardInfo::try_from(record)?,
+                    rendered,
+                    preview: IntervalPreview {
+                        again_secs: plans[0].interval_secs,
+                        hard_secs: plans[1].interval_secs,
+                        good_secs: plans[2].interval_secs,
+                        easy_secs: plans[3].interval_secs,
+                    },
+                    counts,
+                }))
             })
             .await
     }

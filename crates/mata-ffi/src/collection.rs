@@ -567,7 +567,7 @@ impl NotetypeStyle {
     }
 }
 
-fn render_card(state: &mut State, card_id: i64) -> FfiResult<RenderedCard> {
+pub(crate) fn render_card(state: &mut State, card_id: i64) -> FfiResult<RenderedCard> {
     let col = &state.col;
     let card = col
         .get_card(card_id)?

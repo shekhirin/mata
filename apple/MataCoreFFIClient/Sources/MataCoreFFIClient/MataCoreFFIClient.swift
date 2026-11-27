@@ -133,13 +133,9 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     public func nextCard(in deckID: DeckID) async throws -> StudyCard? {
         let study = try await studySession(for: deckID)
-        guard let next = try await mapped({ try await study.queue(limit: 1) }).first else { return nil }
-        let rendered = try await mapped { try await collection.renderCard(cardId: next.cardId) }
-        guard let card = try await mapped({ try await collection.card(cardId: next.cardId) }) else {
-            throw MataCoreError.notFound("card \(next.cardId)")
-        }
-        let preview = try await mapped { try await study.preview(cardId: next.cardId) }
-        let counts = try await mapped { try await study.counts() }
+        // One worker round trip for the card, its render, previews and counts.
+        guard let next = try await mapped({ try await study.nextCard() }) else { return nil }
+        let (rendered, card, preview, counts) = (next.rendered, next.card, next.preview, next.counts)
         let info = try await notetype(rendered.notetypeId)
         return StudyCard(
             id: card.id,

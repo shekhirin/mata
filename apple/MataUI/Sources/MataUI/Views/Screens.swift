@@ -159,7 +159,8 @@ public struct StudyView: View {
                 } label: {
                     Label("Edit", systemImage: "pencil")
                 }
-                .disabled(model.phase.card == nil)
+                // The card on screen, so the button holds still while the next one loads.
+                .disabled(model.phase.shownCard == nil)
                 .accessibilityIdentifier("study.edit")
             }
         }
@@ -198,10 +199,11 @@ public struct StudyView: View {
         switch model.phase {
         case .idle, .loading:
             ProgressView()
-        case .question(let card, _):
-            CardView(card: card, side: .question, registry: registry, client: client, onTap: tap).id("q\(card.id)")
-        case .answer(let card, _):
-            CardView(card: card, side: .answer, registry: registry, client: client, onTap: tap).id("a\(card.id)")
+        case .question(let card, _), .answer(let card, _), .advancing(let card, _):
+            let side = model.phase.shownSide ?? .question
+            // Same identity while `.advancing` holds the card, so it is not rebuilt.
+            CardView(card: card, side: side, registry: registry, client: client, onTap: tap)
+                .id(side == .question ? "q\(card.id)" : "a\(card.id)")
         case .finished:
             VStack(spacing: Spacing.s) {
                 Image(systemName: "checkmark.circle").font(.system(size: 40))
@@ -214,13 +216,14 @@ public struct StudyView: View {
     }
 
     @ViewBuilder private var controls: some View {
-        switch model.phase {
-        case .question:
+        // `.advancing` keeps the held side's controls (they do nothing until the next card).
+        switch (model.phase.shownCard, model.phase.shownSide) {
+        case (_, .question):
             // No keyboardShortcut: Space is routed through StudyKeyMap via onKeyPress,
             // and binding it twice would reveal and then immediately answer Good.
             Button("Show Answer") { model.reveal() }
                 .buttonStyle(.borderedProminent)
-        case .answer(let card, _):
+        case (let card?, .answer):
             HStack(spacing: Spacing.s) {
                 ForEach(answerButtons.ratings, id: \.self) { rating in
                     Button {
@@ -235,7 +238,7 @@ public struct StudyView: View {
                     .buttonStyle(.bordered)
                 }
             }
-        case .idle, .loading, .finished, .failed:
+        default:
             EmptyView()
         }
     }

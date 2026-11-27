@@ -19,7 +19,7 @@ mod worker;
 pub use ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
 pub use collection::MataCollection;
 pub use error::MataFfiError;
-pub use review::{IntervalPreview, ReviewResult, ReviewSession, UndoInfo};
+pub use review::{IntervalPreview, NextCard, ReviewResult, ReviewSession, UndoInfo};
 pub use scheduling::{
     ModelInfo, ModelPrecision, QueueCounts, QueueKind, QueuedCard, Rating, SchedulerKind, SchedulerPrepareListener,
 };

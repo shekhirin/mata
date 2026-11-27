@@ -87,17 +87,13 @@ struct MacStudyView: View {
         switch session.phase {
         case .idle, .loading:
             ProgressView()
-        case .question(let card, _):
-            CardView(card: card, side: .question, registry: registry, client: client)
-                .id("q\(card.id)")
+        case .question(let card, _), .answer(let card, _), .advancing(let card, _):
+            let side = session.phase.shownSide ?? .question
+            // Same identity while `.advancing` holds the card, so it is not rebuilt.
+            CardView(card: card, side: side, registry: registry, client: client)
+                .id(side == .question ? "q\(card.id)" : "a\(card.id)")
                 .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("study.question")
-                .accessibilityValue("\(card.id)")
-        case .answer(let card, _):
-            CardView(card: card, side: .answer, registry: registry, client: client)
-                .id("a\(card.id)")
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("study.answer")
+                .accessibilityIdentifier(side == .question ? "study.question" : "study.answer")
                 .accessibilityValue("\(card.id)")
         case .finished:
             VStack(spacing: Spacing.s) {
@@ -112,12 +108,13 @@ struct MacStudyView: View {
 
     @ViewBuilder
     private func controls(session: StudySessionViewModel) -> some View {
-        switch session.phase {
-        case .question:
+        // `.advancing` keeps the held side's controls (they do nothing until the next card).
+        switch (session.phase.shownCard, session.phase.shownSide) {
+        case (_, .question):
             Button("Show Answer") { session.reveal() }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("study.reveal")
-        case .answer(let card, _):
+        case (let card?, .answer):
             HStack(spacing: Spacing.s) {
                 let buttons = model.preferences.answerButtons
                 ForEach(Array(buttons.ratings.enumerated()), id: \.element) { index, rating in
@@ -135,7 +132,7 @@ struct MacStudyView: View {
                     .accessibilityIdentifier("study.rate.\(rating.rawValue)")
                 }
             }
-        case .idle, .loading, .finished, .failed:
+        default:
             EmptyView()
         }
     }

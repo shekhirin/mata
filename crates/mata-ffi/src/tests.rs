@@ -1291,3 +1291,31 @@ async fn rank_all(col: &MataCollection) -> Result<BTreeMap<i64, f32>, MataFfiErr
         .filter_map(|q| q.retrievability.map(|r| (q.card_id, r)))
         .collect())
 }
+
+/// `next_card` is the five calls a study screen used to make per card, in one round trip.
+#[tokio::test]
+async fn next_card_matches_the_separate_calls() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("next-card");
+    let (col, _clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    for i in 0..3 {
+        col.add_note(basic(1, basic_id, &format!("n{i}"), "x")).await?;
+    }
+    let session = col.review_session(1, SchedulerKind::Fsrs).await?;
+    let Some(next) = session.next_card().await? else {
+        panic!("three new cards are due");
+    };
+    let queue = session.queue(u32::MAX).await?;
+    assert_eq!(Some(&next.queued), queue.first());
+    assert_eq!(next.counts, QueueCounts::of(&queue)?);
+    assert_eq!(next.counts, session.counts().await?);
+    assert_eq!(Some(next.card.clone()), col.card(next.queued.card_id).await?);
+    assert_eq!(next.rendered, col.render_card(next.queued.card_id).await?);
+    assert_eq!(next.preview, session.preview(next.queued.card_id).await?);
+
+    for q in queue {
+        session.answer(q.card_id, Rating::Easy, 1_000).await?;
+    }
+    assert!(session.next_card().await?.is_none());
+    Ok(())
+}

@@ -183,3 +183,75 @@ import Testing
         await #expect(throws: MataCoreError.self) { try await client.mediaData(named: "../x") }
     }
 }
+
+/// Delegates to a fake and, whenever the next card is fetched, records what the study
+/// screen shows meanwhile.
+private actor PhaseProbeClient: MataCoreClient {
+    let inner: FakeMataCoreClient
+    let probe: @MainActor @Sendable () -> StudyPhase
+    private(set) var seen: [StudyPhase] = []
+
+    init(inner: FakeMataCoreClient, probe: @escaping @MainActor @Sendable () -> StudyPhase) {
+        self.inner = inner
+        self.probe = probe
+    }
+
+    func nextCard(in deckID: DeckID) async throws -> StudyCard? {
+        seen.append(await probe())
+        return try await inner.nextCard(in: deckID)
+    }
+
+    func decks() async throws -> [DeckSummary] { try await inner.decks() }
+    func createDeck(named name: String) async throws -> DeckSummary { try await inner.createDeck(named: name) }
+    func notetypes() async throws -> [Notetype] { try await inner.notetypes() }
+    func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome {
+        try await inner.answer(card: cardID, rating: rating, timeTakenMs: timeTakenMs)
+    }
+    func undoLastReview() async throws -> UndoOutcome { try await inner.undoLastReview() }
+    func findCards(query: String) async throws -> [CardID] { try await inner.findCards(query: query) }
+    func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow] { try await inner.browserRows(for: cardIDs) }
+    func note(id: NoteID) async throws -> Note { try await inner.note(id: id) }
+    func updateNoteFields(noteID: NoteID, fields: [String: String]) async throws {
+        try await inner.updateNoteFields(noteID: noteID, fields: fields)
+    }
+    func addTags(noteIDs: [NoteID], tags: [String]) async throws { try await inner.addTags(noteIDs: noteIDs, tags: tags) }
+    func removeTags(noteIDs: [NoteID], tags: [String]) async throws { try await inner.removeTags(noteIDs: noteIDs, tags: tags) }
+    func mediaData(named filename: String) async throws -> Data? { try await inner.mediaData(named: filename) }
+    nonisolated func sync() -> AsyncThrowingStream<SyncProgress, Error> { inner.sync() }
+    nonisolated func fullSync(_ direction: FullSyncDirection) -> AsyncThrowingStream<SyncProgress, Error> {
+        inner.fullSync(direction)
+    }
+}
+
+@MainActor
+@Suite struct StudyTransitionTests {
+    /// Between cards the answered card stays on screen (no spinner, no toolbar flicker);
+    /// only the very first load, with nothing to hold, shows `.loading`.
+    @Test func transitionsHoldTheShownCard() async {
+        let inner = FakeMataCoreClient(
+            decks: [DeckSummary(id: 1, name: "Default", newCount: 2, learnCount: 0, reviewCount: 0)],
+            notetypes: [Fixtures.basic],
+            cards: [
+                Fixtures.card(Fixtures.basic, ["猫", "cat"], id: 1),
+                Fixtures.card(Fixtures.basic, ["犬", "dog"], id: 2),
+            ]
+        )
+        var model: StudySessionViewModel?
+        let client = PhaseProbeClient(inner: inner) { model?.phase ?? .idle }
+        let study = StudySessionViewModel(deckID: 1, client: client)
+        model = study
+        await study.start()
+        study.reveal()
+        await study.answer(.good)
+        await study.undo()
+        await study.reloadCurrent()
+        let seen = await client.seen
+        guard seen.count == 4 else { Issue.record("fetches: \(seen)"); return }
+        #expect(seen[0] == .loading)
+        for phase in seen.dropFirst() {
+            guard case .advancing = phase else { Issue.record("expected the shown card held, got \(phase)"); continue }
+        }
+        guard case .advancing(let held, .answer) = seen[1] else { Issue.record("answer holds its answer side"); return }
+        #expect(held.id == 1)
+    }
+}
