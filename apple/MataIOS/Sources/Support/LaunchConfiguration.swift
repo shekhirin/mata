@@ -5,7 +5,7 @@ import MataUI
 ///
 /// UI tests launch with `MATA_UITEST=1`, which moves the collection to a throwaway
 /// directory (wiped at launch) and may hand in a package to import, so tests never touch
-/// a real collection and never drive the system Files picker.
+/// a real collection, the user's iCloud settings, or the system Files picker.
 struct LaunchConfiguration {
     var collectionDirectory: URL
     var isUITest: Bool
@@ -14,6 +14,10 @@ struct LaunchConfiguration {
     var defaults: UserDefaults
     /// Where the widgets read review activity; `nil` keeps tests off the real snapshot.
     var reviewActivityStore: ReviewActivityStore? = nil
+    /// Whether settings and the sync host key follow the user through iCloud.
+    var sharing: SharingScope
+    /// Where settings shared across devices live (`sharing` decides which store).
+    var sharedStore: any SettingsStore
 
     static func current(processInfo: ProcessInfo = .processInfo) throws -> LaunchConfiguration {
         let env = processInfo.environment
@@ -23,14 +27,13 @@ struct LaunchConfiguration {
             try? fileManager.removeItem(at: dir)
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
             let fixture = env["MATA_UITEST_IMPORT_B64"].flatMap { Data(base64Encoded: $0) }
-            let suite = "com.shekhirin.mata.uitest"
-            let defaults = UserDefaults(suiteName: suite) ?? .standard
-            defaults.removePersistentDomain(forName: suite)
             return LaunchConfiguration(
                 collectionDirectory: dir.appending(path: "collection", directoryHint: .isDirectory),
                 isUITest: true,
                 fixturePackage: fixture,
-                defaults: defaults
+                defaults: wipedSuite("com.shekhirin.mata.uitest"),
+                sharing: .thisDevice,
+                sharedStore: wipedSuite("com.shekhirin.mata.uitest.shared")
             )
         }
         let support = try fileManager.url(
@@ -38,9 +41,20 @@ struct LaunchConfiguration {
         )
         let dir = support.appending(path: "Mata/collection", directoryHint: .isDirectory)
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        let sharing = SharingScope.ofBuild()
+        let store: any SettingsStore = switch sharing {
+        case .iCloud: NSUbiquitousKeyValueStore.default
+        case .thisDevice: UserDefaults(suiteName: "com.shekhirin.mata.shared") ?? .standard
+        }
         return LaunchConfiguration(
-            collectionDirectory: dir, isUITest: false, fixturePackage: nil, defaults: .standard,
-            reviewActivityStore: .shared
+            collectionDirectory: dir, isUITest: false, fixturePackage: nil,
+            defaults: .standard, reviewActivityStore: .shared, sharing: sharing, sharedStore: store
         )
+    }
+
+    private static func wipedSuite(_ name: String) -> UserDefaults {
+        let defaults = UserDefaults(suiteName: name) ?? .standard
+        defaults.removePersistentDomain(forName: name)
+        return defaults
     }
 }

@@ -12,6 +12,8 @@ struct AppEnvironment: Sendable {
     /// UI tests pin FSRS so they do not depend on bundled weights, and run without
     /// AnkiConnect/sync so they never touch port 8765 or the user's Keychain.
     var isUITest: Bool
+    /// Whether settings and the sync host key follow the user through iCloud.
+    var sharing: SharingScope
 
     /// Under XCTest the host app must stay inert: unit tests build their own services.
     static var isRunningUnitTests: Bool {
@@ -42,8 +44,24 @@ struct AppEnvironment: Sendable {
             collectionDirectory: collection,
             modelsDirectory: models.flatMap { fileManager.fileExists(atPath: $0.path(percentEncoded: false)) ? $0 : nil },
             seedPackage: seed,
-            isUITest: isUITest
+            isUITest: isUITest,
+            // UI tests must never read or write the user's iCloud settings.
+            sharing: isUITest ? .thisDevice : SharingScope.ofBuild(bundle)
         )
+    }
+
+    /// Where settings shared across devices live: iCloud, or (ad-hoc signed Debug builds,
+    /// UI tests) a suite on this Mac. UI tests start from an empty one.
+    func makeSharedStore() -> any SettingsStore {
+        switch sharing {
+        case .iCloud:
+            return NSUbiquitousKeyValueStore.default
+        case .thisDevice:
+            let name = isUITest ? "com.shekhirin.mata.uitest.shared" : "com.shekhirin.mata.shared"
+            let suite = UserDefaults(suiteName: name) ?? .standard
+            if isUITest { suite.removePersistentDomain(forName: name) }
+            return suite
+        }
     }
 }
 

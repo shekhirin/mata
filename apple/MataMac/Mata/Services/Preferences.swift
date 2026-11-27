@@ -1,18 +1,18 @@
 import Foundation
 import MataUI
 
-/// User preferences persisted in `UserDefaults`. Secrets (the sync host key) live in the
-/// Keychain instead; see `KeychainStore`.
+/// User preferences persisted in `UserDefaults`. Theme, scheduler and answer buttons are
+/// mirrored to the user's other devices by `SharedSettings`; the sync account and its host
+/// key live there and in `KeychainStore`.
 @MainActor
 @Observable
 final class Preferences {
-    private let defaults: UserDefaults
+    /// Also where `SharedSettings` mirrors theme, scheduler and answer buttons.
+    let defaults: UserDefaults
 
     var theme: Appearance { didSet { defaults.set(theme.rawValue, forKey: Key.theme) } }
     var scheduler: SchedulingMode { didSet { defaults.set(scheduler.rawValue, forKey: Key.scheduler) } }
     var answerButtons: AnswerButtons { didSet { defaults.set(answerButtons.rawValue, forKey: Key.answerButtons) } }
-    var syncEndpoint: String { didSet { defaults.set(syncEndpoint, forKey: Key.syncEndpoint) } }
-    var syncUsername: String { didSet { defaults.set(syncUsername, forKey: Key.syncUsername) } }
     var syncMedia: Bool { didSet { defaults.set(syncMedia, forKey: Key.syncMedia) } }
     var ankiConnectEnabled: Bool { didSet { defaults.set(ankiConnectEnabled, forKey: Key.ankiConnectEnabled) } }
     var ankiConnectPort: Int { didSet { defaults.set(ankiConnectPort, forKey: Key.ankiConnectPort) } }
@@ -25,12 +25,27 @@ final class Preferences {
         theme = defaults.string(forKey: Key.theme).flatMap(Appearance.init(rawValue:)) ?? .system
         scheduler = defaults.string(forKey: Key.scheduler).flatMap(SchedulingMode.init(rawValue:)) ?? .rwkvInstant
         answerButtons = defaults.string(forKey: Key.answerButtons).flatMap(AnswerButtons.init(rawValue:)) ?? .two
-        syncEndpoint = defaults.string(forKey: Key.syncEndpoint) ?? ""
-        syncUsername = defaults.string(forKey: Key.syncUsername) ?? ""
         syncMedia = defaults.object(forKey: Key.syncMedia) as? Bool ?? true
         ankiConnectEnabled = defaults.object(forKey: Key.ankiConnectEnabled) as? Bool ?? true
         ankiConnectPort = defaults.object(forKey: Key.ankiConnectPort) as? Int ?? AnkiConnectConfiguration.defaultPort
         ankiConnectAllowedOrigins = defaults.stringArray(forKey: Key.ankiConnectAllowedOrigins) ?? []
+    }
+
+    /// Re-reads what `SharedSettings` adopted from another device into `defaults`.
+    func reloadShared() {
+        let theme = defaults.string(forKey: Key.theme).flatMap(Appearance.init(rawValue:)) ?? .system
+        let scheduler = defaults.string(forKey: Key.scheduler).flatMap(SchedulingMode.init(rawValue:)) ?? .rwkvInstant
+        let answerButtons = defaults.string(forKey: Key.answerButtons).flatMap(AnswerButtons.init(rawValue:)) ?? .two
+        // Assign only changes: each write re-publishes through the mirror.
+        if theme != self.theme { self.theme = theme }
+        if scheduler != self.scheduler { self.scheduler = scheduler }
+        if answerButtons != self.answerButtons { self.answerButtons = answerButtons }
+    }
+
+    /// Where the sync account lived before it was shared (`SharedSettings.syncAccount`).
+    func dropLegacySyncAccount() {
+        defaults.removeObject(forKey: "sync.endpoint")
+        defaults.removeObject(forKey: "sync.username")
     }
 
     var ankiConnect: AnkiConnectConfiguration {
@@ -45,8 +60,6 @@ final class Preferences {
         static let theme = "theme"
         static let scheduler = "scheduler"
         static let answerButtons = "answerButtons"
-        static let syncEndpoint = "sync.endpoint"
-        static let syncUsername = "sync.username"
         static let syncMedia = "sync.media"
         static let ankiConnectEnabled = "ankiConnect.enabled"
         static let ankiConnectPort = "ankiConnect.port"

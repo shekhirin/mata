@@ -47,4 +47,7 @@ the app, and therefore the server, running after the last window closes.
 App Sandbox with `network.server` (AnkiConnect), `network.client` (sync, AnkiConnect
 media URLs) and `files.user-selected.read-only` (importing picked or dropped packages).
 The collection lives in the container's Application Support; the sync host key is kept
-in the Keychain (the password is never stored).
+in the Keychain (the password is never stored): iCloud Keychain in Release, which also
+adds iCloud key-value storage for settings (see
+[Settings across devices](../README.md#settings-across-devices)), the file-based login
+keychain in ad-hoc signed Debug builds.

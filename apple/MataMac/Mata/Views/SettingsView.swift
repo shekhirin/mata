@@ -55,12 +55,20 @@ struct SyncSettingsView: View {
     var body: some View {
         @Bindable var preferences = model.preferences
         Form {
-            if model.isLoggedIn {
-                LabeledContent("Server", value: model.preferences.syncEndpoint)
-                LabeledContent("Account", value: model.preferences.syncUsername)
+            if model.isLoggedIn, let account = model.syncAccount {
+                LabeledContent("Server", value: account.endpoint.absoluteString)
+                LabeledContent("Account", value: account.username)
                 Toggle("Sync media", isOn: $preferences.syncMedia)
                 Button("Log Out") { model.logOut() }
             } else {
+                if let account = model.syncAccount {
+                    Text("Signed in as \(account.username) on another device; waiting for iCloud Keychain to bring the key, or log in again.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let problem = model.accountProblem {
+                    Text(problem).font(.caption).foregroundStyle(.red)
+                }
                 TextField("Server URL", text: $endpoint, prompt: Text(AppModel.ankiWebSyncEndpoint))
                 TextField("Username", text: $username)
                 SecureField("Password", text: $password)
@@ -74,8 +82,8 @@ struct SyncSettingsView: View {
         .formStyle(.grouped)
         .onAppear {
             // Upstream Anki's default; self-hosted servers replace it.
-            endpoint = model.preferences.syncEndpoint.isEmpty ? AppModel.ankiWebSyncEndpoint : model.preferences.syncEndpoint
-            username = model.preferences.syncUsername
+            endpoint = model.syncAccount?.endpoint.absoluteString ?? AppModel.ankiWebSyncEndpoint
+            username = model.syncAccount?.username ?? ""
         }
     }
 
@@ -85,7 +93,9 @@ struct SyncSettingsView: View {
         do {
             try await model.logIn(endpoint: endpoint, username: username, password: password)
             password = ""
-            message = "Logged in. The host key is stored in your Keychain."
+            message = model.shared?.scope == .iCloud
+                ? "Logged in. Your other devices sign in through iCloud Keychain."
+                : "Logged in. The host key is stored in your Keychain."
         } catch {
             message = AppModel.describe(error)
         }

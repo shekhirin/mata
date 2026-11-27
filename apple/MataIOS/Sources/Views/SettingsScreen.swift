@@ -97,6 +97,18 @@ private struct SyncAccountView: View {
                 AnkiWebAttribution()
             }
         } else {
+            if let account = app.syncAccount {
+                Text("Signed in as \(account.username) on another device; waiting for iCloud Keychain to bring the key, or log in again.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .onAppear {
+                        server = account.endpoint.absoluteString
+                        username = account.username
+                    }
+            }
+            if let problem = app.accountProblem {
+                Text(problem).font(.footnote).foregroundStyle(.red)
+            }
             TextField("Server", text: $server, prompt: Text(AppModel.ankiWebSyncEndpoint))
                 .textContentType(.URL)
                 .keyboardType(.URL)

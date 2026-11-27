@@ -31,6 +31,8 @@ struct MataApp: App {
                             guard phase == .active else { return }
                             Task { await app.refreshTimeZone() }
                             Task { await app.sync?.resumeIfInterrupted() }
+                            // The host key may have arrived through iCloud Keychain meanwhile.
+                            if !app.isLoggedIn { Task { await app.restoreSyncAccount() } }
                         }
                 } else {
                     ContentUnavailableView("Mata cannot start", systemImage: "exclamationmark.triangle", description: Text(launchError ?? ""))

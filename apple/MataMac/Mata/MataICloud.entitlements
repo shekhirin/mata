@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- App Sandbox: the collection lives in the app container. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- Embedded AnkiConnect listens on 127.0.0.1:8765 for Yomitan and other extensions. -->
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<!-- Anki Sync v11 / media sync, and AnkiConnect storeMediaFile `url` downloads. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- Importing .apkg/.colpkg the user picks in the open panel or drops on the window. -->
+	<key>com.apple.security.files.user-selected.read-only</key>
+	<true/>
+	<!-- Settings that follow the user (SharedSettings), shared with the iOS app: both are
+	     com.shekhirin.mata. Release only: ad-hoc signed Debug builds cannot carry it. -->
+	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
+	<string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>
+</dict>
+</plist>

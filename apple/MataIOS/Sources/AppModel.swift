@@ -34,8 +34,11 @@ final class AppModel {
     private(set) var state: State = .launching
     private(set) var schedulerChoice: SchedulerChoice
     private(set) var modelStatus: ModelStatus = .notNeeded
-    private(set) var syncEndpoint: URL?
+    /// The shared sync account, also when its host key has not reached this device yet.
+    private(set) var syncAccount: SyncAccount?
     private(set) var isLoggedIn = false
+    /// Why the shared sync account could not be read.
+    private(set) var accountProblem: String?
     var lastImport: ImportResult?
     /// Bumped after imports, sync and edits so deck lists reload.
     private(set) var collectionVersion = 0
@@ -44,25 +47,28 @@ final class AppModel {
     private(set) var rendering: RenderingSettings?
 
     let configuration: LaunchConfiguration
+    /// Settings that follow the user to their other devices.
+    let shared: SharedSettings
     private let keychain: KeychainStore
     private let models: ModelLocator
 
-    private static let endpointKey = "syncEndpoint"
     /// AnkiWeb's sync entry point, upstream Anki's default. AnkiWeb then redirects each
     /// account to its own sync host, which `adoptMovedSyncEndpoint` persists.
     nonisolated static let ankiWebSyncEndpoint = "https://sync.ankiweb.net/"
 
     init(
         configuration: LaunchConfiguration,
-        keychain: KeychainStore = KeychainStore(service: "com.shekhirin.mata.sync"),
+        keychain: KeychainStore? = nil,
         models: ModelLocator = .bundled
     ) {
         self.configuration = configuration
-        self.keychain = keychain
+        self.shared = SharedSettings(store: configuration.sharedStore, scope: configuration.sharing)
+        self.keychain = keychain ?? KeychainStore(scope: configuration.sharing)
         self.models = models
         self.schedulerChoice = SchedulerChoice.stored(in: configuration.defaults)
-        self.syncEndpoint = configuration.defaults.url(forKey: Self.endpointKey)
     }
+
+    var syncEndpoint: URL? { syncAccount?.endpoint }
 
     var client: MataCoreFFIClient? {
         if case .ready(let client) = state { return client }
@@ -76,16 +82,24 @@ final class AppModel {
         do {
             let client = try await MataCoreFFIClient.open(directory: configuration.collectionDirectory)
             state = .ready(client)
-            let rendering = RenderingSettings(client: client)
+            dropLegacyCredentials()
+            shared.mirrorPreferences(into: configuration.defaults)
+            schedulerChoice = SchedulerChoice.stored(in: configuration.defaults)
+            let rendering = RenderingSettings(client: client, shared: shared)
             self.rendering = rendering
             await rendering.load()
             refreshVocabModels()
+            shared.start { [weak self] changed in
+                Task { await self?.sharedSettingsChanged(changed) }
+            }
             sync = SyncCoordinator(client: client, background: .application) { [weak self] in
                 await self?.adoptMovedSyncEndpoint()
+                // A sync can bring notetypes another device chose a rendering for.
+                await self?.rendering?.load()
                 self?.collectionChanged()
             }
             await applyScheduler(schedulerChoice, client: client)
-            await restoreSyncAccount(client: client)
+            await restoreSyncAccount()
             await refreshWidgets()
             if let fixture = configuration.fixturePackage {
                 await importPackage(data: fixture, filename: "fixture.apkg")
@@ -194,6 +208,7 @@ final class AppModel {
                 message: "Imported \(summary.notes) notes, \(summary.cards) cards, \(summary.mediaFiles) media files.",
                 succeeded: true
             )
+            await rendering?.load()
             collectionChanged()
         } catch {
             lastImport = ImportResult(filename: filename, message: SyncCoordinator.describe(error), succeeded: false)
@@ -213,17 +228,62 @@ final class AppModel {
         }
     }
 
+    // MARK: Shared settings
+
+    /// Applies what another device changed. Theme and answer buttons need nothing here:
+    /// the mirror writes them to `UserDefaults`, which `@AppStorage` observes.
+    private func sharedSettingsChanged(_ changed: Set<SharedSetting>) async {
+        guard let client else { return }
+        if changed.contains(.scheduler) {
+            let choice = SchedulerChoice.stored(in: configuration.defaults)
+            if choice != schedulerChoice {
+                schedulerChoice = choice
+                await applyScheduler(choice, client: client)
+                collectionChanged()
+            }
+        }
+        if changed.contains(.syncAccount) {
+            await restoreSyncAccount()
+        }
+        if changed.contains(where: { if case .notetypeHTML = $0 { true } else { false } }) {
+            await rendering?.load()
+        }
+    }
+
+    /// Host keys from before sharing: iOS kept them per endpoint on this device only, and
+    /// without a username they cannot be moved. Signing in once signs in every device.
+    private func dropLegacyCredentials() {
+        guard configuration.sharing == .iCloud else { return }
+        try? KeychainStore(service: keychain.service, scope: .thisDevice).deleteAll()
+        configuration.defaults.removeObject(forKey: "syncEndpoint")
+    }
+
     // MARK: Sync account
 
-    private func restoreSyncAccount(client: MataCoreFFIClient) async {
-        guard let endpoint = syncEndpoint,
-              let key = try? keychain.read(account: endpoint.absoluteString)
-        else {
+    /// Signs in with the shared account once its host key is here. iCloud Keychain and
+    /// iCloud key-value storage sync independently, so the account can arrive first; the
+    /// next foreground or keychain-carrying change retries.
+    func restoreSyncAccount() async {
+        guard let client else { return }
+        do {
+            guard case .signedIn(let account)? = try shared.syncAccount() else {
+                syncAccount = nil
+                isLoggedIn = false
+                return
+            }
+            syncAccount = account
+            guard let key = try keychain.read(account: account.username) else {
+                isLoggedIn = false
+                return
+            }
+            await client.configureSync(endpoint: account.endpoint, hostKey: key)
+            accountProblem = nil
+            isLoggedIn = true
+        } catch {
+            syncAccount = nil
             isLoggedIn = false
-            return
+            accountProblem = SyncCoordinator.describe(error)
         }
-        await client.configureSync(endpoint: endpoint, hostKey: key)
-        isLoggedIn = true
     }
 
     /// Exchanges the password for a host key and keeps only the key (Keychain).
@@ -234,41 +294,38 @@ final class AppModel {
         }
         try await client.login(endpoint: endpoint, username: username, password: password)
         guard let key = await client.hostKey else { throw MataCoreError.sync("login returned no host key") }
-        if let previous = syncEndpoint, previous != endpoint {
-            try? keychain.delete(account: previous.absoluteString)
+        if let previous = syncAccount, previous.username != username {
+            try? keychain.delete(account: previous.username)
         }
-        try keychain.write(key, account: endpoint.absoluteString)
-        configuration.defaults.set(endpoint, forKey: Self.endpointKey)
-        syncEndpoint = endpoint
+        try keychain.write(key, account: username)
+        let account = SyncAccount(endpoint: endpoint, username: username)
+        try shared.setSyncAccount(.signedIn(account))
+        syncAccount = account
+        accountProblem = nil
         isLoggedIn = true
     }
 
     /// AnkiWeb moves an account to its sync host by answering `meta` with a redirect; the
-    /// core follows it and reports the new endpoint. Keep using it from now on, moving the
-    /// host key with it (the Keychain entry is keyed by endpoint).
+    /// core follows it and reports the new endpoint. Keep using it from now on, on every
+    /// device (the host key is keyed by username, so it stays put).
     func adoptMovedSyncEndpoint() async {
-        guard let client, let current = syncEndpoint, let moved = await client.syncEndpoint else { return }
-        if (try? Self.moveSyncAccount(from: current, to: moved, keychain: keychain, defaults: configuration.defaults)) == true {
-            syncEndpoint = moved
+        guard let client, var account = syncAccount, let moved = await client.syncEndpoint,
+              moved != account.endpoint
+        else { return }
+        account.endpoint = moved
+        // On failure the old endpoint stays; the next sync is simply redirected again.
+        if (try? shared.setSyncAccount(.signedIn(account))) != nil {
+            syncAccount = account
         }
     }
 
-    /// Returns whether the account moved. On failure the old endpoint stays; the next sync is
-    /// simply redirected again.
-    static func moveSyncAccount(from current: URL, to moved: URL, keychain: KeychainStore, defaults: UserDefaults) throws -> Bool {
-        guard moved != current, let key = try keychain.read(account: current.absoluteString) else { return false }
-        try keychain.write(key, account: moved.absoluteString)
-        try? keychain.delete(account: current.absoluteString)
-        defaults.set(moved, forKey: endpointKey)
-        return true
-    }
-
+    /// Signs out every device: the host key and the account are both shared.
     func logout() {
-        if let endpoint = syncEndpoint {
-            try? keychain.delete(account: endpoint.absoluteString)
+        if let account = syncAccount {
+            try? keychain.delete(account: account.username)
         }
-        configuration.defaults.removeObject(forKey: Self.endpointKey)
-        syncEndpoint = nil
+        try? shared.setSyncAccount(.signedOut)
+        syncAccount = nil
         isLoggedIn = false
         // The client keeps the key in memory until relaunch; reopening is not worth it
         // because sync is only reachable from the UI while logged in.

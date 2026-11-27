@@ -12,20 +12,30 @@ import Testing
         return try Data(contentsOf: url)
     }
 
-    static func makeModel(models: ModelLocator, defaults: UserDefaults? = nil) throws -> (AppModel, URL) {
+    static func suite() -> UserDefaults {
+        UserDefaults(suiteName: "mata-tests-\(UUID().uuidString)")!
+    }
+
+    static func testKeychain() -> KeychainStore {
+        KeychainStore(service: "com.shekhirin.mata.tests.\(UUID().uuidString)", scope: .thisDevice)
+    }
+
+    static func makeModel(
+        models: ModelLocator,
+        defaults: UserDefaults? = nil,
+        sharedStore: UserDefaults? = nil,
+        keychain: KeychainStore? = nil
+    ) throws -> (AppModel, URL) {
         let dir = FileManager.default.temporaryDirectory.appending(path: "mata-tests-\(UUID().uuidString)")
-        let suite = "mata-tests-\(UUID().uuidString)"
         let configuration = LaunchConfiguration(
             collectionDirectory: dir,
             isUITest: false,
             fixturePackage: nil,
-            defaults: defaults ?? UserDefaults(suiteName: suite)!
+            defaults: defaults ?? suite(),
+            sharing: .thisDevice,
+            sharedStore: sharedStore ?? suite()
         )
-        let model = AppModel(
-            configuration: configuration,
-            keychain: KeychainStore(service: "com.shekhirin.mata.tests.\(UUID().uuidString)"),
-            models: models
-        )
+        let model = AppModel(configuration: configuration, keychain: keychain ?? testKeychain(), models: models)
         return (model, dir)
     }
 
@@ -114,6 +124,69 @@ import Testing
         }
         #expect(!app.isLoggedIn)
     }
+    /// Another device's writes land in the shared store and arrive as iCloud's notification.
+    static func remoteWrite(_ store: UserDefaults, _ values: [String: Any]) {
+        for (key, value) in values { store.set(value, forKey: key) }
+        NotificationCenter.default.post(
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: store,
+            userInfo: [NSUbiquitousKeyValueStoreChangedKeysKey: Array(values.keys)]
+        )
+    }
+
+    @MainActor static func eventually(_ condition: @MainActor () -> Bool) async {
+        for _ in 0..<1_000 where !condition() { await Task.yield() }
+    }
+
+    @Test func accountFromAnotherDeviceSignsInOnceItsKeyArrives() async throws {
+        let store = Self.suite(), keychain = Self.testKeychain()
+        defer { try? keychain.deleteAll() }
+        let account = SyncAccount(endpoint: try #require(URL(string: "https://sync7.ankiweb.net/")), username: "me@example.com")
+        let elsewhere = SharedSettings(store: store, scope: .thisDevice)
+        try elsewhere.setSyncAccount(.signedIn(account))
+        let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil), sharedStore: store, keychain: keychain)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await app.launch()
+        // iCloud Keychain has not delivered the host key yet.
+        #expect(app.syncAccount == account)
+        #expect(!app.isLoggedIn)
+
+        try keychain.write("hkey", account: account.username)
+        await app.restoreSyncAccount()
+        #expect(app.isLoggedIn)
+        #expect(app.syncEndpoint == account.endpoint)
+
+        // Signing out on this device signs out the others.
+        app.logout()
+        #expect(try elsewhere.syncAccount() == .signedOut)
+        #expect(try keychain.read(account: account.username) == nil)
+    }
+
+    @Test func signOutAndSchedulerFromAnotherDeviceApply() async throws {
+        let store = Self.suite(), keychain = Self.testKeychain()
+        defer { try? keychain.deleteAll() }
+        let account = SyncAccount(endpoint: try #require(URL(string: "https://sync.ankiweb.net/")), username: "me")
+        try SharedSettings(store: store, scope: .thisDevice).setSyncAccount(.signedIn(account))
+        try keychain.write("hkey", account: account.username)
+        let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil), sharedStore: store, keychain: keychain)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await app.launch()
+        #expect(app.isLoggedIn)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        Self.remoteWrite(store, [
+            SharedSetting.syncAccount.key: try encoder.encode(SyncAccountState.signedOut),
+            SharedSetting.scheduler.key: SchedulerChoice.fsrs.rawValue,
+        ])
+        await Self.eventually { !app.isLoggedIn && app.schedulerChoice == .fsrs }
+
+        #expect(!app.isLoggedIn)
+        #expect(app.syncAccount == nil)
+        #expect(app.schedulerChoice == .fsrs)
+        #expect(app.modelStatus == .notNeeded)
+    }
 }
 
 @Suite struct SupportTests {
@@ -142,33 +215,22 @@ import Testing
         #expect(SchedulerChoice.fsrs.modelName == nil)
     }
 
-    @Test func keychainRoundTrip() throws {
-        let store = KeychainStore(service: "com.shekhirin.mata.tests.\(UUID().uuidString)")
-        #expect(try store.read(account: "https://a") == nil)
-        try store.write("key1", account: "https://a")
-        try store.write("key2", account: "https://a")
-        #expect(try store.read(account: "https://a") == "key2")
-        try store.delete(account: "https://a")
-        #expect(try store.read(account: "https://a") == nil)
-        try store.delete(account: "https://a")
-    }
-
-    @MainActor
-    @Test func movedSyncEndpointCarriesTheHostKey() throws {
-        let store = KeychainStore(service: "com.shekhirin.mata.tests.\(UUID().uuidString)")
-        let defaults = UserDefaults(suiteName: "mata-tests-\(UUID().uuidString)")!
-        let entry = try #require(URL(string: "https://sync.ankiweb.net/"))
-        let home = try #require(URL(string: "https://sync7.ankiweb.net/"))
-        try store.write("hkey", account: entry.absoluteString)
-        defer { try? store.delete(account: home.absoluteString) }
-
-        #expect(try AppModel.moveSyncAccount(from: entry, to: entry, keychain: store, defaults: defaults) == false)
-        #expect(try AppModel.moveSyncAccount(from: entry, to: home, keychain: store, defaults: defaults))
-        #expect(try store.read(account: home.absoluteString) == "hkey")
-        #expect(try store.read(account: entry.absoluteString) == nil)
-        #expect(defaults.url(forKey: "syncEndpoint") == home)
-        // Nothing to move without a stored key.
-        #expect(try AppModel.moveSyncAccount(from: entry, to: home, keychain: store, defaults: defaults) == false)
+    @Test(arguments: [SharingScope.thisDevice, .iCloud])
+    func keychainRoundTrip(scope: SharingScope) throws {
+        let store = KeychainStore(service: "com.shekhirin.mata.tests.\(UUID().uuidString)", scope: scope)
+        #expect(try store.read(account: "me") == nil)
+        try store.write("key1", account: "me")
+        try store.write("key2", account: "me")
+        #expect(try store.read(account: "me") == "key2")
+        // Scopes are separate items: a device-only key is not the shared one.
+        let other = KeychainStore(service: store.service, scope: scope == .iCloud ? .thisDevice : .iCloud)
+        #expect(try other.read(account: "me") == nil)
+        try store.delete(account: "me")
+        #expect(try store.read(account: "me") == nil)
+        try store.delete(account: "me")
+        try store.write("key3", account: "you")
+        try store.deleteAll()
+        #expect(try store.read(account: "you") == nil)
     }
 
     @Test func modelLocatorRequiresManifest() throws {

@@ -55,6 +55,7 @@ targets:
         PRODUCT_NAME: Mata
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: Mata.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
       configs:
         # Shipped builds must carry the RWKV models; a silent FSRS fallback would
@@ -71,6 +72,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # Only HTTPS via the OS (URLSession) — exempt from export documentation.
         ITSAppUsesNonExemptEncryption: false
+        # Every iOS build carries the iCloud entitlements (Mata.entitlements).
+        MataSharesThroughICloud: "YES"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]

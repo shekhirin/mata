@@ -64,6 +64,25 @@ import MataUI
         #expect(second.ankiConnect == AnkiConnectConfiguration(enabled: true, port: 9000, allowedOrigins: ["chrome-extension://abc"]))
         #expect(second.theme == .dark)
     }
+
+    @Test func reloadsWhatAnotherDeviceChose() {
+        let defaults = freshDefaults()
+        let store = freshDefaults()
+        store.set("dark", forKey: SharedSetting.theme.key)
+        store.set("fsrs", forKey: SharedSetting.scheduler.key)
+        let preferences = Preferences(defaults: defaults)
+        let shared = SharedSettings(store: store, scope: .thisDevice)
+
+        shared.mirrorPreferences(into: preferences.defaults)
+        preferences.reloadShared()
+
+        #expect(preferences.theme == .dark)
+        #expect(preferences.scheduler == .fsrs)
+        #expect(preferences.answerButtons == .two)
+        // Choosing here publishes it for the other devices.
+        preferences.answerButtons = .four
+        #expect(store.string(forKey: SharedSetting.answerButtons.key) == "four")
+    }
 }
 
 @MainActor

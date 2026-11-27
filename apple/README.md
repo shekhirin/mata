@@ -43,6 +43,25 @@ a missing model a build error.
 it with `/Library/Developer/CommandLineTools/usr/bin/python3 apple/MataIOS/scripts/make-uitest-fixture.py`
 from the repo root inside `nix develop` (the e2e driver builds with the Nix toolchain).
 
+## Settings across devices
+
+`SharedSettings` (MataUI) mirrors what should follow the user to their other devices
+through iCloud key-value storage: theme, answer buttons, scheduler, the vocab card
+toggles, the sync account
+(server and username), and each note type's native/HTML choice (one key per note type,
+keyed by its Anki ID, applied once Anki sync brings the note type). The sync host key
+travels through iCloud Keychain (`KeychainStore`, service `com.shekhirin.mata.sync`,
+keyed by username), so logging in on one device logs in the others, and logging out
+logs out all of them. AnkiConnect, media-sync and everything in `mata_state.db` besides
+the note type choices (RWKV states, undo, sync cursors) stay per device. The cards
+themselves still sync through Anki Sync (AnkiWeb or `mata-server`).
+
+Both apps share one store because they share the bundle ID. iOS builds always carry the
+`com.apple.developer.ubiquity-kvstore-identifier` entitlement (`MataIOS/Mata.entitlements`);
+macOS carries it in Release only (`MataMac/Mata/MataICloud.entitlements`), because ad-hoc
+signed Debug builds cannot. Info.plist `MataSharesThroughICloud` follows the same build
+configuration, and builds without it, plus UI tests, keep these settings on the device.
+
 ### TestFlight
 
 App Store Connect app "Mata SRS" (`6839800448`, `com.shekhirin.mata`, team `V3LZ43EQTP`)
@@ -71,6 +90,7 @@ asc profiles create --name "Mata macOS App Store" --profile-type MAC_APP_STORE \
   --bundle N23VWZJ3PL --certificate <CERT_ID>
 asc profiles download --id <PROFILE_ID> --output output/mata-mac.provisionprofile
 asc profiles local install --path output/mata-mac.provisionprofile
+asc bundle-ids capabilities add --bundle N23VWZJ3PL --capability ICLOUD   # once; then recreate both profiles
 asc certificates create --certificate-type MAC_INSTALLER_DISTRIBUTION --generate-csr \
   --key-out output/signing/mac-installer.key --csr-out output/signing/mac-installer.csr
 # then import the key and the downloaded certificate into the login keychain

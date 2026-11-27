@@ -56,6 +56,8 @@ targets:
         # Shared with the iOS app: one App Store Connect record ("Mata SRS"), one TestFlight group.
         PRODUCT_BUNDLE_IDENTIFIER: com.shekhirin.mata
         CODE_SIGN_ENTITLEMENTS: Mata/Mata.entitlements
+        # Info.plist MataSharesThroughICloud; YES only where the iCloud entitlements are.
+        MATA_ICLOUD: "NO"
         ENABLE_HARDENED_RUNTIME: YES
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.education
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -67,6 +69,8 @@ targets:
         Release:
           MATA_REQUIRE_RWKV_MODELS: "1"
           PROVISIONING_PROFILE_SPECIFIER: "Mata macOS App Store"
+          CODE_SIGN_ENTITLEMENTS: Mata/MataICloud.entitlements
+          MATA_ICLOUD: "YES"
     info:
       path: Mata/Info.plist
       properties:
@@ -76,6 +80,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # Only HTTPS via the OS (URLSession) — exempt from export documentation.
         ITSAppUsesNonExemptEncryption: false
+        MataSharesThroughICloud: $(MATA_ICLOUD)
         LSApplicationCategoryType: public.app-category.education
         NSHumanReadableCopyright: ""
         CFBundleDocumentTypes:
