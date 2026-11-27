@@ -56,5 +56,7 @@ pub use sync_support::{
     extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
     mark_modified, mark_synced_as_server, record_graves, replace_from_sqlite_bytes,
 };
-pub use template::{RenderContext, TEMPLATE_DEPTH_MAX, TEMPLATE_OUTPUT_BYTES_MAX, render_template};
+pub use template::{
+    RenderContext, SpecialFields, TEMPLATE_DEPTH_MAX, TEMPLATE_OUTPUT_BYTES_MAX, card_field_map, render_template,
+};
 pub use timing::sched_days_elapsed;

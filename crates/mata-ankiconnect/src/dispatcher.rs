@@ -4,8 +4,8 @@ use mata_core::schema_proto::{NotetypeConfig, decode_notetype_config, encode_not
 use mata_core::sync_support::{CollectionChanges, apply_changes, extract_changes_since_usn};
 use mata_core::{
     Clock, Collection, DuplicateScope, MediaStore, NewNote, NotetypeRecord, NotetypeRows,
-    PACKAGE_SQLITE_BYTES_MAX, RenderContext, Rng, TemplateSpec, import_apkg_bytes,
-    notetype_to_schema11, render_template,
+    PACKAGE_SQLITE_BYTES_MAX, RenderContext, Rng, SpecialFields, TemplateSpec, card_field_map,
+    import_apkg_bytes, notetype_to_schema11, render_template,
 };
 use serde_json::{Value, json};
 
@@ -1193,13 +1193,9 @@ fn handle_cards_info(col: &Collection, params: Option<&Value>) -> Result<Value, 
             .unwrap_or_else(|| "Default".to_string());
 
         let fields_info = build_fields_info(&notetype, &note.fields);
-        let mut render_fields = BTreeMap::new();
-        for (idx, name) in notetype.fields.iter().enumerate() {
-            render_fields.insert(
-                name.clone(),
-                note.fields.get(idx).cloned().unwrap_or_default(),
-            );
-        }
+        // Templates see the original deck of a card in a filtered deck, as upstream.
+        let render_deck_id = if card.odid != 0 { card.odid } else { card.deck_id };
+        let render_deck_name = col.get_deck(render_deck_id)?.map(|d| d.name);
 
         let template_spec = usize::try_from(card.ord)
             .ok()
@@ -1213,6 +1209,18 @@ fn handle_cards_info(col: &Collection, params: Option<&Value>) -> Result<Value, 
 
         let (template_name, question, answer) = match template_spec {
             Some(tpl) => {
+                let render_fields = card_field_map(
+                    &notetype.fields,
+                    &note.fields,
+                    &SpecialFields {
+                        tags: &note.tags,
+                        notetype_name: &notetype.name,
+                        deck_name: render_deck_name.as_deref(),
+                        template_name: &tpl.name,
+                        card_id: card.id,
+                        card_flags: card.flags,
+                    },
+                );
                 let q = render_template(
                     &tpl.qfmt,
                     &RenderContext {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use mata_core::schema_proto::{NotetypeConfig, decode_notetype_config};
 use mata_core::{
     Clock, Collection, DeterministicRng, FsMediaStore, MediaStore, NewNote, RenderContext,
-    extract_changes_since_usn, import_apkg_bytes, render_template,
+    SpecialFields, card_field_map, extract_changes_since_usn, import_apkg_bytes, render_template,
 };
 
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
@@ -601,12 +601,20 @@ pub(crate) fn render_card(state: &mut State, card_id: i64) -> FfiResult<Rendered
         None
     };
 
-    let fields: BTreeMap<String, String> = notetype
-        .fields
-        .iter()
-        .cloned()
-        .zip(note.fields.iter().cloned())
-        .collect();
+    let deck_id = if card.odid != 0 { card.odid } else { card.deck_id };
+    let deck_name = state.col.get_deck(deck_id)?.map(|deck| deck.name);
+    let fields = card_field_map(
+        &notetype.fields,
+        &note.fields,
+        &SpecialFields {
+            tags: &note.tags,
+            notetype_name: &notetype.name,
+            deck_name: deck_name.as_deref(),
+            template_name: &template.name,
+            card_id,
+            card_flags: card.flags,
+        },
+    );
     let question = render_template(
         &template.qfmt,
         &RenderContext {

@@ -976,6 +976,52 @@ async fn ankiconnect_shares_the_collection_worker() -> Result<(), MataFfiError> 
     Ok(())
 }
 
+/// Lapis' back template prints `{{Tags}}`; special fields must render, not fail the card.
+#[tokio::test]
+async fn templates_render_special_fields() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("special-fields");
+    let (col, _) = open(&dir)?;
+    let server = col.start_anki_connect(
+        AnkiConnectSettings {
+            bind_address: "127.0.0.1:0".to_string(),
+            api_key: None,
+            allowed_origins: vec![],
+        },
+        None,
+    )?;
+    let addr = server.bound_address();
+    let created = tokio::task::spawn_blocking(move || {
+        post(
+            &addr,
+            r#"{"action":"createModel","version":6,"params":{"modelName":"Mining","inOrderFields":["Word"],"cardTemplates":[{"Name":"Recognition","Front":"{{Word}}","Back":"{{Tags}}|{{Type}}|{{Deck}}|{{Subdeck}}|{{Card}}|{{CardFlag}}"}]}}"#,
+        )
+    })
+    .await
+    .map_err(|e| MataFfiError::unavailable(e.to_string()))?
+    .map_err(MataFfiError::from)?;
+    assert!(created["error"].is_null(), "{created}");
+    server.stop().await?;
+
+    let deck = col.create_deck("日本語::Mining".to_string()).await?;
+    let mining = notetype_id(&col, "Mining").await?;
+    let note = col
+        .add_note(NewNoteInput {
+            deck_id: deck,
+            notetype_id: mining,
+            fields: vec!["読書".to_string()],
+            tags: vec!["n5".to_string(), "noun".to_string()],
+            allow_duplicate: false,
+        })
+        .await?;
+    let rendered = col.render_card(note.card_ids[0]).await?;
+    assert_eq!(rendered.question_html, "読書");
+    assert_eq!(
+        rendered.answer_html,
+        "n5 noun|Mining|日本語::Mining|Mining|Recognition|flag0"
+    );
+    Ok(())
+}
+
 // ---- AnkiWeb host redirect -------------------------------------------------------------
 
 /// AnkiWeb's behaviour: `meta` sent anywhere but the account's sync host answers 308

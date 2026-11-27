@@ -248,6 +248,49 @@ fn template_is_empty(
     true
 }
 
+/// Card-level values templates can reference as `{{Tags}}`, `{{Deck}}`, etc.
+#[derive(Debug, Clone)]
+pub struct SpecialFields<'a> {
+    pub tags: &'a [String],
+    pub notetype_name: &'a str,
+    /// Human (`::`-separated) name of the card's original deck if it sits in a filtered
+    /// deck, else its deck; `None` when that deck no longer exists.
+    pub deck_name: Option<&'a str>,
+    pub template_name: &'a str,
+    pub card_id: i64,
+    /// Raw `cards.flags` column.
+    pub card_flags: i64,
+}
+
+/// The field map a card renders with: note fields by name, then upstream's special
+/// fields (`add_special_fields`), which a note field of the same name overrides.
+pub fn card_field_map(
+    field_names: &[String],
+    values: &[String],
+    special: &SpecialFields<'_>,
+) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = field_names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.clone(), values.get(idx).cloned().unwrap_or_default()))
+        .collect();
+    let deck = special.deck_name.unwrap_or("(Deck)");
+    let subdeck = deck.rsplit("::").next().unwrap_or(deck);
+    for (key, value) in [
+        ("Tags", special.tags.join(" ")),
+        ("Type", special.notetype_name.to_string()),
+        ("Subdeck", subdeck.to_string()),
+        ("Deck", deck.to_string()),
+        // Upstream formats the raw flags value, so an unflagged card is "flag0".
+        ("CardFlag", format!("flag{}", special.card_flags)),
+        ("Card", special.template_name.to_string()),
+        ("CardID", special.card_id.to_string()),
+    ] {
+        map.entry(key.to_string()).or_insert(value);
+    }
+    map
+}
+
 /// Renders one card face.
 pub fn render_template(template: &str, ctx: &RenderContext<'_>) -> MataResult<String> {
     let nodes = parse(template)?;
@@ -483,6 +526,53 @@ mod tests {
                 reveal_cloze: false,
             },
         )
+    }
+
+    #[test]
+    fn special_fields_render_and_note_fields_win() -> MataResult<()> {
+        let names = ["Front".to_string(), "Card".to_string()];
+        let values = ["a".to_string(), "mine".to_string()];
+        let tags = ["n5".to_string(), "verb".to_string()];
+        let map = card_field_map(
+            &names,
+            &values,
+            &SpecialFields {
+                tags: &tags,
+                notetype_name: "Lapis",
+                deck_name: Some("日本語::Mining"),
+                template_name: "Mining Card",
+                card_id: 42,
+                card_flags: 0,
+            },
+        );
+        let out = render_template(
+            "{{Front}}|{{Tags}}|{{Type}}|{{Deck}}|{{Subdeck}}|{{CardFlag}}|{{Card}}|{{CardID}}|{{#Tags}}t{{/Tags}}",
+            &RenderContext {
+                fields: &map,
+                front_side: None,
+                cloze_ordinal: None,
+                reveal_cloze: false,
+            },
+        )?;
+        assert_eq!(out, "a|n5 verb|Lapis|日本語::Mining|Mining|flag0|mine|42|t");
+
+        let orphan = card_field_map(
+            &[],
+            &[],
+            &SpecialFields {
+                tags: &[],
+                notetype_name: "",
+                deck_name: None,
+                template_name: "",
+                card_id: 1,
+                card_flags: 3,
+            },
+        );
+        assert_eq!(orphan["Deck"], "(Deck)");
+        assert_eq!(orphan["Subdeck"], "(Deck)");
+        assert_eq!(orphan["CardFlag"], "flag3");
+        assert_eq!(orphan["Tags"], "");
+        Ok(())
     }
 
     fn cloze(text: &str, ord: u32, reveal: bool) -> String {
