@@ -17,6 +17,7 @@ pub mod sync_support;
 pub(crate) mod tags;
 pub mod template;
 pub mod timing;
+pub mod vocab;
 
 pub use collection::{
     CardRecord, ChangeToken, Collection, DeckRecord, DeleteNotesReport, DuplicateScope, NewNote, NoteRecord,
