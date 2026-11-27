@@ -182,7 +182,7 @@ fn config_i64(col: &Collection, key: &str, default: i64) -> FfiResult<i64> {
     }
 }
 
-fn rollover_hour(col: &Collection) -> FfiResult<u8> {
+pub(crate) fn rollover_hour(col: &Collection) -> FfiResult<u8> {
     let rollover = config_i64(col, "rollover", DEFAULT_ROLLOVER_HOUR)?;
     u8::try_from(rollover)
         .ok()

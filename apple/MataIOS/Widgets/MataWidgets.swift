@@ -60,8 +60,12 @@ struct ActivityProvider: TimelineProvider {
             completion(Timeline(entries: [entry], policy: .never))
             return
         }
-        let rollover = activity.asOf(now).nextDayStart
-        completion(Timeline(entries: [entry, load(at: rollover)], policy: .atEnd))
+        do {
+            let rollover = try activity.asOf(now, in: .current).nextDayStart(in: .current)
+            completion(Timeline(entries: [entry, load(at: rollover)], policy: .atEnd))
+        } catch {
+            completion(Timeline(entries: [ActivityEntry(date: now, content: .failed(error.localizedDescription))], policy: .never))
+        }
     }
 
     private func load(at date: Date) -> ActivityEntry {
@@ -80,26 +84,34 @@ struct ActivityProvider: TimelineProvider {
 struct HeatmapWidgetView: View {
     var entry: ActivityEntry
 
+    @Environment(\.calendar) private var calendar
+
     var body: some View {
         switch entry.content {
         case .activity(let snapshot):
-            let activity = snapshot.asOf(entry.date)
-            VStack(alignment: .leading, spacing: 8) {
-                ReviewHeatmap(activity: activity)
-                HStack(alignment: .firstTextBaseline) {
-                    Text("\(activity.today) today")
-                    Spacer(minLength: 4)
-                    Text("\(activity.currentStreak)d streak")
-                }
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .lineLimit(1)
+            switch Result(catching: { try snapshot.asOf(entry.date, in: calendar) }) {
+            case .success(let activity): heatmap(activity)
+            case .failure(let error): message(error.localizedDescription)
             }
         case .empty:
             message("Open Mata to see your reviews")
         case .failed(let reason):
             message(reason)
+        }
+    }
+
+    private func heatmap(_ activity: ReviewActivity) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ReviewHeatmap(activity: activity)
+            HStack(alignment: .firstTextBaseline) {
+                Text("\(activity.today) today")
+                Spacer(minLength: 4)
+                Text("\(activity.currentStreak)d streak")
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .lineLimit(1)
         }
     }
 
@@ -118,7 +130,7 @@ extension ReviewActivity {
         let counts = (0..<days).map { day in
             day % 9 == 4 || day % 13 == 7 ? 0 : (day * 37 + day / 7 * 11) % 60
         }
-        return ReviewActivity(todayStart: now, dailyReviews: counts)
+        return ReviewActivity(todayStart: now, rolloverHour: 4, dailyReviews: counts, streakBeforeToday: 0)
     }
 }
 

@@ -90,13 +90,43 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     // MARK: Statistics
 
-    /// Answers on each of the last `days` study days, today last.
-    public func reviewActivity(days: UInt32) async throws -> MataUI.ReviewActivity {
-        let activity = try await mapped { try await collection.reviewActivity(days: days) }
+    /// Answers on each of the last `days` study days, today last, with the streak over the
+    /// whole history. Study days follow `calendar`'s time zone rules, DST changes included.
+    public func reviewActivity(
+        days: UInt32, now: Date = .now, calendar: Calendar = .current
+    ) async throws -> MataUI.ReviewActivity {
+        let days = Int(days)
+        let rolloverHour = Int(try await mapped { try await collection.rolloverHour() })
+        let study = StudyCalendar(calendar: calendar, rolloverHour: rolloverHour)
+        let todayStart = try study.dayStart(containing: now)
+        let window = try await reviewCounts(study, days: days, endingWith: todayStart)
+        var streak = 0
+        var history = window.dropLast()
+        var historyStart = try study.dayStart(todayStart, offsetBy: 1 - days)
+        // Older history in windows of the same size until an unstudied day ends the streak;
+        // every day before the first review is unstudied, so the walk ends.
+        while true {
+            let studied = history.reversed().prefix { $0 > 0 }.count
+            streak += studied
+            if studied < history.count { break }
+            let previous = try study.dayStart(historyStart, offsetBy: -1)
+            history = try await reviewCounts(study, days: days, endingWith: previous)[...]
+            historyStart = try study.dayStart(historyStart, offsetBy: -days)
+        }
         return MataUI.ReviewActivity(
-            todayStart: Date(timeIntervalSince1970: TimeInterval(activity.todayStartSecs)),
-            dailyReviews: activity.dailyReviews.map(Int.init)
+            todayStart: todayStart,
+            rolloverHour: rolloverHour,
+            dailyReviews: window,
+            streakBeforeToday: streak
         )
+    }
+
+    /// Answers on the `days` study days ending with the one starting at `lastStart`.
+    private func reviewCounts(_ study: StudyCalendar, days: Int, endingWith lastStart: Date) async throws -> [Int] {
+        let starts = try (0...days).map { day in
+            Int64(try study.dayStart(lastStart, offsetBy: day + 1 - days).timeIntervalSince1970)
+        }
+        return try await mapped { try await collection.reviewCounts(dayStarts: starts) }.map(Int.init)
     }
 
     // MARK: Decks & notetypes

@@ -2,23 +2,74 @@ import Foundation
 import Testing
 @testable import MataUI
 
+private func utc(_ iso: String) throws -> Date {
+    try Date(iso, strategy: .iso8601)
+}
+
+/// London with a 7am rollover; the clocks went back at 02:00 BST on 2026-10-25.
+private func london() throws -> Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "Europe/London"))
+    return calendar
+}
+
+@Suite struct StudyCalendarTests {
+    @Test func daysStartAtTheLocalRolloverAcrossDST() throws {
+        let study = StudyCalendar(calendar: try london(), rolloverHour: 7)
+        // 07:30 BST belongs to that day, not the one before (as fixed 24-hour days from a
+        // GMT rollover would have it).
+        #expect(try study.dayStart(containing: utc("2026-10-12T06:30:00Z")) == utc("2026-10-12T06:00:00Z"))
+        #expect(try study.dayStart(containing: utc("2026-10-12T05:59:00Z")) == utc("2026-10-11T06:00:00Z"))
+        // The day the clocks went back is 25 hours long.
+        let longDay = try utc("2026-10-24T06:00:00Z")
+        #expect(try study.dayStart(containing: utc("2026-10-25T06:30:00Z")) == longDay)
+        #expect(try study.dayStart(longDay, offsetBy: 1) == utc("2026-10-25T07:00:00Z"))
+        #expect(try study.dayStart(utc("2026-11-27T07:00:00Z"), offsetBy: -46) == utc("2026-10-12T06:00:00Z"))
+        #expect(study.days(from: longDay, to: try utc("2026-10-26T07:00:00Z")) == 2)
+    }
+}
+
 @Suite struct ReviewActivityTests {
     let start = Date(timeIntervalSince1970: 1_700_000_000)
 
-    @Test func laterDaysShiftHistoryAndStartEmpty() {
-        let activity = ReviewActivity(todayStart: start, dailyReviews: [1, 2, 3, 4])
-        #expect(activity.asOf(start + 3_600) == activity)
-        let twoDaysLater = activity.asOf(start + 2 * 86_400 + 60)
+    func activity(_ counts: [Int], streakBeforeToday: Int = 0, todayStart: Date? = nil) -> ReviewActivity {
+        ReviewActivity(
+            todayStart: todayStart ?? start, rolloverHour: 7,
+            dailyReviews: counts, streakBeforeToday: streakBeforeToday
+        )
+    }
+
+    @Test func laterDaysShiftHistoryAndStartEmpty() throws {
+        let calendar = try london()
+        let todayStart = try StudyCalendar(calendar: calendar, rolloverHour: 7).dayStart(containing: start)
+        let snapshot = activity([1, 2, 3, 4], streakBeforeToday: 3, todayStart: todayStart)
+        #expect(try snapshot.asOf(todayStart + 3_600, in: calendar) == snapshot)
+        let twoDaysLater = try snapshot.asOf(todayStart + 2 * 86_400 + 60, in: calendar)
         #expect(twoDaysLater.dailyReviews == [3, 4, 0, 0])
-        #expect(twoDaysLater.todayStart == start + 2 * 86_400)
-        #expect(activity.asOf(start + 30 * 86_400).dailyReviews == [0, 0, 0, 0])
+        #expect(twoDaysLater.todayStart == todayStart + 2 * 86_400)
+        #expect(twoDaysLater.currentStreak == 0)
+        #expect(try snapshot.asOf(todayStart + 30 * 86_400, in: calendar).dailyReviews == [0, 0, 0, 0])
+    }
+
+    @Test func aSnapshotCarriesItsStreakAcrossTheClocksGoingBack() throws {
+        let calendar = try london()
+        let snapshot = activity([5, 2], streakBeforeToday: 700, todayStart: try utc("2026-10-24T06:00:00Z"))
+        // 06:30 GMT on the 25th is still the 24th's study day.
+        #expect(try snapshot.asOf(utc("2026-10-25T06:30:00Z"), in: calendar) == snapshot)
+        let nextDay = try snapshot.asOf(utc("2026-10-25T07:30:00Z"), in: calendar)
+        #expect(nextDay.todayStart == (try utc("2026-10-25T07:00:00Z")))
+        #expect(nextDay.dailyReviews == [2, 0])
+        #expect(nextDay.currentStreak == 701, "today unstudied so far keeps the streak")
+        #expect(try snapshot.nextDayStart(in: calendar) == utc("2026-10-25T07:00:00Z"))
+        let unstudied = activity([5, 0], streakBeforeToday: 700, todayStart: try utc("2026-10-24T06:00:00Z"))
+        #expect(try unstudied.asOf(utc("2026-10-25T07:30:00Z"), in: calendar).currentStreak == 0)
     }
 
     @Test func streakSurvivesAnUnstudiedToday() {
-        #expect(ReviewActivity(todayStart: start, dailyReviews: [5, 0, 2, 3, 1]).currentStreak == 3)
-        #expect(ReviewActivity(todayStart: start, dailyReviews: [5, 0, 2, 3, 0]).currentStreak == 2)
-        #expect(ReviewActivity(todayStart: start, dailyReviews: [5, 0, 0]).currentStreak == 0)
-        #expect(ReviewActivity(todayStart: start, dailyReviews: []).currentStreak == 0)
+        #expect(activity([5, 1], streakBeforeToday: 700).currentStreak == 701)
+        #expect(activity([5, 0], streakBeforeToday: 700).currentStreak == 700)
+        #expect(activity([0], streakBeforeToday: 0).currentStreak == 0)
+        #expect(activity([]).currentStreak == 0)
     }
 
     @Test func storeRoundTrips() throws {
@@ -26,9 +77,9 @@ import Testing
         defer { try? FileManager.default.removeItem(at: url) }
         let store = ReviewActivityStore(url: url)
         #expect(try store.load() == nil)
-        let activity = ReviewActivity(todayStart: start, dailyReviews: [0, 7])
-        try store.save(activity)
-        #expect(try store.load() == activity)
+        let snapshot = activity([0, 7], streakBeforeToday: 12)
+        try store.save(snapshot)
+        #expect(try store.load() == snapshot)
     }
 }
 

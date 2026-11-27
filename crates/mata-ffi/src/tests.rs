@@ -1504,37 +1504,40 @@ async fn next_card_matches_the_separate_calls() -> Result<(), MataFfiError> {
 }
 
 #[tokio::test]
-async fn review_activity_counts_answers_per_study_day() -> Result<(), MataFfiError> {
+async fn review_counts_follow_the_callers_day_starts() -> Result<(), MataFfiError> {
     let dir = TempDir::new("activity");
     let (col, clock) = open(&dir)?;
+    assert_eq!(col.rollover_hour().await?, 4);
     let basic_id = notetype_id(&col, "Basic").await?;
     let mut cards = Vec::new();
     for word in ["一", "二", "三"] {
         cards.extend(col.add_note(basic(1, basic_id, word, "n")).await?.card_ids);
     }
     let session = col.review_session(1, SchedulerKind::Fsrs).await?;
-    // Day 0 (22:13 UTC, before the 4am rollover): two answers.
+    // 22:13 UTC: two answers, then one two days later.
     session.answer(cards[0], Rating::Again, 1_000).await?;
     session.answer(cards[1], Rating::Good, 1_000).await?;
-    // Day 2: one answer, then "today" is day 3 with none.
     clock.advance_days(2);
     session.answer(cards[2], Rating::Good, 1_000).await?;
-    clock.advance_days(1);
 
-    let activity = col.review_activity(5).await?;
-    assert_eq!(activity.daily_reviews, vec![0, 2, 0, 1, 0]);
-    let rollover_secs = (START_MS / 1000 / DAY_SECS + 1) * DAY_SECS + 4 * 3600;
-    assert_eq!(activity.today_start_secs, rollover_secs + 2 * DAY_SECS);
-    assert_eq!(col.review_activity(1).await?.daily_reviews, vec![0]);
+    let start = START_MS / 1000;
+    let day = |n: i64| start - 3600 + n * DAY_SECS;
+    assert_eq!(
+        col.review_counts((0..=4).map(day).collect()).await?,
+        vec![2, 0, 1, 0]
+    );
+    // Boundaries off the 24-hour grid (as across a DST change) are taken as given.
+    let short_first = vec![day(0) + 3600 + 60, day(1), day(3)];
+    assert_eq!(col.review_counts(short_first).await?, vec![0, 1]);
 
-    // In UTC+6 22:13 UTC is 04:13 local, just past the rollover: today began 13 minutes
-    // ago, and every answer still falls on the same relative day.
-    col.set_utc_offset(6 * 3600).await?;
-    let shifted = col.review_activity(5).await?;
-    assert_eq!(shifted.today_start_secs, rollover_secs + 3 * DAY_SECS - 6 * 3600);
-    assert_eq!(shifted.daily_reviews, vec![0, 2, 0, 1, 0]);
+    for bad in [vec![], vec![day(0)], vec![day(1), day(0)], vec![day(0), day(0)]] {
+        assert!(matches!(
+            col.review_counts(bad).await,
+            Err(MataFfiError::InvalidInput { .. })
+        ));
+    }
     assert!(matches!(
-        col.review_activity(0).await,
+        col.review_counts(vec![0, i64::MAX]).await,
         Err(MataFfiError::InvalidInput { .. })
     ));
     Ok(())

@@ -241,16 +241,6 @@ pub enum PackageKind {
     Modern,
 }
 
-/// Answers per study day, as Anki's review heatmap counts them.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct ReviewActivity {
-    /// When today's study day began, in epoch seconds: the collection's rollover hour in
-    /// the device's zone.
-    pub today_start_secs: i64,
-    /// Answers per study day, oldest first; the last entry is today.
-    pub daily_reviews: Vec<u32>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ImportSummary {
     pub package: PackageKind,

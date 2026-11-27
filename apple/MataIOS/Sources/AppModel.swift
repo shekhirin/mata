@@ -130,7 +130,8 @@ final class AppModel {
 
     // MARK: Widgets
 
-    /// 53 weeks: GitHub's year grid, wider than any widget family draws.
+    /// 53 weeks: GitHub's year grid, wider than any widget family draws. The streak is
+    /// counted over the whole history regardless.
     private static let widgetHistoryDays: UInt32 = 53 * 7
 
     /// Rewrites the review-activity snapshot the widgets draw and asks them to redraw.

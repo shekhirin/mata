@@ -120,6 +120,29 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(failed)
 }
 
+@Test func reviewActivityWalksHistoryPastTheWindowForTheStreak() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await MataCoreFFIClient.open(directory: dir)
+    let deck = try await client.createDeck(named: "Streak")
+    let note = try await addBasic(client, deck: deck.id, front: "日", back: "day")
+    let cardID = try #require(note.cardIds.first)
+    _ = try await client.answer(card: cardID, rating: .good, timeTakenMs: 1_000)
+
+    let today = try await client.reviewActivity(days: 3)
+    #expect(today.dailyReviews == [0, 0, 1])
+    #expect(today.currentStreak == 1)
+    #expect(today.rolloverHour == 4)
+
+    // Tomorrow, with a one-day window: the streak comes from the walk into older history.
+    let tomorrow = try StudyCalendar(calendar: .current, rolloverHour: 4).dayStart(today.todayStart, offsetBy: 1)
+    let later = try await client.reviewActivity(days: 1, now: tomorrow + 60)
+    #expect(later.dailyReviews == [0])
+    #expect(later.streakBeforeToday == 1)
+    #expect(later.currentStreak == 1)
+    await #expect(throws: MataCoreError.self) { try await client.reviewActivity(days: 0) }
+}
+
 @Test func intervalLabels() {
     #expect(IntervalLabel.format(seconds: 60) == "1m")
     #expect(IntervalLabel.format(seconds: 330) == "6m")
