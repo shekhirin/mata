@@ -35,7 +35,10 @@ jobs:
           repository: JSchoreels/anki
           ref: afa298cbe077b61fc42d214b2bf5898e300d3c98
           path: output/anki-rwkv
-          sparse-checkout: qt/aqt/rwkv_inference
+          # Release model bundles + their published reference vectors.
+          sparse-checkout: |
+            qt/aqt/rwkv_inference
+            rslib/src/rwkv/testdata
           persist-credentials: false
 
       # Real Anki desktop (the AnkiConnect oracle) runs offscreen, but Qt WebEngine still
