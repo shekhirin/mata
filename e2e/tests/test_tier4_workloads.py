@@ -1217,7 +1217,7 @@ def test_t4_09_10k_card_scale_and_metal_parity(ctx: E2EContext) -> None:
     tier=4,
     feature="R5.3",
     features=("R2.8", "R4.10", "R5.1", "R5.2", "R5.3"),
-    desc="Complete Release Gate (scripts/check --full + nix flake check + clean jj status)", requires=("jj",))
+    desc="Complete Release Gate (scripts/check --full + nix flake check + clean jj status)", requires=("jj", "metal"))
 def test_t4_10_complete_release_gate(ctx: E2EContext) -> None:
     if sys.platform != "darwin":
         raise RuntimeError("Release gate Metal parity requires macOS host")
