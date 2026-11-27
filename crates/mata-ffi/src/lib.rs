@@ -30,6 +30,7 @@ pub use sync::{
 pub use types::{
     CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, FieldValue,
     ImportSummary, MataVersions, NewNoteInput, NoteInfo, NotetypeInfo, PackageKind, RenderedCard,
+    TemplateRendering,
 };
 
 uniffi::setup_scaffolding!();

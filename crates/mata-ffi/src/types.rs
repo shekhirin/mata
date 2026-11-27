@@ -32,6 +32,8 @@ pub struct NotetypeInfo {
     pub id: i64,
     pub name: String,
     pub fields: Vec<String>,
+    /// Stable Anki field ids parallel to `fields` (`None` when the notetype predates them).
+    pub field_ids: Vec<Option<i64>>,
     pub templates: Vec<CardTemplateInfo>,
 }
 
@@ -41,6 +43,7 @@ impl From<NotetypeRecord> for NotetypeInfo {
             id: nt.id,
             name: nt.name,
             fields: nt.fields,
+            field_ids: nt.field_ids,
             templates: nt
                 .templates
                 .into_iter()
@@ -244,4 +247,13 @@ impl From<ImportReport> for ImportSummary {
             media_files: report.media_imported as u64,
         }
     }
+}
+
+/// How the apps render one card template (`mata_state.db`, never synced).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TemplateRendering {
+    pub notetype_id: i64,
+    pub template_ord: i64,
+    /// JSON owned by the apps.
+    pub rendering_json: String,
 }

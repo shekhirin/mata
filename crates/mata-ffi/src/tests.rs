@@ -976,6 +976,37 @@ async fn ankiconnect_shares_the_collection_worker() -> Result<(), MataFfiError> 
     Ok(())
 }
 
+#[tokio::test]
+async fn template_renderings_persist_across_reopen() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("renderings");
+    {
+        let (col, _) = open(&dir)?;
+        let basic = col
+            .notetypes()
+            .await?
+            .into_iter()
+            .find(|nt| nt.name == "Basic")
+            .ok_or_else(|| MataFfiError::not_found("Basic"))?;
+        assert_eq!(basic.field_ids.len(), basic.fields.len());
+        col.set_template_rendering(basic.id, 0, Some(r#"{"mode":"web"}"#.to_string()))
+            .await?;
+        assert!(
+            col.set_template_rendering(basic.id, 1, Some("{}".to_string()))
+                .await
+                .is_err(),
+            "Basic has one template"
+        );
+    }
+    let (col, _) = open(&dir)?;
+    let stored = col.template_renderings().await?;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].rendering_json, r#"{"mode":"web"}"#);
+    col.set_template_rendering(stored[0].notetype_id, 0, None)
+        .await?;
+    assert!(col.template_renderings().await?.is_empty());
+    Ok(())
+}
+
 /// Lapis' back template prints `{{Tags}}`; special fields must render, not fail the card.
 #[tokio::test]
 async fn templates_render_special_fields() -> Result<(), MataFfiError> {

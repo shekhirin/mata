@@ -19,7 +19,7 @@ use crate::sync::{
 };
 use crate::types::{
     CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
-    NotetypeInfo, RenderedCard,
+    NotetypeInfo, RenderedCard, TemplateRendering,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
 
@@ -158,6 +158,43 @@ impl MataCollection {
                     .into_iter()
                     .map(NotetypeInfo::from)
                     .collect())
+            })
+            .await
+    }
+
+    /// Every stored template rendering (see [`TemplateRendering`]).
+    pub async fn template_renderings(&self) -> FfiResult<Vec<TemplateRendering>> {
+        self.worker
+            .call(|state| {
+                Ok(state
+                    .col
+                    .sidecar()
+                    .template_renderings()?
+                    .into_iter()
+                    .map(|r| TemplateRendering {
+                        notetype_id: r.notetype_id,
+                        template_ord: r.template_ord,
+                        rendering_json: r.rendering_json,
+                    })
+                    .collect())
+            })
+            .await
+    }
+
+    /// Stores (`Some`) or clears (`None`) the rendering of one existing template.
+    pub async fn set_template_rendering(
+        &self,
+        notetype_id: i64,
+        template_ord: i64,
+        rendering_json: Option<String>,
+    ) -> FfiResult<()> {
+        self.worker
+            .call(move |state| {
+                Ok(state.col.set_template_rendering(
+                    notetype_id,
+                    template_ord,
+                    rendering_json.as_deref(),
+                )?)
             })
             .await
     }

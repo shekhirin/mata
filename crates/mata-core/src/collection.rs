@@ -19,7 +19,7 @@ use crate::schema_proto::{
     encode_field_config, encode_notetype_config, encode_template_config, template_config_from_spec,
 };
 use crate::template::renders_with_fields;
-use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
+use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore, TemplateRenderingRecord};
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
 /// clients use to decide which cards a note generates: upstream's
@@ -118,6 +118,9 @@ pub struct NotetypeRecord {
     pub id: i64,
     pub name: String,
     pub fields: Vec<String>,
+    /// Anki's stable per-field id (`FieldConfig.id`), parallel to `fields`; `None` for
+    /// fields written by clients that predate field ids. Survives renames and reorders.
+    pub field_ids: Vec<Option<i64>>,
     pub templates: Vec<TemplateSpec>,
 }
 
@@ -743,6 +746,7 @@ impl Collection {
         )?;
 
         let mut clean_fields = Vec::with_capacity(fields.len());
+        let mut field_ids = Vec::with_capacity(fields.len());
         for (ord, field_name) in fields.iter().enumerate() {
             let field_name = field_name.trim();
             if field_name.is_empty() {
@@ -755,6 +759,7 @@ impl Collection {
                 id: Some(stable_schema_id(id, SchemaIdKind::Field, ord)),
                 ..FieldConfig::default_preset()
             };
+            field_ids.push(config.id);
             tx.execute(
                 "INSERT INTO fields (ntid, ord, name, config) VALUES (?1, ?2, ?3, ?4)",
                 (id, ord as i64, field_name, encode_field_config(&config)),
@@ -781,8 +786,41 @@ impl Collection {
             id,
             name: trimmed.to_string(),
             fields: clean_fields,
+            field_ids,
             templates: templates.to_vec(),
         })
+    }
+
+    /// Stores (`Some`) or clears (`None`) how the apps render template `template_ord` of
+    /// `notetype_id`, in the sidecar. The template must exist now; renderings of notetypes
+    /// later removed by sync stay behind unused, since ids are never reused.
+    pub fn set_template_rendering(
+        &self,
+        notetype_id: i64,
+        template_ord: i64,
+        rendering_json: Option<&str>,
+    ) -> MataResult<()> {
+        let notetype = self
+            .get_notetype(notetype_id)?
+            .ok_or_else(|| MataError::NotFound(format!("notetype {notetype_id}")))?;
+        let exists = usize::try_from(template_ord).is_ok_and(|ord| ord < notetype.templates.len());
+        if !exists {
+            return Err(MataError::NotFound(format!(
+                "template {template_ord} of notetype {}",
+                notetype.name
+            )));
+        }
+        match rendering_json {
+            Some(json) => self.sidecar.put_template_rendering(&TemplateRenderingRecord {
+                notetype_id,
+                template_ord,
+                rendering_json: json.to_string(),
+            }),
+            None => self
+                .sidecar
+                .delete_template_rendering(notetype_id, template_ord)
+                .map(|_| ()),
+        }
     }
 
     pub fn get_notetype(&self, notetype_id: i64) -> MataResult<Option<NotetypeRecord>> {
@@ -832,11 +870,16 @@ impl Collection {
     fn load_notetype_details(&self, id: i64, name: String) -> MataResult<NotetypeRecord> {
         let mut field_stmt = self
             .anki_conn
-            .prepare("SELECT name FROM fields WHERE ntid = ?1 ORDER BY ord ASC")?;
-        let field_rows = field_stmt.query_map([id], |r| r.get::<_, String>(0))?;
+            .prepare("SELECT name, config FROM fields WHERE ntid = ?1 ORDER BY ord ASC")?;
+        let field_rows = field_stmt.query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
         let mut fields = Vec::new();
-        for f in field_rows {
-            fields.push(f?);
+        let mut field_ids = Vec::new();
+        for row in field_rows {
+            let (field_name, blob) = row?;
+            field_ids.push(decode_field_config(&blob)?.id);
+            fields.push(field_name);
         }
 
         let mut tpl_stmt = self
@@ -856,6 +899,7 @@ impl Collection {
             id,
             name,
             fields,
+            field_ids,
             templates,
         })
     }
@@ -1932,6 +1976,27 @@ mod tests {
             col.get_deck_by_name("x::")?.is_some(),
             "lookup normalizes too"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn field_ids_survive_reload_and_renderings_need_a_real_template() -> MataResult<()> {
+        let (col, _, _, nt) = setup_basic_collection()?;
+        assert_eq!(nt.field_ids.len(), nt.fields.len());
+        assert!(nt.field_ids.iter().all(Option::is_some));
+        let loaded = col.get_notetype(nt.id)?.ok_or_else(|| MataError::NotFound("nt".into()))?;
+        assert_eq!(loaded.field_ids, nt.field_ids);
+
+        col.set_template_rendering(nt.id, 0, Some(r#"{"mode":"web"}"#))?;
+        let missing = i64::try_from(nt.templates.len()).map_err(|_| MataError::NotFound("ord".into()))?;
+        assert!(matches!(
+            col.set_template_rendering(nt.id, missing, Some("{}")),
+            Err(MataError::NotFound(_))
+        ));
+        assert_eq!(col.sidecar().template_renderings()?.len(), 1);
+        col.set_template_rendering(nt.id, 0, None)?;
+        assert!(col.sidecar().template_renderings()?.is_empty());
+        verify_schema_v18(col.anki_connection())?;
         Ok(())
     }
 

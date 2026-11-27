@@ -209,6 +209,67 @@ fn run_sidecar_isolation(seed: u64) -> Result<(), String> {
 
     // Anki Schema v18 must remain completely untouched by sidecar writes.
     verify_schema_v18(col.anki_connection()).map_err(|e| e.to_string())?;
+    run_template_rendering_isolation(seed)
+}
+
+/// Per-template rendering settings live only in the sidecar: they round-trip, survive a
+/// full-sync download replacing the Anki DB, and never change Anki's bytes.
+fn run_template_rendering_isolation(seed: u64) -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x7E3A_11C0_5EED_0001);
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let fields = vec!["Front".to_string(), "Back".to_string()];
+    let templates = vec![
+        TemplateSpec {
+            name: "Card 1".to_string(),
+            qfmt: "{{Front}}".to_string(),
+            afmt: "{{FrontSide}}<hr id=answer>{{Back}}".to_string(),
+        },
+        TemplateSpec {
+            name: "Card 2".to_string(),
+            qfmt: "{{Back}}".to_string(),
+            afmt: "{{FrontSide}}<hr id=answer>{{Front}}".to_string(),
+        },
+    ];
+    let notetype = col
+        .create_notetype("Basic (and reversed card)", &fields, &templates, &clock)
+        .map_err(|e| e.to_string())?;
+    let anki_before = export_sqlite_bytes(&col).map_err(|e| e.to_string())?;
+
+    let mut expected = BTreeMap::new();
+    for step in 0..8 {
+        let ord = rng.next_range_u64(2) as i64;
+        if rng.next_range_u64(4) == 0 {
+            col.set_template_rendering(notetype.id, ord, None)
+                .map_err(|e| e.to_string())?;
+            expected.remove(&ord);
+        } else {
+            let json = format!(r#"{{"mode":"custom","seed":{seed},"step":{step}}}"#);
+            col.set_template_rendering(notetype.id, ord, Some(&json))
+                .map_err(|e| e.to_string())?;
+            expected.insert(ord, json);
+        }
+    }
+    let stored = |col: &Collection| -> Result<BTreeMap<i64, String>, String> {
+        Ok(col
+            .sidecar()
+            .template_renderings()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| (r.template_ord, r.rendering_json))
+            .collect())
+    };
+    if stored(&col)? != expected {
+        return Err(format!("seed {seed}: template renderings did not round-trip"));
+    }
+    if export_sqlite_bytes(&col).map_err(|e| e.to_string())? != anki_before {
+        return Err(format!("seed {seed}: template renderings changed the Anki DB"));
+    }
+    replace_from_sqlite_bytes(&mut col, &anki_before).map_err(|e| e.to_string())?;
+    if stored(&col)? != expected {
+        return Err(format!("seed {seed}: full sync dropped template renderings"));
+    }
+    verify_schema_v18(col.anki_connection()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -227,6 +288,52 @@ pub fn run_canaries() -> Result<(), String> {
     canary_rwkv_stale_engine_detected()?;
     canary_apkg_zstd_bomb()?;
     canary_apkg_corrupt_media_sha1()?;
+    canary_template_rendering_rejects_unknown_targets()?;
+    Ok(())
+}
+
+/// A rendering for a template that does not exist, or that is not JSON, must be refused
+/// rather than stored where the apps would later fail to apply it.
+fn canary_template_rendering_rejects_unknown_targets() -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let notetype = col
+        .create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )
+        .map_err(|e| e.to_string())?;
+    let attempts = [
+        (notetype.id, 1, "{}"),
+        (notetype.id, -1, "{}"),
+        (notetype.id + 1, 0, "{}"),
+        (notetype.id, 0, "{not json"),
+    ];
+    for (ntid, ord, json) in attempts {
+        match col.set_template_rendering(ntid, ord, Some(json)) {
+            Err(MataError::NotFound(_) | MataError::InvalidInput(_)) => {}
+            other => {
+                return Err(format!(
+                    "canary_template_rendering_rejects_unknown_targets: ({ntid}, {ord}, {json}) gave {other:?}"
+                ));
+            }
+        }
+    }
+    let stored = col
+        .sidecar()
+        .template_renderings()
+        .map_err(|e| e.to_string())?;
+    if !stored.is_empty() {
+        return Err(format!(
+            "canary_template_rendering_rejects_unknown_targets: stored {stored:?}"
+        ));
+    }
     Ok(())
 }
 

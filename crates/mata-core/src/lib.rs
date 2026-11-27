@@ -47,7 +47,10 @@ pub use schema11::{
     notetype_from_schema11, notetype_to_schema11,
 };
 pub use search::{SEARCH_DEPTH_MAX, SEARCH_REGEX_SIZE_LIMIT, SEARCH_TOKENS_MAX, find_cards, find_notes};
-pub use sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateBatch, RwkvStateRecord, SidecarStore, UndoCheckpoint};
+pub use sidecar::{
+    RWKV_STATE_BYTES_MAX, RwkvStateBatch, RwkvStateRecord, SidecarStore, TemplateRenderingRecord,
+    UndoCheckpoint,
+};
 pub use sync_support::{
     ChunkCursor, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
     SanityCheckCounts, SyncCardRow, SyncChunkData, SyncConfigRow, SyncDeckConfigRow, SyncDeckRow,

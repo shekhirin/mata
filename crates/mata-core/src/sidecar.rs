@@ -29,6 +29,13 @@ CREATE TABLE IF NOT EXISTS undo_checkpoints (
     card_id         INTEGER NOT NULL,
     snapshot_json   TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS template_renderings (
+    notetype_id     INTEGER NOT NULL,
+    template_ord    INTEGER NOT NULL,
+    rendering_json  TEXT NOT NULL,
+    PRIMARY KEY (notetype_id, template_ord)
+) WITHOUT ROWID, STRICT;
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +53,15 @@ pub struct UndoCheckpoint {
     pub revlog_id: i64,
     pub card_id: i64,
     pub snapshot_json: String,
+}
+
+/// How the apps render one card template, as JSON the apps own (renderer choice and native
+/// layout). Local to this device: Anki sync never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateRenderingRecord {
+    pub notetype_id: i64,
+    pub template_ord: i64,
+    pub rendering_json: String,
 }
 
 /// Separate local SQLite sidecar (`mata_state.db`) holding RWKV recurrent states
@@ -192,6 +208,56 @@ impl SidecarStore {
         }
         tx.commit()?;
         Ok(top)
+    }
+
+    /// Rejects JSON that does not parse so a corrupt write fails here, not when the apps
+    /// next read it.
+    pub fn put_template_rendering(&self, record: &TemplateRenderingRecord) -> MataResult<()> {
+        if record.template_ord < 0 {
+            return Err(MataError::InvalidInput(format!(
+                "template ordinal {} is negative",
+                record.template_ord
+            )));
+        }
+        serde_json::from_str::<serde_json::Value>(&record.rendering_json).map_err(|e| {
+            MataError::InvalidInput(format!("template rendering is not JSON: {e}"))
+        })?;
+        self.conn.execute(
+            "INSERT INTO template_renderings (notetype_id, template_ord, rendering_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(notetype_id, template_ord) DO UPDATE SET rendering_json = excluded.rendering_json",
+            (record.notetype_id, record.template_ord, &record.rendering_json),
+        )?;
+        Ok(())
+    }
+
+    /// Whether a rendering was stored.
+    pub fn delete_template_rendering(&self, notetype_id: i64, template_ord: i64) -> MataResult<bool> {
+        let deleted = self.conn.execute(
+            "DELETE FROM template_renderings WHERE notetype_id = ?1 AND template_ord = ?2",
+            (notetype_id, template_ord),
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Every stored rendering, ordered by notetype then template.
+    pub fn template_renderings(&self) -> MataResult<Vec<TemplateRenderingRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT notetype_id, template_ord, rendering_json FROM template_renderings
+             ORDER BY notetype_id, template_ord",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TemplateRenderingRecord {
+                notetype_id: row.get(0)?,
+                template_ord: row.get(1)?,
+                rendering_json: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn clear_undo_checkpoints(&self) -> MataResult<usize> {
@@ -387,6 +453,50 @@ mod batch_tests {
         batch.commit()?;
         assert_eq!(sidecar.get_rwkv_state(1, 1)?, Some(record(1)));
         assert_eq!(sidecar.get_rwkv_state(1, 2)?, Some(record(2)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod template_rendering_tests {
+    use super::*;
+
+    fn record(notetype_id: i64, template_ord: i64, json: &str) -> TemplateRenderingRecord {
+        TemplateRenderingRecord {
+            notetype_id,
+            template_ord,
+            rendering_json: json.to_string(),
+        }
+    }
+
+    #[test]
+    fn upserts_lists_in_key_order_and_deletes() -> MataResult<()> {
+        let store = SidecarStore::open_in_memory()?;
+        store.put_template_rendering(&record(2, 0, r#"{"a":1}"#))?;
+        store.put_template_rendering(&record(1, 1, r#"{"b":2}"#))?;
+        store.put_template_rendering(&record(2, 0, r#"{"a":3}"#))?;
+        assert_eq!(
+            store.template_renderings()?,
+            vec![record(1, 1, r#"{"b":2}"#), record(2, 0, r#"{"a":3}"#)]
+        );
+        assert!(store.delete_template_rendering(2, 0)?);
+        assert!(!store.delete_template_rendering(2, 0)?);
+        assert_eq!(store.template_renderings()?, vec![record(1, 1, r#"{"b":2}"#)]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_json_and_negative_ordinals() -> MataResult<()> {
+        let store = SidecarStore::open_in_memory()?;
+        assert!(matches!(
+            store.put_template_rendering(&record(1, 0, "{")),
+            Err(MataError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.put_template_rendering(&record(1, -1, "{}")),
+            Err(MataError::InvalidInput(_))
+        ));
+        assert!(store.template_renderings()?.is_empty());
         Ok(())
     }
 }
