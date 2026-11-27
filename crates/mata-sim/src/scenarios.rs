@@ -106,6 +106,10 @@ pub const CANARIES: &[Canary] = &[
         run: canary_sync_stale_finish_rejected,
     },
     Canary {
+        name: "sync_stale_start_after_abort_rejected",
+        run: canary_sync_stale_start_after_abort_rejected,
+    },
+    Canary {
         name: "rwkv_stale_engine_detected",
         run: canary_rwkv_stale_engine_detected,
     },
@@ -1264,6 +1268,51 @@ fn canary_sync_stale_finish_rejected() -> Result<(), String> {
     if replay.status != 409 {
         return Err(format!(
             "canary_sync_stale_finish_rejected failed: replayed finish answered {}",
+            replay.status
+        ));
+    }
+    Ok(())
+}
+
+/// A delayed `/sync/start` arriving after its session was lost (here: aborted)
+/// must be rejected (409). Reopening the key would hand the still-running
+/// client an empty session, and it would carry on as if the server held what
+/// it already pushed.
+fn canary_sync_stale_start_after_abort_rejected() -> Result<(), String> {
+    use mata_sync::framing::encode_body;
+    use mata_sync::memory::InMemorySyncServer;
+    use mata_sync::{SyncClient, SyncEndpoint, SyncHeader, SyncRequest};
+
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut server = InMemorySyncServer::new(clock.clone(), 93, 1);
+    server.add_user("canary", "pw").map_err(|e| e.to_string())?;
+    let client =
+        SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
+    let mut col = sim_collection_with_note(&clock, 94)?;
+    client
+        .full_upload(&mut server, &mut col)
+        .map_err(|e| e.to_string())?;
+
+    let request = |endpoint, body: &[u8]| -> Result<SyncRequest, String> {
+        Ok(SyncRequest {
+            endpoint,
+            header: Some(SyncHeader::new(client.host_key(), "canary", "lost-session")),
+            body: encode_body(body).map_err(|e| e.to_string())?,
+        })
+    };
+    let start_body = br#"{"minUsn":0,"lnewer":false}"#;
+    let start = server.handle(request(SyncEndpoint::Start, start_body)?);
+    let abort = server.handle(request(SyncEndpoint::Abort, b"{}")?);
+    let replay = server.handle(request(SyncEndpoint::Start, start_body)?);
+    if start.status != 200 || abort.status != 200 {
+        return Err(format!(
+            "canary_sync_stale_start_after_abort_rejected setup failed: start {} abort {}",
+            start.status, abort.status
+        ));
+    }
+    if replay.status != 409 {
+        return Err(format!(
+            "canary_sync_stale_start_after_abort_rejected failed: replayed start answered {}",
             replay.status
         ));
     }

@@ -103,9 +103,13 @@ enum SessionSlot {
 /// Per-user server sync state. Owned by the user's collection worker.
 pub struct CollectionSyncServer {
     slot: SessionSlot,
-    /// Key of the last committed session; a delayed duplicate of its `start`
-    /// must not open a fresh session under the same key.
-    last_finished_key: Option<String>,
+    /// Key of the most recently opened session, kept after it finishes or is
+    /// lost (abort, restart). A delayed duplicate of its `start` must not open
+    /// a fresh session under that key: its client may still be mid-session and
+    /// would carry on as if the server held what it already pushed. Any older
+    /// key's client has already been answered 409 by the newer session, so
+    /// remembering the latest key is enough.
+    last_opened_key: Option<String>,
 }
 
 impl Default for CollectionSyncServer {
@@ -118,7 +122,7 @@ impl CollectionSyncServer {
     pub fn new() -> Self {
         Self {
             slot: SessionSlot::Idle,
-            last_finished_key: None,
+            last_opened_key: None,
         }
     }
 
@@ -197,12 +201,11 @@ impl CollectionSyncServer {
         if session_key.is_empty() {
             return Err(SyncError::BadRequest("missing session key".to_string()));
         }
-        // Re-starting under a live or just-finished key would silently discard
+        // Re-starting under a live, finished or lost key would silently discard
         // what the client already pushed (or replay a committed session), and
-        // `finish` would then commit without it. Each attempt needs a new key.
-        let reused = matches!(&self.slot, SessionSlot::Active(s) if s.key == session_key)
-            || self.last_finished_key.as_deref() == Some(session_key);
-        if reused {
+        // `finish` would then commit without it. Each attempt needs a new key;
+        // the active session, if any, is always the last one opened.
+        if self.last_opened_key.as_deref() == Some(session_key) {
             return Err(SyncError::Conflict(
                 "session key already used; start a new sync with a fresh key".to_string(),
             ));
@@ -241,6 +244,7 @@ impl CollectionSyncServer {
             cursor: ChunkCursor::default(),
             sanity: SanityState::Unchecked,
         }));
+        self.last_opened_key = Some(session_key.to_string());
         Ok(graves.into())
     }
 
@@ -377,7 +381,6 @@ impl CollectionSyncServer {
             .execute("UPDATE col SET usn = ?1 WHERE id = 1", [next_usn])?;
         let bytes = export_sqlite_bytes(&session.working)?;
         replace_from_sqlite_bytes(col, &bytes).map_err(SyncError::from_peer_data)?;
-        self.last_finished_key = Some(session.key.clone());
         Ok(now_ms)
     }
 
