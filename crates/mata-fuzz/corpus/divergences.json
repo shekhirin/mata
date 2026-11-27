@@ -63,6 +63,13 @@
       ],
       "pattern": "final collection: config[\"rollover\"]: mata <absent> upstream {\"KEY\":\"rollover\",\"usn\":-1,\"val\":4}",
       "why": "Anki desktop writes `rollover` lazily (set_v2_rollover(4) on its first scheduler timing check); it is not collection state an AnkiConnect request creates, and Mata's server never runs the desktop scheduler."
+    },
+    {
+      "suites": [
+        "diff/templates"
+      ],
+      "pattern": "vector *: mata q=\"*\" a=\"*\" upstream q=\"*<div>The front of this card is blank.<br><a href='https://docs.ankiweb.net/templates/errors.html#front-of-card-is-blank'>More information</a></div>\" a=\"<div>The front of this card is blank.<br><a href='https://docs.ankiweb.net/templates/errors.html#front-of-card-is-blank'>More information</a></div>\"",
+      "why": "Upstream's render_card appends a card-level notice when a non-cloze question shows no field; mata_core::render_template renders one template face and leaves card existence to card generation (cardgen), so these vectors render the bare template."
     }
   ]
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -18,32 +18,20 @@ use crate::schema_proto::{
     decode_template_config, default_deck_common_bytes, default_deck_kind_bytes,
     encode_field_config, encode_notetype_config, encode_template_config, template_config_from_spec,
 };
-use crate::template::{RenderContext, render_template};
+use crate::template::renders_with_fields;
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
-/// clients use to decide which cards a note generates. A field set satisfies a
-/// template when rendering its question with only those fields filled shows any
-/// field content; filters such as `type:` and `cloze:` count as references.
+/// clients use to decide which cards a note generates: upstream's
+/// `renders_with_fields_for_reqs` over single fields (Any), then over all fields minus
+/// one (All). Templates that do not parse get no requirement.
 pub fn card_requirements(fields: &[String], templates: &[TemplateSpec]) -> Vec<CardRequirement> {
-    // A private-use character no real field contains marks filled fields in the output.
-    const MARKER: &str = "\u{E000}";
     let renders = |qfmt: &str, filled: &BTreeSet<usize>| -> Option<bool> {
-        let values: BTreeMap<String, String> = fields
+        let nonempty: BTreeSet<&str> = filled
             .iter()
-            .enumerate()
-            .map(|(ord, name)| {
-                let value = if filled.contains(&ord) { MARKER } else { "" };
-                (name.clone(), value.to_string())
-            })
+            .filter_map(|ord| fields.get(*ord).map(String::as_str))
             .collect();
-        let ctx = RenderContext {
-            fields: &values,
-            front_side: None,
-            cloze_ordinal: None,
-            reveal_cloze: false,
-        };
-        render_template(qfmt, &ctx).ok().map(|out| out.contains(MARKER))
+        renders_with_fields(qfmt, &nonempty, false).ok()
     };
     templates
         .iter()

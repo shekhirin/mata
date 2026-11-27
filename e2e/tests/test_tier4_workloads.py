@@ -483,7 +483,7 @@ def test_t4_03_kaishi_lapis_import_search_render(ctx: E2EContext) -> None:
             "tags": ["Lapis"],
         },
     )["rendered"]
-    assert "<ruby>読<rt>どく</rt></ruby><ruby>書<rt>しょ</rt></ruby>" in furi_rendered
+    assert "<ruby><rb>読</rb><rt>どく</rt></ruby><ruby><rb>書</rb><rt>しょ</rt></ruby>" in furi_rendered
 
     cloze_rendered = _core(
         "core-crud-note",

@@ -1,4 +1,5 @@
 pub mod cardgen;
+mod cloze;
 pub mod collection;
 pub mod error;
 pub mod html_text;

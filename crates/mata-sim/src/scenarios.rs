@@ -138,9 +138,9 @@ fn run_template_scenarios(seed: u64) -> Result<(), String> {
         "ClozeText".to_string(),
         "I {{c1::eat::verb}} {{c2::ramen}}.".to_string(),
     );
-    if seed.is_multiple_of(2) {
-        fields.insert("Hint".to_string(), "ichidan".to_string());
-    }
+    // Every note carries all of its notetype's fields; an unfilled one is empty.
+    let hint = if seed.is_multiple_of(2) { "ichidan" } else { "" };
+    fields.insert("Hint".to_string(), hint.to_string());
 
     let front_ctx = RenderContext {
         fields: &fields,
@@ -176,7 +176,7 @@ fn run_template_scenarios(seed: u64) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    if !back.contains("<ruby>食<rt>た</rt></ruby>べる|たべる|食べる|I <span class=\"cloze\">eat</span> ramen.") {
+    if !back.contains("<ruby><rb>食</rb><rt>た</rt></ruby>べる|たべる|食べる|I <span class=\"cloze\" data-ordinal=\"1\">eat</span> <span class=\"cloze-inactive\" data-ordinal=\"2\">ramen</span>.") {
         return Err(format!("seed {seed}: unexpected back render: {back}"));
     }
 

@@ -1,8 +1,21 @@
+//! Anki's card template language, rendered exactly as upstream rslib (`template.rs`,
+//! `template_filters.rs`) renders it with no add-ons installed: same lexing of stray
+//! braces, same errors, same filter semantics and HTML output, byte for byte. Cards
+//! rendered here are compared against upstream by `mata-fuzz`'s `diff/templates`.
+//!
+//! Upstream's card-level notices ("front of this card is blank", "no cloze N found") are
+//! not part of template rendering: they belong to whoever decides a card exists.
+
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
 
 use crate::error::{MataError, MataResult};
+use crate::html_text::strip_html;
 
-/// Maximum conditional nesting depth in an Anki card template.
+/// Maximum conditional nesting depth in an Anki card template. Upstream recurses without
+/// a bound; Mata bounds it so hostile templates cannot exhaust the stack.
 pub const TEMPLATE_DEPTH_MAX: usize = 16;
 
 /// Maximum rendered HTML output size for a single card face (256 KiB).
@@ -11,111 +24,315 @@ pub const TEMPLATE_OUTPUT_BYTES_MAX: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 pub struct RenderContext<'a> {
     pub fields: &'a BTreeMap<String, String>,
+    /// The rendered question, on the answer side.
     pub front_side: Option<&'a str>,
+    /// 1-based cloze number of the card (`card.ord + 1`); `None` renders as cloze 1.
     pub cloze_ordinal: Option<u32>,
+    /// Answer side: active clozes show their text instead of their hint.
     pub reveal_cloze: bool,
 }
 
-#[derive(Debug, Clone)]
-struct SectionFrame {
-    name: String,
-    active: bool,
+const COMMENT_START: &str = "<!--";
+const COMMENT_END: &str = "-->";
+/// Legacy templates opting into `<% %>` delimiters.
+const ALT_HANDLEBAR_DIRECTIVE: &str = "{{=<% %>=}}";
+
+#[derive(Debug, Clone, Copy)]
+struct Delimiters {
+    start: &'static str,
+    end: &'static str,
 }
 
-/// Iterative, depth-bounded Anki template renderer.
-/// Supports `{{Field}}`, `{{#Cond}}...{{/Cond}}`, `{{^Neg}}...{{/Neg}}`,
-/// `{{FrontSide}}`, `{{furigana:Field}}`, `{{kana:Field}}`, `{{kanji:Field}}`,
-/// and `{{cloze:Field}}`.
+const STANDARD: Delimiters = Delimiters {
+    start: "{{",
+    end: "}}",
+};
+const LEGACY_ALT: Delimiters = Delimiters {
+    start: "<%",
+    end: "%>",
+};
+
+#[derive(Debug)]
+enum Token<'a> {
+    Text(&'a str),
+    Comment(&'a str),
+    Replacement(&'a str),
+    OpenConditional(&'a str),
+    OpenNegated(&'a str),
+    CloseConditional(&'a str),
+}
+
+/// `start` + anything up to the first `end` + `end`: the inner text and what follows.
+fn delimited<'a>(s: &'a str, start: &str, end: &str) -> Option<(&'a str, &'a str)> {
+    let rest = s.strip_prefix(start)?;
+    let at = rest.find(end)?;
+    Some((&rest[..at], &rest[at + end.len()..]))
+}
+
+/// The next token and the input after it. An opening delimiter with no closing one is
+/// plain text, as upstream treats it.
+fn next_token(input: &str, delims: Delimiters) -> Option<(Token<'_>, &str)> {
+    if input.is_empty() {
+        return None;
+    }
+    for (i, _) in input.char_indices() {
+        let remaining = &input[i..];
+        let found = delimited(remaining, delims.start, delims.end)
+            .map(|(inner, after)| (classify_handle(inner), after))
+            .or_else(|| {
+                delimited(remaining, COMMENT_START, COMMENT_END)
+                    .map(|(inner, after)| (Token::Comment(inner), after))
+            });
+        if let Some((token, after)) = found {
+            return Some(if i == 0 {
+                (token, after)
+            } else {
+                (Token::Text(&input[..i]), remaining)
+            });
+        }
+    }
+    Some((Token::Text(input), ""))
+}
+
+fn classify_handle(s: &str) -> Token<'_> {
+    let start = s.trim_start_matches('{').trim();
+    if start.len() < 2 {
+        return Token::Replacement(start);
+    }
+    if let Some(stripped) = start.strip_prefix('#') {
+        Token::OpenConditional(stripped.trim_start())
+    } else if let Some(stripped) = start.strip_prefix('/') {
+        Token::CloseConditional(stripped.trim_start())
+    } else if let Some(stripped) = start.strip_prefix('^') {
+        Token::OpenNegated(stripped.trim_start())
+    } else {
+        Token::Replacement(start)
+    }
+}
+
+fn tokens(template: &str) -> Vec<Token<'_>> {
+    let trimmed = template.trim_start();
+    // Upstream strips every leading repetition of the directive.
+    let (mut input, delims) = if trimmed.starts_with(ALT_HANDLEBAR_DIRECTIVE) {
+        (
+            trimmed.trim_start_matches(ALT_HANDLEBAR_DIRECTIVE),
+            LEGACY_ALT,
+        )
+    } else {
+        (template, STANDARD)
+    };
+    let mut out = Vec::new();
+    while let Some((token, rest)) = next_token(input, delims) {
+        out.push(token);
+        input = rest;
+    }
+    out
+}
+
+#[derive(Debug)]
+enum Node {
+    Text(String),
+    Comment(String),
+    Replacement {
+        key: String,
+        /// In application order (innermost first): `{{a:b:F}}` applies `b`, then `a`.
+        filters: Vec<String>,
+    },
+    Conditional {
+        key: String,
+        negated: bool,
+        children: Vec<Node>,
+    },
+}
+
+fn parse(template: &str) -> MataResult<Vec<Node>> {
+    let mut iter = tokens(template).into_iter();
+    parse_inner(&mut iter, None, 0)
+}
+
+fn parse_inner<'a>(
+    iter: &mut impl Iterator<Item = Token<'a>>,
+    open_tag: Option<&'a str>,
+    depth: usize,
+) -> MataResult<Vec<Node>> {
+    let mut nodes = Vec::new();
+    while let Some(token) = iter.next() {
+        nodes.push(match token {
+            Token::Text(t) => Node::Text(t.to_string()),
+            Token::Comment(t) => Node::Comment(t.to_string()),
+            Token::Replacement(t) => {
+                let mut parts = t.rsplit(':');
+                Node::Replacement {
+                    key: parts.next().unwrap_or_default().to_string(),
+                    filters: parts.map(str::to_string).collect(),
+                }
+            }
+            Token::OpenConditional(t) | Token::OpenNegated(t) => {
+                if depth >= TEMPLATE_DEPTH_MAX {
+                    return Err(MataError::BoundExceeded {
+                        name: "template_depth",
+                        limit: TEMPLATE_DEPTH_MAX,
+                    });
+                }
+                Node::Conditional {
+                    key: t.to_string(),
+                    negated: matches!(token, Token::OpenNegated(_)),
+                    children: parse_inner(iter, Some(t), depth + 1)?,
+                }
+            }
+            Token::CloseConditional(t) => {
+                return match open_tag {
+                    Some(open) if open == t => Ok(nodes),
+                    Some(open) => Err(MataError::Template(format!(
+                        "Found '{{{{/{t}}}}}', but expected '{{{{/{open}}}}}'"
+                    ))),
+                    None => Err(MataError::Template(format!(
+                        "Found '{{{{/{t}}}}}', but missing '{{{{#{t}}}}}' or '{{{{^{t}}}}}'"
+                    ))),
+                };
+            }
+        });
+    }
+    match open_tag {
+        Some(open) => Err(MataError::Template(format!("Missing '{{{{/{open}}}}}'"))),
+        None => Ok(nodes),
+    }
+}
+
+/// Whether `template` shows any field content when exactly `nonempty` fields are filled,
+/// judged structurally as upstream does (a replacement counts whatever its filters do).
+/// With `check_negated` false, `{{^F}}` sections count even when `F` is filled: the
+/// legacy rule upstream keeps for `Notetype.Config.reqs`.
+pub(crate) fn renders_with_fields(
+    template: &str,
+    nonempty: &std::collections::BTreeSet<&str>,
+    check_negated: bool,
+) -> MataResult<bool> {
+    Ok(!template_is_empty(
+        &parse(template)?,
+        nonempty,
+        check_negated,
+    ))
+}
+
+fn template_is_empty(
+    nodes: &[Node],
+    nonempty: &std::collections::BTreeSet<&str>,
+    check_negated: bool,
+) -> bool {
+    for node in nodes {
+        match node {
+            Node::Text(_) | Node::Comment(_) => {}
+            Node::Replacement { key, .. } => {
+                if nonempty.contains(key.as_str()) {
+                    return false;
+                }
+            }
+            Node::Conditional {
+                key,
+                negated,
+                children,
+            } => {
+                let filled = nonempty.contains(key.as_str());
+                let skip = if *negated {
+                    check_negated && filled
+                } else {
+                    !filled
+                };
+                if !skip && !template_is_empty(children, nonempty, check_negated) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Renders one card face.
 pub fn render_template(template: &str, ctx: &RenderContext<'_>) -> MataResult<String> {
-    let mut output = String::with_capacity(template.len());
-    let mut stack: Vec<SectionFrame> = Vec::with_capacity(TEMPLATE_DEPTH_MAX);
-    let mut cursor = 0usize;
-    let bytes = template.as_bytes();
-
-    while cursor < bytes.len() {
-        let Some(rel_open) = template[cursor..].find("{{") else {
-            if all_active(&stack) {
-                push_bounded(&mut output, &template[cursor..])?;
-            }
-            break;
-        };
-
-        let open_pos = cursor + rel_open;
-        if open_pos > cursor && all_active(&stack) {
-            push_bounded(&mut output, &template[cursor..open_pos])?;
-        }
-
-        let tag_start = open_pos + 2;
-        let Some(rel_close) = template[tag_start..].find("}}") else {
-            return Err(MataError::Template("unterminated '{{' tag".to_string()));
-        };
-        let close_pos = tag_start + rel_close;
-        let raw_tag = template[tag_start..close_pos].trim();
-        cursor = close_pos + 2;
-
-        if let Some(name) = raw_tag.strip_prefix('#') {
-            if stack.len() >= TEMPLATE_DEPTH_MAX {
-                return Err(MataError::BoundExceeded {
-                    name: "template_depth",
-                    limit: TEMPLATE_DEPTH_MAX,
-                });
-            }
-            let name = name.trim();
-            let non_empty = field_non_empty(ctx.fields, name);
-            stack.push(SectionFrame {
-                name: name.to_string(),
-                active: non_empty,
-            });
-        } else if let Some(name) = raw_tag.strip_prefix('^') {
-            if stack.len() >= TEMPLATE_DEPTH_MAX {
-                return Err(MataError::BoundExceeded {
-                    name: "template_depth",
-                    limit: TEMPLATE_DEPTH_MAX,
-                });
-            }
-            let name = name.trim();
-            let non_empty = field_non_empty(ctx.fields, name);
-            stack.push(SectionFrame {
-                name: name.to_string(),
-                active: !non_empty,
-            });
-        } else if let Some(name) = raw_tag.strip_prefix('/') {
-            let name = name.trim();
-            let Some(frame) = stack.pop() else {
-                return Err(MataError::Template(format!(
-                    "unexpected closing tag '{{{{/{name}}}}}'"
-                )));
-            };
-            if frame.name != name {
-                return Err(MataError::Template(format!(
-                    "mismatched closing tag: expected '{}', found '{name}'",
-                    frame.name
-                )));
-            }
-        } else if all_active(&stack) {
-            let expanded = expand_tag(raw_tag, ctx)?;
-            push_bounded(&mut output, &expanded)?;
-        }
-    }
-
-    if let Some(unclosed) = stack.pop() {
-        return Err(MataError::Template(format!(
-            "unclosed conditional section '{}'",
-            unclosed.name
-        )));
-    }
-
-    Ok(output)
+    let nodes = parse(template)?;
+    let mut out = String::with_capacity(template.len());
+    render_into(&mut out, &nodes, ctx)?;
+    Ok(out)
 }
 
-fn all_active(stack: &[SectionFrame]) -> bool {
-    stack.iter().all(|frame| frame.active)
+fn render_into(out: &mut String, nodes: &[Node], ctx: &RenderContext<'_>) -> MataResult<()> {
+    for node in nodes {
+        match node {
+            Node::Text(text) => push_bounded(out, text)?,
+            Node::Comment(comment) => {
+                push_bounded(out, COMMENT_START)?;
+                push_bounded(out, comment)?;
+                push_bounded(out, COMMENT_END)?;
+            }
+            Node::Replacement { key, .. } if key == "FrontSide" => {
+                push_bounded(out, ctx.front_side.unwrap_or_default())?;
+            }
+            // A filter with no field adds its own text; built-in filters add none.
+            Node::Replacement { key, filters } if key.is_empty() && !filters.is_empty() => {}
+            Node::Replacement { key, filters } => {
+                let Some(text) = ctx.fields.get(key) else {
+                    let prefix: String = filters.iter().rev().map(|f| format!("{f}:")).collect();
+                    return Err(MataError::Template(format!(
+                        "Found '{{{{{prefix}{key}}}}}', but there is no field called '{key}'"
+                    )));
+                };
+                push_bounded(out, &apply_filters(text, filters, key, ctx))?;
+            }
+            Node::Conditional {
+                key,
+                negated,
+                children,
+            } => {
+                if evaluate_conditional(key, *negated, ctx)? {
+                    render_into(out, children, ctx)?;
+                } else {
+                    // Still rendered, so errors inside hidden sections surface as upstream.
+                    render_into(&mut String::new(), children, ctx)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-fn field_non_empty(fields: &BTreeMap<String, String>, name: &str) -> bool {
-    fields
-        .get(name)
-        .is_some_and(|value| !value.trim().is_empty())
+fn evaluate_conditional(key: &str, negated: bool, ctx: &RenderContext<'_>) -> MataResult<bool> {
+    match ctx.fields.get(key) {
+        Some(value) => Ok(!field_is_empty(value) ^ negated),
+        None if is_cloze_conditional(key) => Ok(negated),
+        None => {
+            let prefix = if negated { '^' } else { '#' };
+            Err(MataError::Template(format!(
+                "Found '{{{{{prefix}{key}}}}}', but there is no field called '{key}'"
+            )))
+        }
+    }
+}
+
+/// `{{#c1}}` on a notetype without such a field: upstream treats it as an empty field.
+fn is_cloze_conditional(key: &str) -> bool {
+    key.strip_prefix('c')
+        .is_some_and(|s| s.parse::<u32>().is_ok())
+}
+
+/// Only whitespace and empty `<br>`/`<div>` tags: what an editor leaves in a cleared field.
+pub(crate) fn field_is_empty(text: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        static_regex(
+            r"(?xsi)
+            ^(?:
+            [[:space:]]
+            |
+            </?(?:br|div)\ ?/?>
+            )*$
+        ",
+        )
+    });
+    RE.is_match(text)
+}
+
+fn static_regex(pattern: &str) -> Regex {
+    Regex::new(pattern).unwrap_or_else(|err| panic!("static regex must compile: {err}"))
 }
 
 fn push_bounded(output: &mut String, chunk: &str) -> MataResult<()> {
@@ -130,232 +347,255 @@ fn push_bounded(output: &mut String, chunk: &str) -> MataResult<()> {
     Ok(())
 }
 
-fn expand_tag(tag: &str, ctx: &RenderContext<'_>) -> MataResult<String> {
-    if tag == "FrontSide" {
-        return Ok(ctx.front_side.unwrap_or("").to_string());
+/// Applies built-in filters in order. The first filter upstream does not know stops the
+/// chain: upstream hands the rest to add-on hooks, which with none installed return the
+/// text unchanged, so later filters (even built-in ones) never run.
+fn apply_filters(
+    text: &str,
+    filters: &[String],
+    field_name: &str,
+    ctx: &RenderContext<'_>,
+) -> String {
+    let names: Vec<&str> = filters.iter().map(String::as_str).collect();
+    // `type:cloze` and `type:nc` are special; any other `type:` combination is plain `type`.
+    let names: &[&str] = match names.as_slice() {
+        ["cloze", "type"] => &["type-cloze"],
+        ["nc", "type"] => &["type-nc"],
+        [.., "type"] => &["type"],
+        other => other,
+    };
+    let mut text = text.to_string();
+    for name in names {
+        match apply_filter(name, &text, field_name, ctx) {
+            Some(next) => text = next,
+            None => break,
+        }
     }
+    text
+}
 
-    if let Some((filter, field_name)) = tag.split_once(':') {
-        let value = ctx
-            .fields
-            .get(field_name.trim())
-            .map(String::as_str)
-            .unwrap_or("");
-        return match filter.trim() {
-            "furigana" => Ok(render_furigana(value, FuriganaMode::Ruby)),
-            "kana" => Ok(render_furigana(value, FuriganaMode::KanaOnly)),
-            "kanji" => Ok(render_furigana(value, FuriganaMode::KanjiOnly)),
-            "cloze" => Ok(render_cloze(
-                value,
-                ctx.cloze_ordinal.unwrap_or(1),
-                ctx.reveal_cloze,
-            )),
-            "text" => Ok(strip_html_tags(value)),
-            _ => Ok(value.to_string()),
-        };
-    }
+/// `None` for a filter upstream does not implement.
+fn apply_filter(
+    name: &str,
+    text: &str,
+    field_name: &str,
+    ctx: &RenderContext<'_>,
+) -> Option<String> {
+    let question = !ctx.reveal_cloze;
+    Some(match name {
+        "text" => strip_html(text),
+        "furigana" => furigana(text, Ruby::Markup),
+        "kanji" => furigana(text, Ruby::Base),
+        "kana" => furigana(text, Ruby::Reading),
+        "type" => format!("[[type:{field_name}]]"),
+        "type-cloze" => format!("[[type:cloze:{field_name}]]"),
+        "type-nc" => format!("[[type:nc:{field_name}]]"),
+        "hint" => hint(text, field_name),
+        "cloze" => crate::cloze::cloze_filter(text, cloze_ordinal(ctx), question),
+        "cloze-only" => crate::cloze::cloze_only_filter(text, cloze_ordinal(ctx), question),
+        // An empty filter name (two colons in a row) is ignored.
+        "" => text.to_string(),
+        _ => {
+            let options = name.strip_prefix("tts ")?;
+            format!("[anki:tts lang={options}]{text}[/anki:tts]")
+        }
+    })
+}
 
-    Ok(ctx.fields.get(tag).cloned().unwrap_or_default())
+fn cloze_ordinal(ctx: &RenderContext<'_>) -> u16 {
+    ctx.cloze_ordinal
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(1)
 }
 
 #[derive(Debug, Clone, Copy)]
-enum FuriganaMode {
-    Ruby,
-    KanaOnly,
-    KanjiOnly,
+enum Ruby {
+    Markup,
+    Base,
+    Reading,
 }
 
-/// Renders Anki bracket-style furigana (`食[た]べる`, `読[どく]書[しょ]`, `十中八九[じっちゅうはっく]`).
-fn render_furigana(input: &str, mode: FuriganaMode) -> String {
-    let mut out = String::with_capacity(input.len());
-    for (idx, token) in input.split(' ').enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        let mut cursor = 0usize;
-        while cursor < token.len() {
-            let rest = &token[cursor..];
-            let Some(open) = rest.find('[') else {
-                out.push_str(rest);
-                break;
-            };
-            let after_open = open + 1;
-            let Some(close) = rest[after_open..].find(']') else {
-                out.push_str(rest);
-                break;
-            };
-            let base = &rest[..open];
-            let reading = &rest[after_open..after_open + close];
-            let pair_end = after_open + close + 1;
-            if base.is_empty() || reading.is_empty() {
-                out.push_str(&rest[..pair_end]);
-            } else {
-                match mode {
-                    FuriganaMode::Ruby => {
-                        out.push_str("<ruby>");
-                        out.push_str(base);
-                        out.push_str("<rt>");
-                        out.push_str(reading);
-                        out.push_str("</rt></ruby>");
-                    }
-                    FuriganaMode::KanaOnly => {
-                        out.push_str(reading);
-                    }
-                    FuriganaMode::KanjiOnly => {
-                        out.push_str(base);
-                    }
-                }
+/// `base[reading]` groups; the optional leading space is consumed, as upstream joins
+/// space-separated groups. `[sound:..]` tags are left alone.
+fn furigana(text: &str, mode: Ruby) -> String {
+    static FURIGANA: LazyLock<Regex> = LazyLock::new(|| static_regex(r" ?([^ >]+?)\[(.+?)\]"));
+    FURIGANA
+        .replace_all(&text.replace("&nbsp;", " "), |caps: &Captures<'_>| {
+            let whole = caps.get(0).map_or("", |m| m.as_str());
+            let base = caps.get(1).map_or("", |m| m.as_str());
+            let reading = caps.get(2).map_or("", |m| m.as_str());
+            if reading.starts_with("sound:") {
+                return whole.to_string();
             }
-            cursor += pair_end;
-        }
-    }
-    out
-}
-
-/// Renders Anki cloze deletions (`{{c1::answer::hint}}`).
-fn render_cloze(input: &str, target_ord: u32, reveal: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-
-    while cursor < input.len() {
-        let Some(rel_open) = input[cursor..].find("{{c") else {
-            out.push_str(&input[cursor..]);
-            break;
-        };
-        let open_pos = cursor + rel_open;
-        out.push_str(&input[cursor..open_pos]);
-
-        let body_start = open_pos + 3;
-        let Some(rel_close) = input[body_start..].find("}}") else {
-            out.push_str(&input[open_pos..]);
-            break;
-        };
-        let close_pos = body_start + rel_close;
-        let body = &input[body_start..close_pos];
-
-        if let Some((ord_str, rest)) = body.split_once("::")
-            && let Ok(ord) = ord_str.parse::<u32>()
-        {
-            let (answer, hint) = match rest.split_once("::") {
-                Some((a, h)) => (a, Some(h)),
-                None => (rest, None),
-            };
-            if ord == target_ord {
-                if reveal {
-                    out.push_str("<span class=\"cloze\">");
-                    out.push_str(answer);
-                    out.push_str("</span>");
-                } else {
-                    out.push_str("<span class=\"cloze\">[");
-                    out.push_str(hint.unwrap_or("..."));
-                    out.push_str("]</span>");
-                }
-            } else {
-                out.push_str(answer);
+            match mode {
+                Ruby::Markup => format!("<ruby><rb>{base}</rb><rt>{reading}</rt></ruby>"),
+                Ruby::Base => base.to_string(),
+                Ruby::Reading => reading.to_string(),
             }
-        } else {
-            out.push_str(&input[open_pos..close_pos + 2]);
-        }
-
-        cursor = close_pos + 2;
-    }
-
-    out
+        })
+        .into_owned()
 }
 
-fn strip_html_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
+/// A click-to-reveal link. The DOM id is upstream's: the first 8 bytes of
+/// BLAKE3(text ‖ field name), so cards render identically in Anki and Mata.
+fn hint(text: &str, field_name: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
     }
-    out
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(text.as_bytes());
+    hasher.update(field_name.as_bytes());
+    let id: String = hasher.finalize().as_bytes()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(
+        r##"
+<a class=hint href="#"
+onclick="this.style.display='none';
+document.getElementById('hint{id}').style.display='block';
+return false;" draggable=false>
+{field_name}</a>
+<div id="hint{id}" class=hint style="display: none">{text}</div>
+"##
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn render_field(template: &str, value: &str) -> MataResult<String> {
-        let mut fields = BTreeMap::new();
-        fields.insert("Field".to_string(), value.to_string());
-        let ctx = RenderContext {
-            fields: &fields,
-            front_side: None,
-            cloze_ordinal: None,
-            reveal_cloze: false,
-        };
-        render_template(template, &ctx)
+    fn fields(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn render(template: &str, pairs: &[(&str, &str)]) -> MataResult<String> {
+        let f = fields(pairs);
+        render_template(
+            template,
+            &RenderContext {
+                fields: &f,
+                front_side: None,
+                cloze_ordinal: None,
+                reveal_cloze: false,
+            },
+        )
+    }
+
+    fn cloze(text: &str, ord: u32, reveal: bool) -> String {
+        let f = fields(&[("Text", text)]);
+        render_template(
+            "{{cloze:Text}}",
+            &RenderContext {
+                fields: &f,
+                front_side: None,
+                cloze_ordinal: Some(ord),
+                reveal_cloze: reveal,
+            },
+        )
+        .unwrap_or_else(|e| e.to_string())
     }
 
     #[test]
-    fn furigana_multiple_bracket_pairs_in_single_token() -> MataResult<()> {
-        let tpl = "{{furigana:Field}}|{{kana:Field}}|{{kanji:Field}}";
+    fn furigana_matches_upstream_markup() -> MataResult<()> {
+        let tpl = "{{furigana:F}}|{{kana:F}}|{{kanji:F}}";
+        assert_eq!(
+            render(tpl, &[("F", "読[どく]書[しょ]")])?,
+            "<ruby><rb>読</rb><rt>どく</rt></ruby><ruby><rb>書</rb><rt>しょ</rt></ruby>|どくしょ|読書"
+        );
+        // The space before a group is consumed; `[sound:]` is not a reading.
+        assert_eq!(
+            render(tpl, &[("F", "日本[にほん] 語[ご] [sound:a.mp3]")])?,
+            "<ruby><rb>日本</rb><rt>にほん</rt></ruby><ruby><rb>語</rb><rt>ご</rt></ruby> [sound:a.mp3]|にほんご [sound:a.mp3]|日本語 [sound:a.mp3]"
+        );
+        assert_eq!(render(tpl, &[("F", "漢[]")])?, "漢[]|漢[]|漢[]");
+        Ok(())
+    }
 
+    #[test]
+    fn cloze_markup_matches_upstream() {
+        let text = "{{c1::one}} {{c2::two::hint}}";
         assert_eq!(
-            render_field(tpl, "読[どく]書[しょ]")?,
-            "<ruby>読<rt>どく</rt></ruby><ruby>書<rt>しょ</rt></ruby>|どくしょ|読書"
+            cloze(text, 1, false),
+            r#"<span class="cloze" data-cloze="one" data-ordinal="1">[...]</span> <span class="cloze-inactive" data-ordinal="2">two</span>"#
         );
         assert_eq!(
-            render_field(tpl, "見[み]上[あ]げる")?,
-            "<ruby>見<rt>み</rt></ruby><ruby>上<rt>あ</rt></ruby>げる|みあげる|見上げる"
+            cloze(text, 2, false),
+            r#"<span class="cloze-inactive" data-ordinal="1">one</span> <span class="cloze" data-cloze="two" data-ordinal="2">[hint]</span>"#
         );
         assert_eq!(
-            render_field(tpl, "日本[にほん]語[ご] の 勉強[べんきょう]")?,
-            "<ruby>日本<rt>にほん</rt></ruby><ruby>語<rt>ご</rt></ruby> の <ruby>勉強<rt>べんきょう</rt></ruby>|にほんご の べんきょう|日本語 の 勉強"
+            cloze(text, 2, true),
+            r#"<span class="cloze-inactive" data-ordinal="1">one</span> <span class="cloze" data-ordinal="2">two</span>"#
+        );
+        // No deletion for this card: upstream renders the field as blank.
+        assert_eq!(cloze(text, 3, false), "");
+    }
+
+    #[test]
+    fn nested_and_multi_ordinal_clozes() {
+        assert_eq!(
+            cloze("{{c1::a {{c2::b}}}} {{c1,3::c}}", 2, false),
+            r#"<span class="cloze-inactive" data-ordinal="1">a <span class="cloze" data-cloze="b" data-ordinal="2">[...]</span></span> <span class="cloze-inactive" data-ordinal="1,3">c</span>"#
+        );
+        assert_eq!(
+            cloze("{{c1::<b>x</b> & y}}", 1, false),
+            r#"<span class="cloze" data-cloze="&lt;b&gt;x&lt;&#x2F;b&gt;&#x20;&amp;&#x20;y" data-ordinal="1">[...]</span>"#
+        );
+    }
+
+    #[test]
+    fn stray_braces_are_text_and_unknown_fields_are_errors() -> MataResult<()> {
+        assert_eq!(render("a {{ b", &[])?, "a {{ b");
+        assert_eq!(render("{{#", &[])?, "{{#");
+        assert_eq!(render("{{c1::{{unknown:F}}}}::", &[("F", "x")])?, "x}}::");
+        assert!(matches!(
+            render("{{Missing}}", &[]),
+            Err(MataError::Template(_))
+        ));
+        assert!(matches!(
+            render("{{#Missing}}x{{/Missing}}", &[]),
+            Err(MataError::Template(_))
+        ));
+        assert_eq!(render("{{#c3}}x{{/c3}}{{^c3}}y{{/c3}}", &[])?, "y");
+        // Errors inside a hidden section still count.
+        assert!(render("{{#F}}{{Missing}}{{/F}}", &[("F", "")]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn filters_chain_and_stop_at_unknown() -> MataResult<()> {
+        assert_eq!(render("{{text:F}}", &[("F", "<b>a</b>&amp;b")])?, "a&b");
+        // `unknown` stops the chain before `text` runs.
+        assert_eq!(
+            render("{{text:unknown:F}}", &[("F", "<b>a</b>")])?,
+            "<b>a</b>"
+        );
+        assert_eq!(
+            render("{{type:F}}{{type:cloze:F}}", &[("F", "x")])?,
+            "[[type:F]][[type:cloze:F]]"
+        );
+        assert_eq!(
+            render("{{tts en_US voices=Bob:F}}", &[("F", "hi")])?,
+            "[anki:tts lang=en_US voices=Bob]hi[/anki:tts]"
         );
         Ok(())
     }
 
     #[test]
-    fn furigana_single_pair_and_space_separated_tokens() -> MataResult<()> {
-        let tpl = "{{furigana:Field}}|{{kana:Field}}|{{kanji:Field}}";
-
-        assert_eq!(
-            render_field(tpl, "食[た]べる")?,
-            "<ruby>食<rt>た</rt></ruby>べる|たべる|食べる"
-        );
-        assert_eq!(
-            render_field(tpl, "日本[にほん] 語[ご]")?,
-            "<ruby>日本<rt>にほん</rt></ruby> <ruby>語<rt>ご</rt></ruby>|にほん ご|日本 語"
-        );
-        assert_eq!(render_field(tpl, "")?, "||");
+    fn hint_id_matches_upstream() -> MataResult<()> {
+        assert!(render("{{hint:field}}", &[("field", "foo")])?.contains("hint83fe48607f0f3a66"));
         Ok(())
     }
 
     #[test]
-    fn furigana_edge_cases_and_utf8_safety() -> MataResult<()> {
-        let tpl = "{{furigana:Field}}|{{kana:Field}}|{{kanji:Field}}";
-
-        assert_eq!(render_field(tpl, "読[どく")?, "読[どく|読[どく|読[どく");
-        assert_eq!(
-            render_field(tpl, "読[どく]書[しょ")?,
-            "<ruby>読<rt>どく</rt></ruby>書[しょ|どく書[しょ|読書[しょ"
-        );
-        assert_eq!(render_field(tpl, "漢[]")?, "漢[]|漢[]|漢[]");
-        assert_eq!(
-            render_field(tpl, "漢[]字[じ]")?,
-            "漢[]<ruby>字<rt>じ</rt></ruby>|漢[]じ|漢[]字"
-        );
-        assert_eq!(render_field(tpl, "[foo]")?, "[foo]|[foo]|[foo]");
-        assert_eq!(
-            render_field(tpl, "[foo]読[どく]")?,
-            "[foo]<ruby>読<rt>どく</rt></ruby>|[foo]どく|[foo]読"
-        );
-        assert_eq!(render_field(tpl, "[]")?, "[]|[]|[]");
-        assert_eq!(
-            render_field(tpl, "𠮷[よし]野[の]")?,
-            "<ruby>𠮷<rt>よし</rt></ruby><ruby>野<rt>の</rt></ruby>|よしの|𠮷野"
-        );
-        assert_eq!(
-            render_field(tpl, "𠮟[しか]る")?,
-            "<ruby>𠮟<rt>しか</rt></ruby>る|しかる|𠮟る"
-        );
+    fn conditionals_use_upstream_emptiness() -> MataResult<()> {
+        assert_eq!(render("{{#F}}y{{/F}}", &[("F", " <br> <div></div>")])?, "");
+        assert_eq!(render("{{^F}}n{{/F}}", &[("F", "<br/>")])?, "n");
+        assert_eq!(render("<!--{{F}}-->{{F}}", &[("F", "v")])?, "<!--{{F}}-->v");
+        assert_eq!(render("{{=<% %>=}}<%F%>{{F}}", &[("F", "v")])?, "v{{F}}");
         Ok(())
     }
 }

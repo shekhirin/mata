@@ -54,6 +54,16 @@ pub fn strip_html_preserving_media_filenames(html: &str) -> String {
     decode_entities(&without_tags)
 }
 
+/// Upstream `strip_html_preserving_entities`: tags, comments and style/script blocks removed.
+pub(crate) fn strip_html_preserving_entities(html: &str) -> String {
+    HTML.replace_all(html, "").into_owned()
+}
+
+/// Upstream `strip_html`, the `{{text:}}` filter: tags removed, then entities decoded.
+pub(crate) fn strip_html(html: &str) -> String {
+    decode_entities(&strip_html_preserving_entities(html))
+}
+
 /// Decodes HTML entities. Upstream leaves the input unchanged when any entity in it is
 /// malformed, rather than decoding the well-formed ones, so this does the same.
 pub fn decode_entities(text: &str) -> String {

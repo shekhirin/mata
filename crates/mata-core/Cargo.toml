@@ -8,6 +8,8 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+# Upstream derives `{{hint:}}` DOM ids from BLAKE3; `pure` avoids building C/asm.
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 htmlescape.workspace = true
 prost.workspace = true
 regex.workspace = true

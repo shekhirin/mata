@@ -565,7 +565,9 @@ pub fn templates() -> SuiteResult {
                 crate::core::TEMPLATE_TOKENS[pick(&mut rng, crate::core::TEMPLATE_TOKENS.len())]
             })
             .collect();
-        let cloze = Some(1 + (case % 3) as u32);
+        // Ordinals the field has: for a missing one upstream replaces the whole card with
+        // its card-level "no cloze" notice (see divergences.json), hiding the render.
+        let cloze = Some(1 + (case % 2) as u32);
         if let Some(d) = render_pair(&mut up, &nt, &template, &fields, cloze)? {
             failures.push(format!("mutation {case}: {d}"));
         }
