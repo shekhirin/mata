@@ -10,12 +10,14 @@ mod jitendex;
 pub mod model;
 mod pitch;
 mod ruby;
+mod store;
 
 use std::collections::BTreeMap;
 
 use crate::html_text::decode_entities;
 
 pub use model::*;
+pub use store::{VocabRefresh, fields_hash};
 
 /// Bumped whenever parsing output changes, so stored models are rebuilt.
 pub const PARSER_VERSION: u32 = 1;

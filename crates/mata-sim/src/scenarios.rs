@@ -58,6 +58,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "multi_device_sync",
         run: crate::sync_dst::run_multi_device_sync,
     },
+    Scenario {
+        name: "vocab_models",
+        run: crate::vocab_dst::run_vocab_models,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -116,6 +120,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "html_notetype_rejects_unknown_notetypes",
         run: canary_html_notetype_rejects_unknown_notetypes,
+    },
+    Canary {
+        name: "vocab_forged_model_detected",
+        run: crate::vocab_dst::canary_vocab_forged_model_detected,
     },
 ];
 

@@ -1,6 +1,7 @@
 mod scenarios;
 mod sync_dst;
 mod tidy;
+mod vocab_dst;
 
 use std::ops::Range;
 use std::panic;

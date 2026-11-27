@@ -35,6 +35,16 @@ CREATE TABLE IF NOT EXISTS html_notetypes (
     notetype_id     INTEGER NOT NULL PRIMARY KEY
 ) STRICT;
 
+-- Parsed vocab notes (crate::vocab), valid while parser_version and fields_hash match the
+-- note as it is now.
+CREATE TABLE IF NOT EXISTS vocab_models (
+    note_id         INTEGER NOT NULL PRIMARY KEY,
+    notetype_id     INTEGER NOT NULL,
+    parser_version  INTEGER NOT NULL,
+    fields_hash     BLOB NOT NULL,
+    model_json      TEXT NOT NULL
+) STRICT;
+
 -- Superseded by html_notetypes; held per-template layouts from an earlier build.
 DROP TABLE IF EXISTS template_renderings;
 "#;
@@ -54,6 +64,16 @@ pub struct UndoCheckpoint {
     pub revlog_id: i64,
     pub card_id: i64,
     pub snapshot_json: String,
+}
+
+/// A stored parse of one note; see [`crate::Collection::vocab_model`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabModelRecord {
+    pub note_id: i64,
+    pub notetype_id: i64,
+    pub parser_version: u32,
+    pub fields_hash: [u8; 32],
+    pub model_json: String,
 }
 
 /// Separate local SQLite sidecar (`mata_state.db`) holding RWKV recurrent states
@@ -228,6 +248,57 @@ impl SidecarStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub fn put_vocab_model(&self, record: &VocabModelRecord) -> MataResult<()> {
+        self.conn.execute(
+            "INSERT INTO vocab_models (note_id, notetype_id, parser_version, fields_hash, model_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(note_id) DO UPDATE SET notetype_id = excluded.notetype_id,
+                 parser_version = excluded.parser_version, fields_hash = excluded.fields_hash,
+                 model_json = excluded.model_json",
+            (
+                record.note_id,
+                record.notetype_id,
+                record.parser_version,
+                record.fields_hash.as_slice(),
+                &record.model_json,
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn get_vocab_model(&self, note_id: i64) -> MataResult<Option<VocabModelRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT notetype_id, parser_version, fields_hash, model_json FROM vocab_models WHERE note_id = ?1",
+                [note_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?, row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?)),
+            )
+            .optional()?;
+        let Some((notetype_id, parser_version, hash, model_json)) = row else {
+            return Ok(None);
+        };
+        let fields_hash = <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| {
+            MataError::InvalidInput(format!("vocab model of note {note_id} has a {}-byte hash", hash.len()))
+        })?;
+        Ok(Some(VocabModelRecord { note_id, notetype_id, parser_version, fields_hash, model_json }))
+    }
+
+    /// Note ids with a stored model, ascending.
+    pub fn vocab_model_note_ids(&self) -> MataResult<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT note_id FROM vocab_models ORDER BY note_id")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_vocab_model(&self, note_id: i64) -> MataResult<bool> {
+        Ok(self.conn.execute("DELETE FROM vocab_models WHERE note_id = ?1", [note_id])? > 0)
     }
 
     pub fn clear_undo_checkpoints(&self) -> MataResult<usize> {

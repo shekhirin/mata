@@ -1003,6 +1003,61 @@ async fn html_notetypes_persist_across_reopen() -> Result<(), MataFfiError> {
     Ok(())
 }
 
+/// A vocab note renders natively even when its template is broken, and carries its model.
+#[tokio::test]
+async fn vocab_notes_render_with_their_model() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("vocab");
+    let (col, _) = open(&dir)?;
+    let server = col.start_anki_connect(
+        AnkiConnectSettings {
+            bind_address: "127.0.0.1:0".to_string(),
+            api_key: None,
+            allowed_origins: vec![],
+        },
+        None,
+    )?;
+    let addr = server.bound_address();
+    let created = tokio::task::spawn_blocking(move || {
+        post(
+            &addr,
+            r#"{"action":"createModel","version":6,"params":{"modelName":"Lapis","inOrderFields":["Expression","MainDefinition"],"cardTemplates":[{"Name":"Mining","Front":"{{Expression}}","Back":"{{NoSuchField}}"}]}}"#,
+        )
+    })
+    .await
+    .map_err(|e| MataFfiError::unavailable(e.to_string()))?
+    .map_err(MataFfiError::from)?;
+    assert!(created["error"].is_null(), "{created}");
+    server.stop().await?;
+
+    let lapis = notetype_id(&col, "Lapis").await?;
+    let note = col
+        .add_note(NewNoteInput {
+            deck_id: 1,
+            notetype_id: lapis,
+            fields: vec![
+                "犬".to_string(),
+                r#"<li data-dictionary="J"><ul data-sc-content="glossary"><li>dog</li></ul></li>"#.to_string(),
+            ],
+            tags: vec![],
+            allow_duplicate: false,
+        })
+        .await?;
+    let refresh = col.refresh_vocab_models(10).await?;
+    assert_eq!((refresh.parsed, refresh.remaining), (1, false));
+
+    let rendered = col.render_card(note.card_ids[0]).await?;
+    let model = rendered.vocab_json.ok_or_else(|| MataFfiError::not_found("vocab model"))?;
+    assert!(model.contains(r#""glosses":["dog"]"#), "{model}");
+    assert!(rendered.template_error.is_some_and(|e| e.contains("NoSuchField")));
+    assert!(rendered.question_html.is_empty() && rendered.answer_html.is_empty());
+
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let plain = col.add_note(basic(1, basic_id, "猫", "cat")).await?;
+    let rendered = col.render_card(plain.card_ids[0]).await?;
+    assert_eq!((rendered.vocab_json, rendered.template_error), (None, None));
+    Ok(())
+}
+
 /// Lapis' back template prints `{{Tags}}`; special fields must render, not fail the card.
 #[tokio::test]
 async fn templates_render_special_fields() -> Result<(), MataFfiError> {

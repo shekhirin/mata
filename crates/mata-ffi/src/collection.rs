@@ -19,7 +19,7 @@ use crate::sync::{
 };
 use crate::types::{
     CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
-    NotetypeInfo, RenderedCard, ReviewActivity,
+    NotetypeInfo, RenderedCard, ReviewActivity, VocabRefreshInfo,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
 
@@ -159,6 +159,24 @@ impl MataCollection {
                     .into_iter()
                     .map(NotetypeInfo::from)
                     .collect())
+            })
+            .await
+    }
+
+    /// Parses and stores up to `max_parsed` vocab notes whose stored model is missing or
+    /// stale, and drops models of deleted notes. Call until `remaining` is false (after
+    /// launch, import, sync); each call holds the collection worker for one batch only.
+    pub async fn refresh_vocab_models(&self, max_parsed: u32) -> FfiResult<VocabRefreshInfo> {
+        self.worker
+            .call(move |state| {
+                let max = usize::try_from(max_parsed).map_err(|_| MataFfiError::invalid("batch size"))?;
+                let report = state.col.refresh_vocab_models(max)?;
+                let count = |n: usize| u32::try_from(n).map_err(|_| MataFfiError::invalid("refresh count"));
+                Ok(VocabRefreshInfo {
+                    parsed: count(report.parsed)?,
+                    pruned: count(report.pruned)?,
+                    remaining: report.remaining,
+                })
             })
             .await
     }
@@ -688,7 +706,8 @@ pub(crate) fn render_card(state: &mut State, card_id: i64) -> FfiResult<Rendered
             card_flags: card.flags,
         },
     );
-    let question = render_template(
+    let vocab_json = state.col.vocab_model_json(note.id)?;
+    let rendered = render_template(
         &template.qfmt,
         &RenderContext {
             fields: &fields,
@@ -696,16 +715,26 @@ pub(crate) fn render_card(state: &mut State, card_id: i64) -> FfiResult<Rendered
             cloze_ordinal,
             reveal_cloze: false,
         },
-    )?;
-    let answer = render_template(
-        &template.afmt,
-        &RenderContext {
-            fields: &fields,
-            front_side: Some(&question),
-            cloze_ordinal,
-            reveal_cloze: true,
-        },
-    )?;
+    )
+    .and_then(|question| {
+        let answer = render_template(
+            &template.afmt,
+            &RenderContext {
+                fields: &fields,
+                front_side: Some(&question),
+                cloze_ordinal,
+                reveal_cloze: true,
+            },
+        )?;
+        Ok((question, answer))
+    });
+    // A vocab note still renders natively when its template does not; other notes have
+    // nothing to show without the HTML.
+    let (question, answer, template_error) = match rendered {
+        Ok((question, answer)) => (question, answer, None),
+        Err(error) if vocab_json.is_some() => (String::new(), String::new(), Some(error.to_string())),
+        Err(error) => return Err(error.into()),
+    };
 
     Ok(RenderedCard {
         card_id,
@@ -728,5 +757,7 @@ pub(crate) fn render_card(state: &mut State, card_id: i64) -> FfiResult<Rendered
             })
             .collect(),
         tags: note.tags,
+        vocab_json,
+        template_error,
     })
 }

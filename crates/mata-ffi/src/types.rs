@@ -211,6 +211,13 @@ pub struct RenderedCard {
     pub css: String,
     pub fields: Vec<FieldValue>,
     pub tags: Vec<String>,
+    /// The parsed vocab model (`mata_core::vocab::VocabNote`) as JSON, for notes of a
+    /// recognised vocab notetype; the apps decode it with a mirror of those types.
+    pub vocab_json: Option<String>,
+    /// Why the template HTML could not be rendered. Only vocab notes get here instead of
+    /// an error, since their native view does not need the HTML; both HTML fields are
+    /// then empty.
+    pub template_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -257,4 +264,13 @@ impl From<ImportReport> for ImportSummary {
             media_files: report.media_imported as u64,
         }
     }
+}
+
+/// What [`crate::MataCollection::refresh_vocab_models`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct VocabRefreshInfo {
+    pub parsed: u32,
+    pub pruned: u32,
+    /// Call again: the batch bound was reached.
+    pub remaining: bool,
 }
