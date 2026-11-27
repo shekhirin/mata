@@ -303,6 +303,68 @@ mod tests {
         Ok(())
     }
 
+    /// Counts how many times file contents are read.
+    struct CountingReads {
+        inner: InMemoryMediaStore,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl MediaStore for CountingReads {
+        fn put_media(&mut self, filename: &str, bytes: &[u8]) -> mata_core::MataResult<()> {
+            self.inner.put_media(filename, bytes)
+        }
+        fn get_media(&self, filename: &str) -> mata_core::MataResult<Option<Vec<u8>>> {
+            self.reads.set(self.reads.get() + 1);
+            self.inner.get_media(filename)
+        }
+        fn list_media(&self) -> mata_core::MataResult<Vec<String>> {
+            self.inner.list_media()
+        }
+        fn delete_media(&mut self, filename: &str) -> mata_core::MataResult<bool> {
+            self.inner.delete_media(filename)
+        }
+        fn list_media_stamped(&self) -> mata_core::MataResult<Vec<(String, mata_core::MediaStamp)>> {
+            self.inner.list_media_stamped()
+        }
+        fn media_stamp(&self, filename: &str) -> mata_core::MataResult<Option<mata_core::MediaStamp>> {
+            self.inner.media_stamp(filename)
+        }
+    }
+
+    /// A sync with nothing changed reads no file contents (it read and hashed the whole
+    /// folder, twice, every time); a same-size edit and a deletion are still found.
+    #[test]
+    fn unchanged_media_is_not_reread() -> Result<(), ClientError> {
+        let (mut server, ca, cb) = media_server()?;
+        let mut ma = CountingReads { inner: InMemoryMediaStore::new(), reads: std::cell::Cell::new(0) };
+        for i in 0..20 {
+            ma.put_media(&format!("f{i}.mp3"), format!("data-{i:02}").as_bytes())?;
+        }
+        let mut sa = ClientMediaState::default();
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        assert_eq!(sa.scanned.len(), 20);
+
+        ma.reads.set(0);
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        assert_eq!(ma.reads.get(), 0, "an unchanged folder is not read");
+
+        ma.put_media("f3.mp3", b"DATA-03")?;
+        ma.delete_media("f7.mp3")?;
+        ma.reads.set(0);
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        assert!(ma.reads.get() <= 2, "only the edited file is read: {}", ma.reads.get());
+        let mut sb = ClientMediaState::default();
+        let mut mb = InMemoryMediaStore::new();
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+        assert_eq!(mb.get_media("f3.mp3")?, Some(b"DATA-03".to_vec()));
+        assert_eq!(mb.get_media("f7.mp3")?, None);
+        assert_eq!(mb.list_media()?.len(), 19);
+        // Downloads record their stamps, so the next sync reads nothing either.
+        let reads_before = mb.list_media()?.len();
+        assert_eq!(sb.scanned.len(), reads_before);
+        Ok(())
+    }
+
     /// Forwards to the server but lets it see only the first change of each upload,
     /// so its reply reports fewer processed changes than were sent.
     struct ProcessesOneUpload<'a>(&'a mut InMemorySyncServer);

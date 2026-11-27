@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mata_core::MataError;
-use mata_sync::client::{ClientError, ClientMediaState, ClientVersion};
+use mata_core::{MataError, MediaStamp};
+use mata_sync::client::{ClientError, ClientMediaState, ClientVersion, ScannedMedia};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::{
     SYNC_DB_BYTES_MAX, SyncClient, SyncEndpoint, SyncOutcome, SyncRequest, SyncResponse,
@@ -498,11 +498,34 @@ fn load_media_state(state: &State) -> FfiResult<ClientMediaState> {
         .ok_or_else(|| MataFfiError::invalid("media sync state lacks last_usn"))?;
     let synced: BTreeMap<String, String> =
         serde_json::from_value(value["synced"].clone()).map_err(MataError::from)?;
-    Ok(ClientMediaState { last_usn, synced })
+    // Absent in states written before the scan cache existed: the next sync hashes the
+    // folder once and fills it.
+    let scanned = match value.get("scanned") {
+        None => BTreeMap::new(),
+        Some(raw) => {
+            let rows: BTreeMap<String, (u64, i64, String)> =
+                serde_json::from_value(raw.clone()).map_err(MataError::from)?;
+            rows.into_iter()
+                .map(|(fname, (len, modified, sha1))| {
+                    (fname, ScannedMedia { stamp: MediaStamp { len, modified }, sha1 })
+                })
+                .collect()
+        }
+    };
+    Ok(ClientMediaState { last_usn, synced, scanned })
 }
 
 pub(crate) fn store_media_state(state: &State, media: &ClientMediaState) -> FfiResult<()> {
-    let value = serde_json::json!({ "last_usn": media.last_usn, "synced": media.synced });
+    let scanned: BTreeMap<&str, (u64, i64, &str)> = media
+        .scanned
+        .iter()
+        .map(|(fname, s)| (fname.as_str(), (s.stamp.len, s.stamp.modified, s.sha1.as_str())))
+        .collect();
+    let value = serde_json::json!({
+        "last_usn": media.last_usn,
+        "synced": media.synced,
+        "scanned": scanned,
+    });
     state
         .col
         .sidecar()

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::{
-    ChunkCursor, Clock, Collection, MataError, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX,
+    ChunkCursor, Clock, Collection, MataError, MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX,
     SYNC_DB_BYTES_MAX, apply_changes, apply_chunk_from_peer, apply_graves,
     compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
     extract_graves_since_usn, mark_synced, replace_from_sqlite_bytes,
@@ -103,6 +103,43 @@ pub struct ClientMediaState {
     pub last_usn: i64,
     /// `fname -> sha1` of files known to match the server.
     pub synced: BTreeMap<String, String>,
+    /// The local folder as last hashed: a file whose stamp still matches is not read
+    /// again. Without it every sync read and hashed the whole folder (gigabytes for
+    /// audio-heavy decks) just to find that nothing changed.
+    pub scanned: BTreeMap<String, ScannedMedia>,
+}
+
+/// A local media file's SHA-1 as of the stamp it had when hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedMedia {
+    pub stamp: MediaStamp,
+    pub sha1: String,
+}
+
+/// The local file's SHA-1 (`None` if absent), rehashing only when its stamp moved.
+fn local_sha1(
+    media: &dyn MediaStore,
+    scanned: &mut BTreeMap<String, ScannedMedia>,
+    fname: &str,
+    stamp: Option<MediaStamp>,
+) -> ClientResult<Option<String>> {
+    let Some(stamp) = stamp else {
+        scanned.remove(fname);
+        return Ok(None);
+    };
+    if let Some(known) = scanned.get(fname)
+        && known.stamp == stamp
+    {
+        return Ok(Some(known.sha1.clone()));
+    }
+    let Some(bytes) = media.get_media(fname)? else {
+        scanned.remove(fname);
+        return Ok(None);
+    };
+    let sha1 = sha1_hex(&bytes);
+    // Written during the read? Then the stamp moves again and the next scan rehashes.
+    scanned.insert(fname.to_string(), ScannedMedia { stamp, sha1: sha1.clone() });
+    Ok(Some(sha1))
 }
 
 /// How the client identifies itself, in upstream's two formats (rslib `version.rs`).
@@ -569,10 +606,16 @@ impl SyncClient {
     ) -> ClientResult<()> {
         match self.media_pass(transport, media, state, progress) {
             Err(ClientError::MediaSanityFailed) => {
-                *state = ClientMediaState::default();
+                // Forget what is known of the server, not the local hashes, which still
+                // describe the folder.
+                let forget = |state: &mut ClientMediaState| {
+                    let scanned = std::mem::take(&mut state.scanned);
+                    *state = ClientMediaState { scanned, ..ClientMediaState::default() };
+                };
+                forget(state);
                 let rerun = self.media_pass(transport, media, state, progress);
                 if matches!(rerun, Err(ClientError::MediaSanityFailed)) {
-                    *state = ClientMediaState::default();
+                    forget(state);
                 }
                 rerun
             }
@@ -615,12 +658,14 @@ impl SyncClient {
             let mut to_download = Vec::new();
             let mut batch_usn = state.last_usn;
             for change in &resp.data {
-                let local = media.get_media(change.fname())?.map(|b| sha1_hex(&b));
+                let stamp = media.media_stamp(change.fname())?;
+                let local = local_sha1(media, &mut state.scanned, change.fname(), stamp)?;
                 let known = state.synced.get(change.fname()).cloned();
                 let locally_modified = local != known;
                 if change.sha1().is_empty() {
                     if !locally_modified && local.is_some() {
                         media.delete_media(change.fname())?;
+                        state.scanned.remove(change.fname());
                     }
                     if !locally_modified {
                         state.synced.remove(change.fname());
@@ -665,7 +710,16 @@ impl SyncClient {
                 }
                 for (fname, data) in files {
                     media.put_media(&fname, &data)?;
-                    state.synced.insert(fname, sha1_hex(&data));
+                    let sha1 = sha1_hex(&data);
+                    match media.media_stamp(&fname)? {
+                        Some(stamp) => {
+                            state.scanned.insert(fname.clone(), ScannedMedia { stamp, sha1: sha1.clone() });
+                        }
+                        None => {
+                            state.scanned.remove(&fname);
+                        }
+                    }
+                    state.synced.insert(fname, sha1);
                 }
                 tally.advance(u64::try_from(answered.len()).unwrap_or(0));
                 progress(tally);
@@ -677,16 +731,20 @@ impl SyncClient {
         }
 
         let mut uploads = Vec::new();
-        for fname in media.list_media()? {
-            let Some(bytes) = media.get_media(&fname)? else {
+        let listing = media.list_media_stamped()?;
+        let present: BTreeSet<&str> = listing.iter().map(|(fname, _)| fname.as_str()).collect();
+        for (fname, stamp) in &listing {
+            let sha1 = local_sha1(media, &mut state.scanned, fname, Some(*stamp))?;
+            if sha1.is_none() || sha1.as_ref() == state.synced.get(fname) {
                 continue;
-            };
-            if state.synced.get(&fname) != Some(&sha1_hex(&bytes)) {
-                uploads.push(UploadedChange::AddOrReplace { fname, data: bytes });
+            }
+            if let Some(data) = media.get_media(fname)? {
+                uploads.push(UploadedChange::AddOrReplace { fname: fname.clone(), data });
             }
         }
+        state.scanned.retain(|fname, _| present.contains(fname.as_str()));
         for fname in state.synced.keys() {
-            if media.get_media(fname)?.is_none() {
+            if !present.contains(fname.as_str()) {
                 uploads.push(UploadedChange::Delete {
                     fname: fname.clone(),
                 });

@@ -48,6 +48,16 @@ pub fn validate_media_filename(filename: &str) -> MataResult<()> {
     Ok(())
 }
 
+/// What identifies a media file's contents without reading it: its size and last
+/// modification (nanoseconds since the epoch on disk, a write counter in memory). Any
+/// write changes it, so media sync rehashes only files whose stamp moved — upstream
+/// Anki likewise finds local media changes by modification time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MediaStamp {
+    pub len: u64,
+    pub modified: i64,
+}
+
 /// Abstract media storage backend enabling deterministic in-memory simulation
 /// alongside filesystem-backed Anki `collection.media` directories.
 pub trait MediaStore {
@@ -55,11 +65,20 @@ pub trait MediaStore {
     fn get_media(&self, filename: &str) -> MataResult<Option<Vec<u8>>>;
     fn list_media(&self) -> MataResult<Vec<String>>;
     fn delete_media(&mut self, filename: &str) -> MataResult<bool>;
+
+    /// Every file with its stamp, sorted by name; reads directory metadata only.
+    fn list_media_stamped(&self) -> MataResult<Vec<(String, MediaStamp)>>;
+
+    /// One file's stamp, or `None` if it is absent.
+    fn media_stamp(&self, filename: &str) -> MataResult<Option<MediaStamp>>;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct InMemoryMediaStore {
     files: BTreeMap<String, Vec<u8>>,
+    /// Write counter per file: the in-memory stand-in for a modification time.
+    versions: BTreeMap<String, i64>,
+    writes: i64,
 }
 
 impl InMemoryMediaStore {
@@ -74,6 +93,17 @@ impl InMemoryMediaStore {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
+
+    fn stamp_of(&self, name: &str) -> MataResult<MediaStamp> {
+        let (Some(bytes), Some(&modified)) = (self.files.get(name), self.versions.get(name)) else {
+            unreachable!("every stored file has a version");
+        };
+        let len = u64::try_from(bytes.len()).map_err(|_| MataError::BoundExceeded {
+            name: "media_file_bytes",
+            limit: MEDIA_FILE_BYTES_MAX,
+        })?;
+        Ok(MediaStamp { len, modified })
+    }
 }
 
 impl MediaStore for InMemoryMediaStore {
@@ -86,6 +116,8 @@ impl MediaStore for InMemoryMediaStore {
             });
         }
         self.files.insert(filename.to_string(), bytes.to_vec());
+        self.writes += 1;
+        self.versions.insert(filename.to_string(), self.writes);
         Ok(())
     }
 
@@ -100,7 +132,23 @@ impl MediaStore for InMemoryMediaStore {
 
     fn delete_media(&mut self, filename: &str) -> MataResult<bool> {
         validate_media_filename(filename)?;
+        self.versions.remove(filename);
         Ok(self.files.remove(filename).is_some())
+    }
+
+    fn list_media_stamped(&self) -> MataResult<Vec<(String, MediaStamp)>> {
+        self.files
+            .keys()
+            .map(|name| Ok((name.clone(), self.stamp_of(name)?)))
+            .collect()
+    }
+
+    fn media_stamp(&self, filename: &str) -> MataResult<Option<MediaStamp>> {
+        validate_media_filename(filename)?;
+        if !self.files.contains_key(filename) {
+            return Ok(None);
+        }
+        Ok(Some(self.stamp_of(filename)?))
     }
 }
 
@@ -231,6 +279,46 @@ impl MediaStore for FsMediaStore {
             Err(err) => Err(MataError::Io(err)),
         }
     }
+
+    fn list_media_stamped(&self) -> MataResult<Vec<(String, MediaStamp)>> {
+        let mut out = Vec::new();
+        for entry_res in fs::read_dir(&self.root)? {
+            let entry = entry_res?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with(TEMP_STAGING_PREFIX) {
+                continue;
+            }
+            out.push((name, stamp_of(&entry.metadata()?)?));
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn media_stamp(&self, filename: &str) -> MataResult<Option<MediaStamp>> {
+        let target_path = self.resolve_entry_path(filename)?;
+        match fs::metadata(&target_path) {
+            Ok(meta) if meta.is_file() => Ok(Some(stamp_of(&meta)?)),
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(MataError::Io(err)),
+        }
+    }
+}
+
+fn stamp_of(meta: &fs::Metadata) -> MataResult<MediaStamp> {
+    let modified = meta.modified()?;
+    // Nanoseconds either side of the epoch; i64 spans years 1678..2262.
+    let nanos = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_nanos()),
+        Err(before) => i64::try_from(before.duration().as_nanos()).map(|n| -n),
+    }
+    .map_err(|_| MataError::InvalidInput("media file time outside 1678..2262".to_string()))?;
+    Ok(MediaStamp { len: meta.len(), modified: nanos })
 }
 
 #[cfg(test)]
@@ -277,6 +365,27 @@ mod tests {
         assert!(!store.delete_media("a.mp3")?);
         assert_eq!(store.list_media()?, vec!["b.jpg"]);
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fs_media_stamps_move_on_every_write() -> MataResult<()> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_tmp_fs_media_stamps");
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = FsMediaStore::open_dir(&dir)?;
+        store.put_media("a.mp3", b"aaaa")?;
+        store.put_media("b.mp3", b"bb")?;
+        let listed = store.list_media_stamped()?;
+        assert_eq!(listed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a.mp3", "b.mp3"]);
+        let before = store.media_stamp("a.mp3")?;
+        assert_eq!(before, Some(listed[0].1));
+        assert_eq!(before.map(|s| s.len), Some(4));
+        // Same size, new contents: the stamp must still change.
+        store.put_media("a.mp3", b"AAAA")?;
+        assert_ne!(store.media_stamp("a.mp3")?, before);
+        store.delete_media("a.mp3")?;
+        assert_eq!(store.media_stamp("a.mp3")?, None);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

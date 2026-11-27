@@ -23,7 +23,7 @@ pub use collection::{
 pub use cardgen::cloze_numbers_in_fields;
 pub use error::{MataError, MataResult};
 pub use media::{
-    FsMediaStore, InMemoryMediaStore, MEDIA_FILE_BYTES_MAX, MEDIA_FILENAME_BYTES_MAX, MediaStore,
+    FsMediaStore, InMemoryMediaStore, MEDIA_FILE_BYTES_MAX, MEDIA_FILENAME_BYTES_MAX, MediaStamp, MediaStore,
     validate_media_filename,
 };
 pub use package::{
