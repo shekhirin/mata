@@ -506,10 +506,31 @@ fn merge_source_database(
         .query_row("SELECT ver FROM col LIMIT 1", [], |r| r.get(0))
         .map_err(|err| MataError::InvalidInput(format!("source col table invalid: {err}")))?;
 
+    // Upstream `collection_delta`: review due dates count days since each collection's
+    // creation, so they move by how far apart the two collections' day counts are.
+    let now_secs = clock.now_epoch_secs();
+    let due_shift = i64::from(crate::timing::sched_days_elapsed(src, now_secs)?)
+        - i64::from(crate::timing::sched_days_elapsed(
+            dst.anki_connection(),
+            now_secs,
+        )?);
     if has_v18_tables > 0 && col_ver >= 18 {
-        merge_v18_database(src, dst, format, clock, validated_media, media)
+        merge_v18_database(src, dst, format, clock, due_shift, validated_media, media)
     } else {
-        merge_v11_database(src, dst, format, clock, validated_media, media)
+        merge_v11_database(src, dst, format, clock, due_shift, validated_media, media)
+    }
+}
+
+/// Upstream `Card::shift_collection_relative_dates`.
+fn shift_collection_relative_dates(card: &mut CardRecord, delta: i64) {
+    const QUEUE_REVIEW: i64 = 2;
+    const QUEUE_DAY_LEARN: i64 = 3;
+    const TYPE_REVIEW: i64 = 2;
+    if matches!(card.queue, QUEUE_REVIEW | QUEUE_DAY_LEARN) || card.card_type == TYPE_REVIEW {
+        card.due -= delta;
+    }
+    if card.card_type == TYPE_REVIEW && card.odue != 0 {
+        card.odue -= delta;
     }
 }
 
@@ -518,6 +539,7 @@ fn merge_v18_database(
     dst: &mut Collection,
     format: PackageFormat,
     clock: &dyn Clock,
+    due_shift: i64,
     validated_media: &[(String, Vec<u8>)],
     media: &mut dyn MediaStore,
 ) -> MataResult<ImportReport> {
@@ -695,7 +717,7 @@ fn merge_v18_database(
             )?;
             for tag in parse_anki_tags(&tags) {
                 tx.execute(
-                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 0, NULL)",
+                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 1, NULL)",
                     [tag],
                 )?;
             }
@@ -736,6 +758,7 @@ fn merge_v18_database(
             if card.odid != 0 {
                 card.odid = remap.deck(card.odid);
             }
+            shift_collection_relative_dates(&mut card, due_shift);
             validate_card_state(&card)?;
             tx.execute(
                 "INSERT OR REPLACE INTO cards
@@ -815,6 +838,7 @@ fn merge_v11_database(
     dst: &mut Collection,
     format: PackageFormat,
     clock: &dyn Clock,
+    due_shift: i64,
     validated_media: &[(String, Vec<u8>)],
     media: &mut dyn MediaStore,
 ) -> MataResult<ImportReport> {
@@ -864,7 +888,7 @@ fn merge_v11_database(
         for tag in tags_map.keys() {
             if !tag.is_empty() {
                 tx.execute(
-                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 0, NULL)",
+                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 1, NULL)",
                     [tag],
                 )?;
             }
@@ -901,7 +925,7 @@ fn merge_v11_database(
             )?;
             for tag in parse_anki_tags(&tags) {
                 tx.execute(
-                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 0, NULL)",
+                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 1, NULL)",
                     [tag],
                 )?;
             }
@@ -942,6 +966,7 @@ fn merge_v11_database(
             if card.odid != 0 {
                 card.odid = remap.deck(card.odid);
             }
+            shift_collection_relative_dates(&mut card, due_shift);
             validate_card_state(&card)?;
             tx.execute(
                 "INSERT OR REPLACE INTO cards
@@ -1014,6 +1039,25 @@ fn merge_v11_database(
         notetypes_imported,
         media_imported: 0,
     })
+}
+
+/// Upstream's Schema 11 downgrade writes the config table into `col.conf`. Without it
+/// (notably without `schedVer`) importers take the package for a v1-scheduler collection
+/// and convert its review history.
+fn legacy_conf_json(src: &Connection) -> MataResult<String> {
+    let mut conf = Map::new();
+    let mut stmt = src.prepare("SELECT KEY, val FROM config ORDER BY KEY")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    for row in rows {
+        let (key, val) = row?;
+        let value: Value = serde_json::from_slice(&val).map_err(|err| {
+            MataError::InvalidInput(format!("config value {key:?} is not JSON: {err}"))
+        })?;
+        conf.insert(key, value);
+    }
+    Ok(serde_json::to_string(&conf)?)
 }
 
 fn build_v11_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
@@ -1115,7 +1159,7 @@ fn build_v11_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
     )?;
     v11.execute(
         "INSERT INTO col (id, crt, mod, scm, ver, dty, usn, ls, conf, models, decks, dconf, tags)
-         VALUES (1, ?1, ?2, ?3, 11, 0, -1, ?4, '{}', ?5, ?6, ?7, '{}')",
+         VALUES (1, ?1, ?2, ?3, 11, 0, -1, ?4, ?8, ?5, ?6, ?7, '{}')",
         (
             crt,
             mod_ms,
@@ -1124,6 +1168,7 @@ fn build_v11_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
             serde_json::to_string(&models_map)?,
             serde_json::to_string(&decks_map)?,
             serde_json::to_string(&dconf_map)?,
+            legacy_conf_json(src)?,
         ),
     )?;
 
@@ -1913,11 +1958,17 @@ mod tests {
         let mut dst = Collection::open_in_memory(&clock)?;
         import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
 
-        // The local copy's schema diverges (a field renamed), so the same id no longer
-        // has an equal schema: re-importing must not overwrite the local notetype.
+        // The local copy's schema diverges (a field replaced: new name, no shared field
+        // id; a mere rename keeps the id and the schema, as upstream), so the same
+        // notetype id no longer has an equal schema: re-importing must not overwrite it.
         dst.anki_connection_mut().execute(
-            "UPDATE fields SET name = 'Gloss' WHERE ntid = ?1 AND ord = 1",
-            [src_ntid],
+            "UPDATE fields SET name = 'Gloss', config = ?2 WHERE ntid = ?1 AND ord = 1",
+            (
+                src_ntid,
+                crate::schema_proto::encode_field_config(
+                    &crate::schema_proto::FieldConfig::default_preset(),
+                ),
+            ),
         )?;
         let report = import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
         assert_eq!(report.notes_imported, 1);
@@ -1939,6 +1990,32 @@ mod tests {
         import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
         assert!(notetype_named(&dst, "Vocab++")?.is_none());
         dst.sanity_check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn import_shifts_review_due_days_between_collections_like_upstream() -> MataResult<()> {
+        const DAY_MS: i64 = 86_400_000;
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let (bytes_src, _) =
+            one_note_package(&mut clock, "Vocab", &["Word", "Meaning"], "Default", "猫")?;
+        // Make the packaged card a review card due on day 5 of its collection.
+        let mut src = Collection::open_in_memory(&clock)?;
+        import_apkg_bytes(&bytes_src, &mut src, &mut InMemoryMediaStore::new(), &clock)?;
+        src.anki_connection()
+            .execute("UPDATE cards SET type = 2, queue = 2, due = 5, ivl = 3", [])?;
+        for format in [PackageFormat::LegacyAnki21, PackageFormat::Anki21b] {
+            let bytes = export_apkg_bytes(&src, &InMemoryMediaStore::new(), format)?;
+            // Ten days later, into a collection created that day: the source is ten
+            // days further along, so "due on its day 5" is day -5 here.
+            let later = DeterministicClock::new(1_700_000_000_000 + 10 * DAY_MS);
+            let mut dst = Collection::open_in_memory(&later)?;
+            import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &later)?;
+            let due: i64 = dst
+                .anki_connection()
+                .query_row("SELECT due FROM cards", [], |r| r.get(0))?;
+            assert_eq!(due, -5, "{format:?}");
+        }
         Ok(())
     }
 

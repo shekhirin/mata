@@ -555,7 +555,7 @@ pub(crate) fn generate_cards(
         conn.execute(
             "INSERT INTO cards
              (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, -1, 0, 0, ?6, 0, 0, 0, 0, 0, 0, 0, 0, '')",
+             VALUES (?1, ?2, ?3, ?4, ?5, -1, 0, 0, ?6, 0, 0, 0, 0, 0, 0, 0, 0, '{}')",
             (id, req.note_id, deck_id, card.ord, req.mod_secs, due),
         )?;
         generated.push(GeneratedCard {

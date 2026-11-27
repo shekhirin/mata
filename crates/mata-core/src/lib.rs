@@ -13,7 +13,9 @@ pub mod schema_proto;
 pub mod search;
 pub mod sidecar;
 pub mod sync_support;
+pub(crate) mod tags;
 pub mod template;
+pub mod timing;
 
 pub use collection::{
     CardRecord, ChangeToken, Collection, DeckRecord, DeleteNotesReport, DuplicateScope, NewNote, NoteRecord,
@@ -54,3 +56,4 @@ pub use sync_support::{
     mark_modified, mark_synced_as_server, record_graves, replace_from_sqlite_bytes,
 };
 pub use template::{RenderContext, TEMPLATE_DEPTH_MAX, TEMPLATE_OUTPUT_BYTES_MAX, render_template};
+pub use timing::sched_days_elapsed;

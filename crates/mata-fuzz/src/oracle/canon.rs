@@ -642,7 +642,14 @@ fn proto_string(bytes: &[u8], number: u64) -> Option<String> {
 /// What a package must carry, independent of ids and of how an importer names or merges
 /// notetypes: notes by GUID with their notetype's shape, cards with deck name and
 /// scheduling state, and each card's review history.
-pub fn content(conn: &Connection) -> Result<Value, String> {
+///
+/// Review-day due dates count days since the collection's creation, and importers shift
+/// them between collections created on different days; compared is the due date as days
+/// from today (`now_secs`), which a correct import preserves.
+pub fn content(conn: &Connection, now_secs: i64) -> Result<Value, String> {
+    let today = i64::from(
+        mata_core::sched_days_elapsed(conn, now_secs).map_err(|e| format!("days elapsed: {e}"))?,
+    );
     let q = |sql: &str| -> Result<Vec<Map<String, Value>>, String> {
         let mut stmt = conn.prepare(sql).map_err(|e| format!("{sql}: {e}"))?;
         let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
@@ -699,6 +706,15 @@ pub fn content(conn: &Connection) -> Result<Value, String> {
             "did".to_string(),
             decks.get(&did).cloned().unwrap_or(Value::from(did)),
         );
+        let (queue, ctype) = (int(&r, "queue"), int(&r, "type"));
+        if matches!(queue, 2 | 3) || ctype == 2 {
+            let rel = int(&r, "due") - today;
+            r.insert("due".to_string(), Value::String(format!("today{rel:+}")));
+        }
+        if ctype == 2 && int(&r, "odue") != 0 {
+            let rel = int(&r, "odue") - today;
+            r.insert("odue".to_string(), Value::String(format!("today{rel:+}")));
+        }
         r.insert(
             "revlog".to_string(),
             Value::Array(revlog.remove(&id).unwrap_or_default()),

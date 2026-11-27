@@ -62,7 +62,10 @@ impl OracleEnv {
 
     fn python(&self) -> Command {
         let mut cmd = Command::new(self.root.join("venv/bin/python"));
-        cmd.arg("-I");
+        // Upstream reads the host timezone for day boundaries (scheduler cutoffs, import
+        // due shifts); pinning it keeps results host-independent and matches Mata's
+        // offset-less collections, which count days in UTC.
+        cmd.arg("-I").env("TZ", "UTC");
         cmd
     }
 

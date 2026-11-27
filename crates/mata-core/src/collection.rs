@@ -13,9 +13,10 @@ use crate::schema::{init_schema_v18, open_anki_file, open_anki_in_memory, sanity
 use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 use crate::schema_proto::{
     CARD_REQUIREMENT_ALL, CARD_REQUIREMENT_ANY, CARD_REQUIREMENT_NONE, CardRequirement,
-    DeckConfigProto, FieldConfig, NotetypeConfig, OriginalStockKind, deck_kind, decode_deck_config,
-    decode_deck_kind, decode_notetype_config, decode_template_config, default_deck_common_bytes,
-    default_deck_kind_bytes, encode_field_config, encode_notetype_config, encode_template_spec,
+    DeckConfigProto, FieldConfig, NotetypeConfig, OriginalStockKind, TemplateConfig, deck_kind,
+    decode_deck_config, decode_deck_kind, decode_field_config, decode_notetype_config,
+    decode_template_config, default_deck_common_bytes, default_deck_kind_bytes,
+    encode_field_config, encode_notetype_config, encode_template_config, template_config_from_spec,
 };
 use crate::template::{RenderContext, render_template};
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
@@ -400,56 +401,46 @@ impl Collection {
         sanity_check_conn(&self.anki_conn)
     }
 
+    /// Upstream `get_or_create_normal_deck`: the name is normalized (empty components
+    /// become `blank`), existing parents lend their stored case, missing ones are created.
     pub fn create_deck(&mut self, name: &str, clock: &dyn Clock) -> MataResult<DeckRecord> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(MataError::InvalidInput(
-                "deck name cannot be empty".to_string(),
-            ));
-        }
-
-        let segments: Vec<&str> = trimmed.split("::").collect();
-        if segments.iter().any(|seg| seg.trim().is_empty()) {
-            return Err(MataError::InvalidInput(format!(
-                "deck name '{trimmed}' contains an empty hierarchy segment"
-            )));
-        }
-
-        let mut current_path = String::new();
+        let native = native_deck_name(name);
+        let mut current: Option<String> = None;
         let mut last_deck: Option<DeckRecord> = None;
-
-        for (idx, segment) in segments.iter().enumerate() {
-            if idx > 0 {
-                current_path.push_str("::");
-            }
-            current_path.push_str(segment.trim());
-
-            if let Some(existing) = self.get_deck_by_name(&current_path)? {
+        for segment in native.split(DECK_NAME_SEPARATOR) {
+            let path = match &current {
+                Some(parent) => format!("{parent}{DECK_NAME_SEPARATOR}{segment}"),
+                None => segment.to_string(),
+            };
+            if let Some(existing) = self.get_deck_by_native_name(&path)? {
+                current = Some(native_deck_name(&existing.name));
                 last_deck = Some(existing);
                 continue;
             }
-
             let id = self.id_gen.next_id(clock);
             let mtime_secs = clock.now_epoch_secs();
             let usn = -1i64;
-            let common = default_deck_common_bytes();
-            let kind = default_deck_kind_bytes(1);
-
             self.anki_conn.execute(
                 "INSERT INTO decks (id, name, mtime_secs, usn, common, kind)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (id, native_deck_name(&current_path), mtime_secs, usn, common, kind),
+                (
+                    id,
+                    &path,
+                    mtime_secs,
+                    usn,
+                    default_deck_common_bytes(),
+                    default_deck_kind_bytes(1),
+                ),
             )?;
-
             last_deck = Some(DeckRecord {
                 id,
-                name: current_path.clone(),
+                name: human_deck_name(&path),
                 mtime_secs,
                 usn,
             });
+            current = Some(path);
         }
-
-        Ok(last_deck.unwrap_or_else(|| unreachable!("segments is guaranteed non-empty")))
+        Ok(last_deck.unwrap_or_else(|| unreachable!("split always yields a component")))
     }
 
     pub fn get_deck(&self, deck_id: i64) -> MataResult<Option<DeckRecord>> {
@@ -470,10 +461,14 @@ impl Collection {
             .map_err(MataError::Storage)
     }
 
-    /// Looks a deck up by its `::`-separated name. `decks.name` is declared
-    /// `COLLATE unicase`, so the comparison is Unicode case-insensitive, as in Anki.
+    /// Looks a deck up by its `::`-separated name, normalized as upstream's `get_deck_id`
+    /// does. `decks.name` is declared `COLLATE unicase`, so the comparison is Unicode
+    /// case-insensitive, as in Anki.
     pub fn get_deck_by_name(&self, name: &str) -> MataResult<Option<DeckRecord>> {
-        let native = native_deck_name(name.trim());
+        self.get_deck_by_native_name(&native_deck_name(name))
+    }
+
+    fn get_deck_by_native_name(&self, native: &str) -> MataResult<Option<DeckRecord>> {
         self.anki_conn
             .query_row(
                 "SELECT id, name, mtime_secs, usn FROM decks WHERE name = ?1 LIMIT 1",
@@ -525,7 +520,7 @@ impl Collection {
             afmt: afmt.to_string(),
         };
         let front_back = ["Front".to_string(), "Back".to_string()];
-        let stock: [(&str, Vec<String>, Vec<TemplateSpec>, OriginalStockKind); 5] = [
+        let stock: [(&str, Vec<String>, Vec<TemplateSpec>, OriginalStockKind); 6] = [
             (
                 "Basic",
                 front_back.to_vec(),
@@ -578,29 +573,94 @@ impl Collection {
                 )],
                 OriginalStockKind::Cloze,
             ),
+            (
+                "Image Occlusion",
+                ["Occlusion", "Image", "Header", "Back Extra", "Comments"]
+                    .map(str::to_string)
+                    .to_vec(),
+                vec![tpl(
+                    "Image Occlusion",
+                    include_str!("stock/image_occlusion_front.html"),
+                    include_str!("stock/image_occlusion_back.html"),
+                )],
+                OriginalStockKind::ImageOcclusion,
+            ),
         ];
 
         let mut created = Vec::with_capacity(stock.len());
         for (name, fields, templates, kind) in &stock {
-            let record = self.create_notetype_with_stock_kind(name, fields, templates, *kind, clock)?;
+            // Upstream creates these with the collection, before its first sync: usn 0.
+            let record =
+                self.insert_notetype(name, fields, templates, *kind, 0, clock)?;
+            if *kind == OriginalStockKind::ImageOcclusion {
+                // Upstream `image_occlusion_notetype`: its own CSS replaces the cloze CSS,
+                // and every field but Comments is tagged and protected.
+                self.rewrite_notetype_config(record.id, |cfg| {
+                    cfg.css = include_str!("stock/image_occlusion.css").to_string();
+                })?;
+                for ord in 0..5u32 {
+                    self.rewrite_field_config(record.id, ord, |field| {
+                        field.tag = Some(ord);
+                        field.prevent_deletion = ord != 4;
+                    })?;
+                }
+            }
             if *kind == OriginalStockKind::Cloze {
                 // Upstream tags the cloze fields (`ClozeField::Text` = 0, `BackExtra` = 1)
                 // so they can be recognised after renames, and protects Text.
                 for (ord, prevent_deletion) in [(0u32, true), (1u32, false)] {
-                    let config = FieldConfig {
-                        tag: Some(ord),
-                        prevent_deletion,
-                        ..FieldConfig::default_preset()
-                    };
-                    self.anki_conn.execute(
-                        "UPDATE fields SET config = ?1 WHERE ntid = ?2 AND ord = ?3",
-                        (encode_field_config(&config), record.id, ord),
-                    )?;
+                    self.rewrite_field_config(record.id, ord, |field| {
+                        field.tag = Some(ord);
+                        field.prevent_deletion = prevent_deletion;
+                    })?;
                 }
             }
             created.push(record);
         }
+        // A new upstream collection's current notetype is the first stock one (Basic).
+        if let Some(basic) = created.first() {
+            set_config_json(&self.anki_conn, "curModel", &basic.id.to_string(), clock)?;
+        }
         Ok(created)
+    }
+
+    fn rewrite_notetype_config(
+        &mut self,
+        notetype_id: i64,
+        edit: impl FnOnce(&mut NotetypeConfig),
+    ) -> MataResult<()> {
+        let blob: Vec<u8> = self.anki_conn.query_row(
+            "SELECT config FROM notetypes WHERE id = ?1",
+            [notetype_id],
+            |r| r.get(0),
+        )?;
+        let mut cfg = decode_notetype_config(&blob)?;
+        edit(&mut cfg);
+        self.anki_conn.execute(
+            "UPDATE notetypes SET config = ?1 WHERE id = ?2",
+            (encode_notetype_config(&cfg), notetype_id),
+        )?;
+        Ok(())
+    }
+
+    fn rewrite_field_config(
+        &mut self,
+        notetype_id: i64,
+        ord: u32,
+        edit: impl FnOnce(&mut FieldConfig),
+    ) -> MataResult<()> {
+        let blob: Vec<u8> = self.anki_conn.query_row(
+            "SELECT config FROM fields WHERE ntid = ?1 AND ord = ?2",
+            (notetype_id, ord),
+            |r| r.get(0),
+        )?;
+        let mut cfg = decode_field_config(&blob)?;
+        edit(&mut cfg);
+        self.anki_conn.execute(
+            "UPDATE fields SET config = ?1 WHERE ntid = ?2 AND ord = ?3",
+            (encode_field_config(&cfg), notetype_id, ord),
+        )?;
+        Ok(())
     }
 
     pub fn create_notetype(
@@ -610,15 +670,34 @@ impl Collection {
         templates: &[TemplateSpec],
         clock: &dyn Clock,
     ) -> MataResult<NotetypeRecord> {
-        self.create_notetype_with_stock_kind(name, fields, templates, OriginalStockKind::Unknown, clock)
+        // Upstream builds new notetypes from stock Basic (pylib `models.new`, which
+        // AnkiConnect's `createModel` and the desktop "Add note type" use), so that is
+        // their recorded origin.
+        self.create_notetype_with_stock_kind(name, fields, templates, OriginalStockKind::Basic, clock)
     }
 
-    fn create_notetype_with_stock_kind(
+    /// `create_notetype` recording a specific stock origin (`original_stock_kind`).
+    pub fn create_notetype_with_stock_kind(
         &mut self,
         name: &str,
         fields: &[String],
         templates: &[TemplateSpec],
         stock_kind: OriginalStockKind,
+        clock: &dyn Clock,
+    ) -> MataResult<NotetypeRecord> {
+        let record = self.insert_notetype(name, fields, templates, stock_kind, -1, clock)?;
+        // Upstream `add_notetype_inner` makes a new notetype the current one.
+        set_config_json(&self.anki_conn, "curModel", &record.id.to_string(), clock)?;
+        Ok(record)
+    }
+
+    fn insert_notetype(
+        &mut self,
+        name: &str,
+        fields: &[String],
+        templates: &[TemplateSpec],
+        stock_kind: OriginalStockKind,
+        usn: i64,
         clock: &dyn Clock,
     ) -> MataResult<NotetypeRecord> {
         let trimmed = name.trim();
@@ -650,13 +729,14 @@ impl Collection {
             });
         }
 
+        ensure_template_fronts_unique(trimmed, templates)?;
+
         let is_cloze = templates
             .iter()
             .any(|t| t.qfmt.contains("{{cloze:") || t.afmt.contains("{{cloze:"));
 
         let id = self.id_gen.next_id(clock);
         let mtime_secs = clock.now_epoch_secs();
-        let usn = -1i64;
         let mut cfg = if is_cloze {
             NotetypeConfig::cloze_preset()
         } else {
@@ -666,7 +746,6 @@ impl Collection {
         let field_names: Vec<String> = fields.iter().map(|f| f.trim().to_string()).collect();
         cfg.reqs = card_requirements(&field_names, templates);
         let nt_config = encode_notetype_config(&cfg);
-        let field_config = encode_field_config(&FieldConfig::default_preset());
 
         let tx = self.anki_conn.unchecked_transaction()?;
         tx.execute(
@@ -684,18 +763,27 @@ impl Collection {
                 ));
             }
             clean_fields.push(field_name.to_string());
+            let config = FieldConfig {
+                id: Some(stable_schema_id(id, SchemaIdKind::Field, ord)),
+                ..FieldConfig::default_preset()
+            };
             tx.execute(
                 "INSERT INTO fields (ntid, ord, name, config) VALUES (?1, ?2, ?3, ?4)",
-                (id, ord as i64, field_name, &field_config),
+                (id, ord as i64, field_name, encode_field_config(&config)),
             )?;
         }
 
         for (ord, tpl) in templates.iter().enumerate() {
-            let config = encode_template_spec(tpl);
+            let config = encode_template_config(&TemplateConfig {
+                id: Some(stable_schema_id(id, SchemaIdKind::Template, ord)),
+                ..template_config_from_spec(tpl)
+            });
+            // Upstream `CardTemplate::new`: templates of a new notetype carry mtime 0 and
+            // usn 0; the notetype row's usn is what sync and schema changes track.
             tx.execute(
                 "INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (id, ord as i64, &tpl.name, mtime_secs, usn, config),
+                 VALUES (?1, ?2, ?3, 0, 0, ?4)",
+                (id, ord as i64, &tpl.name, config),
             )?;
         }
 
@@ -961,10 +1049,9 @@ impl Collection {
         let mod_secs = clock.now_epoch_secs();
         let usn = -1i64;
         let joined_fields = input.fields.join(&ANKI_FIELD_SEPARATOR.to_string());
-        let formatted_tags = format_anki_tags(input.tags);
-        let parsed_tags = parse_anki_tags(&formatted_tags);
-
         let tx = self.anki_conn.unchecked_transaction()?;
+        let parsed_tags = crate::tags::canonify_tags(&tx, input.tags, usn)?;
+        let formatted_tags = format_anki_tags(&parsed_tags);
         tx.execute(
             "INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, '')",
@@ -981,22 +1068,6 @@ impl Collection {
             ),
         )?;
 
-        for tag in &parsed_tags {
-            let exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM tags WHERE LOWER(tag) = LOWER(?1) LIMIT 1",
-                    [tag],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_none() {
-                tx.execute(
-                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 0, NULL)",
-                    [tag],
-                )?;
-            }
-        }
-
         let generated = generate_cards(
             &tx,
             &mut self.id_gen,
@@ -1010,6 +1081,21 @@ impl Collection {
                 mod_secs,
             },
         )?;
+        // Upstream `add_note_inner` remembers these for the next add (Anki's Add
+        // dialog and AnkiConnect's defaults read them).
+        set_config_json(
+            &tx,
+            &format!("_nt_{}_lastDeck", input.notetype_id),
+            &input.deck_id.to_string(),
+            clock,
+        )?;
+        set_config_json(
+            &tx,
+            &format!("_deck_{}_lastNotetype", input.deck_id),
+            &input.notetype_id.to_string(),
+            clock,
+        )?;
+        set_config_json(&tx, "curModel", &input.notetype_id.to_string(), clock)?;
         tx.commit()?;
         assert!(!generated.is_empty(), "a new note always gets at least one card");
         let cards = generated
@@ -1139,19 +1225,13 @@ impl Collection {
         let mut deleted_notes = 0usize;
         let mut deleted_cards = 0usize;
         let mut deleted_card_ids = Vec::new();
-        let mut removed_tag_candidates = BTreeSet::new();
 
         for &note_id in note_ids {
-            let note_tags: Option<String> = tx
-                .query_row("SELECT tags FROM notes WHERE id = ?1", [note_id], |r| {
-                    r.get(0)
-                })
+            let exists: Option<i64> = tx
+                .query_row("SELECT 1 FROM notes WHERE id = ?1", [note_id], |r| r.get(0))
                 .optional()?;
-            let Some(raw_tags) = note_tags else {
+            if exists.is_none() {
                 continue;
-            };
-            for tag in parse_anki_tags(&raw_tags) {
-                removed_tag_candidates.insert(tag.to_lowercase());
             }
 
             let card_ids: Vec<i64> = {
@@ -1183,7 +1263,6 @@ impl Collection {
 
         if deleted_notes > 0 {
             tx.execute("UPDATE col SET mod = ?1 WHERE id = 1", [mod_ms])?;
-            prune_unused_tags(&tx, &removed_tag_candidates)?;
         }
         tx.commit()?;
 
@@ -1202,35 +1281,10 @@ impl Collection {
         tags: &[String],
         clock: &dyn Clock,
     ) -> MataResult<()> {
-        let clean_add: Vec<String> = tags
-            .iter()
-            .flat_map(|t| t.split_whitespace())
-            .map(str::to_string)
-            .collect();
-        if clean_add.is_empty() {
-            return Ok(());
-        }
-
         let mod_secs = clock.now_epoch_secs();
         let mod_ms = clock.now_epoch_ms();
         let tx = self.anki_conn.unchecked_transaction()?;
-
-        for tag in &clean_add {
-            let exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM tags WHERE LOWER(tag) = LOWER(?1) LIMIT 1",
-                    [tag],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_none() {
-                tx.execute(
-                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 0, NULL)",
-                    [tag],
-                )?;
-            }
-        }
-
+        let registered = crate::tags::register_all(&tx, tags, -1)?;
         let mut modified = false;
         for &note_id in note_ids {
             let existing: Option<String> = tx
@@ -1241,17 +1295,12 @@ impl Collection {
             let Some(raw_tags) = existing else {
                 continue;
             };
-            let mut merged = parse_anki_tags(&raw_tags);
-            let mut seen: BTreeSet<String> = merged.iter().map(|s| s.to_lowercase()).collect();
-            for tag in &clean_add {
-                if seen.insert(tag.to_lowercase()) {
-                    merged.push(tag.clone());
-                }
-            }
-            let formatted = format_anki_tags(&merged);
+            let Some(merged) = crate::tags::add_missing(&raw_tags, &registered) else {
+                continue;
+            };
             tx.execute(
                 "UPDATE notes SET tags = ?1, mod = ?2, usn = -1 WHERE id = ?3",
-                (&formatted, mod_secs, note_id),
+                (&format_anki_tags(&merged), mod_secs, note_id),
             )?;
             modified = true;
         }
@@ -1262,26 +1311,18 @@ impl Collection {
         Ok(())
     }
 
+    /// Like upstream, removes tags from notes only: the `tags` table keeps them until
+    /// "clear unused tags".
     pub fn remove_tags(
         &mut self,
         note_ids: &[i64],
         tags: &[String],
         clock: &dyn Clock,
     ) -> MataResult<()> {
-        let remove_set: BTreeSet<String> = tags
-            .iter()
-            .flat_map(|t| t.split_whitespace())
-            .map(|s| s.to_lowercase())
-            .collect();
-        if remove_set.is_empty() {
-            return Ok(());
-        }
-
         let mod_secs = clock.now_epoch_secs();
         let mod_ms = clock.now_epoch_ms();
         let tx = self.anki_conn.unchecked_transaction()?;
         let mut modified = false;
-
         for &note_id in note_ids {
             let existing: Option<String> = tx
                 .query_row("SELECT tags FROM notes WHERE id = ?1", [note_id], |r| {
@@ -1291,20 +1332,17 @@ impl Collection {
             let Some(raw_tags) = existing else {
                 continue;
             };
-            let remaining: Vec<String> = parse_anki_tags(&raw_tags)
-                .into_iter()
-                .filter(|t| !remove_set.contains(&t.to_lowercase()))
-                .collect();
-            let formatted = format_anki_tags(&remaining);
+            let Some(remaining) = crate::tags::remove_matching(&raw_tags, tags) else {
+                continue;
+            };
             tx.execute(
                 "UPDATE notes SET tags = ?1, mod = ?2, usn = -1 WHERE id = ?3",
-                (&formatted, mod_secs, note_id),
+                (&format_anki_tags(&remaining), mod_secs, note_id),
             )?;
             modified = true;
         }
         if modified {
             tx.execute("UPDATE col SET mod = ?1 WHERE id = 1", [mod_ms])?;
-            prune_unused_tags(&tx, &remove_set)?;
         }
         tx.commit()?;
         Ok(())
@@ -1756,9 +1794,12 @@ fn new_card_record(note_id: i64, mod_secs: i64, card: GeneratedCard) -> CardReco
         odue: 0,
         odid: 0,
         flags: 0,
-        data: String::new(),
+        data: EMPTY_CARD_DATA.to_string(),
     }
 }
+
+/// Upstream writes `data` as serialized `CardData`, which is `{}` when empty.
+pub(crate) const EMPTY_CARD_DATA: &str = "{}";
 
 /// Anki SHA-1 sort-field checksum: first 4 bytes of SHA-1(strip_html(sfld))
 /// interpreted as a big-endian unsigned 32-bit integer stored in `i64`.
@@ -1786,6 +1827,74 @@ fn generate_guid(rng: &mut dyn Rng) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+enum SchemaIdKind {
+    Field = 1,
+    Template = 2,
+}
+
+/// Upstream gives every field and template a random `id` (rslib `NoteField::new`,
+/// `CardTemplate::new`) so they can be matched across renames and package imports.
+/// Mata derives it from the notetype id and position instead: equally unique within a
+/// collection, and deterministic without an injected `Rng` in the notetype APIs.
+fn stable_schema_id(notetype_id: i64, kind: SchemaIdKind, ord: usize) -> i64 {
+    // splitmix64: a bijective mix, so distinct inputs never collide.
+    let mut z = (notetype_id as u64)
+        .wrapping_mul(16)
+        .wrapping_add((kind as u64) << 12)
+        .wrapping_add(ord as u64)
+        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as i64
+}
+
+/// Upstream `ensure_template_fronts_unique`: two templates with the same front would
+/// produce indistinguishable cards, unless the front names the card (`{{Card}}`).
+fn ensure_template_fronts_unique(notetype: &str, templates: &[TemplateSpec]) -> MataResult<()> {
+    let names_card = |qfmt: &str| {
+        qfmt.split("{{")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("}}"))
+            .any(|(inner, _)| inner.trim() == "Card")
+    };
+    for (ord, template) in templates.iter().enumerate() {
+        if let Some(first) = templates[..ord]
+            .iter()
+            .position(|t| t.qfmt == template.qfmt)
+            && !names_card(&template.qfmt)
+        {
+            return Err(MataError::InvalidInput(format!(
+                "card template {} in notetype '{notetype}' has the same front side as card template {}",
+                ord + 1,
+                first + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Writes a JSON config value as upstream's `set_config` does: untouched when equal,
+/// otherwise usn -1 and the current mtime.
+fn set_config_json(
+    conn: &rusqlite::Connection,
+    key: &str,
+    json: &str,
+    clock: &dyn Clock,
+) -> MataResult<()> {
+    let current: Option<Vec<u8>> = conn
+        .query_row("SELECT val FROM config WHERE KEY = ?1", [key], |r| r.get(0))
+        .optional()?;
+    if current.as_deref() == Some(json.as_bytes()) {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO config (KEY, usn, mtime_secs, val) VALUES (?1, -1, ?2, ?3)",
+        (key, clock.now_epoch_secs(), json.as_bytes()),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn format_anki_tags(tags: &[String]) -> String {
     let cleaned: Vec<&str> = tags
         .iter()
@@ -1803,49 +1912,121 @@ pub(crate) fn parse_anki_tags(raw: &str) -> Vec<String> {
     raw.split_whitespace().map(str::to_string).collect()
 }
 
-fn prune_unused_tags(
-    tx: &rusqlite::Transaction<'_>,
-    candidate_lower: &BTreeSet<String>,
-) -> MataResult<()> {
-    if candidate_lower.is_empty() {
-        return Ok(());
-    }
-
-    let mut used_lower = BTreeSet::new();
-    {
-        let mut stmt = tx.prepare("SELECT tags FROM notes")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            for token in parse_anki_tags(&row?) {
-                used_lower.insert(token.to_lowercase());
-            }
-        }
-    }
-
-    let mut tags_to_delete = Vec::new();
-    {
-        let mut stmt = tx.prepare("SELECT tag FROM tags")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            let tag = row?;
-            let lower = tag.to_lowercase();
-            if candidate_lower.contains(&lower) && !used_lower.contains(&lower) {
-                tags_to_delete.push(tag);
-            }
-        }
-    }
-
-    for tag in tags_to_delete {
-        tx.execute("DELETE FROM tags WHERE tag = ?1", [tag])?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::DeterministicRng;
     use crate::schema::verify_schema_v18;
+
+    fn config_text(col: &Collection, key: &str) -> MataResult<Option<String>> {
+        Ok(col
+            .anki_connection()
+            .query_row(
+                "SELECT CAST(val AS TEXT) FROM config WHERE KEY = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    #[test]
+    fn deck_names_normalize_and_adopt_parent_case_like_upstream() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut col = Collection::open_in_memory(&clock)?;
+        assert_eq!(col.create_deck("x::", &clock)?.name, "x::blank");
+        assert_eq!(col.create_deck("A::::B", &clock)?.name, "A::blank::B");
+        col.create_deck("Japanese", &clock)?;
+        assert_eq!(
+            col.create_deck("japanese::vocab", &clock)?.name,
+            "Japanese::vocab"
+        );
+        assert!(
+            col.get_deck_by_name("x::")?.is_some(),
+            "lookup normalizes too"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn notetypes_get_ids_unique_fronts_and_become_current() -> MataResult<()> {
+        let (mut col, clock, _, nt) = setup_basic_collection()?;
+        let tpl = |q: &str| TemplateSpec {
+            name: q.to_string(),
+            qfmt: q.to_string(),
+            afmt: String::new(),
+        };
+        let err = col.create_notetype(
+            "Dup",
+            &["F".to_string()],
+            &[tpl("{{F}}"), tpl("{{F}}")],
+            &clock,
+        );
+        assert!(matches!(err, Err(MataError::InvalidInput(_))), "{err:?}");
+        let card = |q: &str| TemplateSpec {
+            name: q.to_string(),
+            ..tpl("{{F}} {{Card}}")
+        };
+        col.create_notetype("Named", &["F".to_string()], &[card("1"), card("2")], &clock)?;
+        assert_eq!(
+            config_text(&col, "curModel")?.map(|v| v != nt.id.to_string()),
+            Some(true)
+        );
+        let blob: Vec<u8> = col.anki_connection().query_row(
+            "SELECT config FROM fields WHERE ntid = ?1 AND ord = 0",
+            [nt.id],
+            |r| r.get(0),
+        )?;
+        assert!(
+            decode_field_config(&blob)?.id.is_some(),
+            "fields carry an id like upstream"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stock_notetypes_and_new_notes_match_a_fresh_upstream_collection() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(1);
+        let mut col = Collection::open_in_memory(&clock)?;
+        let stock = col.add_stock_notetypes(&clock)?;
+        let names: Vec<&str> = stock.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names.last(), Some(&"Image Occlusion"));
+        assert_eq!(
+            config_text(&col, "curModel")?,
+            Some(stock[0].id.to_string())
+        );
+        let usns: i64 = col.anki_connection().query_row(
+            "SELECT count(*) FROM notetypes WHERE usn != 0",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(usns, 0, "created with the collection");
+        let (_, cards) = col.add_note(
+            &NewNote {
+                deck_id: 1,
+                notetype_id: stock[1].id,
+                fields: &["a".to_string(), "b".to_string()],
+                tags: &[],
+                allow_duplicate: true,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        assert!(cards.iter().all(|c| c.data == "{}"));
+        assert_eq!(
+            config_text(&col, "curModel")?,
+            Some(stock[1].id.to_string())
+        );
+        assert_eq!(
+            config_text(&col, &format!("_nt_{}_lastDeck", stock[1].id))?,
+            Some("1".to_string())
+        );
+        assert_eq!(
+            config_text(&col, "_deck_1_lastNotetype")?,
+            Some(stock[1].id.to_string())
+        );
+        Ok(())
+    }
 
     fn setup_basic_collection() -> MataResult<(Collection, DeterministicClock, DeterministicRng, NotetypeRecord)> {
         let clock = DeterministicClock::new(1_700_000_000_000);
@@ -2634,7 +2815,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_tags_and_delete_notes_prune_unused_tags_table_entries() -> MataResult<()> {
+    fn remove_tags_and_delete_notes_keep_tags_table_entries_like_upstream() -> MataResult<()> {
         let (mut col, mut clock, mut rng, nt) = setup_basic_collection()?;
         let (n1, _) = col.add_note(
             &NewNote {
@@ -2659,33 +2840,25 @@ mod tests {
             &clock,
             &mut rng,
         )?;
-
-        assert_eq!(col.list_tags()?, vec!["only_n1", "only_n2", "shared"]);
-
-        // Removing "ONLY_N1" and "SHARED" from n1: "only_n1" is pruned from tags table,
-        // while "shared" remains because n2 still carries "shared".
+        let rows = |col: &Collection| -> MataResult<Vec<String>> {
+            let mut stmt = col
+                .anki_connection()
+                .prepare("SELECT tag FROM tags ORDER BY tag")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        };
         clock.advance_ms(1_000);
         col.remove_tags(
             &[n1.id],
             &["ONLY_N1".to_string(), "SHARED".to_string()],
             &clock,
         )?;
-        assert_eq!(col.list_tags()?, vec!["only_n2", "shared"]);
-        let tags_rows: Vec<String> = {
-            let mut stmt = col.anki_connection().prepare("SELECT tag FROM tags ORDER BY tag ASC")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        assert_eq!(tags_rows, vec!["only_n2", "shared"]);
-
-        // Deleting n2 prunes remaining unused tags ("shared" and "only_n2").
+        assert_eq!(col.get_note(n1.id)?.map(|n| n.tags), Some(Vec::new()));
+        // Upstream's tag list keeps unused tags until "clear unused tags".
+        assert_eq!(rows(&col)?, vec!["only_n1", "only_n2", "shared"]);
         clock.advance_ms(1_000);
         col.delete_notes(&[n2.id], &clock)?;
-        assert!(col.list_tags()?.is_empty());
-        let remaining_tags_rows: i64 = col
-            .anki_connection()
-            .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))?;
-        assert_eq!(remaining_tags_rows, 0);
+        assert_eq!(rows(&col)?, vec!["only_n1", "only_n2", "shared"]);
         Ok(())
     }
 

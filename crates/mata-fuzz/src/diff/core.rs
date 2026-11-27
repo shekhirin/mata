@@ -707,9 +707,17 @@ pub fn apkg_cross() -> SuiteResult {
     let divergences = Divergences::load(suite)?;
     let mut failures = Vec::new();
     let mut cases = 0u64;
+    // Upstream imports at wall-clock time; Mata's side of the round trip does too, so
+    // both measure "today" alike.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis();
+    let wall = DeterministicClock::new(i64::try_from(now_ms).map_err(|e| e.to_string())?);
+    let now_secs = mata_core::Clock::now_epoch_secs(&wall);
     for seed in 0..SEEDS {
-        let (src, src_media, clock) = crate::core::seeded_collection(seed)?;
-        let want = canon::content(src.anki_connection())?;
+        let (src, src_media, _) = crate::core::seeded_collection(seed)?;
+        let want = canon::content(src.anki_connection(), now_secs)?;
         let want_media = mata_media(&src_media)?;
         for format in [PackageFormat::LegacyAnki21, PackageFormat::Anki21b] {
             let case = format!("seed {seed} mata {format:?} → upstream");
@@ -727,7 +735,7 @@ pub fn apkg_cross() -> SuiteResult {
                     let dump = work.join("imported.anki2");
                     let _ = std::fs::remove_file(&dump);
                     up.ok(json!({"op": "export_db", "path": dump}))?;
-                    let got = canon::content(&canon::open(&dump)?)?;
+                    let got = canon::content(&canon::open(&dump)?, now_secs)?;
                     for d in canon::diff(&want, &got) {
                         failures.push(format!("{case}: {d}"));
                     }
@@ -747,19 +755,19 @@ pub fn apkg_cross() -> SuiteResult {
                             continue;
                         }
                         let bytes = std::fs::read(&path).map_err(|e| format!("{case}: {e}"))?;
-                        let mut dst = fresh_mata(&clock)?;
+                        let mut dst = fresh_mata(&wall)?;
                         let mut dst_media = InMemoryMediaStore::new();
                         let imported = crate::harness::guard(&case, || {
-                            import_apkg_bytes(&bytes, &mut dst, &mut dst_media, &clock)
+                            import_apkg_bytes(&bytes, &mut dst, &mut dst_media, &wall)
                         })?;
                         match imported {
                             Err(e) => failures
                                 .push(format!("{case}: mata rejected upstream's package: {e}")),
                             Ok(_) => {
-                                let got = canon::content(dst.anki_connection())?;
+                                let got = canon::content(dst.anki_connection(), now_secs)?;
                                 // Upstream is the reference here: Mata must import what
                                 // upstream exported (`got` vs upstream's own view).
-                                let upstream_view = canon::content(&canon::open(&dump)?)?;
+                                let upstream_view = canon::content(&canon::open(&dump)?, now_secs)?;
                                 for d in canon::diff(&got, &upstream_view) {
                                     failures.push(format!("{case}: {d}"));
                                 }
