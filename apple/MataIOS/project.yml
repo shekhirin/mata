@@ -26,7 +26,7 @@ settings:
     # Project-wide because App Store Connect rejects an app whose embedded widget
     # extension carries a different version or build number.
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "29"
+    CURRENT_PROJECT_VERSION: "30"
 packages:
   MataUI:
     path: ../MataUI
