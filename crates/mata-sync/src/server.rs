@@ -11,7 +11,7 @@ use crate::collection::{CollectionSyncServer, UploadOutcome, change_counter};
 use crate::error::{SyncError, SyncResult};
 use crate::framing::{SyncEndpoint, SyncHeader, SyncResponse, decode_body};
 use crate::media::{
-    MEDIA_FILES_PER_ZIP_MAX, MediaIndex, unzip_uploaded_changes, validate_sync_media_filename,
+    MEDIA_FILES_PER_ZIP_MAX, MEDIA_ZIP_TARGET_BYTES, MediaIndex, unzip_uploaded_changes, validate_sync_media_filename,
     zip_files_for_download,
 };
 use crate::protocol::{
@@ -181,13 +181,19 @@ impl UserSyncState {
                     )));
                 }
                 let mut files = Vec::with_capacity(req.files.len());
+                let mut bytes = 0;
                 for fname in req.files {
                     validate_sync_media_filename(&fname)?;
                     let data = ctx
                         .media
                         .get_media(&fname)?
                         .ok_or_else(|| SyncError::NotFound(format!("media file {fname}")))?;
+                    bytes += data.len();
                     files.push((fname, data));
+                    // As upstream: the file that crosses the target is still included.
+                    if bytes > MEDIA_ZIP_TARGET_BYTES {
+                        break;
+                    }
                 }
                 SyncResponse::ok(&zip_files_for_download(&files)?)
             }

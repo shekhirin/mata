@@ -1,7 +1,7 @@
 //! Transport-agnostic Sync v11 client: login, incremental collection sync,
 //! full upload/download, and media sync.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::{
     ChunkCursor, Clock, Collection, MataError, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX,
@@ -21,11 +21,12 @@ use crate::collection::{
 use crate::error::SyncError;
 use crate::framing::{SyncEndpoint, SyncHeader, SyncRequest, SyncResponse, encode_body};
 use crate::media::{
-    MEDIA_FILES_PER_ZIP_MAX, UploadedChange, sha1_hex, unzip_downloaded_files, zip_files_for_upload,
+    MEDIA_FILES_PER_ZIP_MAX, MEDIA_ZIP_TARGET_BYTES, UploadedChange, sha1_hex,
+    unzip_downloaded_files, zip_files_for_upload,
 };
 use crate::protocol::{
     HostKeyRequest, HostKeyResponse, MediaBeginResponse, MediaChangesResponse,
-    MEDIA_SANITY_OK, MediaDownloadRequest, MediaSanityResponse,
+    MEDIA_SANITY_OK, MediaDownloadRequest, MediaResult, MediaSanityResponse, MediaUploadData,
 };
 use crate::wire::{
     ApplyChangesRequest, ApplyChunkRequest, ApplyGravesRequest, Chunk, Graves, MetaRequest,
@@ -79,6 +80,9 @@ pub enum ClientError {
     SanityCheckFailed(Box<SanityCheckResponse>),
     #[error("media sanity check failed")]
     MediaSanityFailed,
+    /// A media reply that breaks the protocol, e.g. files that were not asked for.
+    #[error("unexpected media reply from server: {0}")]
+    MediaReply(String),
     #[error(transparent)]
     Protocol(#[from] SyncError),
     #[error(transparent)]
@@ -551,7 +555,32 @@ impl SyncClient {
 
     /// [`Self::sync_media`], reporting progress after each server change applied and
     /// each upload batch sent.
+    ///
+    /// When the server's file count disagrees with ours, `state` is forgotten and the
+    /// pass reruns from scratch, as upstream's `force_resync`: every server change is
+    /// re-fetched and every local file rehashed, so whatever drifted is repaired. Only a
+    /// mismatch after that rerun is an error (with `state` left forgotten).
     pub fn sync_media_with_progress(
+        &self,
+        transport: &mut dyn SyncTransport,
+        media: &mut dyn MediaStore,
+        state: &mut ClientMediaState,
+        progress: &mut dyn FnMut(MediaProgress),
+    ) -> ClientResult<()> {
+        match self.media_pass(transport, media, state, progress) {
+            Err(ClientError::MediaSanityFailed) => {
+                *state = ClientMediaState::default();
+                let rerun = self.media_pass(transport, media, state, progress);
+                if matches!(rerun, Err(ClientError::MediaSanityFailed)) {
+                    *state = ClientMediaState::default();
+                }
+                rerun
+            }
+            other => other,
+        }
+    }
+
+    fn media_pass(
         &self,
         transport: &mut dyn SyncTransport,
         media: &mut dyn MediaStore,
@@ -609,22 +638,38 @@ impl SyncClient {
             // Changes needing no download are done once seen; downloads count as they land.
             tally.advance(u64::try_from(resp.data.len() - to_download.len()).unwrap_or(0));
             progress(tally);
-            for batch in to_download.chunks(MEDIA_FILES_PER_ZIP_MAX) {
+            let mut pending = to_download.as_slice();
+            while !pending.is_empty() {
+                let request = &pending[..pending.len().min(MEDIA_FILES_PER_ZIP_MAX)];
                 let zip = self.call(
                     transport,
                     SyncEndpoint::MediaDownloadFiles,
                     "",
                     &serde_json::to_vec(&MediaDownloadRequest {
-                        files: batch.to_vec(),
+                        files: request.to_vec(),
                     })
                     .map_err(MataError::from)?,
                 )?;
-                for (fname, data) in unzip_downloaded_files(&zip)? {
+                let files = unzip_downloaded_files(&zip)?;
+                // The server stops at its zip byte target, answering with the leading
+                // files only; the rest are asked for again.
+                let answered = &request[..files.len().min(request.len())];
+                let expected: BTreeSet<&str> = answered.iter().map(String::as_str).collect();
+                let got: BTreeSet<&str> = files.iter().map(|(fname, _)| fname.as_str()).collect();
+                if files.is_empty() || files.len() > request.len() || got != expected {
+                    return Err(ClientError::MediaReply(format!(
+                        "asked for {} files, got {} that are not the leading ones",
+                        request.len(),
+                        files.len()
+                    )));
+                }
+                for (fname, data) in files {
                     media.put_media(&fname, &data)?;
                     state.synced.insert(fname, sha1_hex(&data));
                 }
-                tally.advance(u64::try_from(batch.len()).unwrap_or(0));
+                tally.advance(u64::try_from(answered.len()).unwrap_or(0));
                 progress(tally);
+                pending = &pending[answered.len()..];
             }
             // Only now is every change up to `batch_usn` reflected locally; an
             // interrupted download must be fetched again next time.
@@ -649,10 +694,25 @@ impl SyncClient {
         }
         tally.total = tally.done + u64::try_from(uploads.len()).unwrap_or(0);
         progress(tally);
-        for batch in uploads.chunks(MEDIA_FILES_PER_ZIP_MAX) {
+        let mut pending = uploads.as_slice();
+        while !pending.is_empty() {
+            let batch = &pending[..upload_batch_len(pending)];
             let zip = zip_files_for_upload(batch)?;
-            let _: serde_json::Value =
+            let reply: MediaResult<MediaUploadData> =
                 self.call_json_raw(transport, SyncEndpoint::MediaUploadChanges, &zip)?;
+            // Only the first `processed` changes reached the server; the rest are resent.
+            let processed = usize::try_from(reply.data.0)
+                .ok()
+                .filter(|&n| n > 0 && n <= batch.len())
+                .ok_or_else(|| {
+                    ClientError::MediaReply(format!(
+                        "server processed {} of {} uploaded changes",
+                        reply.data.0,
+                        batch.len()
+                    ))
+                })?;
+            let batch = &batch[..processed];
+            pending = &pending[processed..];
             for change in batch {
                 match change {
                     UploadedChange::AddOrReplace { fname, data } => {
@@ -689,6 +749,23 @@ impl SyncClient {
         let raw = self.call(transport, endpoint, "", payload)?;
         Ok(serde_json::from_slice(&raw).map_err(MataError::from)?)
     }
+}
+
+/// How many leading changes go in one upload zip: upstream's file cap, and its byte
+/// target, which the change crossing it still joins. Always at least one.
+fn upload_batch_len(changes: &[UploadedChange]) -> usize {
+    let mut bytes = 0;
+    let mut len = 0;
+    for change in changes.iter().take(MEDIA_FILES_PER_ZIP_MAX) {
+        if bytes > MEDIA_ZIP_TARGET_BYTES {
+            break;
+        }
+        if let UploadedChange::AddOrReplace { data, .. } = change {
+            bytes += data.len();
+        }
+        len += 1;
+    }
+    len
 }
 
 #[cfg(test)]

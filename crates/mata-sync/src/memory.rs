@@ -238,4 +238,103 @@ mod tests {
         assert_eq!(ma.get_media("a.mp3")?, None);
         Ok(())
     }
+
+    /// Files big enough that the server's download zips hold fewer than were asked for,
+    /// as AnkiWeb's do.
+    fn bulky_media(count: usize) -> Vec<(String, Vec<u8>)> {
+        let size = crate::media::MEDIA_ZIP_TARGET_BYTES / 2 + 1;
+        (0..count)
+            .map(|i| (format!("audio-{i}.mp3"), vec![u8::try_from(i % 251).unwrap_or(0); size]))
+            .collect()
+    }
+
+    fn media_server() -> Result<(InMemorySyncServer, SyncClient, SyncClient), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock, 9, 1);
+        server.add_user("alice", "pw")?;
+        let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
+        let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
+        Ok((server, ca, cb))
+    }
+
+    #[test]
+    fn media_larger_than_one_zip_reaches_the_other_device() -> Result<(), ClientError> {
+        let (mut server, ca, cb) = media_server()?;
+        let files = bulky_media(5);
+        let mut ma = InMemoryMediaStore::new();
+        for (fname, data) in &files {
+            ma.put_media(fname, data)?;
+        }
+        let (mut sa, mut sb) = (ClientMediaState::default(), ClientMediaState::default());
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        let mut mb = InMemoryMediaStore::new();
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+        for (fname, data) in &files {
+            assert_eq!(mb.get_media(fname)?.as_ref(), Some(data), "{fname}");
+        }
+        assert_eq!(sb.synced, sa.synced);
+        Ok(())
+    }
+
+    /// State that drifted from the server (here: a file recorded as synced past
+    /// `last_usn` but missing locally, as an older client left it after truncated
+    /// downloads) is repaired by the forced rerun instead of failing every sync.
+    #[test]
+    fn media_sanity_mismatch_resyncs_from_scratch() -> Result<(), ClientError> {
+        let (mut server, ca, cb) = media_server()?;
+        let mut ma = InMemoryMediaStore::new();
+        ma.put_media("a.mp3", b"aaa")?;
+        ma.put_media("b.mp3", b"bbb")?;
+        let (mut sa, mut sb) = (ClientMediaState::default(), ClientMediaState::default());
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        let mut mb = InMemoryMediaStore::new();
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+
+        mb.delete_media("b.mp3")?;
+        sb.synced.remove("b.mp3");
+        // A change elsewhere makes the next sync do work and so reach the sanity check.
+        ma.put_media("c.mp3", b"ccc")?;
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+        assert_eq!(mb.get_media("b.mp3")?, Some(b"bbb".to_vec()));
+        assert_eq!(mb.get_media("c.mp3")?, Some(b"ccc".to_vec()));
+        assert_eq!(sb.synced.len(), 3);
+        Ok(())
+    }
+
+    /// Forwards to the server but lets it see only the first change of each upload,
+    /// so its reply reports fewer processed changes than were sent.
+    struct ProcessesOneUpload<'a>(&'a mut InMemorySyncServer);
+
+    impl SyncTransport for ProcessesOneUpload<'_> {
+        fn send(&mut self, mut request: SyncRequest) -> Result<SyncResponse, TransportError> {
+            if request.endpoint == SyncEndpoint::MediaUploadChanges {
+                let raw = crate::framing::decode_body(&request.body, usize::MAX)
+                    .map_err(|e| TransportError::Disconnected(e.to_string()))?;
+                let changes = crate::media::unzip_uploaded_changes(&raw)
+                    .map_err(|e| TransportError::Disconnected(e.to_string()))?;
+                let zip = crate::media::zip_files_for_upload(&changes[..1])
+                    .map_err(|e| TransportError::Disconnected(e.to_string()))?;
+                request.body = crate::framing::encode_body(&zip)
+                    .map_err(|e| TransportError::Disconnected(e.to_string()))?;
+            }
+            self.0.send(request)
+        }
+    }
+
+    #[test]
+    fn unprocessed_uploads_are_resent() -> Result<(), ClientError> {
+        let (mut server, ca, cb) = media_server()?;
+        let mut ma = InMemoryMediaStore::new();
+        for fname in ["a.mp3", "b.mp3", "c.mp3"] {
+            ma.put_media(fname, fname.as_bytes())?;
+        }
+        let (mut sa, mut sb) = (ClientMediaState::default(), ClientMediaState::default());
+        ca.sync_media(&mut ProcessesOneUpload(&mut server), &mut ma, &mut sa)?;
+        let mut mb = InMemoryMediaStore::new();
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+        assert_eq!(mb.list_media()?, ["a.mp3", "b.mp3", "c.mp3"]);
+        Ok(())
+    }
 }

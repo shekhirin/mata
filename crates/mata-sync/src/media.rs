@@ -23,6 +23,11 @@ use crate::protocol::MediaChange;
 /// Upstream caps one upload/download zip at 25 files (`MAX_MEDIA_FILES_IN_ZIP`).
 pub const MEDIA_FILES_PER_ZIP_MAX: usize = 25;
 
+/// Upstream stops filling an upload or download zip once it holds more than this many
+/// bytes (`MEDIA_SYNC_TARGET_ZIP_BYTES`): the server answers a download with only the
+/// leading files that fit, and the client sends the rest in later requests.
+pub const MEDIA_ZIP_TARGET_BYTES: usize = 2_621_440;
+
 /// Upstream returns at most 1000 entries per `mediaChanges` call.
 pub const MEDIA_CHANGES_PER_CALL_MAX: usize = 1000;
 
