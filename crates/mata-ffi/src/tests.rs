@@ -1264,6 +1264,20 @@ async fn instant_queue_falls_back_until_prepared_and_reranks_after_answers() -> 
     );
     let after_queue = instant.queue(100).await?;
     assert_eq!(instant.counts().await?, QueueCounts::of(&after_queue)?);
+
+    // Answers are followed as appended rows, not re-read: the result must still equal a
+    // replay of the whole history by a collection whose RWKV cache is gone.
+    for &id in reviews.iter().skip(1).take(3).map(|q| &q.card_id) {
+        instant.answer(id, Rating::Again, 2_000).await?;
+    }
+    let followed = rank_all(&col).await?;
+    drop(instant);
+    drop(col);
+    std::fs::remove_file(dir.path("mata_state.db"))?;
+    let col = open_at(dir.0.clone(), &clock)?;
+    col.load_model(write_synthetic_bundle(&dir)?, ModelPrecision::F32).await?;
+    col.prepare_scheduler(None).await?;
+    assert_eq!(rank_all(&col).await?, followed);
     Ok(())
 }
 

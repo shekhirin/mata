@@ -11,12 +11,15 @@
 
 use std::collections::BTreeMap;
 
-use mata_core::{ChangeToken, Collection, MataError, MataResult, RwkvStateRecord, SidecarStore};
+use mata_core::{
+    ChangeToken, Collection, MataError, MataResult, ReviewCommit, ReviewLogRecord, RwkvStateRecord,
+    SidecarStore,
+};
 
 use crate::bundle::ModelBundle;
 use crate::features::{CardFeatures, FeatureState, IdKind, ReviewInput, TorchIdRng};
 use crate::history::{
-    HistoryRow, SchedTiming, canonical_history, empty_history_hash, history_hash_after,
+    HistoryRow, SchedTiming, canonical_history, card_history, empty_history_hash, history_hash_after,
     review_inputs,
 };
 use crate::model::{ModuleState, ReviewCurve, ReviewHeads, STREAM_USER, SrsModel, StreamStates};
@@ -92,6 +95,15 @@ pub struct QueryRow {
     pub curve: Option<ReviewCurve>,
     pub elapsed_days: Option<i64>,
     pub elapsed_seconds: Option<i64>,
+}
+
+/// An answer committed through [`RwkvEngine::commit_review`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedReview {
+    pub revlog: ReviewLogRecord,
+    /// Whether the engine took the answer as an appended row (otherwise the next sync
+    /// re-reads the history).
+    pub followed: bool,
 }
 
 pub struct RwkvEngine {
@@ -303,6 +315,64 @@ impl RwkvEngine {
         self.synced = true;
         self.synced_at = Some((token, *timing));
         Ok(SyncStart::Done(outcome))
+    }
+
+    /// Commits the answer `review` to `col` and follows it without re-reading the history.
+    /// [`Self::start_sync`] reads and hashes every review — most of an answer's cost on a
+    /// large collection — but when the engine was synced right before this commit, the
+    /// commit is the only write since, so the new canonical history is the old one plus at
+    /// most this row. `followed` reports whether the engine applied it; if not (it was not
+    /// synced, or the answer rewrote the card's canonical history), the next sync takes
+    /// the full path, so predictions never differ from a replay.
+    pub fn commit_review(
+        &mut self,
+        col: &mut Collection,
+        review: ReviewCommit,
+        timing: &SchedTiming,
+    ) -> MataResult<CommittedReview> {
+        // Read here, not by the caller, so no other write can slip in between.
+        let before = col.change_token()?;
+        let card_id = review.card_id;
+        let revlog = col.commit_review(review, None)?;
+        let followed = self.follow_own_answer(col, before, timing, card_id, revlog.id)?;
+        Ok(CommittedReview { revlog, followed })
+    }
+
+    fn follow_own_answer(
+        &mut self,
+        col: &Collection,
+        before: ChangeToken,
+        timing: &SchedTiming,
+        card_id: i64,
+        review_id: i64,
+    ) -> MataResult<bool> {
+        if !(self.synced && self.synced_at == Some((before, *timing)))
+            || review_id <= self.cursor.last_review_id
+        {
+            return Ok(false);
+        }
+        // The card's canonical rows must be exactly its replayed ones plus this answer. A
+        // learning start or reset drops earlier rows, and a card leaving the new queue
+        // brings its old rows back; either way they no longer end at the replayed last.
+        let rows = card_history(col, card_id)?;
+        let Some((last, earlier)) = rows.split_last() else {
+            return Ok(false);
+        };
+        if last.review_id != review_id
+            || earlier.last().map(|r| r.review_id) != self.card_memory_last(card_id)
+        {
+            return Ok(false);
+        }
+        let Some(input) = review_inputs(&rows, timing).pop() else {
+            return Ok(false);
+        };
+        if !self.load_entities(col.sidecar(), &input)? {
+            return Ok(false);
+        }
+        self.apply(review_id, &input)?;
+        self.persist(col.sidecar())?;
+        self.synced_at = Some((col.change_token()?, *timing));
+        Ok(true)
     }
 
     fn begin_rebuild(

@@ -1,6 +1,8 @@
 //! Collection-level scheduling: RWKV-Instant ranking, answering under RWKV-Instant /
 //! RWKV-Curve / FSRS-5, and writing `cards` + `revlog` through `mata-core`.
 
+use std::collections::BTreeMap;
+
 use mata_core::schema_proto::{decode_deck_kind, deck_kind};
 use mata_core::{
     CardRecord, Collection, MataError, MataResult, ReviewCommit, ReviewKind, RevlogInterval,
@@ -80,6 +82,59 @@ pub struct ReviewOutcome {
     pub button_intervals: Option<[u32; 4]>,
 }
 
+/// [`query_card`] for many cards at once: one pass over `cards` and `decks` instead of two
+/// lookups per card, which dominated ranking a whole collection.
+struct QueryCards {
+    /// Card id → (note, home deck, queue).
+    cards: BTreeMap<i64, (i64, i64, i64)>,
+    /// Deck id → options preset; `None` for filtered decks.
+    presets: BTreeMap<i64, Option<i64>>,
+}
+
+impl QueryCards {
+    fn load(col: &Collection) -> MataResult<Self> {
+        let conn = col.anki_connection();
+        let mut stmt = conn.prepare("SELECT id, nid, did, odid, queue FROM cards")?;
+        let mut cards = BTreeMap::new();
+        for row in stmt.query_map([], |row| {
+            let (did, odid): (i64, i64) = (row.get(2)?, row.get(3)?);
+            Ok((row.get::<_, i64>(0)?, (row.get(1)?, if odid != 0 { odid } else { did }, row.get(4)?)))
+        })? {
+            let (id, card) = row?;
+            cards.insert(id, card);
+        }
+        let mut stmt = conn.prepare("SELECT id, kind FROM decks")?;
+        let mut presets = BTreeMap::new();
+        for row in stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))? {
+            let (deck_id, kind) = row?;
+            let preset = match decode_deck_kind(&kind)?.kind {
+                Some(deck_kind::Kind::Normal(normal)) => Some(normal.config_id),
+                _ => None,
+            };
+            presets.insert(deck_id, preset);
+        }
+        Ok(Self { cards, presets })
+    }
+
+    /// The card's queue and query ids, with [`query_card`]'s errors.
+    fn query(&self, card_id: i64) -> MataResult<(i64, QueryCard)> {
+        let &(note_id, deck_id, queue) = self
+            .cards
+            .get(&card_id)
+            .ok_or_else(|| MataError::NotFound(format!("card {card_id}")))?;
+        let preset_id = self
+            .presets
+            .get(&deck_id)
+            .ok_or_else(|| MataError::NotFound(format!("deck {deck_id} of card {card_id}")))?
+            .ok_or_else(|| {
+                MataError::InvalidInput(format!(
+                    "card {card_id} home deck {deck_id} is not a normal deck"
+                ))
+            })?;
+        Ok((queue, QueryCard { card_id, note_id, deck_id, preset_id }))
+    }
+}
+
 /// The ids the model needs for `card_id`: note, home deck and its options preset.
 pub fn query_card(col: &Collection, card_id: i64) -> MataResult<(CardRecord, QueryCard)> {
     let card = col
@@ -131,10 +186,11 @@ pub fn rank_instant(
     }
     let timing = config.timing(col, now_ms)?;
     engine.sync(col, &timing)?;
+    let cards = QueryCards::load(col)?;
     let mut rows = Vec::with_capacity(candidates.len());
     for &card_id in candidates {
-        let (card, query) = query_card(col, card_id)?;
-        if card.queue < 0 {
+        let (queue, query) = cards.query(card_id)?;
+        if queue < 0 {
             continue;
         }
         if let Some(memory) = engine.card_memory_last(card_id)
@@ -202,8 +258,8 @@ fn fsrs_interval(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn commit(
-    col: &mut Collection,
+fn review_commit(
+    col: &Collection,
     card: &CardRecord,
     rating: Rating,
     kind: ReviewKind,
@@ -211,7 +267,7 @@ fn commit(
     duration_ms: i64,
     ivl: i64,
     timing: &SchedTiming,
-) -> MataResult<(i64, i64)> {
+) -> MataResult<(ReviewCommit, i64)> {
     assert!(ivl >= 1, "review interval must be at least one day");
     let due = timing.days_elapsed + ivl;
     // RWKV and FSRS modes move every answer straight to review, so only `lastIvl` can be
@@ -221,29 +277,24 @@ fn commit(
         .maybe_as_days(timing.secs_until_rollover(now_ms));
     let revlog_ivl = RevlogInterval::Days(u32::try_from(ivl).unwrap_or(u32::MAX));
     let lapsed = rating == Rating::Again && card.card_type == CARD_TYPE_REVIEW;
-    let revlog = col.commit_review(
-        ReviewCommit {
-            card_id: card.id,
-            now_epoch_ms: now_ms,
-            ease: rating.ease(),
-            kind,
-            time_ms: duration_ms,
-            revlog_ivl,
-            revlog_last_ivl: last_ivl,
-            next_card_type: CARD_TYPE_REVIEW,
-            next_queue: QUEUE_REVIEW,
-            next_due: due,
-            next_ivl: ivl,
-            next_factor: card.factor,
-            next_reps: card.reps + 1,
-            next_lapses: card.lapses + i64::from(lapsed),
-            next_left: 0,
-        },
-        // States are validated against the history fingerprint, not undo snapshots: an undo
-        // removes the revlog row and the next sync rebuilds.
-        None,
-    )?;
-    Ok((revlog.id, due))
+    let review = ReviewCommit {
+        card_id: card.id,
+        now_epoch_ms: now_ms,
+        ease: rating.ease(),
+        kind,
+        time_ms: duration_ms,
+        revlog_ivl,
+        revlog_last_ivl: last_ivl,
+        next_card_type: CARD_TYPE_REVIEW,
+        next_queue: QUEUE_REVIEW,
+        next_due: due,
+        next_ivl: ivl,
+        next_factor: card.factor,
+        next_reps: card.reps + 1,
+        next_lapses: card.lapses + i64::from(lapsed),
+        next_left: 0,
+    };
+    Ok((review, due))
 }
 
 /// Answers `card_id` under RWKV-Instant (FSRS shadow `due`/`ivl`) or RWKV-Curve (curve
@@ -301,8 +352,12 @@ pub fn review_card(
             ));
         }
     };
-    let (revlog_id, due) = commit(col, &card, rating, kind, now_ms, duration_ms, ivl, &timing)?;
-    engine.sync(col, &timing)?;
+    let (review, due) = review_commit(col, &card, rating, kind, now_ms, duration_ms, ivl, &timing)?;
+    let committed = engine.commit_review(col, review, &timing)?;
+    if !committed.followed {
+        engine.sync(col, &timing)?;
+    }
+    let revlog_id = committed.revlog.id;
     Ok(ReviewOutcome {
         card_id,
         rating,
@@ -330,7 +385,10 @@ pub fn review_card_fsrs(
     let (_, kind) = answer_kind(&card);
     let ivl = fsrs_interval(col, fsrs, card_id, rating, now_ms, &timing)?
         .clamp(1, i64::from(config.max_interval_days));
-    let (revlog_id, due) = commit(col, &card, rating, kind, now_ms, duration_ms, ivl, &timing)?;
+    let (review, due) = review_commit(col, &card, rating, kind, now_ms, duration_ms, ivl, &timing)?;
+    // States are validated against the history fingerprint, not undo snapshots: an undo
+    // removes the revlog row and the next sync rebuilds.
+    let revlog_id = col.commit_review(review, None)?.id;
     Ok(ReviewOutcome {
         card_id,
         rating,

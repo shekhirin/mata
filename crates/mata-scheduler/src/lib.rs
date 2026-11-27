@@ -29,7 +29,7 @@ pub use bundle::{
     BundleSummary, ModelBundle, StreamSpec,
 };
 pub use engine::{
-    CardMemory, HistoryCursor, QueryCard, QueryRow, RWKV_SCOPE_CARD, RWKV_SCOPE_DECK,
+    CardMemory, CommittedReview, HistoryCursor, QueryCard, QueryRow, RWKV_SCOPE_CARD, RWKV_SCOPE_DECK,
     RWKV_SCOPE_GLOBAL, RWKV_SCOPE_NOTE, RWKV_SCOPE_PRESET, Rebuild, RwkvEngine, SyncOutcome, SyncStart,
 };
 pub use features::{CARD_TYPE_LEARNING_START, FeatureState, ReviewInput};

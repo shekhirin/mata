@@ -622,32 +622,36 @@ pub(crate) fn answer(
         )));
     }
     let planned = plan_answers(state, kind, &card, now_ms, answer_ms)?[rating.index()];
+    let timing = timing(state, now_ms)?;
     let last_ivl = state
         .col
         .answered_state_interval(&card)?
-        .maybe_as_days(timing(state, now_ms)?.secs_until_rollover(now_ms));
-    let revlog = state.col.commit_review(
-        ReviewCommit {
-            card_id,
-            now_epoch_ms: now_ms,
-            ease: rating.to_core().ease(),
-            kind: planned.kind,
-            time_ms: answer_ms,
-            revlog_ivl: planned.revlog_ivl,
-            revlog_last_ivl: last_ivl,
-            next_card_type: planned.card_type,
-            next_queue: planned.queue,
-            next_due: planned.due,
-            next_ivl: planned.ivl,
-            next_factor: card.factor,
-            next_reps: card.reps + 1,
-            next_lapses: card.lapses + i64::from(planned.lapse),
-            next_left: planned.left,
-        },
-        // RWKV states are validated against the revlog fingerprint, not undo snapshots:
-        // an undo removes the revlog row and the next engine sync rebuilds.
-        None,
-    )?;
+        .maybe_as_days(timing.secs_until_rollover(now_ms));
+    let review = ReviewCommit {
+        card_id,
+        now_epoch_ms: now_ms,
+        ease: rating.to_core().ease(),
+        kind: planned.kind,
+        time_ms: answer_ms,
+        revlog_ivl: planned.revlog_ivl,
+        revlog_last_ivl: last_ivl,
+        next_card_type: planned.card_type,
+        next_queue: planned.queue,
+        next_due: planned.due,
+        next_ivl: planned.ivl,
+        next_factor: card.factor,
+        next_reps: card.reps + 1,
+        next_lapses: card.lapses + i64::from(planned.lapse),
+        next_left: planned.left,
+    };
+    // RWKV states are validated against the revlog fingerprint, not undo snapshots: an
+    // undo removes the revlog row and the next engine sync rebuilds. Committing through
+    // the engine lets it take the answer as one appended row instead of re-reading the
+    // whole history at the next ranking.
+    let revlog = match state.model.as_mut() {
+        Some(model) => model.engine.commit_review(&mut state.col, review, &timing)?.revlog,
+        None => state.col.commit_review(review, None)?,
+    };
     // The answer moved the deck, note, preset and user states that every prediction reads,
     // so other cards' recall changed too: the next queue ranks again instead of reusing.
     state.instant_ranking = None;

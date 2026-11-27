@@ -1,7 +1,10 @@
 //! Bundle validation, cache/replay consistency and scheduling semantics on synthetic
 //! bundles (random weights in the real export format).
 
-use mata_core::{Collection, DeterministicClock, DeterministicRng, NewNote, TemplateSpec};
+use mata_core::{
+    Collection, DeterministicClock, DeterministicRng, NewNote, ReviewCommit, ReviewKind, RevlogInterval,
+    TemplateSpec,
+};
 use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
     BundleErrorKind, ComputeBackend, CpuBackend, ModelBundle, Rating, RwkvEngine, SchedTiming,
@@ -307,4 +310,77 @@ fn sync_fast_path_still_sees_new_reviews() {
     let mut replayed = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
     replayed.replay(&rows, &later).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(engine.cursor(), replayed.cursor());
+}
+
+/// The engine's state must equal a from-scratch replay of the current history.
+fn assert_matches_replay(col: &Collection, engine: &RwkvEngine, b: &ModelBundle, timing: &SchedTiming) {
+    let rows = canonical_history(col).unwrap_or_else(|e| panic!("{e}"));
+    let mut replayed = RwkvEngine::new(b).unwrap_or_else(|e| panic!("{e}"));
+    replayed.replay(&rows, timing).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(engine.cursor(), replayed.cursor());
+}
+
+/// Commits one answer through the engine; returns whether it followed without a re-read.
+fn commit_answer(col: &mut Collection, engine: &mut RwkvEngine, timing: &SchedTiming, card_id: i64, kind: ReviewKind, at: i64) -> bool {
+    let card = col.get_card(card_id).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("card {card_id}"));
+    let review = ReviewCommit {
+        card_id,
+        now_epoch_ms: at,
+        ease: 3,
+        kind,
+        time_ms: 4_000,
+        revlog_ivl: RevlogInterval::Days(3),
+        revlog_last_ivl: RevlogInterval::Days(1),
+        next_card_type: 2,
+        next_queue: 2,
+        next_due: card.due + 3,
+        next_ivl: 3,
+        next_factor: card.factor,
+        next_reps: card.reps + 1,
+        next_lapses: card.lapses,
+        next_left: 0,
+    };
+    engine.commit_review(col, review, timing).unwrap_or_else(|e| panic!("{e}")).followed
+}
+
+#[test]
+fn following_own_answers_equals_full_replay() {
+    let b = bundle(61, 2, WeightPrecision::F32);
+    let (mut col, cards) = collection(4);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    let now = T0 + 30 * DAY;
+    let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+    let sync = |col: &Collection, engine: &mut RwkvEngine| engine.sync(col, &timing).unwrap_or_else(|e| panic!("{e}"));
+    sync(&col, &mut engine);
+
+    for (i, &card) in cards.iter().enumerate() {
+        let at = now + i as i64 * 60_000;
+        assert!(commit_answer(&mut col, &mut engine, &timing, card, ReviewKind::Review, at), "an ordinary answer appends");
+        assert_eq!(sync(&col, &mut engine), SyncOutcome::UpToDate, "synced to the new token");
+        assert_matches_replay(&col, &engine, &b, &timing);
+    }
+
+    // A learn-type answer after reviews is a learning start: the full history drops the
+    // card's earlier answers, which appending cannot express, so the next sync rebuilds.
+    assert!(!commit_answer(&mut col, &mut engine, &timing, cards[0], ReviewKind::Learning, now + DAY / 2));
+    assert!(matches!(sync(&col, &mut engine), SyncOutcome::Rebuilt(_)));
+    assert_matches_replay(&col, &engine, &b, &timing);
+
+    // A forgotten card (back to new) has no canonical answers, so its relearning answer
+    // is its whole history: a plain append.
+    col.anki_connection()
+        .execute("UPDATE cards SET type = 0, queue = 0 WHERE id = ?1", [cards[3]])
+        .unwrap_or_else(|e| panic!("{e}"));
+    sync(&col, &mut engine);
+    assert!(commit_answer(&mut col, &mut engine, &timing, cards[3], ReviewKind::Learning, now + DAY / 2 + 30_000));
+    assert_matches_replay(&col, &engine, &b, &timing);
+
+    // Another write since the engine last synced: the answer is left to the next sync.
+    col.anki_connection()
+        .execute("UPDATE cards SET did = did WHERE id = ?1", [cards[2]])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!commit_answer(&mut col, &mut engine, &timing, cards[1], ReviewKind::Review, now + DAY / 2 + 60_000));
+    sync(&col, &mut engine);
+    assert_matches_replay(&col, &engine, &b, &timing);
 }
