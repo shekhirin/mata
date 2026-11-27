@@ -79,4 +79,5 @@ asc publish testflight --app 6839800448 --ipa ../../output/ios-export/Mata.ipa \
 
 Testers: `asc testflight testers list --app 6839800448`;
 invite with `asc testflight testers invite --app 6839800448 --email <email> --group Internal`.
-The placeholder icon is rendered by `scripts/make-app-icon.swift`.
+The app icon (又, "mata": again) is rendered by `scripts/make-app-icon.swift`;
+re-run it from the repo root after changing the design.
