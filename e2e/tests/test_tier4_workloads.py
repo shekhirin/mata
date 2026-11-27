@@ -503,8 +503,7 @@ def test_t4_03_kaishi_lapis_import_search_render(ctx: E2EContext) -> None:
     tier=4,
     feature="R2.4",
     features=("R1.6", "R1.10", "R1.11", "R2.1", "R2.2", "R2.4", "R2.7", "R2.8"),
-    desc="RWKV-Instant Daily Review Session (500 cards, Tiny-model Metal parity, 20 reviews, 3-step LIFO undo)",
-)
+    desc="RWKV-Instant Daily Review Session (500 cards, Tiny-model Metal parity, 20 reviews, 3-step LIFO undo)", requires=("metal",))
 def test_t4_04_rwkv_instant_daily_review_and_lifo_undo(ctx: E2EContext) -> None:
     weights_path = _resolve_rwkv_weights(ctx, "T24")
     anki_db, sidecar_db, _ = _col_paths(ctx)
@@ -1148,8 +1147,7 @@ def test_t4_08_offline_fuzz_and_dst_64_seeds(ctx: E2EContext) -> None:
     tier=4,
     feature="R2.8",
     features=("R1.5", "R1.9", "R1.12", "R2.3", "R2.7", "R2.8"),
-    desc="10,000-Card Scale & Metal GPU Latency/Parity Workload (F32/Int8/Tiny + search + sanity)",
-)
+    desc="10,000-Card Scale & Metal GPU Latency/Parity Workload (F32/Int8/Tiny + search + sanity)", requires=("metal",))
 def test_t4_09_10k_card_scale_and_metal_parity(ctx: E2EContext) -> None:
     spec = json.loads(
         (ctx.e2e_root / "fixtures" / "rwkv" / "rwkv_spec_vectors.json").read_text("utf-8")
@@ -1219,8 +1217,7 @@ def test_t4_09_10k_card_scale_and_metal_parity(ctx: E2EContext) -> None:
     tier=4,
     feature="R5.3",
     features=("R2.8", "R4.10", "R5.1", "R5.2", "R5.3"),
-    desc="Complete Release Gate (scripts/check --full + nix flake check + clean jj status)",
-)
+    desc="Complete Release Gate (scripts/check --full + nix flake check + clean jj status)", requires=("jj",))
 def test_t4_10_complete_release_gate(ctx: E2EContext) -> None:
     if sys.platform != "darwin":
         raise RuntimeError("Release gate Metal parity requires macOS host")

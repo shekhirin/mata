@@ -283,21 +283,20 @@ def test_t2_r3_2_01(ctx: E2EContext) -> None:
     case_id="T2-R3.2-02",
     tier=2,
     feature="R3.2",
-    desc="version action with non-integer version ('6') or missing version key returns error",
+    desc="version action accepts a decimal-string version ('6') and defaults a missing one to 4, like real AnkiConnect",
 )
 def test_t2_r3_2_02(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs")) as srv:
         assert srv.ankiconnect_port is not None
-        for raw_payload in (
-            b'{"action":"version","version":"6"}',
-            b'{"action":"version"}',
-        ):
-            st, _, body = http_client.ankiconnect_post_raw(
-                "127.0.0.1", srv.ankiconnect_port, raw_payload
-            )
-            assert st in (200, 400)
-            if st == 200:
-                oracles.assert_ankiconnect_error(st, body)
+        st, _, body = http_client.ankiconnect_post_raw(
+            "127.0.0.1", srv.ankiconnect_port, b'{"action":"version","version":"6"}'
+        )
+        assert oracles.assert_ankiconnect_ok(st, body) == 6
+        # No version means 4, whose successful replies are the bare result (no envelope).
+        st, _, body = http_client.ankiconnect_post_raw(
+            "127.0.0.1", srv.ankiconnect_port, b'{"action":"version"}'
+        )
+        assert st == 200 and body == 6, body
 
 
 @e2e_case(
@@ -369,13 +368,16 @@ def test_t2_r3_2_05(ctx: E2EContext) -> None:
     case_id="T2-R3.3-01",
     tier=2,
     feature="R3.3",
-    desc="createDeck with empty or whitespace deck name returns error",
+    desc="createDeck rejects an empty name; a whitespace-only name becomes 'blank', like real AnkiConnect",
 )
 def test_t2_r3_3_01(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs")) as srv:
-        for bad in ("", "   "):
-            st, _, body = _ac_post(srv, "createDeck", {"deck": bad})
-            oracles.assert_ankiconnect_error(st, body)
+        st, _, body = _ac_post(srv, "createDeck", {"deck": ""})
+        oracles.assert_ankiconnect_error(st, body)
+        st, _, body = _ac_post(srv, "createDeck", {"deck": "   "})
+        oracles.assert_ankiconnect_ok(st, body)
+        st, _, body = _ac_post(srv, "deckNames", {})
+        assert "blank" in oracles.assert_ankiconnect_ok(st, body)
 
 
 @e2e_case(
@@ -394,13 +396,17 @@ def test_t2_r3_3_02(ctx: E2EContext) -> None:
     case_id="T2-R3.3-03",
     tier=2,
     feature="R3.3",
-    desc="createDeck with malformed hierarchy (A::::B or ::A) rejects gracefully",
+    desc="createDeck names empty hierarchy segments 'blank' (A::::B, ::A, A::), like real AnkiConnect",
 )
 def test_t2_r3_3_03(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs")) as srv:
         for bad in ("A::::B", "::A", "A::"):
             st, _, body = _ac_post(srv, "createDeck", {"deck": bad})
-            oracles.assert_ankiconnect_error(st, body)
+            oracles.assert_ankiconnect_ok(st, body)
+        st, _, body = _ac_post(srv, "deckNames", {})
+        names = oracles.assert_ankiconnect_ok(st, body)
+        for want in ("A::blank::B", "blank::A", "A::blank"):
+            assert want in names, names
 
 
 @e2e_case(
@@ -777,7 +783,8 @@ def test_t2_r3_6_05(ctx: E2EContext) -> None:
         )
         details = oracles.assert_ankiconnect_ok(st, body)
         assert isinstance(details, list) and len(details) == 4
-        assert details[0]["canAdd"] is True and details[0]["error"] is None
+        # Real AnkiConnect omits `error` for an addable note.
+        assert details[0]["canAdd"] is True and "error" not in details[0]
         for idx in (1, 2, 3):
             assert details[idx]["canAdd"] is False
             assert isinstance(details[idx]["error"], str) and details[idx]["error"].strip()
@@ -904,7 +911,7 @@ def test_t2_r3_8_01(ctx: E2EContext) -> None:
     case_id="T2-R3.8-02",
     tier=2,
     feature="R3.8",
-    desc="storeMediaFile with path traversal filename (../evil.mp3) rejected safely",
+    desc="storeMediaFile keeps only the basename of a path-traversal filename (../evil.mp3), like real AnkiConnect",
 )
 def test_t2_r3_8_02(ctx: E2EContext) -> None:
     data_dir = ctx.make_subdir("data")
@@ -914,9 +921,11 @@ def test_t2_r3_8_02(ctx: E2EContext) -> None:
             st, _, body = _ac_post(
                 srv, "storeMediaFile", {"filename": bad_name, "data": payload_b64}
             )
-            oracles.assert_ankiconnect_error(st, body)
+            assert oracles.assert_ankiconnect_ok(st, body) == "evil.mp3"
         assert not (data_dir / "evil.mp3").exists()
         assert not (ctx.work_dir / "evil.mp3").exists()
+        stored = list(data_dir.rglob("evil.mp3"))
+        assert stored and all(p.parent.name == "collection.media" for p in stored), stored
 
 
 @e2e_case(

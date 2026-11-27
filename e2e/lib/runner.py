@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 import traceback
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -32,6 +32,32 @@ class E2ECaseMeta:
     desc: str
     fn: Callable[["E2EContext"], None]
     module: str
+    requires: Tuple[str, ...] = ()
+
+
+def _has_metal() -> bool:
+    # mata-metal compiles a stub off Apple targets; only macOS has a Metal device.
+    return sys.platform == "darwin"
+
+
+def _in_jj_workspace() -> bool:
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["jj", "root"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0 and Path(out.stdout.strip()) == REPO_ROOT
+
+
+# Host capabilities a case may require; a case whose host lacks one is SKIPped, as
+# scripts/check skips its Metal and jj-status steps on such hosts.
+HOST_CAPABILITIES: Dict[str, Callable[[], bool]] = {
+    "metal": _has_metal,
+    "jj": _in_jj_workspace,
+}
 
 
 class E2EContext:
@@ -69,8 +95,12 @@ def e2e_case(
     feature: str,
     desc: str,
     features: Optional[Sequence[str]] = None,
+    requires: Sequence[str] = (),
 ) -> Callable[[Callable[[E2EContext], None]], Callable[[E2EContext], None]]:
     """Decorator registering an opaque-box E2E test case."""
+    unknown = [r for r in requires if r not in HOST_CAPABILITIES]
+    if unknown:
+        raise ValueError(f"unknown requirement(s) {unknown!r} for {case_id}")
 
     if tier not in (0, 1, 2, 3, 4):
         raise ValueError(f"invalid E2E tier {tier!r} for {case_id}; expected 0..4")
@@ -98,6 +128,7 @@ def e2e_case(
             desc=desc,
             fn=fn,
             module=fn.__module__,
+            requires=tuple(requires),
         )
         _REGISTERED_IDS.add(case_id)
         _REGISTRY.append(meta)
@@ -208,6 +239,8 @@ def run_cases(
     log_path = run_dir / "run.log"
     passed = 0
     failed = 0
+    skipped = 0
+    capability_cache: Dict[str, bool] = {}
     results_json = []
     t_suite_start = time.monotonic()
 
@@ -216,10 +249,20 @@ def run_cases(
             ctx = E2EContext(case, run_dir)
             t0 = time.monotonic()
             err_text: Optional[str] = None
+            missing = [
+                r
+                for r in case.requires
+                if not capability_cache.setdefault(r, HOST_CAPABILITIES[r]())
+            ]
             try:
-                case.fn(ctx)
-                status = "PASS"
-                passed += 1
+                if missing:
+                    status = "SKIP"
+                    skipped += 1
+                    ctx.log(f"host lacks {', '.join(missing)}")
+                else:
+                    case.fn(ctx)
+                    status = "PASS"
+                    passed += 1
             except BaseException as exc:
                 if isinstance(exc, KeyboardInterrupt):
                     raise
@@ -233,6 +276,8 @@ def run_cases(
                 f"[tier={case.tier} feature={case.feature}] "
                 f"({elapsed_ms} ms)  {case.desc}"
             )
+            if status == "SKIP":
+                line += f"  (host lacks {', '.join(missing)})"
             print(line, flush=True)
             log_file.write(line + "\n")
             if ctx.log_lines:
@@ -256,7 +301,7 @@ def run_cases(
             )
 
             # Remove per-case scratch dir on pass unless --keep-output is set.
-            if status == "PASS" and not keep_output and ctx.work_dir.exists():
+            if status != "FAIL" and not keep_output and ctx.work_dir.exists():
                 shutil.rmtree(ctx.work_dir, ignore_errors=True)
 
     total_ms = int(round((time.monotonic() - t_suite_start) * 1000.0))
@@ -265,6 +310,7 @@ def run_cases(
         "total": len(cases),
         "passed": passed,
         "failed": failed,
+        "skipped": skipped,
         "elapsed_ms": total_ms,
         "results": results_json,
     }
@@ -279,7 +325,7 @@ def run_cases(
             shutil.rmtree(cases_dir, ignore_errors=True)
 
     print(
-        f"SUMMARY: {passed} passed, {failed} failed, {total_ms} ms (run_dir={run_dir})",
+        f"SUMMARY: {passed} passed, {failed} failed, {skipped} skipped, {total_ms} ms (run_dir={run_dir})",
         flush=True,
     )
     return 0 if (passed >= 1 and failed == 0) else 1

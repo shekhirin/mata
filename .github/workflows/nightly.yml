@@ -56,6 +56,10 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@v16
       - uses: DeterminateSystems/magic-nix-cache-action@v8
 
+      # The gate's jj-status step and the E2E clean-working-copy cases need a jj workspace.
+      - name: Colocate a jj repo with the checkout
+        run: nix develop --command jj git init --colocate
+
       - name: Cache upstream oracles
         id: oracles
         uses: actions/cache@v4

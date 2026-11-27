@@ -1175,8 +1175,7 @@ def test_t3_11_t24_revlog_cpu_deterministic(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.7",
     features=("R2.1", "R2.7", "R2.8"),
-    desc="Load F32/Int8/Tiny bundles -> score cards on Metal GPU vs CPU within tolerance",
-)
+    desc="Load F32/Int8/Tiny bundles -> score cards on Metal GPU vs CPU within tolerance", requires=("metal",))
 def test_t3_12_metal_vs_cpu_parity_all_formats(ctx: E2EContext) -> None:
     spec = json.loads(
         (ctx.e2e_root / "fixtures" / "rwkv" / "rwkv_spec_vectors.json").read_text("utf-8")
@@ -3256,8 +3255,7 @@ def test_t3_46_fuzz_replay_in_scripts_check_full(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.8",
     features=("R2.8", "R5.3"),
-    desc="Metal vs CPU parity tests integrated inside scripts/check --full",
-)
+    desc="Metal vs CPU parity tests integrated inside scripts/check --full", requires=("metal",))
 def test_t3_47_metal_parity_in_scripts_check_full(ctx: E2EContext) -> None:
     if sys.platform != "darwin":
         raise RuntimeError("Metal parity gate requires macOS host")

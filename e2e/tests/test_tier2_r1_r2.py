@@ -1265,11 +1265,12 @@ def test_t2_r1_7_05(ctx: E2EContext) -> None:
     case_id="T2-R1.8-01",
     tier=2,
     feature="R1.8",
-    desc="create_deck rejects empty or whitespace-only deck name",
+    desc="create_deck normalizes empty, whitespace-only and empty-segment names like upstream",
 )
 def test_t2_r1_8_01(ctx: E2EContext) -> None:
     anki_db, sidecar_db, _ = _init_collection(ctx, "r1_8_01")
-    for bad_name in ("", "   ", "A::::B"):
+    # Upstream names empty components "blank" rather than rejecting the deck.
+    for bad_name, want in (("", "blank"), ("   ", "blank"), ("A::::B", "A::blank::B")):
         resp = driver_client.call_json(
             "core-crud-note",
             {
@@ -1281,7 +1282,8 @@ def test_t2_r1_8_01(ctx: E2EContext) -> None:
             features=CORE_FEATURES,
             check=False,
         )
-        _assert_driver_error(resp, ("InvalidInput",))
+        assert resp.get("ok") is True, f"create_deck {bad_name!r}: {resp!r}"
+        assert resp["result"]["name"].replace("\x1f", "::") == want, resp
 
 
 @e2e_case(
@@ -2395,12 +2397,12 @@ def test_t2_r2_6_05(ctx: E2EContext) -> None:
         assert math.isfinite(t["retrievability"]) and math.isfinite(t["interval_days"])
 
 
-@e2e_case(case_id="T2-R2.7-01", tier=2, feature="R2.7", desc="Metal empty batch returns no scores without a GPU dispatch fault")
+@e2e_case(case_id="T2-R2.7-01", tier=2, feature="R2.7", desc="Metal empty batch returns no scores without a GPU dispatch fault", requires=("metal",))
 def test_t2_r2_7_01(ctx: E2EContext) -> None:
     assert _sched("sched-metal-score", _cold(_bundle(ctx), []), metal=True)["scores"] == []
 
 
-@e2e_case(case_id="T2-R2.7-02", tier=2, feature="R2.7", desc="Metal non-power-of-two batch sizes (1, 31, 257, 1025) respect threadgroup bounds")
+@e2e_case(case_id="T2-R2.7-02", tier=2, feature="R2.7", desc="Metal non-power-of-two batch sizes (1, 31, 257, 1025) respect threadgroup bounds", requires=("metal",))
 def test_t2_r2_7_02(ctx: E2EContext) -> None:
     model = _bundle(ctx)
     for n in (1, 31, 257, 1025):
@@ -2422,7 +2424,7 @@ def test_t2_r2_7_04(ctx: E2EContext) -> None:
         _assert_driver_error(_sched("sched-metal-score", payload, metal=True, check=False), ("InvalidInput",))
 
 
-@e2e_case(case_id="T2-R2.7-05", tier=2, feature="R2.7", desc="20 sequential Metal dispatches succeed with identical results")
+@e2e_case(case_id="T2-R2.7-05", tier=2, feature="R2.7", desc="20 sequential Metal dispatches succeed with identical results", requires=("metal",))
 def test_t2_r2_7_05(ctx: E2EContext) -> None:
     payload = _cold(_bundle(ctx), [float(i) for i in range(64)])
     first = _sched("sched-metal-score", payload, metal=True)["scores"]
@@ -2430,27 +2432,27 @@ def test_t2_r2_7_05(ctx: E2EContext) -> None:
         assert _sched("sched-metal-score", payload, metal=True)["scores"] == first
 
 
-@e2e_case(case_id="T2-R2.8-01", tier=2, feature="R2.8", desc="Metal vs CPU parity on extreme elapsed days (0, 1e-5, 10000)")
+@e2e_case(case_id="T2-R2.8-01", tier=2, feature="R2.8", desc="Metal vs CPU parity on extreme elapsed days (0, 1e-5, 10000)", requires=("metal",))
 def test_t2_r2_8_01(ctx: E2EContext) -> None:
     res = _sched("sched-metal-parity", _cold(_bundle(ctx), [0.0, 1e-5, 10_000.0]), metal=True)
     assert res["within_tolerance"] is True, res
 
 
-@e2e_case(case_id="T2-R2.8-02", tier=2, feature="R2.8", desc="Metal recall near the clamp edges stays strictly inside [0, 1]")
+@e2e_case(case_id="T2-R2.8-02", tier=2, feature="R2.8", desc="Metal recall near the clamp edges stays strictly inside [0, 1]", requires=("metal",))
 def test_t2_r2_8_02(ctx: E2EContext) -> None:
     res = _sched("sched-metal-score", _cold(_bundle(ctx), [0.0, 1e-5, 1e5, 3e6]), metal=True)
     for s in res["scores"]:
         assert 1e-5 <= s["retrievability"] <= 1.0 - 1e-5
 
 
-@e2e_case(case_id="T2-R2.8-03", tier=2, feature="R2.8", desc="Metal vs CPU parity across F32, Int8 and Tiny on short and long elapsed")
+@e2e_case(case_id="T2-R2.8-03", tier=2, feature="R2.8", desc="Metal vs CPU parity across F32, Int8 and Tiny on short and long elapsed", requires=("metal",))
 def test_t2_r2_8_03(ctx: E2EContext) -> None:
     elapsed = [0.0, 0.5, 1.0, 30.0, 3650.0, 36_500.0]
     for model in (_bundle(ctx), _bundle(ctx, precision="Int8"), _bundle(ctx, card_layers=1)):
         assert _sched("sched-metal-parity", _cold(model, elapsed), metal=True)["within_tolerance"] is True
 
 
-@e2e_case(case_id="T2-R2.8-04", tier=2, feature="R2.8", desc="Parity canary: a perturbed score (> tolerance) is detected")
+@e2e_case(case_id="T2-R2.8-04", tier=2, feature="R2.8", desc="Parity canary: a perturbed score (> tolerance) is detected", requires=("metal",))
 def test_t2_r2_8_04(ctx: E2EContext) -> None:
     payload = _cold(_bundle(ctx), [1.0, 3.0, 7.0, 14.0])
     cpu = _sched("sched-cpu-score", payload)["scores"]
@@ -2462,7 +2464,7 @@ def test_t2_r2_8_04(ctx: E2EContext) -> None:
     assert max(abs(c["retrievability"] - p) for c, p in zip(cpu, perturbed)) > tol
 
 
-@e2e_case(case_id="T2-R2.8-05", tier=2, feature="R2.8", desc="Metal vs CPU parity with shared deck/preset states across unaligned lengths")
+@e2e_case(case_id="T2-R2.8-05", tier=2, feature="R2.8", desc="Metal vs CPU parity with shared deck/preset states across unaligned lengths", requires=("metal",))
 def test_t2_r2_8_05(ctx: E2EContext) -> None:
     model = _bundle(ctx, card_layers=1)
     setup = _setup_basic_collection(ctx, "r2_8_05")

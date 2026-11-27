@@ -606,8 +606,11 @@ def test_r3_7_tags_lifecycle(ctx: E2EContext) -> None:
         nid = _ac_ok(port, "addNote", {"note": {"deckName": "Default", "modelName": "Basic", "fields": {"Front": "水", "Back": "water"}}})
         assert _ac_ok(port, "addTags", {"notes": [nid], "tags": "audio mining"}) is None
         assert _ac_ok(port, "removeTags", {"notes": [nid], "tags": "mining"}) is None
+        info = _ac_ok(port, "notesInfo", {"notes": [nid]})
+        assert info[0]["tags"] == ["audio"]
+        # Real AnkiConnect's getTags lists registered tags, which removal does not prune.
         tags = _ac_ok(port, "getTags", {})
-        assert "audio" in tags and "mining" not in tags
+        assert "audio" in tags and "mining" in tags
 
 
 # ---------------------------------------------------------------------------

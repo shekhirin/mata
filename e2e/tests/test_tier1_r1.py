@@ -1052,7 +1052,9 @@ def test_r1_7_tags_normalization(ctx: E2EContext) -> None:
         conn.close()
     assert raw_tags == " JLPT::N3 "
     all_tags = _call_core("core-crud-note", {"op": "list_tags", "anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
-    assert all_tags == ["JLPT::N3"]
+    # Upstream keeps a tag registered after removing it from every note (Check Database
+    # or "clear unused tags" prunes it), and Mata matches.
+    assert sorted(all_tags, key=str.lower) == ["JLPT::N3", "vocab"]
 
 
 @e2e_case("T1-R1.7-05", 1, "R1.7", "delete_notes removes note+cards and writes graves")

@@ -191,7 +191,7 @@ def test_r5_3_nix_flake_check_offline(ctx: E2EContext) -> None:
     assert rc == 0, f"nix flake check --offline failed:\n{out}\n{err}"
 
 
-@e2e_case("T1-R5.3-05", 1, "R5.3", "Clean jj status with zero stray output/ or .agents/teamwork/ artifacts")
+@e2e_case("T1-R5.3-05", 1, "R5.3", "Clean jj status with zero stray output/ or .agents/teamwork/ artifacts", requires=("jj",))
 def test_r5_3_clean_jj_status(ctx: E2EContext) -> None:
     rc, out, err, _ = process.run_cli(["jj", "status"])
     assert rc == 0, f"jj status failed: {err}"

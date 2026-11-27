@@ -522,13 +522,13 @@ def test_r2_6_fsrs5_same_day(ctx: E2EContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-@e2e_case("T1-R2.7-01", 1, "R2.7", "Runtime .metal shader compilation (newLibraryWithSource:)")
+@e2e_case("T1-R2.7-01", 1, "R2.7", "Runtime .metal shader compilation (newLibraryWithSource:)", requires=("metal",))
 def test_r2_7_metal_compiles(ctx: E2EContext) -> None:
     res = _call_sched("sched-metal-score", _cold(_bundle(ctx), 4), metal=True)
     assert res["backend"] == "metal" and len(res["scores"]) == 4
 
 
-@e2e_case("T1-R2.7-02", 1, "R2.7", "Shared-storage buffers & batch scoring (F32)")
+@e2e_case("T1-R2.7-02", 1, "R2.7", "Shared-storage buffers & batch scoring (F32)", requires=("metal",))
 def test_r2_7_metal_f32(ctx: E2EContext) -> None:
     res = _call_sched("sched-metal-score", _cold(_bundle(ctx), 256), metal=True)
     assert len(res["scores"]) == 256
@@ -536,7 +536,7 @@ def test_r2_7_metal_f32(ctx: E2EContext) -> None:
         _assert_prob(s["retrievability"])
 
 
-@e2e_case("T1-R2.7-03", 1, "R2.7", "Metal batch scoring with Int8 weights")
+@e2e_case("T1-R2.7-03", 1, "R2.7", "Metal batch scoring with Int8 weights", requires=("metal",))
 def test_r2_7_metal_int8(ctx: E2EContext) -> None:
     res = _call_sched("sched-metal-score", _cold(_bundle(ctx, precision="Int8"), 256), metal=True)
     assert len(res["scores"]) == 256
@@ -544,7 +544,7 @@ def test_r2_7_metal_int8(ctx: E2EContext) -> None:
         _assert_prob(s["retrievability"])
 
 
-@e2e_case("T1-R2.7-04", 1, "R2.7", "Metal ranks a collection with recurrent history (RWKV-Instant backend)")
+@e2e_case("T1-R2.7-04", 1, "R2.7", "Metal ranks a collection with recurrent history (RWKV-Instant backend)", requires=("metal",))
 def test_r2_7_metal_collection(ctx: E2EContext) -> None:
     model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 40)
@@ -557,7 +557,7 @@ def test_r2_7_metal_collection(ctx: E2EContext) -> None:
         assert abs(item["retrievability"] - cpu_r[item["card_id"]]) <= 1e-5
 
 
-@e2e_case("T1-R2.7-05", 1, "R2.7", "Large 10,000-card RWKV-Instant GPU scoring batch")
+@e2e_case("T1-R2.7-05", 1, "R2.7", "Large 10,000-card RWKV-Instant GPU scoring batch", requires=("metal",))
 def test_r2_7_metal_10k(ctx: E2EContext) -> None:
     payload = {**_bundle(ctx), "card_ids": list(range(1, 10_001)), "elapsed_days": [float((i % 60) + 1) * 0.5 for i in range(1, 10_001)]}
     res = _call_sched("sched-metal-score", payload, metal=True)
@@ -578,22 +578,22 @@ def _parity(payload: Dict[str, Any]) -> Dict[str, Any]:
     return res
 
 
-@e2e_case("T1-R2.8-01", 1, "R2.8", "Metal vs CPU parity - F32 (1,000 cold cards)")
+@e2e_case("T1-R2.8-01", 1, "R2.8", "Metal vs CPU parity - F32 (1,000 cold cards)", requires=("metal",))
 def test_r2_8_parity_f32(ctx: E2EContext) -> None:
     assert _parity(_cold(_bundle(ctx), 1000))["count"] == 1000
 
 
-@e2e_case("T1-R2.8-02", 1, "R2.8", "Metal vs CPU parity - Int8 (1,000 cold cards)")
+@e2e_case("T1-R2.8-02", 1, "R2.8", "Metal vs CPU parity - Int8 (1,000 cold cards)", requires=("metal",))
 def test_r2_8_parity_int8(ctx: E2EContext) -> None:
     _parity(_cold(_bundle(ctx, precision="Int8"), 1000))
 
 
-@e2e_case("T1-R2.8-03", 1, "R2.8", "Metal vs CPU parity - Tiny family")
+@e2e_case("T1-R2.8-03", 1, "R2.8", "Metal vs CPU parity - Tiny family", requires=("metal",))
 def test_r2_8_parity_tiny(ctx: E2EContext) -> None:
     _parity(_cold(_bundle(ctx, card_layers=1), 500))
 
 
-@e2e_case("T1-R2.8-04", 1, "R2.8", "Metal vs CPU parity with recurrent state (instant + curve heads)")
+@e2e_case("T1-R2.8-04", 1, "R2.8", "Metal vs CPU parity with recurrent state (instant + curve heads)", requires=("metal",))
 def test_r2_8_parity_with_state(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 60)
     for precision in ("F32", "Int8"):
@@ -603,7 +603,7 @@ def test_r2_8_parity_with_state(ctx: E2EContext) -> None:
         _parity({**_db(anki_db, sidecar_db), **trained, "card_ids": cids, "now_epoch_ms": DEFAULT_CLOCK_MS + 70 * 86_400_000})
 
 
-@e2e_case("T1-R2.8-05", 1, "R2.8", "MetalBackend determinism across repeated dispatches")
+@e2e_case("T1-R2.8-05", 1, "R2.8", "MetalBackend determinism across repeated dispatches", requires=("metal",))
 def test_r2_8_metal_determinism(ctx: E2EContext) -> None:
     payload = _cold(_bundle(ctx), 1000)
     first = _call_sched("sched-metal-score", payload, metal=True)["scores"]

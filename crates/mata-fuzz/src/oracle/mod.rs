@@ -26,6 +26,14 @@ pub const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 /// The slowest single request is a full sync or package import of a fuzz-sized collection.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+const PROXY_VARS: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
 /// Lines of a dead oracle's stderr worth showing in a failure.
 const STDERR_TAIL_LINES: usize = 30;
 
@@ -190,6 +198,11 @@ impl Proc {
         let stderr_log = work.join(format!("{name}.stderr.log"));
         let stderr = std::fs::File::create(&stderr_log)
             .map_err(|e| format!("create {}: {e}", stderr_log.display()))?;
+        // Oracles only talk to loopback servers; upstream's HTTP clients would still route
+        // 127.0.0.1 through an inherited proxy (the offline gate sets dead ones).
+        for var in PROXY_VARS {
+            cmd.env_remove(var);
+        }
         let mut child = cmd
             .current_dir(work)
             .stdin(Stdio::piped())
