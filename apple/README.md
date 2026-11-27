@@ -45,16 +45,19 @@ from the repo root inside `nix develop` (the e2e driver builds with the Nix tool
 
 ### TestFlight
 
-App Store Connect app "Mata SRS" (`6839800448`, `com.shekhirin.mata`, team `V3LZ43EQTP`);
-internal group "Internal" gets every build. App Store Connect calls go through the
+App Store Connect app "Mata SRS" (`6839800448`, `com.shekhirin.mata`, team `V3LZ43EQTP`)
+ships both apps: the iOS and macOS targets share the bundle ID (a universal purchase).
+Internal group "Internal" gets every build of both. App Store Connect calls go through the
 [`asc`](https://github.com/rorkai/App-Store-Connect-CLI) CLI (`asc auth doctor` to check
 its key). Release builds require the RWKV models (`MATA_REQUIRE_RWKV_MODELS=1`). Bump
-`CURRENT_PROJECT_VERSION` (and `MARKETING_VERSION` when appropriate) in `project.yml`
-for every upload — App Store Connect rejects duplicate build numbers.
+`CURRENT_PROJECT_VERSION` (and `MARKETING_VERSION` when appropriate) in that app's
+`project.yml` for every upload — App Store Connect rejects duplicate build numbers
+within a platform (iOS and macOS count separately).
 
 Signing is manual: team API keys may not use Apple's cloud-managed distribution
 certificate, so export uses the local "Apple Distribution" identity and the
-"Mata iOS App Store" profile. To (re)create the profile:
+"Mata iOS App Store" profile (macOS: "Mata macOS App Store", and the
+"3rd Party Mac Developer Installer" identity signs the `.pkg`). To (re)create them:
 
 ```sh
 asc certificates list --certificate-type DISTRIBUTION     # note the certificate id
@@ -62,6 +65,15 @@ asc profiles create --name "Mata iOS App Store" --profile-type IOS_APP_STORE \
   --bundle N23VWZJ3PL --certificate <CERT_ID>
 asc profiles download --id <PROFILE_ID> --output output/mata.mobileprovision
 asc profiles local install --path output/mata.mobileprovision
+
+# macOS
+asc profiles create --name "Mata macOS App Store" --profile-type MAC_APP_STORE \
+  --bundle N23VWZJ3PL --certificate <CERT_ID>
+asc profiles download --id <PROFILE_ID> --output output/mata-mac.provisionprofile
+asc profiles local install --path output/mata-mac.provisionprofile
+asc certificates create --certificate-type MAC_INSTALLER_DISTRIBUTION --generate-csr \
+  --key-out output/signing/mac-installer.key --csr-out output/signing/mac-installer.csr
+# then import the key and the downloaded certificate into the login keychain
 ```
 
 Build, export an IPA, upload and wait for processing (inside `nix develop`):
@@ -77,7 +89,22 @@ asc publish testflight --app 6839800448 --ipa ../../output/ios-export/Mata.ipa \
   --group Internal --wait
 ```
 
+macOS is the same with a `.pkg`:
+
+```sh
+cd apple/MataMac && xcodegen generate
+xcodebuild -project Mata.xcodeproj -scheme Mata -configuration Release \
+  -destination generic/platform=macOS -archivePath ../../output/mac-archive/Mata.xcarchive archive
+xcodebuild -exportArchive -archivePath ../../output/mac-archive/Mata.xcarchive \
+  -exportPath ../../output/mac-export -exportOptionsPlist ExportOptions.plist
+asc publish testflight --app 6839800448 --pkg ../../output/mac-export/Mata.pkg \
+  --version <MARKETING_VERSION> --build-number <CURRENT_PROJECT_VERSION> --group Internal --wait
+```
+
+Testers install the Mac build from the TestFlight app on macOS.
+
 Testers: `asc testflight testers list --app 6839800448`;
 invite with `asc testflight testers invite --app 6839800448 --email <email> --group Internal`.
-The app icon (又, "mata": again) is rendered by `scripts/make-app-icon.swift`;
-re-run it from the repo root after changing the design.
+The app icon (又, "mata": again) is rendered by `scripts/make-app-icon.swift` (iOS) and
+`scripts/make-app-icon.swift --macos` (the macOS icon set); re-run both from the repo
+root after changing the design.

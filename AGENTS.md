@@ -67,5 +67,5 @@ Correctness is verified primarily through seeded simulation and differential tes
 
 ## Releases (TestFlight)
 
-- **Ship app changes to TestFlight without asking.** Whenever a change affects the iOS app (Rust core, FFI, `apple/**`) and is verified (`scripts/check` green, iOS tests passing), bump `CURRENT_PROJECT_VERSION` in `apple/MataIOS/project.yml`, archive, export, and upload with `asc publish testflight … --group Internal --wait` — see [apple/README.md](apple/README.md#testflight) for the exact commands. Commit the bump as `build(ios): bump build number to N for TestFlight` and report the build number when done.
+- **Ship app changes to TestFlight without asking.** Whenever a change affects the iOS or macOS app (Rust core, FFI, `apple/**`) and is verified (`scripts/check` green, that app's tests passing), bump `CURRENT_PROJECT_VERSION` in `apple/MataIOS/project.yml` and/or `apple/MataMac/project.yml`, archive, export, and upload with `asc publish testflight … --group Internal --wait` — see [apple/README.md](apple/README.md#testflight) for the exact commands. Commit the bump as `build(ios|macos): bump build number to N for TestFlight` and report the build numbers when done.
 - Uploads go to the internal group only. Adding external testers, submitting for beta or App Store review, or changing app metadata still needs explicit approval.

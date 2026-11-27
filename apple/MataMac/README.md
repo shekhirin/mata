@@ -19,8 +19,12 @@ xcodebuild -scheme Mata -destination 'platform=macOS' test
 
 A build phase copies the RWKV models (SM98 for RWKV-Instant, SM92 for RWKV-Curve) into
 the app with `scripts/bundle-rwkv-model.sh`, from `MATA_RWKV_REFERENCE_DIR` (default
-`~/projects/oss/anki-rwkv`). Without them the app builds and runs FSRS-5, and Settings
-says so.
+`~/projects/oss/anki-rwkv`). Without them a Debug build runs FSRS-5, and Settings
+says so; Release builds fail (`MATA_REQUIRE_RWKV_MODELS=1`).
+
+Debug builds are signed ad hoc; Release (archive) builds sign for the Mac App Store and
+ship through TestFlight with the iOS app (same bundle ID `com.shekhirin.mata`) — see
+[../README.md](../README.md#testflight).
 
 UI tests (`MataUITests`) need macOS Automation Mode, which requires an administrator
 once: `sudo automationmodetool enable-automationmode-without-authentication`.

@@ -3,7 +3,7 @@
 # (MataCoreFFI.xcframework + Swift bindings, consumed through apple/MataCoreFFI).
 name: Mata
 options:
-  bundleIdPrefix: dev.mata
+  bundleIdPrefix: com.shekhirin.mata
   deploymentTarget:
     macOS: "14.0"
   createIntermediateGroups: true
@@ -21,15 +21,21 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
-    # Ad-hoc signing for local runs; distribution signing is configured at release time.
-    CODE_SIGN_IDENTITY: "-"
+    # Debug is signed ad hoc so local runs need no provisioning. Release (archive) signs
+    # manually for the Mac App Store: the team API key may not use Apple's cloud-managed
+    # distribution certificate (see apple/README.md#testflight).
     CODE_SIGN_STYLE: Manual
-    DEVELOPMENT_TEAM: ""
+    DEVELOPMENT_TEAM: V3LZ43EQTP
     # Build phases read the RWKV reference checkout outside the source tree.
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     DEAD_CODE_STRIPPING: YES
     # MataCoreFFI.xcframework ships an arm64-only macOS slice (Apple silicon; Metal RWKV).
     ARCHS: arm64
+  configs:
+    Debug:
+      CODE_SIGN_IDENTITY: "-"
+    Release:
+      CODE_SIGN_IDENTITY: "Apple Distribution"
 
 targets:
   Mata:
@@ -47,16 +53,29 @@ targets:
     settings:
       base:
         PRODUCT_NAME: Mata
-        PRODUCT_BUNDLE_IDENTIFIER: dev.mata.mac
+        # Shared with the iOS app: one App Store Connect record ("Mata SRS"), one TestFlight group.
+        PRODUCT_BUNDLE_IDENTIFIER: com.shekhirin.mata
         CODE_SIGN_ENTITLEMENTS: Mata/Mata.entitlements
         ENABLE_HARDENED_RUNTIME: YES
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.education
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+      configs:
+        # Shipped builds must carry the RWKV models; a silent FSRS fallback would
+        # change scheduling for testers without them noticing.
+        Release:
+          MATA_REQUIRE_RWKV_MODELS: "1"
+          PROVISIONING_PROFILE_SPECIFIER: "Mata macOS App Store"
     info:
       path: Mata/Info.plist
       properties:
         CFBundleDisplayName: Mata
+        # Single source of truth: bump MARKETING_VERSION / CURRENT_PROJECT_VERSION above.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Only HTTPS via the OS (URLSession) — exempt from export documentation.
+        ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.education
         NSHumanReadableCopyright: ""
         CFBundleDocumentTypes:
@@ -92,10 +111,15 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           # Weights ship in the app (permission granted) but are never committed. Without
-          # a reference checkout the app still builds and runs FSRS, and says so.
+          # a reference checkout a Debug build still runs FSRS, and says so; Release sets
+          # MATA_REQUIRE_RWKV_MODELS=1 to make that an error.
           dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Models"
           for model in sm98 sm92; do
             if ! "$SRCROOT/../../scripts/bundle-rwkv-model.sh" "$model" "$dest"; then
+              if [ "${MATA_REQUIRE_RWKV_MODELS:-0}" = "1" ]; then
+                echo "error: failed to bundle RWKV model $model"
+                exit 1
+              fi
               echo "warning: RWKV model $model was not bundled; the app will fall back to FSRS-5"
             fi
           done
@@ -108,7 +132,7 @@ targets:
       - target: Mata
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.mata.mac.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.shekhirin.mata.mac.tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Mata.app/Contents/MacOS/Mata"
         BUNDLE_LOADER: "$(TEST_HOST)"
@@ -124,7 +148,7 @@ targets:
       - target: Mata
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.mata.mac.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: com.shekhirin.mata.mac.uitests
         GENERATE_INFOPLIST_FILE: YES
         TEST_TARGET_NAME: Mata
 

@@ -1,14 +1,21 @@
 #!/usr/bin/env swift
 // Renders the app icon: 又 ("mata", again) in Hiragino Mincho on an indigo gradient.
-// The App Store rejects icons with alpha, so the bitmap is opaque RGB.
+// iOS: the App Store rejects icons with alpha, so the bitmap is opaque RGB.
+// macOS: the same artwork inset on Apple's macOS icon grid (824pt rounded square on a
+// transparent 1024pt canvas), written at every size the macOS asset catalog requires.
 // Usage: scripts/make-app-icon.swift [output.png]
+//        scripts/make-app-icon.swift --macos [AppIcon.appiconset directory]
 
 import AppKit
 import CoreText
 
 let side = 1024
-let out = CommandLine.arguments.dropFirst().first
-    ?? "apple/MataIOS/Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+let arguments = Array(CommandLine.arguments.dropFirst())
+let macos = arguments.first == "--macos"
+let out = (macos ? arguments.dropFirst().first : arguments.first)
+    ?? (macos
+        ? "apple/MataMac/Mata/Assets.xcassets/AppIcon.appiconset"
+        : "apple/MataIOS/Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png")
 
 let space = CGColorSpace(name: CGColorSpace.sRGB)!
 guard let ctx = CGContext(
@@ -53,7 +60,36 @@ ctx.setShadow(offset: CGSize(width: 0, height: -size * 0.012), blur: size * 0.03
               color: rgb(8, 8, 24).copy(alpha: 0.6))
 CTLineDraw(line, ctx)
 
-let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
-guard let png = rep.representation(using: .png, properties: [:])
-else { fatalError("make-app-icon: PNG encoding failed") }
-try png.write(to: URL(fileURLWithPath: out))
+func writePNG(_ image: CGImage, _ path: String) throws {
+    let rep = NSBitmapImageRep(cgImage: image)
+    guard let png = rep.representation(using: .png, properties: [:])
+    else { fatalError("make-app-icon: PNG encoding failed") }
+    try png.write(to: URL(fileURLWithPath: path))
+}
+
+let artwork = ctx.makeImage()!
+if !macos {
+    try writePNG(artwork, out)
+} else {
+    // Apple's macOS icon grid: 824/1024 body, 185.4/1024 corner radius.
+    let body = size * 824 / 1024
+    let inset = (size - body) / 2
+    let radius = size * 185.4 / 1024
+    for (points, scale) in [(16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2),
+                            (256, 1), (256, 2), (512, 1), (512, 2)] {
+        let pixels = points * scale
+        guard let icon = CGContext(
+            data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { fatalError("make-app-icon: cannot create bitmap context") }
+        icon.interpolationQuality = .high
+        icon.scaleBy(x: CGFloat(pixels) / size, y: CGFloat(pixels) / size)
+        let rect = CGRect(x: inset, y: inset, width: body, height: body)
+        icon.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius,
+                            transform: nil))
+        icon.clip()
+        icon.draw(artwork, in: rect)
+        let suffix = scale == 1 ? "" : "@\(scale)x"
+        try writePNG(icon.makeImage()!, "\(out)/icon_\(points)x\(points)\(suffix).png")
+    }
+}
