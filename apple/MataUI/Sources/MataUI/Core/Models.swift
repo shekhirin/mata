@@ -100,7 +100,8 @@ public struct DeckSummary: Sendable, Hashable, Codable, Identifiable {
     /// Anki separates deck hierarchy levels with `::`.
     public var pathComponents: [String] { name.components(separatedBy: "::") }
 
-    /// Anki's built-in deck (id 1): deleting it empties it and restores its name instead.
+    /// Anki's built-in deck (id 1): deleting it empties it and restores its name instead;
+    /// the deck list then hides it, as Anki's does, until cards land in it again.
     public var isDefault: Bool { id == 1 }
 
     public var isTopLevel: Bool { pathComponents.count == 1 }

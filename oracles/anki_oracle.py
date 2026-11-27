@@ -169,6 +169,13 @@ def op_export_db(req):
     return None
 
 
+def op_default_deck_hidden(req):
+    def contains_default(node):
+        return node.deck_id == 1 or any(contains_default(child) for child in node.children)
+
+    return not contains_default(col().decks.deck_tree())
+
+
 def op_find(req):
     if req['op'] == 'find_notes':
         return list(col().find_notes(req['query']))
@@ -270,6 +277,7 @@ OPS = {
     'apply': op_apply,
     'export_db': op_export_db,
     'find_notes': op_find,
+    'default_deck_hidden': op_default_deck_hidden,
     'find_cards': op_find,
     'render': op_render,
     'import_apkg': op_import_apkg,

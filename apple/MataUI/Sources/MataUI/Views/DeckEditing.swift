@@ -69,11 +69,11 @@ private struct DeckEditPrompts: ViewModifier {
                 titleVisibility: .visible,
                 presenting: deleting
             ) { deck in
-                Button(deck.isDefault ? "Delete Cards" : "Delete", role: .destructive) { delete(deck) }
+                Button("Delete", role: .destructive) { delete(deck) }
                 Button("Cancel", role: .cancel) {}
             } message: { deck in
                 Text(deck.isDefault
-                    ? "The Default deck stays, renamed back to “Default”. Its cards, its subdecks and their cards will be deleted. This can’t be undone."
+                    ? "Its subdecks and all their cards will be deleted. Like in Anki, the Default deck is hidden while empty and comes back when cards are added to it. This can’t be undone."
                     : "This deck, its subdecks and all their cards will be deleted. This can’t be undone.")
             }
             .onChange(of: pending) {

@@ -320,6 +320,33 @@ fn filtered_parent_error(parent: &DeckRow) -> MataError {
 }
 
 impl Collection {
+    /// Upstream's deck list (`deck_tree` via `hide_default_deck`) leaves out the Default
+    /// deck while it is a top-level leaf without cards of its own and another top-level
+    /// deck exists. Deleting Default empties it rather than removing it, so this is what
+    /// makes that deletion visible.
+    pub fn default_deck_hidden(&self) -> MataResult<bool> {
+        let Some(default) = get_deck_row(&self.anki_conn, DEFAULT_DECK_ID)? else {
+            return Ok(false);
+        };
+        let has_cards: bool = self.anki_conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cards WHERE did = ?1)",
+            [DEFAULT_DECK_ID],
+            |r| r.get(0),
+        )?;
+        if has_cards
+            || depth(&default.name) != 1
+            || !child_decks(&self.anki_conn, &default.name)?.is_empty()
+        {
+            return Ok(false);
+        }
+        let other_top_level: bool = self.anki_conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM decks WHERE id != ?1 AND instr(name, ?2) = 0)",
+            (DEFAULT_DECK_ID, DECK_NAME_SEPARATOR.to_string()),
+            |r| r.get(0),
+        )?;
+        Ok(other_top_level)
+    }
+
     /// Upstream `rename_deck`: the name is normalized, made unique with `+`, takes the
     /// case of its nearest existing parent, and missing parents are created; subdecks
     /// move with it. Renaming a deck below itself (`A` to `A::B`) recreates `A`.
@@ -585,6 +612,28 @@ mod tests {
             )?;
         assert_eq!((did, odid, due, odue, queue), (home.id, 0, 1_700_001_000, 0, 1));
         assert!(col.get_note(note)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_default_deck_is_hidden_like_upstream() -> MataResult<()> {
+        let (mut col, mut clock, mut rng, nt) = setup()?;
+        assert!(!col.default_deck_hidden()?, "the only top-level deck stays");
+        let other = col.create_deck("Other", &clock)?;
+        assert!(col.default_deck_hidden()?);
+
+        let child = col.create_deck("Default::Child", &clock)?;
+        assert!(!col.default_deck_hidden()?, "a deck with subdecks stays");
+        col.remove_decks(&[child.id], &clock)?;
+        assert!(col.default_deck_hidden()?);
+
+        add_note(&mut col, &mut clock, &mut rng, nt, DEFAULT_DECK_ID)?;
+        assert!(!col.default_deck_hidden()?, "a deck with cards stays");
+        col.remove_decks(&[DEFAULT_DECK_ID], &clock)?;
+        assert!(col.default_deck_hidden()?, "deleting Default hides it");
+
+        col.reparent_decks(&[DEFAULT_DECK_ID], Some(other.id), &clock)?;
+        assert!(!col.default_deck_hidden()?, "only a top-level Default hides");
         Ok(())
     }
 

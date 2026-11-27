@@ -63,6 +63,42 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(rows.first?.deckName == "Japanese::Vocab")
 }
 
+@Test func deckEditsThroughTheClientProtocol() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await MataCoreFFIClient.open(directory: dir, timeZone: TimeZone(secondsFromGMT: 0)!)
+    let core: any MataCoreClient = client
+
+    let vocab = try await core.createDeck(named: "Japanese::Vocab")
+    let other = try await core.createDeck(named: "Other")
+    _ = try await addBasic(client, deck: vocab.id, front: "水", back: "water")
+    _ = try await addBasic(client, deck: other.id, front: "火", back: "fire")
+    let japanese = try #require(try await core.decks().first { $0.name == "Japanese" })
+
+    try await core.renameDeck(japanese.id, to: "日本語")
+    #expect(try await core.decks().map(\.name).contains("日本語::Vocab"))
+
+    #expect(try await core.moveDecks([other.id], under: japanese.id) == 1)
+    #expect(try await core.decks().map(\.name).contains("日本語::Other"))
+    #expect(try await core.moveDecks([other.id], under: nil) == 1)
+
+    // Study first: the review session holds state about the cards the deletion removes.
+    let card = try #require(try await core.nextCard(in: vocab.id))
+    _ = try await core.answer(card: card.id, rating: .good, timeTakenMs: 1_000)
+
+    let deletion = try await core.deleteDecks([japanese.id])
+    #expect(deletion == DeckDeletion(removedDecks: 2, removedCards: 1))
+    let names = try await core.decks().map(\.name)
+    // Default is empty next to another top-level deck, so it is hidden as in Anki.
+    #expect(names == ["Other"])
+    #expect(try await core.findCards(query: "deck:*").count == 1)
+    await #expect(throws: MataCoreError.nothingToUndo) { try await core.undoLastReview() }
+
+    // The deletion is on disk, not only in the open collection.
+    let reopened = try await MataCoreFFIClient.open(directory: dir, timeZone: TimeZone(secondsFromGMT: 0)!)
+    #expect(try await reopened.decks().map(\.name) == ["Other"])
+}
+
 @Test func errorsMapToMataCoreError() async throws {
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }

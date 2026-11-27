@@ -6,6 +6,77 @@ final class StudyFlowUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    /// Right-click a sidebar deck → Delete… → confirm: the deck leaves the sidebar.
+    @MainActor
+    func testDeleteDeckFromContextMenu() throws {
+        let fixture = try XCTUnwrap(
+            Bundle(for: Self.self).url(forResource: "uitest-basic", withExtension: "apkg"),
+            "fixture missing from the UI test bundle"
+        )
+        let app = XCUIApplication()
+        app.launchEnvironment["MATA_UI_TEST"] = "1"
+        app.launchEnvironment["MATA_UI_TEST_SEED_APKG"] = try Data(contentsOf: fixture).base64EncodedString()
+        app.launch()
+
+        let deck = app.descendants(matching: .any)["deck.UITest"]
+        XCTAssertTrue(deck.waitForExistence(timeout: 20), "imported deck should appear in the sidebar")
+        deck.rightClick()
+        let delete = app.menuItems["Delete…"]
+        XCTAssertTrue(delete.waitForExistence(timeout: 5), "context menu has no Delete…")
+        delete.click()
+
+        let confirm = app.buttons["Delete"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "no delete confirmation")
+        let screenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
+        screenshot.name = "delete-confirm"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        confirm.click()
+
+        let gone = NSPredicate(format: "exists == false")
+        expectation(for: gone, evaluatedWith: deck)
+        waitForExpectations(timeout: 10)
+    }
+
+    /// Deleting Default removes its subdecks and hides it, as Anki's deck list does.
+    @MainActor
+    func testDeleteDefaultDeckHidesIt() throws {
+        let fixture = try XCTUnwrap(
+            Bundle(for: Self.self).url(forResource: "uitest-basic", withExtension: "apkg"),
+            "fixture missing from the UI test bundle"
+        )
+        let app = XCUIApplication()
+        app.launchEnvironment["MATA_UI_TEST"] = "1"
+        app.launchEnvironment["MATA_UI_TEST_SEED_APKG"] = try Data(contentsOf: fixture).base64EncodedString()
+        app.launch()
+
+        let imported = app.descendants(matching: .any)["deck.UITest"]
+        XCTAssertTrue(imported.waitForExistence(timeout: 20), "imported deck should appear in the sidebar")
+        let defaultDeck = app.descendants(matching: .any)["deck.Default"]
+        XCTAssertFalse(defaultDeck.exists, "an empty Default is hidden next to another deck")
+
+        app.buttons["New Deck"].firstMatch.click()
+        let field = app.dialogs.textFields.firstMatch.exists ? app.dialogs.textFields.firstMatch : app.sheets.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "no New Deck prompt")
+        field.click()
+        field.typeText("Default::Sub")
+        app.buttons["Create"].firstMatch.click()
+        XCTAssertTrue(defaultDeck.waitForExistence(timeout: 10), "Default with a subdeck is listed")
+
+        defaultDeck.rightClick()
+        let delete = app.menuItems["Delete…"]
+        XCTAssertTrue(delete.waitForExistence(timeout: 5), "context menu has no Delete…")
+        delete.click()
+        let confirm = app.buttons["Delete"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "no delete confirmation")
+        confirm.click()
+
+        let gone = NSPredicate(format: "exists == false")
+        expectation(for: gone, evaluatedWith: defaultDeck)
+        waitForExpectations(timeout: 10)
+        XCTAssertTrue(imported.exists)
+    }
+
     @MainActor
     func testImportStudyAnswerUndo() throws {
         let fixture = try XCTUnwrap(

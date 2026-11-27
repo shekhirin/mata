@@ -105,7 +105,10 @@ impl MataCollection {
                     ));
                 }
                 let now = state.clock.now_epoch_ms();
-                let decks = state.col.list_decks()?;
+                let mut decks = state.col.list_decks()?;
+                if state.col.default_deck_hidden()? {
+                    decks.retain(|d| d.id != 1);
+                }
                 let mut out = Vec::with_capacity(decks.len());
                 for deck in &decks {
                     let queue = scheduling::build_queue(state, deck.id, scheduler, true, now)?;

@@ -79,6 +79,58 @@ final class StudyFlowUITests: XCTestCase {
         snapshot("04-browse")
     }
 
+    /// Long-press a deck → Delete… → confirm: the deck leaves the list and its cards the
+    /// collection.
+    func testDeleteDeckFromContextMenu() throws {
+        let alert = app.alerts["Import complete"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 30), "import did not complete")
+        alert.buttons["OK"].tap()
+
+        let deck = app.buttons["deck.iOS UI Test"]
+        XCTAssertTrue(deck.waitForExistence(timeout: 10))
+        deck.press(forDuration: 1.0)
+        let delete = app.buttons["Delete…"]
+        XCTAssertTrue(delete.waitForExistence(timeout: 5), "context menu has no Delete…")
+        delete.tap()
+
+        let confirm = app.buttons["Delete"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "no delete confirmation")
+        snapshot("05-delete-confirm")
+        confirm.tap()
+
+        XCTAssertTrue(deck.waitForNonExistence(timeout: 10), "deck still listed after deleting")
+        app.tabBars.buttons["Browse"].tap()
+        XCTAssertFalse(app.staticTexts["山"].waitForExistence(timeout: 3), "deleted deck's cards remain")
+    }
+
+    /// Deleting Default removes its subdecks and hides it, as Anki's deck list does,
+    /// instead of leaving it listed so the deletion looks like it did nothing.
+    func testDeleteDefaultDeckHidesIt() throws {
+        let alert = app.alerts["Import complete"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 30), "import did not complete")
+        alert.buttons["OK"].tap()
+        let defaultDeck = app.buttons["deck.Default"]
+        XCTAssertFalse(defaultDeck.exists, "an empty Default is hidden next to another deck")
+
+        app.navigationBars.buttons["Add"].tap()
+        app.buttons["New Deck"].tap()
+        let newDeck = app.alerts["New Deck"]
+        XCTAssertTrue(newDeck.waitForExistence(timeout: 5))
+        newDeck.textFields.firstMatch.typeText("Default::Sub")
+        newDeck.buttons["Create"].tap()
+        XCTAssertTrue(defaultDeck.waitForExistence(timeout: 10), "Default with a subdeck is listed")
+
+        defaultDeck.press(forDuration: 1.0)
+        app.buttons["Delete…"].tap()
+        let confirm = app.buttons["Delete"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "no delete confirmation")
+        confirm.tap()
+
+        XCTAssertTrue(defaultDeck.waitForNonExistence(timeout: 10), "Default still listed after deleting it")
+        XCTAssertFalse(app.buttons["deck.Default::Sub"].exists)
+        XCTAssertTrue(app.buttons["deck.iOS UI Test"].exists)
+    }
+
     /// The question side of the fixture is one CJK character from the Front field.
     private func currentCardText() -> String? {
         for candidate in ["猫", "犬", "山"] where app.staticTexts[candidate].waitForExistence(timeout: 2) {

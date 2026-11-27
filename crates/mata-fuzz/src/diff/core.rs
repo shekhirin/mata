@@ -523,6 +523,14 @@ pub fn core_ops() -> SuiteResult {
         for step in 0..OPS_PER_SEED {
             let op = pair.generate(&mut gen_rng, step);
             pair.step(seed, step, &op)?;
+            // The apps list decks as upstream's deck tree does, which hides an empty Default.
+            let mata_hidden = pair.col.default_deck_hidden().map_err(|e| e.to_string())?;
+            let upstream_hidden = pair.up.ok(json!({"op": "default_deck_hidden"}))?;
+            if upstream_hidden.as_bool() != Some(mata_hidden) {
+                pair.failures.push(format!(
+                    "seed {seed} step {step} {op:?}: Default hidden: mata {mata_hidden}, upstream {upstream_hidden}"
+                ));
+            }
             cases += 1;
         }
         let mut msyms = pair.msyms.clone();

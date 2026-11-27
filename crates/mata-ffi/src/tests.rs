@@ -401,6 +401,61 @@ async fn rwkv_instant_ranks_reviews_and_curve_schedules() -> Result<(), MataFfiE
     Ok(())
 }
 
+/// Deleting a deck whose cards have review history: the RWKV engine replays a revlog
+/// that still names the deleted cards (Anki keeps revlog rows), and both schedulers keep
+/// listing decks and studying what is left.
+#[tokio::test]
+async fn deck_removal_with_review_history_keeps_rwkv_working() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("deck-removal-rwkv");
+    let (col, clock) = open(&dir)?;
+    col.load_model(write_synthetic_bundle(&dir)?, ModelPrecision::F32)
+        .await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let doomed = col.create_deck("Doomed::Child".into()).await?;
+    let kept = col.create_deck("Kept".into()).await?;
+    let mut ids = Vec::new();
+    for (deck, i) in [(doomed, 0), (doomed, 1), (kept, 2), (kept, 3)] {
+        ids.push(
+            col.add_note(basic(deck, basic_id, &format!("d{i}"), "x"))
+                .await?
+                .card_ids[0],
+        );
+    }
+    // Kept cards first, so the newest undo checkpoints belong to the cards deleted below.
+    let curve = col.review_session(1, SchedulerKind::RwkvCurve).await?;
+    for &id in ids.iter().rev() {
+        curve.answer(id, Rating::Easy, 2_000).await?;
+    }
+    clock.advance_ms(MINUTE_MS);
+    for kind in [SchedulerKind::RwkvInstant, SchedulerKind::RwkvCurve, SchedulerKind::Fsrs] {
+        col.decks(kind).await?;
+    }
+
+    let parent = col
+        .decks(SchedulerKind::Fsrs)
+        .await?
+        .into_iter()
+        .find(|d| d.name == "Doomed")
+        .map(|d| d.id)
+        .expect("parent deck");
+    let removed = col.remove_decks(vec![parent]).await?;
+    assert_eq!(removed.removed_decks, 2);
+    assert_eq!(removed.removed_cards, 2);
+
+    clock.advance_ms(MINUTE_MS);
+    for kind in [SchedulerKind::RwkvInstant, SchedulerKind::RwkvCurve, SchedulerKind::Fsrs] {
+        let names: Vec<String> = col.decks(kind).await?.into_iter().map(|d| d.name).collect();
+        // Default is empty and has a sibling, so the list hides it as Anki's does.
+        assert_eq!(names, ["Kept"], "{kind:?}");
+        col.review_session(kept, kind).await?.queue(10).await?;
+    }
+    // The deleted cards' checkpoints went with them: undo restores the last kept card.
+    let undone = curve.undo().await?;
+    assert_eq!(undone.card.id, ids[2]);
+    assert!(col.card(ids[0]).await?.is_none(), "undo must not resurrect deleted cards");
+    Ok(())
+}
+
 /// Real release model, when the anki-rwkv checkout is present (as in parity tests).
 #[tokio::test]
 async fn rwkv_release_model_loads_when_available() -> Result<(), MataFfiError> {
