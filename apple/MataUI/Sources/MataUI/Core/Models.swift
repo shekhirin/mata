@@ -55,11 +55,14 @@ public struct Notetype: Sendable, Hashable, Codable, Identifiable {
     public var fieldIDs: [Int64?]
     public var templates: [TemplateSpec]
     public var css: String
+    /// The core's vocab reader for this notetype ("Lapis"), whose notes carry a `VocabNote`.
+    public var vocabKind: String?
 
     public init(
         id: NotetypeID, name: String, fields: [String], fieldIDs: [Int64?]? = nil,
-        templates: [TemplateSpec], css: String = ""
+        templates: [TemplateSpec], css: String = "", vocabKind: String? = nil
     ) {
+        self.vocabKind = vocabKind
         precondition(fieldIDs.map { $0.count == fields.count } ?? true, "fieldIDs must parallel fields")
         self.id = id
         self.name = name
@@ -145,6 +148,10 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
     public var nextIntervals: [Rating: String]
     /// What is left of today's queue, this card included.
     public var remaining: StudyCounts
+    /// The note parsed by the core, for notes of a recognised vocab notetype.
+    public var vocab: VocabNote?
+    /// Why the template HTML could not be rendered (vocab notes still show natively).
+    public var templateError: String?
 
     public init(
         id: CardID,
@@ -157,8 +164,12 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
         questionHTML: String,
         answerHTML: String,
         nextIntervals: [Rating: String] = [:],
-        remaining: StudyCounts = StudyCounts()
+        remaining: StudyCounts = StudyCounts(),
+        vocab: VocabNote? = nil,
+        templateError: String? = nil
     ) {
+        self.vocab = vocab
+        self.templateError = templateError
         self.id = id
         self.noteID = noteID
         self.deckID = deckID

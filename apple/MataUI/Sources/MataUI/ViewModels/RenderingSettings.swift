@@ -45,6 +45,8 @@ extension WebReason {
             "Mata has no native view for this note type, so it uses its own HTML."
         case .unsupportedMarkup(let field):
             "This card's \(field) field has markup the native view can't show, so it uses the note type's HTML."
+        case .unreadable:
+            "Mata couldn't find the word in this note, so it uses the note type's HTML."
         }
     }
 }

@@ -35,11 +35,17 @@ pub struct NotetypeInfo {
     /// Stable Anki field ids parallel to `fields` (`None` when the notetype predates them).
     pub field_ids: Vec<Option<i64>>,
     pub templates: Vec<CardTemplateInfo>,
+    /// The vocab reader that recognises this notetype ("Lapis", "Kaishi 1.5k"); its notes
+    /// carry a parsed model in [`RenderedCard::vocab_json`].
+    pub vocab_notetype: Option<String>,
 }
 
 impl From<NotetypeRecord> for NotetypeInfo {
     fn from(nt: NotetypeRecord) -> Self {
+        let vocab_notetype = mata_core::vocab::VocabNotetype::recognise(&nt.name, &nt.fields)
+            .map(|kind| kind.display_name().to_string());
         Self {
+            vocab_notetype,
             id: nt.id,
             name: nt.name,
             fields: nt.fields,

@@ -1,0 +1,196 @@
+{
+  "kind": "click",
+  "word": {
+    "text": "読書",
+    "reading": "どくしょ",
+    "furigana": [
+      {
+        "base": "読",
+        "reading": "どく",
+        "target": false
+      },
+      {
+        "base": "書",
+        "reading": "しょ",
+        "target": false
+      }
+    ],
+    "pitch": [
+      {
+        "morae": [
+          "ど",
+          "く",
+          "しょ"
+        ],
+        "high": [
+          true,
+          false,
+          false
+        ],
+        "drops": [
+          1
+        ]
+      }
+    ],
+    "pitch_notes": null,
+    "audio": [
+      "w.mp3"
+    ]
+  },
+  "definitions": {
+    "summary": null,
+    "entries": [
+      {
+        "dictionary": "Jitendex.org [2025-03-31]",
+        "tags": [
+          "priority form",
+          "★"
+        ],
+        "groups": [
+          {
+            "parts_of_speech": [
+              {
+                "code": "n",
+                "label": "noun",
+                "description": "noun (common) (futsuumeishi)"
+              }
+            ],
+            "restrictions": [
+              "読書"
+            ],
+            "senses": [
+              {
+                "tags": [
+                  {
+                    "code": "uk",
+                    "label": "kana",
+                    "description": "usually kana"
+                  }
+                ],
+                "restrictions": [],
+                "glosses": [
+                  "reading",
+                  "book reading"
+                ],
+                "info": [
+                  {
+                    "label": "Note",
+                    "text": "formal"
+                  }
+                ],
+                "examples": [
+                  {
+                    "japanese": [
+                      {
+                        "base": "休日",
+                        "reading": "きゅうじつ",
+                        "target": false
+                      },
+                      {
+                        "base": "は",
+                        "reading": null,
+                        "target": false
+                      },
+                      {
+                        "base": "読書",
+                        "reading": null,
+                        "target": true
+                      },
+                      {
+                        "base": "する。",
+                        "reading": null,
+                        "target": false
+                      }
+                    ],
+                    "translation": "I read on holidays."
+                  }
+                ],
+                "references": [
+                  {
+                    "kind": "see_also",
+                    "word": "本",
+                    "gloss": "book"
+                  },
+                  {
+                    "kind": "antonym",
+                    "word": "執筆",
+                    "gloss": null
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "forms": [
+          {
+            "text": "読書",
+            "reading": "どくしょ",
+            "status": "high priority form"
+          }
+        ],
+        "attribution": [
+          {
+            "label": "JMdict",
+            "url": "https://jmdict/1"
+          },
+          {
+            "label": "Tatoeba",
+            "url": "https://tatoeba/1"
+          }
+        ]
+      }
+    ]
+  },
+  "sentence": {
+    "text": [
+      {
+        "base": "休日",
+        "reading": "きゅうじつ",
+        "target": false
+      },
+      {
+        "base": "は",
+        "reading": null,
+        "target": false
+      },
+      {
+        "base": "読",
+        "reading": "どく",
+        "target": true
+      },
+      {
+        "base": "書",
+        "reading": "しょ",
+        "target": true
+      },
+      {
+        "base": "する。",
+        "reading": null,
+        "target": false
+      }
+    ],
+    "translation": null,
+    "audio": [
+      "s.mp3"
+    ]
+  },
+  "frequency": {
+    "rank": 2336,
+    "entries": [
+      {
+        "dictionary": "JPDBv2㋕",
+        "value": "2336"
+      }
+    ]
+  },
+  "pictures": [
+    "p.jpeg"
+  ],
+  "source": {
+    "kind": "video",
+    "label": "YouTube",
+    "url": "https://www.youtube.com/watch?v=1"
+  },
+  "notes": null,
+  "unparsed": []
+}

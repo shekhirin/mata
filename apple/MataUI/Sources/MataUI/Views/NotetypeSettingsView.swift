@@ -62,9 +62,8 @@ public struct NotetypeSettingsView: View {
         }
     }
 
-    /// The built-in view's name when any card type of `notetype` has one.
     private func preset(for notetype: Notetype) -> String? {
-        notetype.templates.indices.lazy.compactMap { LayoutPresets.preset(for: notetype, templateIndex: $0)?.name }.first
+        settings.registry.nativeViewName(for: notetype)
     }
 
     private func nativeBinding(_ notetype: Notetype) -> Binding<Bool> {

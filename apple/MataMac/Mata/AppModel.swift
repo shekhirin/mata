@@ -132,6 +132,9 @@ final class AppModel {
             if selectedDeckID == nil || !decks.contains(where: { $0.id == selectedDeckID }) {
                 selectedDeckID = decks.first(where: { $0.dueCount > 0 })?.id ?? decks.first?.id
             }
+            // Parse new and edited vocab notes ahead of study. Cards parse on demand anyway,
+            // so a failure here only costs that work later.
+            Task.detached(priority: .utility) { try? await client.refreshVocabModels() }
         } catch {
             statusMessage = String(describing: error)
         }

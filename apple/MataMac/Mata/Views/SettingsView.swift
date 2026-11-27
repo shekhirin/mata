@@ -7,7 +7,7 @@ struct SettingsView: View {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }
             SyncSettingsView().tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
             AnkiConnectSettingsView().tabItem { Label("AnkiConnect", systemImage: "puzzlepiece.extension") }
-            NotetypeSettingsTab().tabItem { Label("Note Types", systemImage: "rectangle.on.rectangle") }
+            CardSettingsTab().tabItem { Label("Cards", systemImage: "rectangle.on.rectangle") }
         }
         .frame(width: 520)
         .padding(Spacing.m)
@@ -142,14 +142,25 @@ struct AnkiConnectSettingsView: View {
     }
 }
 
-/// MataUI's note type settings in the Settings window, which needs its own navigation.
-struct NotetypeSettingsTab: View {
+/// What vocab cards show, and which note types use their own HTML.
+struct CardSettingsTab: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("vocabDisplay") private var vocabDisplay = VocabDisplayOptions()
 
     var body: some View {
         if let client = model.client, let rendering = model.rendering {
             NavigationStack {
-                NotetypeSettingsView(client: client, settings: rendering)
+                Form {
+                    Section("Vocabulary cards") {
+                        VocabDisplaySettings(options: $vocabDisplay)
+                    }
+                    Section {
+                        NavigationLink("Note Types") {
+                            NotetypeSettingsView(client: client, settings: rendering)
+                        }
+                    }
+                }
+                .formStyle(.grouped)
             }
             .frame(minHeight: 480)
         } else {

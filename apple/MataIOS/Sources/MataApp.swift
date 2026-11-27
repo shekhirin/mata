@@ -7,6 +7,7 @@ struct MataApp: App {
     @State private var launchError: String?
     @AppStorage("theme") private var theme: Appearance = .system
     @AppStorage("answerButtons") private var answerButtons: AnswerButtons = .two
+    @AppStorage("vocabDisplay") private var vocabDisplay = VocabDisplayOptions()
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -37,6 +38,7 @@ struct MataApp: App {
             }
             .mataAppearance(theme)
             .environment(\.answerButtons, answerButtons)
+            .environment(\.vocabDisplay, vocabDisplay)
         }
     }
 }

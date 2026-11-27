@@ -2,6 +2,8 @@ import Foundation
 
 /// How one card renders.
 public enum CardRenderer: Sendable, Hashable {
+    /// Mata's vocab view over the note's parsed model.
+    case vocab(VocabNote)
     /// Mata's native view, with the built-in layout named `preset`.
     case native(TemplateLayout, preset: String)
     /// Anki-compatible `WKWebView` rendering of the template HTML.
@@ -12,14 +14,16 @@ public enum CardRenderer: Sendable, Hashable {
 public enum WebReason: Sendable, Hashable {
     /// The user chose the notetype's own HTML.
     case chosen
-    /// Automatic, and no built-in layout matches the notetype.
+    /// Mata has no native view for the notetype.
     case noPreset
     /// This card's `field` holds markup the native layout cannot reproduce.
     case unsupportedMarkup(field: String)
+    /// The vocab reader recognised the notetype but found no word in this note.
+    case unreadable
 }
 
-/// Picks a renderer per card: the built-in layout of a notetype Mata recognises, unless the
-/// user chose the notetype's own HTML.
+/// Picks a renderer per card: the vocab view for notes the core parsed, a built-in layout
+/// for other notetypes Mata recognises, unless the user chose the notetype's own HTML.
 public struct CardRendererRegistry: Sendable {
     public var htmlNotetypes: Set<NotetypeID>
 
@@ -27,82 +31,36 @@ public struct CardRendererRegistry: Sendable {
         self.htmlNotetypes = htmlNotetypes
     }
 
-    /// How a template renders before any card's content is considered.
-    public func renderer(for notetype: Notetype, templateIndex: Int) -> CardRenderer {
-        if htmlNotetypes.contains(notetype.id) {
-            return .web(.chosen)
-        }
-        guard let preset = LayoutPresets.preset(for: notetype, templateIndex: templateIndex) else {
-            return .web(.noPreset)
-        }
-        return .native(preset.layout, preset: preset.name)
+    /// The native view's name for `notetype`, or nil when it only has its HTML.
+    public func nativeViewName(for notetype: Notetype) -> String? {
+        notetype.vocabKind
+            ?? notetype.templates.indices.lazy.compactMap { LayoutPresets.preset(for: notetype, templateIndex: $0)?.name }.first
     }
 
     public func renderer(for card: StudyCard) -> CardRenderer {
-        switch renderer(for: card.notetype, templateIndex: card.templateIndex) {
-        case .web(let reason):
-            return .web(reason)
-        case .native(let layout, let preset):
-            // Mining notetypes render natively through `RichHTML` (Yomitan glossaries, HTML
-            // ruby, tag chips, examples); only markup it cannot reproduce (scripts, embeds)
-            // falls back to the notetype's own HTML, per card.
-            let supported: (String) -> Bool = switch layout.markup {
-            case .rich: RichHTML.isRepresentable
-            case .simple: AnkiFieldText.isSimpleHTML
-            }
-            for ref in layout.displayedFields {
-                if let index = ref.index(in: card.notetype), index < card.fields.count, !supported(card.fields[index]) {
-                    return .web(.unsupportedMarkup(field: ref.name))
-                }
-            }
-            return .native(layout, preset: preset)
+        if htmlNotetypes.contains(card.notetype.id) {
+            return .web(.chosen)
         }
+        if let vocab = card.vocab {
+            return vocab.word.text.isEmpty ? .web(.unreadable) : .vocab(vocab)
+        }
+        guard let preset = LayoutPresets.preset(for: card.notetype, templateIndex: card.templateIndex) else {
+            return .web(.noPreset)
+        }
+        // Only markup the native layout cannot reproduce falls back to the HTML, per card.
+        let supported: (String) -> Bool = switch preset.layout.markup {
+        case .rich: RichHTML.isRepresentable
+        case .simple: AnkiFieldText.isSimpleHTML
+        }
+        for ref in preset.layout.displayedFields {
+            if let index = ref.index(in: card.notetype), index < card.fields.count, !supported(card.fields[index]) {
+                return .web(.unsupportedMarkup(field: ref.name))
+            }
+        }
+        return .native(preset.layout, preset: preset.name)
     }
 }
 
-/// Field roles of the Kaishi 1.5k notetype.
-public struct KaishiFields: Sendable, Hashable {
-    public var word: Int
-    public var meaning: Int
-    public var reading: Int?
-    public var furigana: Int?
-    public var audio: Int?
-    public var sentence: Int?
-    public var sentenceReading: Int?
-    public var sentenceFurigana: Int?
-    public var sentenceMeaning: Int?
-    public var sentenceAudio: Int?
-    public var picture: Int?
-    public var pitchAccent: Int?
-    public var notes: Int?
-}
-
-/// Field roles of the Lapis mining notetype (Yomitan / Hoshi Reader exports).
-public struct LapisFields: Sendable, Hashable {
-    public var expression: Int
-    public var definition: Int
-    public var mainDefinition: Int?
-    public var reading: Int?
-    public var furigana: Int?
-    public var audio: Int?
-    public var hint: Int?
-    public var selectionText: Int?
-    public var sentence: Int?
-    public var sentenceFurigana: Int?
-    public var sentenceAudio: Int?
-    public var picture: Int?
-    public var definitionPicture: Int?
-    public var pitchPosition: Int?
-    /// Per-dictionary frequency list (`<ul><li>JPDB: 1234</li>…`).
-    public var frequency: Int?
-    /// Lapis' single sortable rank ("FreqSort"), shown as the card's frequency badge.
-    public var frequencySort: Int?
-    public var miscInfo: Int?
-    public var isSentenceCard: Int?
-    public var isClickCard: Int?
-    public var isAudioCard: Int?
-    public var isWordAndSentenceCard: Int?
-}
 
 /// Normalized field name → index.
 struct FieldRoles {
@@ -126,55 +84,6 @@ struct FieldRoles {
     func first(_ keys: String...) -> Int? {
         keys.lazy.compactMap { indices[$0] }.first
     }
-
-    func kaishi() -> KaishiFields? {
-        guard let word = self["word"], let meaning = self["wordmeaning"] else { return nil }
-        return KaishiFields(
-            word: word,
-            meaning: meaning,
-            reading: self["wordreading"],
-            furigana: self["wordfurigana"],
-            audio: self["wordaudio"],
-            sentence: self["sentence"],
-            sentenceReading: self["sentencereading"],
-            sentenceFurigana: self["sentencefurigana"],
-            sentenceMeaning: self["sentencemeaning"],
-            sentenceAudio: self["sentenceaudio"],
-            picture: first("picture", "image"),
-            pitchAccent: first("pitchaccent", "pitch"),
-            notes: self["notes"]
-        )
-    }
-
-    func lapis() -> LapisFields? {
-        guard let expression = self["expression"],
-              let definition = first("glossary", "maindefinition")
-        else { return nil }
-        return LapisFields(
-            expression: expression,
-            definition: definition,
-            mainDefinition: self["maindefinition"],
-            reading: self["expressionreading"],
-            furigana: self["expressionfurigana"],
-            audio: first("expressionaudio", "wordaudio"),
-            hint: self["hint"],
-            selectionText: self["selectiontext"],
-            sentence: self["sentence"],
-            sentenceFurigana: self["sentencefurigana"],
-            sentenceAudio: self["sentenceaudio"],
-            picture: self["picture"],
-            definitionPicture: self["definitionpicture"],
-            pitchPosition: self["pitchposition"],
-            frequency: self["frequency"],
-            frequencySort: self["freqsort"],
-            miscInfo: self["miscinfo"],
-            isSentenceCard: self["issentencecard"],
-            isClickCard: self["isclickcard"],
-            isAudioCard: self["isaudiocard"],
-            // Lapis renamed "IsWordAndSentenceCard" to "IsHintCard" (word + sentence hint).
-            isWordAndSentenceCard: first("iswordandsentencecard", "ishintcard")
-        )
-    }
 }
 
 /// What a Lapis card's frequency badge shows: one rank up front, every dictionary's
@@ -185,6 +94,11 @@ public struct LapisFrequency: Sendable, Hashable {
 
     public var rank: String
     public var entries: [String]
+
+    init(rank: String, list: [String]) {
+        self.rank = rank
+        self.entries = list
+    }
 
     /// `rank` is a sortable rank field ("FreqSort"); `entries` a per-dictionary list.
     public init?(rank rankField: String?, entries entriesField: String?) {

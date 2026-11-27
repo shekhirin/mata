@@ -5,6 +5,7 @@ struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
     @AppStorage("theme") private var theme: Appearance = .system
     @AppStorage("answerButtons") private var answerButtons: AnswerButtons = .two
+    @AppStorage("vocabDisplay") private var vocabDisplay = VocabDisplayOptions()
 
     var body: some View {
         Form {
@@ -36,6 +37,7 @@ struct SettingsScreen: View {
 
             if let client = app.client, let rendering = app.rendering {
                 Section {
+                    VocabDisplaySettings(options: $vocabDisplay)
                     NavigationLink("Note Types") {
                         NotetypeSettingsView(client: client, settings: rendering)
                     }
@@ -43,7 +45,7 @@ struct SettingsScreen: View {
                 } header: {
                     Text("Cards")
                 } footer: {
-                    Text("Choose how each card type looks: Mata's native layout or the note type's own HTML.")
+                    Text("What Mata's vocabulary cards show. Note Types switches a note type to its own HTML.")
                 }
             }
 

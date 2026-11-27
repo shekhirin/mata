@@ -15,6 +15,10 @@ public indirect enum CardBlock: Sendable, Hashable {
     case text(String, CardFont, CardTone, CardAlignment)
     /// Sentence or headword with ruby readings; `hideEmphasis` blanks the mined word.
     case furigana(String, CardFont, hideEmphasis: Bool)
+    /// Japanese text already split into ruby runs; `hideTarget` blanks the target word.
+    case ruby([VocabRuby], CardFont, hideTarget: Bool)
+    /// Small tags in a wrapping row (parts of speech, usage).
+    case chips([String])
     case pitch(PitchAccent)
     /// Sound filenames played in order by one button.
     case audio([String])
@@ -57,8 +61,9 @@ public enum CardTone: String, Sendable, Hashable, Codable, CaseIterable {
 
 extension CardRenderer {
     /// The native block tree for `side`, or nil when the card uses its HTML.
-    func blocks(for card: StudyCard, side: CardSide) -> CardBlock? {
+    func blocks(for card: StudyCard, side: CardSide, options: VocabDisplayOptions = VocabDisplayOptions()) -> CardBlock? {
         switch self {
+        case .vocab(let note): VocabBlocks.blocks(note, side: side, options: options)
         case .native(let layout, _): CardBlocks.layout(layout, card, side)
         case .web: nil
         }
@@ -71,6 +76,10 @@ enum CardBlocks {
     static func audio(_ field: String?) -> [CardBlock] {
         let names = field.map(AnkiFieldText.soundFilenames) ?? []
         return names.isEmpty ? [] : [.audio(names)]
+    }
+
+    static func audio(names: [String]) -> [CardBlock] {
+        names.isEmpty ? [] : [.audio(names)]
     }
 
     static func images(_ card: StudyCard, _ index: Int?, maxHeight: Double) -> [CardBlock] {

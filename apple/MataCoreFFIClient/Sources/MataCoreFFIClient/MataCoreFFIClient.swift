@@ -120,6 +120,22 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     // MARK: Rendering choices
 
+    /// The core and MataUI share the vocab model's shape; a mismatch is a bug to surface, not
+    /// to paper over with the HTML.
+    static func decodeVocab(_ json: String) throws -> VocabNote {
+        do {
+            return try VocabNote.decode(json: json)
+        } catch {
+            throw MataCoreError.invalidInput("vocab model does not decode: \(error)")
+        }
+    }
+
+    /// Parses notes whose stored vocab model is missing or stale, a bounded batch per
+    /// worker call so study and sync are never held up for long.
+    public func refreshVocabModels() async throws {
+        while try await mapped({ try await collection.refreshVocabModels(maxParsed: 200) }).remaining {}
+    }
+
     public func htmlNotetypes() async throws -> Set<NotetypeID> {
         Set(try await mapped { try await collection.htmlNotetypes() })
     }
@@ -178,7 +194,9 @@ public actor MataCoreFFIClient: MataCoreClient {
                 newCount: Int(counts.newCount),
                 learnCount: Int(counts.learnCount),
                 reviewCount: Int(counts.reviewCount)
-            )
+            ),
+            vocab: try rendered.vocabJson.map(Self.decodeVocab),
+            templateError: rendered.templateError
         )
     }
 
@@ -394,7 +412,8 @@ extension Notetype {
             templates: info.templates.map {
                 TemplateSpec(name: $0.name, qfmt: $0.questionFormat, afmt: $0.answerFormat)
             },
-            css: css
+            css: css,
+            vocabKind: info.vocabNotetype
         )
     }
 }

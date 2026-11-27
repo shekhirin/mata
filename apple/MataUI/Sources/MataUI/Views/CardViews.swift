@@ -11,6 +11,7 @@ public struct CardView: View {
     var onTap: (@MainActor (Double) -> Void)?
     @Environment(\.mataTheme) private var theme
     @Environment(AudioPlaybackController.self) private var audio
+    @Environment(\.vocabDisplay) private var vocabDisplay
 
     public init(
         card: StudyCard,
@@ -26,10 +27,23 @@ public struct CardView: View {
         self.onTap = onTap
     }
 
+    /// Plays the word once when the answer appears, if the user asked for it.
+    private func autoplay(_ renderer: CardRenderer) async {
+        guard side == .answer, vocabDisplay.autoplayAudio, case .vocab(let note) = renderer,
+              let first = note.word.audio.first
+        else { return }
+        await audio.play(first)
+    }
+
     public var body: some View {
         let renderer = registry.renderer(for: card)
-        if let block = renderer.blocks(for: card, side: side) {
+        if let block = renderer.blocks(for: card, side: side, options: vocabDisplay) {
             NativeCardScroll(onTap: onTap) { NativeCardView(block: block, client: client) }
+                .task(id: "\(card.id)-\(side)") { await autoplay(renderer) }
+        } else if let error = card.templateError {
+            // Only vocab notes get here without HTML, and only when the user chose HTML.
+            ContentUnavailableView("This card's template can't be shown", systemImage: "exclamationmark.triangle",
+                                   description: Text(error))
         } else {
             AnkiWebCardView(
                 html: AnkiHTMLDocument.build(
@@ -90,6 +104,19 @@ struct CardBlockView: View {
                 .foregroundStyle(tone == .secondary ? theme.palette.secondaryText : theme.palette.text)
         case .furigana(let source, let font, let hideEmphasis):
             FuriganaText(source, font: font.font, hideEmphasis: hideEmphasis)
+        case .ruby(let runs, let font, let hideTarget):
+            FuriganaText(inlines: runs.map(\.inline), font: font.font, hideEmphasis: hideTarget)
+        case .chips(let labels):
+            FlowLayout(spacing: Spacing.xs, lineSpacing: Spacing.xs, leading: true) {
+                ForEach(Array(labels.enumerated()), id: \.offset) { _, label in
+                    Text(label)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.palette.secondaryText.opacity(0.12), in: Capsule())
+                        .foregroundStyle(theme.palette.secondaryText)
+                }
+            }
         case .pitch(let accent):
             PitchAccentView(accent: accent)
         case .audio(let filenames):
@@ -257,5 +284,13 @@ struct FrequencyBadge: View {
             .padding(Spacing.m)
             .presentationCompactAdaptation(.popover)
         }
+    }
+}
+
+extension VocabRuby {
+    var inline: RichInline {
+        let style: RichStyle = target ? .emphasis : []
+        if let reading { return .ruby(base: base, reading: reading, style) }
+        return .text(base, style)
     }
 }

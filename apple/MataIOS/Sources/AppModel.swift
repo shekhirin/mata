@@ -79,6 +79,7 @@ final class AppModel {
             let rendering = RenderingSettings(client: client)
             self.rendering = rendering
             await rendering.load()
+            refreshVocabModels()
             sync = SyncCoordinator(client: client, background: .application) { [weak self] in
                 await self?.adoptMovedSyncEndpoint()
                 self?.collectionChanged()
@@ -103,6 +104,14 @@ final class AppModel {
     func collectionChanged() {
         collectionVersion += 1
         Task { await refreshWidgets() }
+        refreshVocabModels()
+    }
+
+    /// Parses new and edited vocab notes ahead of study. Cards parse on demand anyway, so a
+    /// failure here only costs that work later; it is not worth interrupting the user.
+    private func refreshVocabModels() {
+        guard let client else { return }
+        Task.detached(priority: .utility) { try? await client.refreshVocabModels() }
     }
 
     // MARK: Widgets

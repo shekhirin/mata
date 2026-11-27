@@ -11,6 +11,12 @@ public struct PitchAccent: Sendable, Hashable {
     /// High (`true`) / low per mora, followed by one entry for a trailing particle.
     public var pattern: [Bool]
 
+    init(morae: [String], downstep: Int, pattern: [Bool]) {
+        self.morae = morae
+        self.downstep = downstep
+        self.pattern = pattern
+    }
+
     public init?(reading: String, downstep: Int) {
         let morae = PitchAccent.morae(of: reading)
         guard !morae.isEmpty, downstep >= 0, downstep <= morae.count else { return nil }

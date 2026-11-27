@@ -12,6 +12,7 @@ enum PackageTypes {
 
 struct MainWindow: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("vocabDisplay") private var vocabDisplay = VocabDisplayOptions()
     @Environment(\.mataTheme) private var theme
     @State private var isDropTargeted = false
 
@@ -23,7 +24,7 @@ struct MainWindow: View {
         case .failed(let message):
             ContentUnavailableView("Could not open the collection", systemImage: "exclamationmark.triangle", description: Text(message))
         case .ready:
-            content
+            content.environment(\.vocabDisplay, vocabDisplay)
         }
     }
 

@@ -48,61 +48,8 @@ enum Fixtures {
         return children
     }
 
-    @Test func kaishiResolvesRoles() throws {
-        let fields = try #require(FieldRoles(Fixtures.kaishi.fields).kaishi())
-        #expect(fields.word == 0 && fields.reading == 1 && fields.meaning == 2)
-        #expect(fields.audio == 6 && fields.picture == 8 && fields.furigana == nil)
-        #expect(presetName(Fixtures.card(Fixtures.kaishi, Array(repeating: "x", count: 9))) == "Kaishi 1.5k")
-    }
-
-    @Test func kaishiSpacedFieldNamesAlsoMatch() {
-        let spaced = Notetype(id: 9, name: "Kaishi 1.5k", fields: ["Word", "Word Reading", "Word Meaning", "Word Furigana", "Sentence"], templates: [TemplateSpec(name: "R", qfmt: "{{Word}}", afmt: "")])
-        #expect(FieldRoles(spaced.fields).kaishi()?.furigana == 3)
-        #expect(presetName(Fixtures.card(spaced, ["a", "b", "c", "d", "e"])) == "Kaishi 1.5k")
-    }
-
-    @Test func lapisFlagFieldsPickTheCardStyle() {
-        var notetype = Fixtures.lapis
-        notetype.fields += ["IsClickCard", "PitchPosition"]
-        let values = ["読書", "どくしょ", "読[どく]書[しょ]", "s<b>w</b>", "", "[sound:a.mp3]", "", "gloss", "x", "0"]
-        let click = Fixtures.card(notetype, values)
-        #expect(presetName(click) == "Lapis")
-        #expect(blocks(click, .question).first == .furigana("s<b>w</b>", .sentence, hideEmphasis: true))
-        var unset = values
-        unset[8] = "<br>"
-        #expect(blocks(Fixtures.card(notetype, unset), .question).first == .text("読書", .headword, .primary, .leading))
-    }
-
-    /// Yomitan mining output (structured-content glossary, HTML ruby sentence) renders
-    /// natively; only markup the native model cannot reproduce uses the HTML.
-    @Test func lapisStaysNativeForYomitanHTML() {
-        var notetype = Fixtures.lapis
-        notetype.fields += ["IsClickCard", "PitchPosition"]
-        let plain = ["読書", "どくしょ", "読[どく]書[しょ]", "s", "", "[sound:a.mp3]", "", "gloss", "x", "0"]
-        var jitendex = plain
-        jitendex[7] = #"<div class="yomitan-glossary"><ol><li data-dictionary="Jitendex.org"><ul data-sc-content="glossary"><li>to read</li><li>reading</li></ul></li></ol></div>"#
-        var rubySentence = plain
-        rubySentence[3] = "<ruby>本<rt>ほん</rt></ruby>を<b>読</b>む。"
-        for values in [plain, jitendex, rubySentence] {
-            #expect(presetName(Fixtures.card(notetype, values)) == "Lapis")
-        }
-        var scripted = plain
-        scripted[7] = "<div>gloss</div><script>alert(1)</script>"
-        #expect(registry.renderer(for: Fixtures.card(notetype, scripted)) == .web(.unsupportedMarkup(field: "Glossary")))
-    }
-
-    /// Current Lapis names the word-plus-sentence front "IsHintCard".
-    @Test func lapisHintCardShowsWordAndSentence() {
-        var notetype = Fixtures.lapis
-        notetype.fields += ["IsHintCard"]
-        let card = Fixtures.card(notetype, ["読書", "どくしょ", "読[どく]書[しょ]", "s", "", "", "", "gloss", "x"])
-        #expect(blocks(card, .question) == [
-            .text("読書", .headword, .primary, .leading),
-            .furigana("s", .sentence, hideEmphasis: false),
-        ])
-    }
-
-    @Test func nameWithoutSignatureHasNoPreset() {
+    /// A Lapis-named notetype without a vocab model from the core has no native view.
+    @Test func nameWithoutModelHasNoPreset() {
         let fake = Notetype(id: 7, name: "Lapis", fields: ["Expression", "Back"], templates: [TemplateSpec(name: "C", qfmt: "{{Expression}}", afmt: "")])
         #expect(registry.renderer(for: Fixtures.card(fake, ["a", "b"])) == .web(.noPreset))
     }
