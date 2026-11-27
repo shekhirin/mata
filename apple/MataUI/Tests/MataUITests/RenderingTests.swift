@@ -72,24 +72,37 @@ enum Fixtures {
         #expect(LapisCardStyle(fields: fields, values: unset) == .word)
     }
 
-    /// Real Yomitan mining output: a Jitendex structured-content definition and an HTML
-    /// ruby sentence. The native view would flatten both, so the notetype's own template
-    /// renders it.
-    @Test func lapisWithRichHTMLUsesTheWebTemplate() {
+    /// Yomitan mining output (structured-content glossary, HTML ruby sentence) renders
+    /// natively; only markup the native model cannot reproduce uses the web template.
+    @Test func lapisStaysNativeForYomitanHTML() {
         var notetype = Fixtures.lapis
         notetype.fields += ["IsClickCard", "PitchPosition"]
         let plain = ["読書", "どくしょ", "読[どく]書[しょ]", "s", "", "[sound:a.mp3]", "", "gloss", "x", "0"]
-        guard case .lapis = registry.renderer(for: Fixtures.card(notetype, plain)) else {
-            Issue.record("plain Lapis fields should stay native")
+        var jitendex = plain
+        jitendex[7] = #"<div class="yomitan-glossary"><ol><li data-dictionary="Jitendex.org"><ul data-sc-content="glossary"><li>to read</li><li>reading</li></ul></li></ol></div>"#
+        var rubySentence = plain
+        rubySentence[3] = "<ruby>本<rt>ほん</rt></ruby>を<b>読</b>む。"
+        for values in [plain, jitendex, rubySentence] {
+            guard case .lapis = registry.renderer(for: Fixtures.card(notetype, values)) else {
+                Issue.record("expected the native Lapis renderer")
+                return
+            }
+        }
+        var scripted = plain
+        scripted[7] = "<div>gloss</div><script>alert(1)</script>"
+        #expect(registry.renderer(for: Fixtures.card(notetype, scripted)) == .web)
+    }
+
+    /// Current Lapis names the word-plus-sentence front "IsHintCard".
+    @Test func lapisHintCardShowsWordAndSentence() {
+        var notetype = Fixtures.lapis
+        notetype.fields += ["IsHintCard"]
+        let values = ["読書", "どくしょ", "読[どく]書[しょ]", "s", "", "", "", "gloss", "x"]
+        guard case .lapis(let fields) = registry.renderer(for: Fixtures.card(notetype, values)) else {
+            Issue.record("expected lapis renderer")
             return
         }
-        var jitendex = plain
-        jitendex[7] = #"<div class="yomitan-glossary"><ol><li data-dictionary="Jitendex.org"><ul data-sc-content="glossary"><li>to disdain</li><li>to scorn</li></ul></li></ol></div>"#
-        #expect(registry.renderer(for: Fixtures.card(notetype, jitendex)) == .web)
-
-        var rubySentence = plain
-        rubySentence[3] = "<ruby>彼<rt>かれ</rt></ruby>は<b>侮</b>った。"
-        #expect(registry.renderer(for: Fixtures.card(notetype, rubySentence)) == .web)
+        #expect(LapisCardStyle(fields: fields, values: values) == .wordAndSentence)
     }
 
     @Test func nameWithoutSignatureFallsBackToWeb() {

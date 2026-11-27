@@ -83,15 +83,15 @@ public struct CardRendererRegistry: Sendable {
         let roles = FieldRoles(notetype.fields)
         let name = notetype.name.lowercased()
 
-        // Like Basic/Cloze: the native views flatten HTML they do not model (Yomitan
-        // structured-content definitions, HTML ruby), so such cards use the notetype's
-        // own Anki template in the web view instead.
+        // Mining notetypes render natively through `RichHTML` (Yomitan glossaries, HTML
+        // ruby, tag chips, examples); only markup it cannot reproduce (scripts, embeds)
+        // falls back to the notetype's own web template.
         if let kaishi = roles.kaishi(), name.contains("kaishi") {
-            guard isSimple(card.fields, kaishi.displayedFields) else { return .web }
+            guard isRepresentable(card.fields, kaishi.displayedFields) else { return .web }
             return .kaishi(kaishi)
         }
         if let lapis = roles.lapis(), name.contains("lapis") {
-            guard isSimple(card.fields, lapis.displayedFields) else { return .web }
+            guard isRepresentable(card.fields, lapis.displayedFields) else { return .web }
             return .lapis(lapis)
         }
         if let text = roles["text"], isCloze(notetype) {
@@ -121,6 +121,10 @@ public struct CardRendererRegistry: Sendable {
         return (front, back)
     }
 
+    private func isRepresentable(_ fields: [String], _ indices: [Int?]) -> Bool {
+        indices.compactMap { $0 }.allSatisfy { $0 < fields.count && RichHTML.isRepresentable(fields[$0]) }
+    }
+
     private func isSimple(_ fields: [String], _ indices: [Int?]) -> Bool {
         indices.compactMap { $0 }.allSatisfy { $0 < fields.count && AnkiFieldText.isSimpleHTML(fields[$0]) }
     }
@@ -130,7 +134,7 @@ extension LapisFields {
     /// Fields whose text the native view shows (flags, audio and pictures excluded).
     var displayedFields: [Int?] {
         [expression, definition, mainDefinition, reading, furigana, hint, selectionText,
-         sentence, sentenceFurigana, pitchPosition, miscInfo]
+         sentence, sentenceFurigana, pitchPosition, frequency, miscInfo]
     }
 }
 
@@ -200,7 +204,8 @@ struct FieldRoles {
             isSentenceCard: self["issentencecard"],
             isClickCard: self["isclickcard"],
             isAudioCard: self["isaudiocard"],
-            isWordAndSentenceCard: self["iswordandsentencecard"]
+            // Lapis renamed "IsWordAndSentenceCard" to "IsHintCard" (word + sentence hint).
+            isWordAndSentenceCard: first("iswordandsentencecard", "ishintcard")
         )
     }
 }

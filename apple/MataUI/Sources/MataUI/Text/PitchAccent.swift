@@ -19,8 +19,56 @@ public struct PitchAccent: Sendable, Hashable {
         self.pattern = PitchAccent.pattern(moraCount: morae.count, downstep: downstep)
     }
 
-    /// Downsteps in field content such as `2`, `[0]`, `<span>1</span>, <span>3</span>`.
+    /// Downsteps in field content such as `2`, `[0]`, `<span>1</span>, <span>3</span>`,
+    /// or a drawn pitch graph (Kaishi's per-mora spans with overline/drop borders).
     public static func downsteps(in field: String) -> [Int] {
+        let numbers = numericDownsteps(in: field)
+        return numbers.isEmpty ? graphDownsteps(in: field) : numbers
+    }
+
+    /// Kaishi/Yomitan pitch graphs: each mora is a span; high morae carry an overline
+    /// (`border-top`) and the mora before the drop a right border (`border-right`).
+    /// Several readings are separated by line breaks or `・`.
+    static func graphDownsteps(in field: String) -> [Int] {
+        guard field.contains("border-top") else { return [] }
+        var values: [Int] = []
+        var reading = ""
+        var sawHigh = false
+        var drop: Int?
+
+        func finish() {
+            if !reading.isEmpty, sawHigh {
+                let value = drop ?? 0
+                if !values.contains(value) { values.append(value) }
+            }
+            reading = ""
+            sawHigh = false
+            drop = nil
+        }
+
+        for node in HTMLParser.parse(field) {
+            if node.tag == "br" {
+                finish()
+                continue
+            }
+            let text = node.textContent.trimmingCharacters(in: .whitespaces)
+            if text == "・" || text == "," || text == "、" {
+                finish()
+                continue
+            }
+            guard !text.isEmpty else { continue }
+            let styles = ([node] + node.descendants(where: { _ in true })).compactMap { $0.attributes["style"] }
+            reading += text
+            if styles.contains(where: { $0.contains("border-top-style") }) { sawHigh = true }
+            if drop == nil, styles.contains(where: { $0.contains("border-right-style") }) {
+                drop = morae(of: reading).count
+            }
+        }
+        finish()
+        return values
+    }
+
+    static func numericDownsteps(in field: String) -> [Int] {
         var values: [Int] = []
         var digits = ""
         for c in AnkiFieldText.stripTags(field) + " " {

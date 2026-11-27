@@ -149,7 +149,7 @@ struct KaishiCardView: View {
             }
             if let notes = card.value(fields.notes) {
                 CollapsibleSection("Notes", expanded: false) {
-                    Text(AnkiFieldText.plainText(notes)).font(TypeScale.caption)
+                    RichHTMLView(notes, font: TypeScale.caption, client: client)
                 }
             }
         }
@@ -233,14 +233,16 @@ struct LapisCardView: View {
             }
             .frame(maxWidth: .infinity)
 
+            // Yomitan writes structured glossaries (senses, tags, examples); they render
+            // natively. The full glossary is secondary when a main definition exists.
             if let main = card.value(fields.mainDefinition) {
-                Text(AnkiFieldText.plainText(main)).font(TypeScale.title)
+                RichHTMLView(main, client: client)
             }
-            CollapsibleSection(card.value(fields.mainDefinition) == nil ? "Definition" : "Glossary",
-                               expanded: card.value(fields.mainDefinition) == nil) {
-                Text(AnkiFieldText.plainText(card.fields[fields.definition]))
-                    .font(TypeScale.body)
-                    .textSelection(.enabled)
+            if fields.definition != fields.mainDefinition, let glossary = card.value(fields.definition) {
+                CollapsibleSection(card.value(fields.mainDefinition) == nil ? "Definition" : "Glossary",
+                                   expanded: card.value(fields.mainDefinition) == nil) {
+                    RichHTMLView(glossary, client: client)
+                }
             }
             ForEach(card.images(fields.definitionPicture), id: \.self) { name in
                 MediaImage(filename: name, client: client).frame(maxHeight: 200)
@@ -257,9 +259,13 @@ struct LapisCardView: View {
             ForEach(card.images(fields.picture), id: \.self) { name in
                 MediaImage(filename: name, client: client).frame(maxHeight: 240)
             }
+            if let frequency = card.value(fields.frequency) {
+                CollapsibleSection("Frequency", expanded: false) {
+                    RichHTMLView(frequency, font: TypeScale.caption, client: client)
+                }
+            }
             if let misc = card.value(fields.miscInfo) {
-                Text(AnkiFieldText.plainText(misc))
-                    .font(TypeScale.caption)
+                RichHTMLView(misc, font: .footnote, client: client)
                     .foregroundStyle(theme.palette.secondaryText)
             }
         }

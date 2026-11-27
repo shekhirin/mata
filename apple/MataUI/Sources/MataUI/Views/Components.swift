@@ -49,16 +49,19 @@ public enum EmphasisText {
 /// Ruby-style furigana: readings sit above their bases and text wraps per
 /// character, as Japanese line breaking allows.
 public struct FuriganaText: View {
-    var runs: [EmphasisText.Run]
+    var cells: [Cell]
     var font: Font
-    var hideEmphasis: Bool
     @Environment(\.mataTheme) private var theme
 
-    /// `source` is Anki bracket furigana (`読[どく]書[しょ]`), optionally with `<b>` runs.
+    /// `source` is a sentence field: Anki bracket furigana (`読[どく]書[しょ]`), HTML
+    /// `<ruby>`, and `<b>`/`.term` marking the mined word.
     public init(_ source: String, font: Font = TypeScale.sentence, hideEmphasis: Bool = false) {
-        self.runs = EmphasisText.runs(source)
+        self.init(inlines: RichHTML.inlines(source), font: font, hideEmphasis: hideEmphasis)
+    }
+
+    public init(inlines: [RichInline], font: Font = TypeScale.sentence, hideEmphasis: Bool = false) {
+        self.cells = Self.cells(inlines, hideEmphasis: hideEmphasis)
         self.font = font
-        self.hideEmphasis = hideEmphasis
     }
 
     public var body: some View {
@@ -91,25 +94,40 @@ public struct FuriganaText: View {
         var hidden: Bool
     }
 
-    var cells: [Cell] {
-        runs.flatMap { run -> [Cell] in
-            let hidden = hideEmphasis && run.emphasized
-            return Furigana.parse(run.text).flatMap { segment -> [Cell] in
-                switch segment {
-                case .ruby(let base, let reading):
-                    [Cell(base: base, reading: reading, emphasized: run.emphasized, hidden: hidden)]
-                case .text(let text):
-                    text.map { Cell(base: String($0), reading: nil, emphasized: run.emphasized, hidden: hidden) }
+    static func cells(_ inlines: [RichInline], hideEmphasis: Bool) -> [Cell] {
+        inlines.flatMap { inline -> [Cell] in
+            func chars(_ text: String, _ style: RichStyle) -> [Cell] {
+                let emphasized = style.contains(.emphasis) || style.contains(.bold)
+                return text.map {
+                    Cell(base: String($0), reading: nil, emphasized: emphasized, hidden: hideEmphasis && emphasized)
                 }
+            }
+            switch inline {
+            case .text(let text, let style):
+                return chars(text, style)
+            case .ruby(let base, let reading, let style):
+                let emphasized = style.contains(.emphasis) || style.contains(.bold)
+                return [Cell(base: base, reading: reading, emphasized: emphasized, hidden: hideEmphasis && emphasized)]
+            case .link(let label, _), .chip(let label):
+                return chars(label, [])
+            case .lineBreak:
+                return []
             }
         }
     }
 }
 
 /// Left-to-right wrapping layout, bottom-aligned per line so ruby cells share a baseline.
+/// Marks a zero-size view that ends the current `FlowLayout` line (`<br>`).
+struct FlowLineBreak: LayoutValueKey {
+    static let defaultValue = false
+}
+
 struct FlowLayout: Layout {
     var spacing: CGFloat
     var lineSpacing: CGFloat
+    /// Lines start at the leading edge instead of being centred (prose such as definitions).
+    var leading: Bool = false
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let lines = arrange(width: proposal.width ?? .infinity, subviews: subviews)
@@ -121,7 +139,7 @@ struct FlowLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         var y = bounds.minY
         for line in arrange(width: bounds.width, subviews: subviews) {
-            var x = bounds.minX + (bounds.width - line.width) / 2
+            var x = leading ? bounds.minX : bounds.minX + (bounds.width - line.width) / 2
             for index in line.indices {
                 let size = subviews[index].sizeThatFits(.unspecified)
                 subviews[index].place(at: CGPoint(x: x, y: y + line.height - size.height), proposal: .unspecified)
@@ -141,6 +159,11 @@ struct FlowLayout: Layout {
         var lines: [Line] = []
         var current = Line()
         for index in subviews.indices {
+            if subviews[index][FlowLineBreak.self] {
+                lines.append(current)
+                current = Line()
+                continue
+            }
             let size = subviews[index].sizeThatFits(.unspecified)
             let needed = current.indices.isEmpty ? size.width : current.width + spacing + size.width
             if needed > width, !current.indices.isEmpty {
