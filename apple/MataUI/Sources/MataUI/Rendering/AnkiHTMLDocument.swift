@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// `mata-media://media/<filename>` URLs serve collection media to the web renderer.
 ///
@@ -62,13 +65,31 @@ public enum AnkiHTMLDocument {
     public static let contentSecurityPolicy =
         "default-src 'none'; img-src mata-media: data:; media-src mata-media:; "
         + "font-src mata-media: data:; style-src 'unsafe-inline' mata-media:; "
-        + "script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; form-action 'none'"
+        + "script-src 'unsafe-inline' mata-media:; connect-src 'none'; frame-src 'none'; form-action 'none'"
 
-    public static func build(bodyHTML: String, css: String, ord: Int, nightMode: Bool) -> String {
+    /// Classes Anki's own reviewers put on `<html>`; notetype CSS keys layouts off them
+    /// (e.g. Lapis' `html.mobile` and `.mobile .info` phone layouts).
+    @MainActor public static var platformClasses: String {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad ? "mobile ipad ios" : "mobile iphone ios"
+        #elseif os(macOS)
+        "mac"
+        #else
+        ""
+        #endif
+    }
+
+    public static func build(
+        bodyHTML: String,
+        css: String,
+        ord: Int,
+        nightMode: Bool,
+        platformClasses: String
+    ) -> String {
         let bodyClass = nightMode ? "card card\(ord + 1) nightMode night_mode" : "card card\(ord + 1)"
         return """
         <!doctype html>
-        <html>
+        <html class="\(platformClasses)">
         <head>
         <meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="\(contentSecurityPolicy)">

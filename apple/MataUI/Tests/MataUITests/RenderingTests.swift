@@ -72,6 +72,26 @@ enum Fixtures {
         #expect(LapisCardStyle(fields: fields, values: unset) == .word)
     }
 
+    /// Real Yomitan mining output: a Jitendex structured-content definition and an HTML
+    /// ruby sentence. The native view would flatten both, so the notetype's own template
+    /// renders it.
+    @Test func lapisWithRichHTMLUsesTheWebTemplate() {
+        var notetype = Fixtures.lapis
+        notetype.fields += ["IsClickCard", "PitchPosition"]
+        let plain = ["読書", "どくしょ", "読[どく]書[しょ]", "s", "", "[sound:a.mp3]", "", "gloss", "x", "0"]
+        guard case .lapis = registry.renderer(for: Fixtures.card(notetype, plain)) else {
+            Issue.record("plain Lapis fields should stay native")
+            return
+        }
+        var jitendex = plain
+        jitendex[7] = #"<div class="yomitan-glossary"><ol><li data-dictionary="Jitendex.org"><ul data-sc-content="glossary"><li>to disdain</li><li>to scorn</li></ul></li></ol></div>"#
+        #expect(registry.renderer(for: Fixtures.card(notetype, jitendex)) == .web)
+
+        var rubySentence = plain
+        rubySentence[3] = "<ruby>彼<rt>かれ</rt></ruby>は<b>侮</b>った。"
+        #expect(registry.renderer(for: Fixtures.card(notetype, rubySentence)) == .web)
+    }
+
     @Test func nameWithoutSignatureFallsBackToWeb() {
         let fake = Notetype(id: 7, name: "Lapis", fields: ["Front", "Back"], templates: [])
         #expect(registry.renderer(for: Fixtures.card(fake, ["a", "b"])) == .web)
@@ -138,7 +158,8 @@ enum Fixtures {
     }
 
     @Test func documentHasNoNetworkCSP() {
-        let doc = AnkiHTMLDocument.build(bodyHTML: "<b>x</b>", css: ".card{}", ord: 1, nightMode: true)
+        let doc = AnkiHTMLDocument.build(bodyHTML: "<b>x</b>", css: ".card{}", ord: 1, nightMode: true, platformClasses: "mobile iphone ios")
+        #expect(doc.contains(#"<html class="mobile iphone ios">"#))
         #expect(doc.contains("default-src 'none'"))
         #expect(doc.contains("connect-src 'none'"))
         #expect(doc.contains(#"class="card card2 nightMode night_mode""#))

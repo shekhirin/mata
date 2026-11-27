@@ -32,7 +32,8 @@ public struct CardView: View {
                     bodyHTML: side == .question ? card.questionHTML : card.answerHTML,
                     css: card.notetype.css,
                     ord: card.ord,
-                    nightMode: theme.isNightMode
+                    nightMode: theme.isNightMode,
+                    platformClasses: AnkiHTMLDocument.platformClasses
                 ),
                 client: client,
                 onPlaySound: { name in Task { await audio.play(name) } }

@@ -63,7 +63,10 @@ public enum AnkiFieldText {
     /// Tags whose meaning survives conversion to native text. Fields using
     /// anything else (tables, scripts, styled layouts) go to the web renderer so
     /// nothing the user authored is silently dropped.
-    static let simpleTags: Set<String> = ["br", "b", "i", "u", "em", "strong", "span", "div", "p", "img", "ruby", "rb", "rt", "font"]
+    /// Tags the native renderers reproduce faithfully. HTML `<ruby>` is deliberately
+    /// absent: native views only understand Anki's bracket furigana (`漢字[かんじ]`) and
+    /// would flatten `<ruby>彼<rt>かれ</rt></ruby>` to "彼かれ".
+    static let simpleTags: Set<String> = ["br", "b", "i", "u", "em", "strong", "span", "div", "p", "img", "font"]
 
     public static func isSimpleHTML(_ html: String) -> Bool {
         var rest = html[...]

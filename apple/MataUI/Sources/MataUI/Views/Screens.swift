@@ -89,6 +89,13 @@ public struct StudyView: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .gesture(swipe)
+            if let error = audio.lastError {
+                Text(error)
+                    .font(TypeScale.caption)
+                    .foregroundStyle(theme.palette.secondaryText)
+                    .padding(.horizontal, Spacing.m)
+                    .accessibilityIdentifier("study.audioError")
+            }
             controls
                 .padding(Spacing.m)
         }

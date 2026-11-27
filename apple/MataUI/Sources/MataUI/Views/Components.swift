@@ -219,19 +219,34 @@ public final class AudioPlaybackController {
     }
 
     public func play(_ filename: String) async {
+        lastError = nil
         do {
             guard let data = try await client.mediaData(named: filename) else {
-                lastError = "Missing audio file \(filename)"
+                // Usually media sync has not fetched it yet.
+                lastError = "Audio \(filename) is not downloaded yet"
                 return
             }
+            Self.activatePlaybackSession()
             player?.stop()
             let player = try AVAudioPlayer(data: data)
             self.player = player
             playingFilename = filename
-            player.play()
+            if !player.play() {
+                lastError = "Could not play \(filename)"
+            }
         } catch {
-            lastError = String(describing: error)
+            lastError = "Could not play \(filename): \(error.localizedDescription)"
         }
+    }
+
+    /// iOS's default session (`.soloAmbient`) is muted by the silent switch; card audio
+    /// is content the user asked for, so play it like AnkiMobile does, ducking others.
+    private static func activatePlaybackSession() {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? session.setActive(true)
+        #endif
     }
 
     public func stop() {

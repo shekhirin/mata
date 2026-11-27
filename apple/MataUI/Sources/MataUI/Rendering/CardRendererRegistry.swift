@@ -28,6 +28,14 @@ public struct KaishiFields: Sendable, Hashable {
     public var notes: Int?
 }
 
+extension KaishiFields {
+    /// Fields whose text the native view shows (audio/picture fields only name media).
+    var displayedFields: [Int?] {
+        [word, meaning, reading, furigana, sentence, sentenceReading, sentenceFurigana,
+         sentenceMeaning, pitchAccent, notes]
+    }
+}
+
 /// Field roles of the Lapis mining notetype (Yomitan / Hoshi Reader exports).
 public struct LapisFields: Sendable, Hashable {
     public var expression: Int
@@ -75,10 +83,15 @@ public struct CardRendererRegistry: Sendable {
         let roles = FieldRoles(notetype.fields)
         let name = notetype.name.lowercased()
 
+        // Like Basic/Cloze: the native views flatten HTML they do not model (Yomitan
+        // structured-content definitions, HTML ruby), so such cards use the notetype's
+        // own Anki template in the web view instead.
         if let kaishi = roles.kaishi(), name.contains("kaishi") {
+            guard isSimple(card.fields, kaishi.displayedFields) else { return .web }
             return .kaishi(kaishi)
         }
         if let lapis = roles.lapis(), name.contains("lapis") {
+            guard isSimple(card.fields, lapis.displayedFields) else { return .web }
             return .lapis(lapis)
         }
         if let text = roles["text"], isCloze(notetype) {
@@ -110,6 +123,14 @@ public struct CardRendererRegistry: Sendable {
 
     private func isSimple(_ fields: [String], _ indices: [Int?]) -> Bool {
         indices.compactMap { $0 }.allSatisfy { $0 < fields.count && AnkiFieldText.isSimpleHTML(fields[$0]) }
+    }
+}
+
+extension LapisFields {
+    /// Fields whose text the native view shows (flags, audio and pictures excluded).
+    var displayedFields: [Int?] {
+        [expression, definition, mainDefinition, reading, furigana, hint, selectionText,
+         sentence, sentenceFurigana, pitchPosition, miscInfo]
     }
 }
 
