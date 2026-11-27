@@ -67,3 +67,11 @@ debug = 1
 [profile.fast.package."*"]
 opt-level = 1
 debug = 0
+
+# scripts/fuzz: optimized for seed throughput, but keeps overflow checks and debug
+# assertions so arithmetic bugs on random seeds fail loudly instead of wrapping.
+[profile.fuzz]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+debug = "line-tables-only"

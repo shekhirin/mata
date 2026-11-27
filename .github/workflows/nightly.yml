@@ -2,7 +2,9 @@
 # times over, inside its release-gate cases), which includes the differential suites
 # against upstream Anki/AnkiConnect, so they are too slow to run on every change locally.
 # Apple-only steps (Metal parity, Swift tests) skip here; they run in every local
-# `scripts/check` on macOS.
+# `scripts/check` on macOS. Runs on the self-hosted `mata-box` runner set (box-infra): its
+# image carries Nix, the Attic substituter, and the Qt runtime the AnkiConnect oracle needs;
+# its /cache volume keeps sccache and the installed oracles between runs.
 name: Nightly
 
 on:
@@ -19,10 +21,12 @@ concurrency:
 
 jobs:
   full:
-    runs-on: ubuntu-24.04
+    runs-on: mata-box
     timeout-minutes: 240
     env:
       CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_DIR: /cache/sccache
       # The scheduler's golden parity and rwkv/reference-vectors read anki-rwkv's
       # published vectors; without them those checks skip.
       MATA_RWKV_REFERENCE_DIR: ${{ github.workspace }}/output/anki-rwkv
@@ -41,35 +45,25 @@ jobs:
             rslib/src/rwkv/testdata
           persist-credentials: false
 
-      # Real Anki desktop (the AnkiConnect oracle) runs offscreen, but Qt WebEngine still
-      # loads these from the system (list from AnkiConnect's own Linux CI).
-      - name: Install Qt runtime libraries
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libglib2.0-0t64 libegl1 libgl1 libopengl0 libgbm1 libdrm2 \
-            libfontconfig1 libfreetype6 libdbus-1-3 libnss3 libasound2t64 \
-            libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libxcb-cursor0 libxcomposite1 \
-            libxcursor1 libxdamage1 libxfixes3 libxi6 libxrandr2 libxtst6 libxkbfile1 \
-            libxshmfence1 libxss1 libatomic1
-
-      - uses: DeterminateSystems/nix-installer-action@v16
-      - uses: DeterminateSystems/magic-nix-cache-action@v8
-
       # The gate's jj-status step and the E2E clean-working-copy cases need a jj workspace.
+      # Uploads the dev shell to the box's Attic cache (a no-op once it is there), so the
+      # next job's `nix develop` substitutes it over the cluster network.
+      - name: Cache the dev shell
+        run: nix-cache-push
+
       - name: Colocate a jj repo with the checkout
         run: nix develop --command jj git init --colocate
 
-      - name: Cache upstream oracles
-        id: oracles
-        uses: actions/cache@v4
-        with:
-          path: output/oracles
-          key: oracles-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('oracles/pins.json', 'oracles/uv.lock') }}
-
-      - name: Fetch upstream oracles
-        if: steps.oracles.outputs.cache-hit != 'true'
-        run: nix develop --command scripts/fetch-oracles
+      # The install embeds absolute paths, which stay valid because the runner always checks
+      # out to the same workspace path; a stamp that does not match the pins refetches.
+      - name: Upstream oracles
+        run: |
+          mkdir -p /cache/oracles output
+          ln -sfn /cache/oracles output/oracles
+          want=$(cat oracles/pins.json oracles/uv.lock | sha256sum | cut -d' ' -f1)
+          if [ "$(cat output/oracles/stamp 2>/dev/null)" != "$want" ]; then
+            nix develop --command scripts/fetch-oracles
+          fi
 
       - name: Release gate (includes mata-fuzz --differential)
         run: nix develop --command scripts/check --full

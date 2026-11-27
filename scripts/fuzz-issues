@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# scripts/fuzz-issues: files scripts/fuzz failures as GitHub issues, one per signature.
+#   scripts/fuzz-issues [--dry-run] FAILURES.jsonl
+# A signature is the scenario plus its error message with every number replaced by N, so
+# the same bug on different seeds lands in one issue. New signatures open an issue labeled
+# `fuzz`; known ones get a comment, and a closed one is reopened (the bug regressed).
+# Needs GH_TOKEN and GITHUB_REPOSITORY; links the run when GITHUB_RUN_ID is set.
+set -euo pipefail
+
+dry_run=0
+if [ "${1:-}" = "--dry-run" ]; then
+  dry_run=1
+  shift
+fi
+[ $# -eq 1 ] || { sed -n '2,7p' "$0" >&2; exit 2; }
+failures=$1
+[ -f "$failures" ] || { echo "scripts/fuzz-issues: no such file: $failures" >&2; exit 2; }
+[ -s "$failures" ] || { echo "fuzz-issues: no failures to file"; exit 0; }
+repo=${GITHUB_REPOSITORY:?scripts/fuzz-issues needs GITHUB_REPOSITORY (owner/name)}
+
+run_link=""
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+  run_link="${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/$GITHUB_RUN_ID"
+fi
+
+# GitHub's limits on issue titles and on issue/comment bodies.
+title_chars_max=256
+body_chars_max=65536
+
+gh() {
+  if [ "$dry_run" -eq 1 ]; then
+    echo "DRY-RUN gh $*" | head -c 300
+    echo
+  else
+    command gh "$@"
+  fi
+}
+
+# One line per signature: {signature, scenario, message, seeds, replays, commit}.
+grouped=$(jq -cs '
+  map(. + {normalized: (.message | gsub("[0-9]+"; "N"))})
+  | group_by([.scenario, .normalized])
+  | map({scenario: .[0].scenario, message: .[0].normalized, example: .[0].message,
+         commit: .[0].commit, count: length, replays: map(.replay) | sort})
+' "$failures" | jq -c '.[]')
+
+existing="[]"
+if [ "$dry_run" -eq 0 ]; then
+  command gh label create fuzz --repo "$repo" --color B60205 \
+    --description "Found by scripts/fuzz (mata-sim on random seeds)" --force >/dev/null
+  existing=$(command gh api --paginate "repos/$repo/issues?labels=fuzz&state=all&per_page=100" \
+    --jq '.[] | select(.pull_request == null) | {number, state, body}' | jq -s '.')
+fi
+
+while read -r group; do
+  scenario=$(jq -r .scenario <<<"$group")
+  message=$(jq -r .message <<<"$group")
+  signature=$(printf '%s\n%s' "$scenario" "$message" | sha256sum | cut -d' ' -f1)
+  marker="<!-- fuzz-signature: $signature -->"
+  count=$(jq -r .count <<<"$group")
+  commit=$(jq -r .commit <<<"$group")
+
+  header="$marker
+**Scenario:** \`$scenario\`
+**Error:** \`$(jq -r .example <<<"$group")\`
+**Commit:** $commit${run_link:+
+**Run:** $run_link}
+**Failing seeds this run:** $count
+
+Replay (inside \`nix develop\`, after \`cargo build --profile fuzz -p mata-sim\`):
+"
+  # Leave room for the code fence and the omitted-seeds note.
+  replay_chars_max=$(( body_chars_max - ${#header} - 200 ))
+  replays=$(jq -r --argjson max "$replay_chars_max" '
+    reduce (.replays[] | "target/fuzz/" + . + "\n") as $line ({out: "", n: 0};
+      if (.out | length) + ($line | length) <= $max then .out += $line | .n += 1 else . end)
+    | .out + (if .n < ($ARGS.named.total | tonumber) then
+        "# \(($ARGS.named.total | tonumber) - .n) more seeds in the run'"'"'s sim-fuzz artifact\n"
+      else "" end)
+  ' --arg total "$count" <<<"$group")
+  body="$header
+\`\`\`sh
+$replays\`\`\`"
+
+  found=$(jq -c --arg marker "$marker" 'map(select(.body // "" | contains($marker))) | first // empty' <<<"$existing")
+  if [ -z "$found" ]; then
+    title="fuzz: $scenario: $message"
+    title=${title:0:$title_chars_max}
+    echo "fuzz-issues: new signature $signature ($scenario, $count seeds)"
+    gh issue create --repo "$repo" --label fuzz --title "$title" --body "$body"
+  else
+    number=$(jq -r .number <<<"$found")
+    state=$(jq -r .state <<<"$found")
+    if [ "$state" = "closed" ]; then
+      echo "fuzz-issues: #$number regressed ($scenario, $count seeds); reopening"
+      gh issue reopen "$number" --repo "$repo"
+    else
+      echo "fuzz-issues: #$number seen again ($scenario, $count seeds)"
+    fi
+    gh issue comment "$number" --repo "$repo" --body "$body"
+  fi
+done <<<"$grouped"

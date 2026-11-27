@@ -1,0 +1,70 @@
+# Continuous DST fuzzing: every hour, run every mata-sim scenario on fresh random seeds for
+# most of the hour and file each new failure signature as a `fuzz` issue (see scripts/fuzz
+# and scripts/fuzz-issues). Runs on the self-hosted `mata-box` runner set (box-infra),
+# whose /cache volume keeps sccache warm between runs and whose RUNNER_CPUS is the CPU
+# share a job may use (containers see every host CPU).
+name: Fuzz
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      budget:
+        description: Seconds to fuzz for
+        default: '3000'
+
+permissions:
+  contents: read
+  issues: write
+
+# One run at a time; a newer scheduled run waits rather than cancelling one mid-sweep.
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  sim:
+    runs-on: mata-box
+    # Budget plus the per-run hang timeout (scripts/fuzz kills a run after one budget) plus
+    # the build.
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_DIR: /cache/sccache
+    steps:
+      - uses: actions/checkout@v4
+
+      # Uploads the dev shell to the box's Attic cache (a no-op once it is there), so the
+      # next job's `nix develop` substitutes it over the cluster network.
+      - name: Cache the dev shell
+        run: nix-cache-push
+
+      - name: Fuzz mata-sim
+        id: fuzz
+        env:
+          BUDGET: ${{ inputs.budget || '3000' }}
+        run: nix develop --command scripts/fuzz --budget "$BUDGET" --jobs "$RUNNER_CPUS"
+
+      - name: Summary
+        if: success() || failure()
+        run: |
+          if [ -f output/sim-fuzz/summary.md ]; then
+            cat output/sim-fuzz/summary.md >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: File failures as issues
+        if: failure() && hashFiles('output/sim-fuzz/failures.jsonl') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: nix develop --command scripts/fuzz-issues output/sim-fuzz/failures.jsonl
+
+      - name: Upload failing runs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-fuzz
+          path: output/sim-fuzz/
+          if-no-files-found: ignore
+          retention-days: 14

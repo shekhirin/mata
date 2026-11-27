@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# scripts/fuzz: continuous DST fuzzing. Runs every mata-sim scenario on fresh random seeds
+# until the time budget is spent, recording each failing seed with its replay command.
+#   scripts/fuzz --budget SECS [--jobs N] [--job-secs SECS] [--out DIR]
+#     --budget    stop starting new jobs after SECS (required)
+#     --jobs      parallel mata-sim workers (default: one per CPU)
+#     --job-secs  target wall time of one mata-sim run; seed batches adapt to it (default 60)
+#     --out       output directory (default output/sim-fuzz), cleared first
+# Writes DIR/results.jsonl (one line per mata-sim run), DIR/failures.jsonl (one line per
+# failing seed), DIR/summary.md, and DIR/logs/ for failing runs. Exits 1 if any seed failed.
+set -uo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root" || exit 1
+
+budget=""
+jobs=""
+job_secs=60
+out=output/sim-fuzz
+
+usage() {
+  sed -n '2,10p' "$0" >&2
+  exit 2
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --budget) shift; budget="${1:-}" ;;
+    --jobs) shift; jobs="${1:-}" ;;
+    --job-secs) shift; job_secs="${1:-}" ;;
+    --out) shift; out="${1:-}" ;;
+    -h|--help) usage ;;
+    *) echo "scripts/fuzz: unknown option: $1" >&2; usage ;;
+  esac
+  shift
+done
+
+positive() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
+positive "$budget" || { echo "scripts/fuzz: --budget requires a positive number of seconds" >&2; exit 2; }
+positive "$job_secs" || { echo "scripts/fuzz: --job-secs requires a positive number of seconds" >&2; exit 2; }
+if [ -z "$jobs" ]; then
+  jobs=$(getconf _NPROCESSORS_ONLN)
+fi
+positive "$jobs" || { echo "scripts/fuzz: --jobs requires a positive integer" >&2; exit 2; }
+[ -n "$out" ] || { echo "scripts/fuzz: --out requires a directory" >&2; exit 2; }
+
+echo "fuzz: building mata-sim ([profile.fuzz])"
+locked_flag=()
+[ -f Cargo.lock ] && locked_flag=(--locked)
+cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fuzz -p mata-sim || exit 1
+target_dir=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
+bin="$target_dir/fuzz/mata-sim"
+
+mapfile -t scenarios < <("$bin" --list | sed -n 's/^SCENARIO //p')
+[ "${#scenarios[@]}" -gt 0 ] || { echo "scripts/fuzz: mata-sim --list reported no scenarios" >&2; exit 1; }
+
+rm -rf "$out"
+mkdir -p "$out/logs" "$out/workers"
+commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+deadline=$(( $(date +%s) + budget ))
+
+now_ms() { local us=${EPOCHREALTIME/[.,]/}; echo $(( us / 1000 )); }
+
+# Seeds are 62-bit so `S..S+N` can never overflow mata-sim's u64 range end.
+random_seed() {
+  local hi lo
+  read -r hi lo < <(od -An -N8 -tu4 /dev/urandom)
+  echo $(( ((hi & 0x3FFFFFFF) << 32) | lo ))
+}
+
+# One worker: cycles through the scenarios (offset by its index so workers spread out)
+# until the deadline. Each scenario's batch adapts so a run takes about --job-secs, at most
+# doubling per step so one fast run cannot launch a batch that overshoots the budget.
+worker() {
+  local idx=$1
+  local results="$out/workers/$idx.results" failures="$out/workers/$idx.failures"
+  local -A batch=()
+  local turn=$idx name seed count start wall_ms status passed failed timeout_secs run_out run_err
+  local tmp="$out/workers/$idx.tmp"
+  : >"$results"
+  : >"$failures"
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    name=${scenarios[turn % ${#scenarios[@]}]}
+    turn=$(( turn + 1 ))
+    count=${batch[$name]:-1}
+    seed=$(random_seed)
+    run_out="$tmp.out"
+    run_err="$tmp.err"
+    # No single run may outlast the whole budget; anything longer is a hang.
+    timeout_secs=$budget
+    start=$(now_ms)
+    timeout "$timeout_secs" "$bin" --scenario "$name" --seeds "$seed..$(( seed + count ))" \
+      >"$run_out" 2>"$run_err"
+    status=$?
+    wall_ms=$(( $(now_ms) - start ))
+    passed=$(sed -n 's/^RESULT passed=\([0-9]*\) .*/\1/p' "$run_out")
+    failed=$(sed -n 's/^RESULT .* failed=\([0-9]*\)$/\1/p' "$run_out")
+
+    jq -cn --arg scenario "$name" --argjson seed "$seed" --argjson count "$count" \
+      --argjson status "$status" --argjson wall_ms "$wall_ms" \
+      --argjson passed "${passed:-null}" --argjson failed "${failed:-null}" \
+      '{scenario: $scenario, seed: $seed, count: $count, exit: $status, wall_ms: $wall_ms,
+        passed: $passed, failed: $failed}' >>"$results"
+
+    if [ "$status" -ne 0 ]; then
+      local log="logs/$name-$seed.log"
+      { echo "## stdout"; cat "$run_out"; echo "## stderr"; cat "$run_err"; } >"$out/$log"
+      if [ -n "$failed" ]; then
+        local line fail_seed replay message
+        while read -r line; do
+          fail_seed=$(sed -n 's/^FAIL scenario=[^ ]* seed=\([0-9]*\) .*/\1/p' <<<"$line")
+          replay=${line#* :: replay: }
+          message=$(grep -m1 "^$name seed $fail_seed: " "$run_err" | sed "s/^$name seed $fail_seed: //")
+          jq -cn --arg scenario "$name" --argjson seed "$fail_seed" --arg replay "$replay" \
+            --arg message "${message:-no error line on stderr}" --arg log "$log" --arg commit "$commit" \
+            '{scenario: $scenario, seed: $seed, replay: $replay, message: $message, log: $log,
+              commit: $commit}' >>"$failures"
+        done < <(grep '^FAIL scenario=' "$run_out")
+      else
+        # No RESULT line: the process died (abort, OOM, signal, or hang) before reporting,
+        # so the whole batch is the replay.
+        local message
+        if [ "$status" -eq 124 ]; then
+          message="timed out after ${timeout_secs}s"
+        else
+          message="mata-sim exited $status without a RESULT line: $(tail -1 "$run_err")"
+        fi
+        jq -cn --arg scenario "$name" --argjson seed "$seed" \
+          --arg replay "mata-sim --scenario $name --seeds $seed..$(( seed + count ))" \
+          --arg message "$message" --arg log "$log" --arg commit "$commit" \
+          '{scenario: $scenario, seed: $seed, replay: $replay, message: $message, log: $log,
+            commit: $commit}' >>"$failures"
+      fi
+    fi
+
+    local next=$(( count * job_secs * 1000 / (wall_ms > 0 ? wall_ms : 1) ))
+    [ "$next" -gt $(( count * 2 )) ] && next=$(( count * 2 ))
+    [ "$next" -lt 1 ] && next=1
+    batch[$name]=$next
+  done
+  rm -f "$tmp.out" "$tmp.err"
+}
+
+echo "fuzz: ${#scenarios[@]} scenarios, $jobs workers, ${budget}s budget, commit $commit"
+for (( i = 0; i < jobs; i++ )); do
+  worker "$i" &
+done
+wait
+
+cat "$out"/workers/*.results >"$out/results.jsonl"
+cat "$out"/workers/*.failures >"$out/failures.jsonl"
+rm -rf "$out/workers"
+if [ ! -s "$out/results.jsonl" ]; then
+  echo "scripts/fuzz: no mata-sim run completed within the budget" >&2
+  exit 1
+fi
+
+jq -rs --arg commit "$commit" '
+  (map(select(.passed != null)) | group_by(.scenario)
+    | map({scenario: .[0].scenario, runs: length, seeds: (map(.passed + .failed) | add),
+           failed: (map(.failed) | add), ms: (map(.wall_ms) | add)})) as $rows
+  | "## mata-sim fuzz (\($commit[0:12]))\n\n| scenario | runs | seeds | failed | seeds/s |\n|---|---:|---:|---:|---:|\n"
+    + ($rows | map("| \(.scenario) | \(.runs) | \(.seeds) | \(.failed) | \(if .ms > 0 then (.seeds * 1000 / .ms | floor) else "-" end) |") | join("\n"))
+    + "\n\nCrashed or hung runs: \(map(select(.passed == null)) | length)\n"
+' "$out/results.jsonl" >"$out/summary.md"
+cat "$out/summary.md"
+
+failures=$(wc -l <"$out/failures.jsonl" | tr -d ' ')
+if [ "$failures" -gt 0 ]; then
+  echo "fuzz: $failures failing seeds (see $out/failures.jsonl)"
+  jq -r '"FAIL \(.scenario) seed=\(.seed): \(.message)\n  replay: \(.replay)"' "$out/failures.jsonl"
+  exit 1
+fi
+echo "fuzz: no failures"
