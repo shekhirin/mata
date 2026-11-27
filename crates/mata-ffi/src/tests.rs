@@ -963,10 +963,15 @@ async fn ankiconnect_shares_the_collection_worker() -> Result<(), MataFfiError> 
     let calls = gui.0.lock().map(|c| c.clone()).unwrap_or_default();
     assert_eq!(calls, vec!["browse:犬".to_string()]);
     server.stop().await?;
-    assert!(
-        TcpStream::connect(&addr).is_err(),
-        "port released after stop"
-    );
+    assert!(!server.is_running());
+    // The freed ephemeral port may be handed straight to a test running in parallel, so
+    // "nothing listens" is not reliable; what must hold is that *this* server is gone.
+    if TcpStream::connect(&addr).is_ok() {
+        assert!(
+            call(r#"{"action":"version","version":6}"#).await.is_err(),
+            "AnkiConnect still answers after stop"
+        );
+    }
     Ok(())
 }
 
