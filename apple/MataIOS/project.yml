@@ -68,6 +68,9 @@ targets:
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         # Imported packages are copied into the collection, never edited in place.
         LSSupportsOpeningDocumentsInPlace: false
+        # Syncs run as continued-processing tasks (iOS 26+), one identifier per sync;
+        # the prefix must match BackgroundExecution.continuedTaskPrefix.
+        BGTaskSchedulerPermittedIdentifiers: [com.shekhirin.mata.sync.*]
         UTImportedTypeDeclarations:
           - UTTypeIdentifier: net.ankiweb.apkg
             UTTypeDescription: Anki Deck Package

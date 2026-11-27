@@ -117,6 +117,19 @@ import Testing
 }
 
 @Suite struct SupportTests {
+    /// Exercises the real scheduler in the test host: registering a fresh continued-task
+    /// identifier per sync must be accepted (a repeated or unpermitted one aborts the app),
+    /// and grants must end cleanly whether or not the system ran the task.
+    @MainActor
+    @Test func applicationGrantsBeginReportAndEnd() {
+        for succeeded in [true, false] {
+            let lease = BackgroundExecution.application.begin("Syncing") {}
+            lease.report("Connecting…", 0, 1)
+            lease.end(succeeded)
+            lease.end(succeeded)
+        }
+    }
+
     @Test func schedulerChoiceDefaultsToInstantAndPersists() {
         let defaults = UserDefaults(suiteName: "mata-tests-\(UUID().uuidString)")!
         #expect(SchedulerChoice.stored(in: defaults) == .rwkvInstant)

@@ -48,10 +48,18 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
 /// as soon as they begin, as when the user leaves the app right after tapping Sync.
 @MainActor
 final class FakeBackground {
+    struct Report: Equatable {
+        var subtitle: String
+        var completed: Int64
+        var total: Int64
+    }
+
     var expiringGrants = 0
     var active = false
     private(set) var begun = 0
     private(set) var released = 0
+    private(set) var reports: [Report] = []
+    private(set) var results: [Bool] = []
 
     var execution: BackgroundExecution {
         BackgroundExecution(
@@ -61,7 +69,15 @@ final class FakeBackground {
                     expiringGrants -= 1
                     onExpiry()
                 }
-                return { [self] in released += 1 }
+                return BackgroundExecution.Lease(
+                    report: { [self] subtitle, completed, total in
+                        reports.append(Report(subtitle: subtitle, completed: completed, total: total))
+                    },
+                    end: { [self] succeeded in
+                        released += 1
+                        results.append(succeeded)
+                    }
+                )
             },
             isActive: { [self] in active }
         )
@@ -178,6 +194,43 @@ final class FakeBackground {
         #expect(client.syncCount == 2)
         #expect(background.begun == 2)
         #expect(background.released == 2)
+    }
+
+    /// The system expires a continued-processing task whose progress stalls, so every
+    /// step must advance the reported count, including open-ended collection chunks.
+    @Test func everyStepReportsAdvancingProgress() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [
+            .connecting,
+            .collection(sentChunks: 1, receivedChunks: 0),
+            .collection(sentChunks: 1, receivedChunks: 2),
+            .media(transferred: 0, total: 0),
+            .media(transferred: 2, total: 5),
+            .finished(.synced),
+        ]
+        let background = FakeBackground()
+        let sync = SyncCoordinator(client: client, background: background.execution)
+        await sync.sync()
+        #expect(background.reports == [
+            .init(subtitle: "Connecting…", completed: 0, total: 1),
+            .init(subtitle: "Connecting…", completed: 0, total: 1),
+            .init(subtitle: "Syncing collection (1↑ 0↓)", completed: 1, total: 2),
+            .init(subtitle: "Syncing collection (1↑ 2↓)", completed: 3, total: 4),
+            .init(subtitle: "Syncing media…", completed: 0, total: 1),
+            .init(subtitle: "Syncing media 2/5", completed: 2, total: 5),
+        ])
+        #expect(background.reports.allSatisfy { $0.total > 0 && $0.completed <= $0.total })
+        #expect(background.results == [true])
+    }
+
+    @Test func failedSyncEndsTheGrantUnsuccessfully() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [.connecting]
+        client.syncError = .sync("401 unauthorized")
+        let background = FakeBackground()
+        let sync = SyncCoordinator(client: client, background: background.execution)
+        await sync.sync()
+        #expect(background.results == [false])
     }
 
     @Test func errorsWithoutSuspensionStillFail() async {

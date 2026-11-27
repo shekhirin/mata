@@ -100,7 +100,8 @@ final class SyncCoordinator {
         guard !isRunning else { return }
         phase = .running(.connecting)
         var suspended = false
-        let release = background.begin("Sync") { suspended = true }
+        let lease = background.begin("Syncing") { suspended = true }
+        report(to: lease)
         do {
             for try await progress in stream {
                 switch progress {
@@ -111,6 +112,7 @@ final class SyncCoordinator {
                     phase = .done(outcome)
                 default:
                     phase = .running(progress)
+                    report(to: lease)
                 }
             }
             if isRunning {
@@ -122,12 +124,41 @@ final class SyncCoordinator {
             // resulting error says nothing about the server or the network.
             phase = suspended ? .interrupted : .failed(Self.describe(error))
         }
-        release()
+        lease.end(Self.succeeded(phase))
         await onFinished()
         // The app may have come back before the dropped request surfaced as an error, so
         // the activation that would resume it has already passed.
         if phase == .interrupted, background.isActive() {
             await sync()
+        }
+    }
+
+    /// Continued-processing tasks are expired when progress stalls, so every step must
+    /// move the reported count. Collection chunks have no known total: each may be the
+    /// last, so one more is always outstanding.
+    private func report(to lease: BackgroundExecution.Lease) {
+        guard case .running(let progress) = phase, let subtitle = statusText else { return }
+        switch progress {
+        case .connecting:
+            lease.report(subtitle, 0, 1)
+        case .finished:
+            lease.report(subtitle, 1, 1)
+        case .collection(let sent, let received):
+            let chunks = Int64(sent) + Int64(received)
+            lease.report(subtitle, chunks, chunks + 1)
+        case .media(let done, let total):
+            if total > 0 {
+                lease.report(subtitle, Int64(done), Int64(total))
+            } else {
+                lease.report(subtitle, 0, 1)
+            }
+        }
+    }
+
+    private static func succeeded(_ phase: Phase) -> Bool {
+        switch phase {
+        case .done, .needsFullSyncChoice: true
+        case .idle, .running, .failed, .interrupted: false
         }
     }
 
