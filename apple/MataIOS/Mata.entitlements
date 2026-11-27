@@ -6,5 +6,10 @@
 	     app's: both are com.shekhirin.mata, so they share one store. -->
 	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
 	<string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>
+	<!-- Shares the review-activity snapshot with the widgets (ReviewActivityStore). -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.shekhirin.mata</string>
+	</array>
 </dict>
 </plist>

@@ -16,5 +16,4 @@ __pycache__/
 apple/**/*.xcodeproj/
 apple/MataIOS/Sources/Info.plist
 apple/MataIOS/Widgets/Info.plist
-apple/MataIOS/Sources/Mata.entitlements
 apple/MataIOS/Widgets/MataWidgets.entitlements
