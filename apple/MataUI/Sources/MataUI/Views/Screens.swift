@@ -58,26 +58,44 @@ public struct StudyCountsView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            CountBadge(count: counts.newCount, color: theme.palette.accent)
-            CountBadge(count: counts.learnCount, color: theme.palette.pitchHigh)
-            CountBadge(count: counts.reviewCount, color: .green)
+        // Centred with no columns to align with, so spacing alone separates the counts.
+        HStack(spacing: Spacing.m) {
+            count(counts.newCount, theme.palette.accent)
+            count(counts.learnCount, theme.palette.pitchHigh)
+            count(counts.reviewCount, .green)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(counts.newCount) new, \(counts.learnCount) learning, \(counts.reviewCount) to review")
         .accessibilityIdentifier("study.remaining")
     }
+
+    private func count(_ value: Int, _ color: Color) -> some View {
+        Text(verbatim: String(value))
+            .font(TypeScale.caption.monospacedDigit())
+            .foregroundStyle(value == 0 ? Color.secondary.opacity(0.4) : color)
+    }
 }
 
-struct CountBadge: View {
+/// One deck-list count column. Each column reserves four digits at the current Dynamic
+/// Type size, so counts line up across rows and a three-digit count never runs into its
+/// neighbour; larger counts widen the column instead of clipping.
+public struct CountBadge: View {
     var count: Int
     var color: Color
 
-    var body: some View {
-        Text("\(count)")
-            .font(TypeScale.caption.monospacedDigit())
-            .foregroundStyle(count == 0 ? Color.secondary.opacity(0.4) : color)
-            .frame(minWidth: 28, alignment: .trailing)
+    public init(count: Int, color: Color) {
+        self.count = count
+        self.color = color
+    }
+
+    public var body: some View {
+        ZStack(alignment: .trailing) {
+            Text("0000").hidden()
+            Text(verbatim: String(count))
+                .foregroundStyle(count == 0 ? Color.secondary.opacity(0.4) : color)
+        }
+        .font(TypeScale.caption.monospacedDigit())
+        .padding(.leading, Spacing.xs)
     }
 }
 

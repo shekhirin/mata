@@ -159,15 +159,20 @@ struct DeckSidebarRow: View {
     }
 }
 
+/// Reserves four digits per column (as MataUI's `CountBadge`) so three-digit counts
+/// never run into their neighbour and columns line up across rows.
 struct CountText: View {
     var count: Int
     var color: Color
 
     var body: some View {
-        Text("\(count)")
-            .font(.callout.monospacedDigit())
-            .foregroundStyle(count == 0 ? Color.secondary.opacity(0.4) : color)
-            .frame(minWidth: 24, alignment: .trailing)
+        ZStack(alignment: .trailing) {
+            Text("0000").hidden()
+            Text(verbatim: String(count))
+                .foregroundStyle(count == 0 ? Color.secondary.opacity(0.4) : color)
+        }
+        .font(.callout.monospacedDigit())
+        .padding(.leading, Spacing.xs)
     }
 }
 

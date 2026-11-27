@@ -39,9 +39,9 @@ struct DecksScreen: View {
                             .font(TypeScale.body)
                             .padding(.leading, CGFloat(row.depth) * Spacing.m)
                         Spacer()
-                        DueCount(count: row.deck.newCount, color: theme.palette.accent)
-                        DueCount(count: row.deck.learnCount, color: theme.palette.pitchHigh)
-                        DueCount(count: row.deck.reviewCount, color: .green)
+                        CountBadge(count: row.deck.newCount, color: theme.palette.accent)
+                        CountBadge(count: row.deck.learnCount, color: theme.palette.pitchHigh)
+                        CountBadge(count: row.deck.reviewCount, color: .green)
                     }
                 }
                 .accessibilityIdentifier("deck.\(row.deck.name)")
@@ -141,16 +141,4 @@ struct DecksScreen: View {
         UTType(importedAs: "net.ankiweb.apkg"),
         UTType(importedAs: "net.ankiweb.colpkg"),
     ]
-}
-
-private struct DueCount: View {
-    var count: Int
-    var color: Color
-
-    var body: some View {
-        Text("\(count)")
-            .font(TypeScale.caption.monospacedDigit())
-            .foregroundStyle(count == 0 ? Color.secondary.opacity(0.4) : color)
-            .frame(minWidth: 28, alignment: .trailing)
-    }
 }
