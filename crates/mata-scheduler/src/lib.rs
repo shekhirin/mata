@@ -201,7 +201,7 @@ impl ComputeBackend for CpuBackend {
         validate_rows(&self.model, rows)?;
         rows.iter()
             .map(|row| {
-                let states: StreamStates<'_> = std::array::from_fn(|i| row.states[i].as_ref());
+                let states: StreamStates<'_> = std::array::from_fn(|i| row.states[i].as_deref());
                 let heads = self.model.review(&row.features, states)?;
                 Ok(QueryOutput {
                     card_id: row.card_id,

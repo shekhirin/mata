@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use mata_scheduler::{
     ComputeBackend, MataError, MataResult, ModelBundle, ModuleState, PROB_CLAMP,
@@ -20,6 +22,8 @@ pub struct MetalBackend {
     zero_features: Vec<usize>,
     context: Context,
     params: Params,
+    /// Only the worker that owns the backend scores, one batch at a time.
+    resident: RefCell<Resident>,
 }
 
 fn bridge_error(code: i32, message: String) -> MataError {
@@ -65,43 +69,121 @@ impl MetalBackend {
                 layers_at,
                 pad: [0; 3],
             },
+            resident: RefCell::new(Resident::default()),
         })
     }
 }
 
-/// Distinct module states in one flat table; deck, preset and user states are shared by
-/// many cards, so each is uploaded once.
-#[derive(Default)]
-struct StateTable {
-    values: Vec<f32>,
-    /// First-layer shift bits → earlier holders `(row, stream, offset)`.
-    index: BTreeMap<Vec<u32>, Vec<(usize, usize, u32)>>,
+/// Floats one layer occupies in the state buffer: token shift, WKV matrix, channel shift
+/// (zeros for layers without a channel mixer). Mirrors `LAYER_STATE` in rwkv.metal.
+const LAYER_STATE: usize = D_MODEL + 4 * 16 * 16 + D_MODEL;
+
+/// A resident state: the allocation it mirrors, held so its address cannot be reused by
+/// another state while the GPU copy is live, and where that copy sits.
+struct Slot {
+    /// Never read: holding it is the point (see above).
+    _alive: Arc<ModuleState>,
+    offset: u32,
+    floats: usize,
+    epoch: u64,
 }
 
-impl StateTable {
-    fn offset_of(&mut self, state: &ModuleState, rows: &[QueryRow], owner: (usize, usize)) -> MataResult<u32> {
-        // Key on the first layer's shift; confirm equality with an earlier holder of it.
-        let key: Vec<u32> = state.layers[0].time.x_shift.iter().map(|v| v.to_bits()).collect();
-        let candidates = self.index.entry(key).or_default();
-        for &(row, stream, offset) in candidates.iter() {
-            if rows[row].states[stream].as_ref() == Some(state) {
-                return Ok(offset);
+/// Module states resident in the context's state buffer across queries.
+///
+/// Every card carries its own card and note state, so a batch holds ~40 MB of states on a
+/// large collection, yet between two rankings only the answered card's streams change. A
+/// query therefore writes just the states it has not seen, keyed by the engine's shared
+/// allocation (deck, preset and user states are one `Arc` for every card that reads them);
+/// states the batch no longer uses give their space back.
+#[derive(Default)]
+struct Resident {
+    slots: BTreeMap<*const ModuleState, Slot>,
+    /// Freed offsets by slot size in floats (one size per stream).
+    free: BTreeMap<usize, Vec<u32>>,
+    /// High-water mark of the buffer in floats.
+    len: usize,
+    epoch: u64,
+}
+
+impl Resident {
+    /// Each row's state offsets (`ABSENT` for streams without history), after writing every
+    /// state that is not yet resident.
+    fn place(&mut self, context: &Context, rows: &[QueryRow]) -> MataResult<Vec<u32>> {
+        self.epoch += 1;
+        let epoch = self.epoch;
+        let mut missing: Vec<&Arc<ModuleState>> = Vec::new();
+        let mut queued: BTreeMap<*const ModuleState, ()> = BTreeMap::new();
+        for state in rows.iter().flat_map(|row| row.states.iter().flatten()) {
+            let key = Arc::as_ptr(state);
+            match self.slots.get_mut(&key) {
+                Some(slot) => slot.epoch = epoch,
+                None => {
+                    if queued.insert(key, ()).is_none() {
+                        missing.push(state);
+                    }
+                }
             }
         }
-        let offset = u32::try_from(self.values.len()).map_err(|_| MataError::BoundExceeded {
-            name: "metal_state_floats",
-            limit: u32::MAX as usize,
-        })?;
-        for layer in &state.layers {
-            self.values.extend(&layer.time.x_shift);
-            self.values.extend(&layer.time.matrix);
-            match &layer.channel_shift {
-                Some(shift) => self.values.extend(shift),
-                None => self.values.extend([0.0; D_MODEL]),
+        // A live slot keeps its allocation alive, so no new state can share its address;
+        // once dropped here, a later state at that address is simply not resident.
+        let unused: Vec<*const ModuleState> =
+            self.slots.iter().filter(|(_, slot)| slot.epoch != epoch).map(|(key, _)| *key).collect();
+        for key in unused {
+            if let Some(slot) = self.slots.remove(&key) {
+                self.free.entry(slot.floats).or_default().push(slot.offset);
             }
         }
-        candidates.push((owner.0, owner.1, offset));
-        Ok(offset)
+        let mut placed = Vec::with_capacity(missing.len());
+        for state in missing {
+            let floats = state.layers.len() * LAYER_STATE;
+            let offset = match self.free.get_mut(&floats).and_then(Vec::pop) {
+                Some(offset) => offset,
+                None => {
+                    let offset = self.len;
+                    self.len += floats;
+                    // The kernel addresses states with 32-bit offsets.
+                    if u32::try_from(self.len).is_err() {
+                        return Err(MataError::BoundExceeded {
+                            name: "metal_state_floats",
+                            limit: u32::MAX as usize,
+                        });
+                    }
+                    offset as u32
+                }
+            };
+            placed.push((state, offset, floats));
+        }
+        context.reserve_states(self.len).map_err(|e| bridge_error(e.code, e.message))?;
+        let mut values = Vec::new();
+        for (state, offset, floats) in placed {
+            values.clear();
+            for layer in &state.layers {
+                values.extend(&layer.time.x_shift);
+                values.extend(&layer.time.matrix);
+                match &layer.channel_shift {
+                    Some(shift) => values.extend(shift),
+                    None => values.extend([0.0; D_MODEL]),
+                }
+            }
+            assert_eq!(values.len(), floats, "validated state shape");
+            context
+                .write_states(offset as usize, &values)
+                .map_err(|e| bridge_error(e.code, e.message))?;
+            self.slots.insert(Arc::as_ptr(state), Slot { _alive: Arc::clone(state), offset, floats, epoch });
+        }
+        let mut index = Vec::with_capacity(rows.len() * 5);
+        for row in rows {
+            for state in &row.states {
+                index.push(match state {
+                    Some(state) => match self.slots.get(&Arc::as_ptr(state)) {
+                        Some(slot) => slot.offset,
+                        None => unreachable!("every state of the batch was placed"),
+                    },
+                    None => ABSENT,
+                });
+            }
+        }
+        Ok(index)
     }
 }
 
@@ -120,23 +202,15 @@ impl ComputeBackend for MetalBackend {
             return Ok(Vec::new());
         }
         let mut features = Vec::with_capacity(rows.len() * FEATURES);
-        let mut index = Vec::with_capacity(rows.len() * 5);
-        let mut table = StateTable::default();
-        for (row_id, row) in rows.iter().enumerate() {
+        for row in rows {
             let start = features.len();
             features.extend(&row.features);
             for &i in &self.zero_features {
                 features[start + i] = 0.0;
             }
-            for (stream, state) in row.states.iter().enumerate() {
-                index.push(match state {
-                    Some(state) => table.offset_of(state, rows, (row_id, stream))?,
-                    None => ABSENT,
-                });
-            }
         }
         let max_bytes = self.context.max_buffer_bytes();
-        let largest = [features.len(), table.values.len(), rows.len() * OUT_STRIDE]
+        let largest = [features.len(), rows.len() * OUT_STRIDE]
             .into_iter()
             .max()
             .unwrap_or(0) as u64
@@ -147,9 +221,17 @@ impl ComputeBackend for MetalBackend {
                 limit: usize::try_from(max_bytes).unwrap_or(usize::MAX),
             });
         }
-        if table.values.is_empty() {
-            table.values.push(0.0);
-        }
+        let index = {
+            let mut resident = self.resident.borrow_mut();
+            match resident.place(&self.context, rows) {
+                Ok(index) => index,
+                Err(e) => {
+                    // A half-written placement cannot be trusted: start over next time.
+                    *resident = Resident::default();
+                    return Err(e);
+                }
+            }
+        };
         let mut out = vec![0.0_f32; rows.len() * OUT_STRIDE];
         let params = Params {
             cards: u32::try_from(rows.len()).map_err(|_| MataError::BoundExceeded {
@@ -159,7 +241,7 @@ impl ComputeBackend for MetalBackend {
             ..self.params
         };
         self.context
-            .query(&params, &features, &table.values, &index, &mut out)
+            .query(&params, &features, &index, &mut out)
             .map_err(|e| bridge_error(e.code, e.message))?;
         Ok(rows
             .iter()

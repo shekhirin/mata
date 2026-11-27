@@ -11,6 +11,8 @@
 @property(nonatomic, strong) id<MTLComputePipelineState> pipeline;
 @property(nonatomic, strong) id<MTLBuffer> weights;
 @property(nonatomic, strong) id<MTLBuffer> tables;
+// Resident module states (`mata_metal_states_*`); nil until the first reserve.
+@property(nonatomic, strong) id<MTLBuffer> states;
 @end
 
 @implementation MataMetalContext
@@ -108,6 +110,49 @@ int32_t mata_metal_create(const char *shader_source, size_t shader_len,
     }
 }
 
+int32_t mata_metal_states_reserve(void *raw_ctx, size_t floats, char *err, size_t err_cap) {
+    @autoreleasepool {
+        MataMetalContext *ctx = (__bridge MataMetalContext *)raw_ctx;
+        size_t have = ctx.states == nil ? 0 : ctx.states.length / sizeof(float);
+        if (floats <= have) {
+            return MATA_METAL_OK;
+        }
+        if (floats > ctx.device.maxBufferLength / sizeof(float)) {
+            write_error(err, err_cap, @"resident states exceed the device maxBufferLength");
+            return MATA_METAL_ERR_BUFFER_TOO_LARGE;
+        }
+        id<MTLBuffer> grown = [ctx.device newBufferWithLength:floats * sizeof(float)
+                                                      options:MTLResourceStorageModeShared];
+        if (grown == nil) {
+            write_error(err, err_cap, @"failed to allocate the state buffer");
+            return MATA_METAL_ERR_BUFFER;
+        }
+        if (have > 0) {
+            memcpy(grown.contents, ctx.states.contents, have * sizeof(float));
+        }
+        ctx.states = grown;
+        return MATA_METAL_OK;
+    }
+}
+
+int32_t mata_metal_states_write(void *raw_ctx, size_t offset, const float *data, size_t len,
+                                char *err, size_t err_cap) {
+    MataMetalContext *ctx = (__bridge MataMetalContext *)raw_ctx;
+    size_t have = ctx.states == nil ? 0 : ctx.states.length / sizeof(float);
+    if (offset > have || len > have - offset) {
+        write_error(err, err_cap, @"state write outside the reserved buffer");
+        return MATA_METAL_ERR_BUFFER;
+    }
+    // Queries wait for completion, so the GPU never reads the buffer while it is written.
+    float *dst = (float *)ctx.states.contents + offset;
+    memcpy(dst, data, len * sizeof(float));
+    if (memcmp(dst, data, len * sizeof(float)) != 0) {
+        write_error(err, err_cap, @"state upload read-back mismatch");
+        return MATA_METAL_ERR_UPLOAD_MISMATCH;
+    }
+    return MATA_METAL_OK;
+}
+
 uint64_t mata_metal_max_buffer_length(void *raw_ctx) {
     MataMetalContext *ctx = (__bridge MataMetalContext *)raw_ctx;
     return (uint64_t)ctx.device.maxBufferLength;
@@ -115,7 +160,6 @@ uint64_t mata_metal_max_buffer_length(void *raw_ctx) {
 
 int32_t mata_metal_query(void *raw_ctx, const MataMetalParams *params,
                          const float *features, size_t features_len,
-                         const float *states, size_t states_len,
                          const uint32_t *state_index, size_t state_index_len,
                          float *out, size_t out_len, char *err, size_t err_cap) {
     @autoreleasepool {
@@ -130,10 +174,14 @@ int32_t mata_metal_query(void *raw_ctx, const MataMetalParams *params,
             write_error(err, err_cap, @"feature upload failed");
             return rc;
         }
-        id<MTLBuffer> states_buf = upload_verified(device, states, states_len * sizeof(float), &rc);
-        if (rc != MATA_METAL_OK) {
-            write_error(err, err_cap, @"state upload failed");
-            return rc;
+        // Metal rejects binding nil; a batch whose cards all lack state never reads it.
+        id<MTLBuffer> states_buf = ctx.states;
+        if (states_buf == nil) {
+            states_buf = [device newBufferWithLength:sizeof(float) options:MTLResourceStorageModeShared];
+            if (states_buf == nil) {
+                write_error(err, err_cap, @"failed to allocate the state buffer");
+                return MATA_METAL_ERR_BUFFER;
+            }
         }
         id<MTLBuffer> index_buf = upload_verified(device, state_index, state_index_len * sizeof(uint32_t), &rc);
         if (rc != MATA_METAL_OK) {

@@ -344,7 +344,7 @@ fn replay_user(
         rows.push(QueryRow {
             card_id: index as i64,
             features: features.clone(),
-            states: refs.map(|s| s.cloned()),
+            states: refs.map(|s| s.cloned().map(std::sync::Arc::new)),
             curve: None,
             elapsed_days: None,
             elapsed_seconds: None,

@@ -33,10 +33,19 @@ int32_t mata_metal_create(const char *shader_source, size_t shader_len,
                           const uint32_t *tables, size_t tables_len,
                           void **out_ctx, char *err, size_t err_cap);
 
-// Runs `rwkv_query` for `params->cards` cards and copies `out_len` floats into `out`.
+// Grows the context's persistent state buffer to hold at least `floats` floats, keeping
+// its contents. Module states stay resident there across queries.
+int32_t mata_metal_states_reserve(void *ctx, size_t floats, char *err, size_t err_cap);
+
+// Copies `len` floats to `offset` (in floats) of the state buffer and reads them back
+// (paired upload assertion). Fails if the range exceeds the reserved capacity.
+int32_t mata_metal_states_write(void *ctx, size_t offset, const float *data, size_t len,
+                                char *err, size_t err_cap);
+
+// Runs `rwkv_query` for `params->cards` cards over the resident state buffer and copies
+// `out_len` floats into `out`.
 int32_t mata_metal_query(void *ctx, const MataMetalParams *params,
                          const float *features, size_t features_len,
-                         const float *states, size_t states_len,
                          const uint32_t *state_index, size_t state_index_len,
                          float *out, size_t out_len, char *err, size_t err_cap);
 

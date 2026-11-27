@@ -10,6 +10,7 @@
 //! undone reviews or another model are ignored.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use mata_core::{
     ChangeToken, Collection, MataError, MataResult, ReviewCommit, ReviewLogRecord, RwkvStateRecord,
@@ -90,7 +91,10 @@ pub struct QueryRow {
     pub card_id: i64,
     pub features: Vec<f32>,
     /// Card, deck, note, preset and user states (`None` = stream has no history yet).
-    pub states: [Option<ModuleState>; 5],
+    /// Shared with the engine: deck, preset and user states are the same allocation for
+    /// every card that reads them, so a batch costs no copies and backends can dedupe by
+    /// identity.
+    pub states: [Option<Arc<ModuleState>>; 5],
     /// Latest answer curve, if the card has history.
     pub curve: Option<ReviewCurve>,
     pub elapsed_days: Option<i64>,
@@ -110,8 +114,8 @@ pub struct RwkvEngine {
     model: SrsModel,
     model_hash: String,
     features: FeatureState,
-    streams: [BTreeMap<i64, ModuleState>; 4],
-    user: Option<ModuleState>,
+    streams: [BTreeMap<i64, Arc<ModuleState>>; 4],
+    user: Option<Arc<ModuleState>>,
     cards: BTreeMap<i64, CardMemory>,
     cursor: HistoryCursor,
     /// Per slot: id → last canonical review touching it (the validity key of its record).
@@ -203,9 +207,20 @@ impl RwkvEngine {
         let ids = ids_of(input);
         let mut states: StreamStates<'_> = [None; 5];
         for slot in 0..4 {
-            states[slot] = self.streams[slot].get(&ids[slot]);
+            states[slot] = self.streams[slot].get(&ids[slot]).map(|s| &**s);
         }
-        states[STREAM_USER] = self.user.as_ref();
+        states[STREAM_USER] = self.user.as_deref();
+        states
+    }
+
+    /// [`Self::states_for`] as shared handles, for batches that outlive this borrow.
+    fn state_handles(&self, input: &ReviewInput) -> [Option<Arc<ModuleState>>; 5] {
+        let ids = ids_of(input);
+        let mut states: [Option<Arc<ModuleState>>; 5] = Default::default();
+        for slot in 0..4 {
+            states[slot] = self.streams[slot].get(&ids[slot]).cloned();
+        }
+        states[STREAM_USER] = self.user.clone();
         states
     }
 
@@ -217,12 +232,12 @@ impl RwkvEngine {
         let ids = ids_of(input);
         let [card, deck, note, preset, user] = heads.next_state.clone();
         for (slot, state) in [card, deck, note, preset].into_iter().enumerate() {
-            self.streams[slot].insert(ids[slot], state);
+            self.streams[slot].insert(ids[slot], Arc::new(state));
             self.last_touch[slot].insert(ids[slot], review_id);
             self.resident[slot].insert(ids[slot], ());
             self.dirty[slot].insert(ids[slot], ());
         }
-        self.user = Some(user);
+        self.user = Some(Arc::new(user));
         self.cards.insert(
             input.card_id,
             CardMemory {
@@ -497,7 +512,7 @@ impl RwkvEngine {
         Ok(QueryRow {
             card_id: card.card_id,
             features: self.features.features_for(&input),
-            states: self.states_for(&input).map(|s| s.cloned()),
+            states: self.state_handles(&input),
             curve: self.cards.get(&card.card_id).map(|m| m.curve.clone()),
             elapsed_days: input.elapsed_days,
             elapsed_seconds: input.elapsed_seconds,
@@ -574,7 +589,7 @@ impl RwkvEngine {
         }
         let f = &self.features;
         let mut blob = Blob::default();
-        blob.bytes(&self.user.as_ref().map_or_else(Vec::new, ModuleState::encode));
+        blob.bytes(&self.user.as_deref().map_or_else(Vec::new, ModuleState::encode));
         blob.i64s(&[
             self.cursor.count as i64,
             f.first_day_offset.unwrap_or(i64::MIN),
@@ -632,7 +647,7 @@ impl RwkvEngine {
         self.user = if user.is_empty() {
             None
         } else {
-            Some(ModuleState::decode(user, self.model.module_layers()[STREAM_USER])?)
+            Some(Arc::new(ModuleState::decode(user, self.model.module_layers()[STREAM_USER])?))
         };
         self.cursor = HistoryCursor {
             count: u64::try_from(v[0]).map_err(|_| corrupt("cursor count"))?,
@@ -689,7 +704,7 @@ impl RwkvEngine {
                 );
                 self.features.cards.insert(id, features);
             }
-            self.streams[slot].insert(id, state);
+            self.streams[slot].insert(id, Arc::new(state));
             if !encoding.is_empty() {
                 self.features.id_encodings.insert((id_kind, id), encoding);
             }
