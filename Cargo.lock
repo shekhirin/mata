@@ -735,12 +735,14 @@ dependencies = [
 name = "mata-fuzz"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "flate2",
  "mata-ankiconnect",
  "mata-core",
  "mata-metal",
  "mata-scheduler",
  "mata-sync",
+ "rusqlite",
  "serde_json",
  "sha2",
 ]

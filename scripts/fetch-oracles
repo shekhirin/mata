@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# scripts/fetch-oracles: the one networked setup step for the differential suites.
+# Installs the pinned upstream Anki (oracles/uv.lock) and AnkiConnect (oracles/pins.json)
+# into output/oracles/, then stamps it; `mata-fuzz --differential` and
+# `scripts/check --full` run offline against that stamp and refuse a stale one.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+dest=output/oracles
+
+command -v uv >/dev/null || { echo "fetch-oracles: uv not found (run inside nix develop)" >&2; exit 127; }
+command -v jq >/dev/null || { echo "fetch-oracles: jq not found (run inside nix develop)" >&2; exit 127; }
+
+rm -f "$dest/stamp"
+mkdir -p "$dest"
+
+# uv's managed Python lives under output/ too, so nothing depends on a host interpreter.
+export UV_PYTHON_INSTALL_DIR="$root/$dest/python"
+export UV_PROJECT_ENVIRONMENT="$root/$dest/venv"
+(cd oracles && uv sync --locked --python-preference only-managed)
+
+repo=$(jq -r .ankiconnect.repository oracles/pins.json)
+commit=$(jq -r .ankiconnect.commit oracles/pins.json)
+want=$(jq -r .ankiconnect.sha256 oracles/pins.json)
+tarball="$dest/anki-connect-$commit.tar.gz"
+curl -fsSL -o "$tarball.part" "${repo/github.com/codeload.github.com}/tar.gz/$commit"
+got=$(shasum -a 256 "$tarball.part" | awk '{print $1}')
+if [ "$got" != "$want" ]; then
+  echo "fetch-oracles: AnkiConnect $commit sha256 $got, pinned $want" >&2
+  exit 1
+fi
+mv "$tarball.part" "$tarball"
+rm -rf "$dest/anki-connect"
+mkdir "$dest/anki-connect"
+tar -xzf "$tarball" -C "$dest/anki-connect" --strip-components 1
+
+"$dest/venv/bin/python" -I -c 'import anki, aqt, PyQt6.QtWebEngineCore' # fail now, not mid-suite
+cat oracles/pins.json oracles/uv.lock | shasum -a 256 | awk '{print $1}' >"$dest/stamp"
+echo "fetch-oracles: ready in $dest (stamp $(cat "$dest/stamp"))"

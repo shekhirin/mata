@@ -2,11 +2,16 @@
 //!
 //! `--replay` runs every suite over committed corpora and seeded mutations; output lists
 //! case counts only (no timings), so identical inputs print identical summaries.
+//! `--differential` runs the `diff/*` suites against the pinned upstream Anki and
+//! AnkiConnect installed by `scripts/fetch-oracles` (offline; a missing install fails).
+//! `--record` refreshes `corpus/ankiconnect_upstream.json` from the real AnkiConnect.
 //! `--check-*` replays one input file from disk through the matching harness.
 
 mod ankiconnect;
 mod core;
+mod diff;
 mod harness;
+mod oracle;
 mod rwkv;
 mod sync;
 
@@ -16,7 +21,7 @@ use std::process::ExitCode;
 use harness::{SuiteResult, Verdict, guard, install_panic_capture};
 use mata_core::DeterministicClock;
 
-const USAGE: &str = "usage: mata-fuzz --replay [--suite NAME]... | --list
+const USAGE: &str = "usage: mata-fuzz [--replay] [--differential] [--suite NAME]... | --list | --record
        mata-fuzz [--replay] --check-apkg FILE | --check-ankiconnect FILE | --check-sync FILE | --check-rwkv PATH";
 
 type Suite = (&'static str, fn() -> SuiteResult);
@@ -35,8 +40,8 @@ const SUITES: [Suite; 14] = [
     ("ankiconnect/yomitan-corpus", ankiconnect::yomitan),
     ("ankiconnect/hoshi-reader-corpus", ankiconnect::hoshi),
     (
-        "ankiconnect/expected-responses",
-        ankiconnect::expected_responses,
+        "ankiconnect/upstream-captures",
+        diff::ankiconnect::upstream_captures,
     ),
     ("ankiconnect/request-mutations", ankiconnect::mutations),
 ];
@@ -45,6 +50,16 @@ const RWKV_SUITES: [Suite; 3] = [
     ("rwkv/synthetic-parity", rwkv::synthetic_parity),
     ("rwkv/reference-vectors", rwkv::reference_vectors),
     ("rwkv/bundle-mutations", rwkv::bundle_mutations),
+];
+
+const DIFF_SUITES: [Suite; 7] = [
+    ("diff/core-ops", diff::core::core_ops),
+    ("diff/apkg-cross", diff::core::apkg_cross),
+    ("diff/templates", diff::core::templates),
+    ("diff/search", diff::core::search),
+    ("diff/sync", diff::sync::sync),
+    ("diff/ankiconnect", diff::ankiconnect::ankiconnect),
+    ("diff/canaries", diff::canaries),
 ];
 
 enum Check {
@@ -56,6 +71,8 @@ enum Check {
 
 struct Args {
     replay: bool,
+    differential: bool,
+    record: bool,
     list: bool,
     suites: Vec<String>,
     checks: Vec<Check>,
@@ -64,6 +81,8 @@ struct Args {
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         replay: false,
+        differential: false,
+        record: false,
         list: false,
         suites: Vec::new(),
         checks: Vec::new(),
@@ -76,7 +95,9 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         };
         match flag.as_str() {
             "--replay" => args.replay = true,
+            "--differential" => args.differential = true,
             "--list" => args.list = true,
+            "--record" => args.record = true,
             "--suite" => args
                 .suites
                 .push(path("--suite")?.to_string_lossy().into_owned()),
@@ -90,14 +111,21 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             other => return Err(format!("unknown option: {other}")),
         }
     }
-    if !args.replay && !args.list && args.checks.is_empty() {
+    if !args.replay && !args.differential && !args.record && !args.list && args.checks.is_empty() {
         return Err("nothing to do".to_string());
     }
     Ok(args)
 }
 
 fn all_suites() -> impl Iterator<Item = &'static Suite> {
-    SUITES.iter().chain(RWKV_SUITES.iter())
+    SUITES
+        .iter()
+        .chain(RWKV_SUITES.iter())
+        .chain(DIFF_SUITES.iter())
+}
+
+fn is_diff(name: &str) -> bool {
+    name.starts_with("diff/")
 }
 
 fn run_check(check: &Check) -> Result<String, String> {
@@ -140,6 +168,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     install_panic_capture();
+    if args.record {
+        return match guard("record", diff::ankiconnect::record).and_then(|r| r) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                println!("FAIL  record: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let mut failed = 0;
     if !args.checks.is_empty() {
@@ -166,14 +206,24 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    println!("mata-fuzz replay: offline corpora + seeded mutations");
+    match (args.replay, args.differential) {
+        (true, true) => println!("mata-fuzz: offline replay + differential vs upstream"),
+        (false, true) => println!("mata-fuzz differential: Mata vs pinned upstream oracles"),
+        _ => println!("mata-fuzz replay: offline corpora + seeded mutations"),
+    }
     let (mut passed, mut skipped) = (0, 0);
     for (name, run) in all_suites() {
-        let selected = args.suites.is_empty()
-            || args
-                .suites
-                .iter()
-                .any(|w| name == w || name.starts_with(&format!("{w}/")));
+        let wanted_kind = if is_diff(name) {
+            args.differential
+        } else {
+            args.replay || !args.differential
+        };
+        let selected = wanted_kind
+            && (args.suites.is_empty()
+                || args
+                    .suites
+                    .iter()
+                    .any(|w| name == w || name.starts_with(&format!("{w}/"))));
         if !selected {
             continue;
         }

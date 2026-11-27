@@ -10,11 +10,11 @@ use mata_core::package::fixtures::{
 use mata_core::{
     ANKI_SCHEMA_V18_INDEXES, Clock, Collection, DeterministicClock, DeterministicRng,
     InMemoryMediaStore, MediaStore, NewNote, PackageFormat, RenderContext, ReviewCommit,
-    ReviewKind, RevlogInterval,
-    SyncDeckConfigRow, SyncDeckRow, TEMPLATE_OUTPUT_BYTES_MAX, compute_sanity_counts,
-    deck_config_from_schema11, deck_config_to_schema11, deck_from_schema11, deck_to_schema11,
-    export_apkg_bytes, export_sqlite_bytes, import_apkg_bytes, notetype_from_schema11,
-    notetype_to_schema11, render_template, replace_from_sqlite_bytes, verify_schema_v18,
+    ReviewKind, RevlogInterval, SyncDeckConfigRow, SyncDeckRow, TEMPLATE_OUTPUT_BYTES_MAX,
+    compute_sanity_counts, deck_config_from_schema11, deck_config_to_schema11, deck_from_schema11,
+    deck_to_schema11, export_apkg_bytes, export_sqlite_bytes, import_apkg_bytes,
+    notetype_from_schema11, notetype_to_schema11, render_template, replace_from_sqlite_bytes,
+    verify_schema_v18,
 };
 use serde_json::Value;
 
@@ -28,7 +28,7 @@ const TEMPLATE_MUTATIONS: u64 = 400;
 const SEARCH_MUTATIONS: u64 = 300;
 const SCHEMA11_MUTATIONS_PER_OBJECT: u64 = 24;
 
-const TEMPLATE_VECTORS: &str = include_str!("../corpus/templates.json");
+pub const TEMPLATE_VECTORS: &str = include_str!("../corpus/templates.json");
 /// Upstream Anki's own export of a fresh collection (see mata-core's golden test).
 const UPSTREAM_GOLDEN: &str = include_str!("../../mata-core/tests/data/upstream_golden.json");
 
@@ -344,7 +344,7 @@ pub fn template_vectors() -> SuiteResult {
     pass(cases.len() as u64, "reference vectors")
 }
 
-const TEMPLATE_TOKENS: &[&str] = &[
+pub const TEMPLATE_TOKENS: &[&str] = &[
     "{{",
     "}}",
     "{{Front}}",
@@ -478,7 +478,7 @@ pub fn schema_mutations() -> SuiteResult {
     )
 }
 
-const SEARCH_TOKENS: &[&str] = &[
+pub const SEARCH_TOKENS: &[&str] = &[
     "deck:Default",
     "deck:Fuzz::*",
     "tag:seed1",
@@ -654,9 +654,7 @@ pub fn schema11_golden() -> SuiteResult {
     }
     pass(
         cases,
-        format!(
-            "upstream objects exact; mutations {fixed} stable, {rejected} rejected"
-        ),
+        format!("upstream objects exact; mutations {fixed} stable, {rejected} rejected"),
     )
 }
 

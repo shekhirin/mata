@@ -1,0 +1,8 @@
+{
+  "anki": "26.9.4",
+  "ankiconnect": {
+    "repository": "https://github.com/FooSoft/anki-connect",
+    "commit": "f0d96a8ac904c268e3ccde29f107aabfef2d2e4b",
+    "sha256": "cc0ba1b0a213b7d021adcf1d88f2c36c41f18ee5962f52d81d93c382a995c61e"
+  }
+}

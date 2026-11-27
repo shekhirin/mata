@@ -85,6 +85,9 @@
               pkgs.zstd
               pkgs.pkg-config
               pkgs.cargo-bloat
+              # Differential oracles: scripts/fetch-oracles installs pinned upstream Anki with uv.
+              pkgs.uv
+              pkgs.jq
             ] ++ appleTools;
 
             shellHook = ''
@@ -103,7 +106,7 @@
           # `runCommandCC` reuses the dev shell's stdenv; `runCommand`'s stdenvNoCC
           # would need a bootstrap that is not in the store offline.
           scripts-syntax = pkgs.runCommandCC "mata-scripts-syntax" { } ''
-            for script in ${./scripts/check} ${./scripts/flake-check} ${./scripts/build-xcframework.sh} ${./e2e/run}; do
+            for script in ${./scripts/check} ${./scripts/flake-check} ${./scripts/fetch-oracles} ${./scripts/build-xcframework.sh} ${./e2e/run}; do
               ${pkgs.bash}/bin/bash -n "$script"
             done
             touch $out

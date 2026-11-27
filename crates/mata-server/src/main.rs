@@ -114,8 +114,12 @@ async fn run(args: Args) -> Result<(), String> {
         accounts,
         users: Arc::clone(&users),
     });
+    // The bound address, not `--bind`: with port 0 (tests, oracles) only this says where.
+    let sync_addr = sync_listener
+        .local_addr()
+        .map_err(|err| format!("sync listener address: {err}"))?;
     let sync = tokio::spawn(async move { axum::serve(sync_listener, app).await });
-    println!("sync listening on {}", args.bind);
+    println!("sync listening on {sync_addr}");
 
     let ankiconnect = match (&args.ankiconnect, ankiconnect_username) {
         (Some(ac), Some(username)) => {
@@ -128,7 +132,10 @@ async fn run(args: Args) -> Result<(), String> {
             let listener = TcpListener::bind(ac.bind)
                 .await
                 .map_err(|err| format!("bind ankiconnect {}: {err}", ac.bind))?;
-            println!("ankiconnect listening on {} (user {username})", ac.bind);
+            let ac_addr = listener
+                .local_addr()
+                .map_err(|err| format!("ankiconnect listener address: {err}"))?;
+            println!("ankiconnect listening on {ac_addr} (user {username})");
             Some(tokio::spawn(async move {
                 mata_ankiconnect::serve(listener, backend, &server_config).await
             }))

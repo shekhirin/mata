@@ -4,8 +4,10 @@
 #                          mata-sim --seeds 8 + canaries, Metal parity / Swift tests when
 #                          shader or Apple files changed
 #   scripts/check --full   release gate: workspace check + clippy -D warnings + tests, tidy,
-#                          --seeds 64, canaries, mata-fuzz --replay, Metal parity, Swift tests
-#                          (when Apple/FFI changed), nix flake check, stray-artifact jj status
+#                          --seeds 64, canaries, mata-fuzz --replay, mata-fuzz --differential
+#                          (vs pinned upstream Anki/AnkiConnect from scripts/fetch-oracles),
+#                          Metal parity, Swift tests (when Apple/FFI changed), nix flake check,
+#                          stray-artifact jj status
 # Options: --seeds N, --no-sim, --plan, --full. Logs: output/check/<step>.log
 # Touched files = jj changes not yet on trunk() (`trunk()..@`); without jj, everything.
 set -uo pipefail
@@ -113,6 +115,7 @@ if [ "$plan" -eq 1 ]; then
     echo "PLAN  canaries     (mata-sim --canaries)"
   fi
   [ "$full" -eq 1 ] && echo "PLAN  fuzz-replay  (mata-fuzz --replay)"
+  [ "$full" -eq 1 ] && echo "PLAN  fuzz-diff    (mata-fuzz --differential: Mata vs upstream oracles in output/oracles)"
   if [ "$run_metal" -eq 1 ]; then echo "PLAN  metal-parity (Metal vs CPU)"
   elif [ "$full" -eq 1 ]; then echo "PLAN  metal-parity (skipped: no Metal on this host)"; fi
   [ "$run_swift_ui" -eq 1 ] && echo "PLAN  swift-mataui (swift test apple/MataUI)"
@@ -196,9 +199,14 @@ if [ -x "$sim_bin" ]; then
 fi
 
 if [ "$full" -eq 1 ]; then
-  run_step build-fuzz cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fast -p mata-fuzz
+  # mata-server too: the differential suites run it next to mata-fuzz.
+  run_step build-fuzz cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fast -p mata-fuzz -p mata-server
   fuzz_bin="$target_dir/fast/mata-fuzz"
-  [ -x "$fuzz_bin" ] && run_step fuzz-replay "$fuzz_bin" --replay
+  if [ -x "$fuzz_bin" ]; then
+    run_step fuzz-replay "$fuzz_bin" --replay
+    # Fails (never skips) without a current scripts/fetch-oracles install.
+    run_step fuzz-diff "$fuzz_bin" --differential
+  fi
 fi
 
 if [ "$run_metal" -eq 1 ]; then

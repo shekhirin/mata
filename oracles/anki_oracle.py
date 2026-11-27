@@ -1,0 +1,278 @@
+"""Upstream Anki (pylib/rslib) as a reference process for mata-fuzz differential suites.
+
+Usage: python -I anki_oracle.py WORK_DIR
+
+Reads one JSON request per stdin line and answers one JSON line on stdout:
+`{"ok": true, "result": ...}` or `{"ok": false, "error": "...", "kind": "..."}`.
+`kind` is the upstream exception class, so callers can tell a rejected input
+(InvalidInput, SearchError, ...) from an oracle bug (anything else).
+Only one collection is open at a time; `open` replaces it with a fresh one.
+"""
+import base64
+import json
+import time
+import os
+import shutil
+import sys
+import traceback
+from pathlib import Path
+
+from anki.collection import (
+    Collection,
+    ExportAnkiPackageOptions,
+    ImportAnkiPackageOptions,
+    ImportAnkiPackageRequest,
+)
+from anki.models import MODEL_CLOZE
+from anki.sync import SyncAuth
+from anki.sync_pb2 import SyncCollectionResponse
+
+work = Path(sys.argv[1])
+work.mkdir(parents=True, exist_ok=True)
+state = {'col': None, 'serial': 0, 'auth': None, 'high': 0}
+
+
+class NoSuchDeck(Exception):
+    """add_note names a deck that does not exist (upstream would silently use Default)."""
+
+
+def col() -> Collection:
+    if state['col'] is None:
+        raise RuntimeError('no collection open')
+    return state['col']
+
+
+def close():
+    if state['col'] is not None:
+        state['col'].close()
+        state['col'] = None
+
+
+def op_open(req):
+    close()
+    state['serial'] += 1
+    state['auth'] = None
+    folder = work / 'col{}'.format(state['serial'])
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    state['col'] = Collection(str(folder / 'collection.anki2'))
+    return {'path': str(folder / 'collection.anki2'), 'media_dir': col().media.dir()}
+
+
+def add_notetype(spec):
+    mm = col().models
+    m = mm.new(spec['name'])
+    if spec.get('cloze'):
+        m['type'] = MODEL_CLOZE
+    for name in spec['fields']:
+        mm.add_field(m, mm.new_field(name))
+    for t in spec['templates']:
+        tmpl = mm.new_template(t['name'])
+        tmpl['qfmt'] = t['qfmt']
+        tmpl['afmt'] = t['afmt']
+        mm.add_template(m, tmpl)
+    if 'css' in spec:
+        m['css'] = spec['css']
+    return mm.add_dict(m).id
+
+
+def apply_one(op):
+    kind = op['op']
+    c = col()
+    if kind == 'add_deck':
+        return c.decks.id(op['name'], create=True)
+    if kind == 'add_notetype':
+        return add_notetype(op)
+    if kind == 'add_note':
+        note = c.new_note(c.models.by_name(op['notetype']))
+        note.fields = list(op['fields'])
+        note.tags = list(op['tags'])
+        did = c.decks.id_for_name(op['deck'])
+        if did is None:
+            raise NoSuchDeck('no deck ' + op['deck'])
+        c.add_note(note, did)
+        return {'note': note.id, 'cards': list(note.card_ids())}
+    if kind == 'update_note':
+        note = c.get_note(op['note'])
+        note.fields = list(op['fields'])
+        c.update_note(note)
+        return None
+    if kind == 'delete_notes':
+        return c.remove_notes(op['notes']).count
+    if kind == 'add_tags':
+        return c.tags.bulk_add(op['notes'], ' '.join(op['tags'])).count
+    if kind == 'remove_tags':
+        return c.tags.bulk_remove(op['notes'], ' '.join(op['tags'])).count
+    if kind == 'put_media':
+        return c.media.write_data(op['name'], base64.b64decode(op['data']))
+    raise ValueError('unknown apply op ' + kind)
+
+
+def ids_in(value):
+    if isinstance(value, int):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from ids_in(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from ids_in(v)
+
+
+def wait_past_issued_ids():
+    # Upstream's next id is max(now_ms, highest + 1): after a deletion in the same
+    # millisecond it hands a deleted note's id to a new one. Waiting until the clock
+    # passes every id issued so far keeps ids unique, as they are at human speed. Whole
+    # milliseconds, as rslib truncates: 0.3 ms past the highest id is still that id.
+    while time.time_ns() // 1_000_000 <= state['high']:
+        time.sleep(0.001)
+
+
+def op_apply(req):
+    # Each op answers separately: a rejected op must not hide the ones after it.
+    out = []
+    for op in req['ops']:
+        if op['op'] in ('add_deck', 'add_notetype', 'add_note'):
+            wait_past_issued_ids()
+        try:
+            result = apply_one(op)
+            state['high'] = max([state['high'], *(i for i in ids_in(result) if i > 10**12)])
+            out.append({'ok': True, 'result': result})
+        except Exception as error:
+            out.append({'ok': False, 'error': str(error), 'kind': type(error).__name__})
+    return out
+
+
+def op_export_db(req):
+    path = col().path
+    close()
+    shutil.copyfile(path, req['path'])
+    state['col'] = Collection(path)
+    return None
+
+
+def op_find(req):
+    if req['op'] == 'find_notes':
+        return list(col().find_notes(req['query']))
+    return list(col().find_cards(req['query']))
+
+
+def joined(nodes, front_side=None):
+    # Partial render stops before `[sound:]` extraction, the stage a template renderer
+    # (not the reviewer) produces. The rest mirrors `anki.template.apply_custom_filters`
+    # with no add-on hooks: FrontSide is injected, unknown filters pass the text through.
+    parts = []
+    for node in nodes:
+        if node.WhichOneof('value') == 'text':
+            parts.append(node.text)
+        elif node.replacement.field_name == 'FrontSide' and front_side is not None:
+            parts.append(front_side)
+        else:
+            parts.append(node.replacement.current_text)
+    return ''.join(parts)
+
+
+def op_render(req):
+    c = col()
+    nt = c.models.by_name(req['notetype'])
+    note = c.new_note(nt)
+    for name, value in req['fields'].items():
+        note[name] = value
+    template = dict(nt['tmpls'][0 if nt['type'] == MODEL_CLOZE else req['ord']])
+    # A custom template bypasses notetype validation, as the card layout editor does.
+    for side in ('qfmt', 'afmt'):
+        if side in req:
+            template[side] = req[side]
+    template['ord'] = req['ord']
+    out = c._backend.render_uncommitted_card_legacy(
+        note=note._to_backend_note(),
+        card_ord=req['ord'],
+        template=json.dumps(template).encode(),
+        fill_empty=False,
+        partial_render=True,
+    )
+    question = joined(out.question_nodes)
+    return {'question': question, 'answer': joined(out.answer_nodes, question)}
+
+
+def op_import_apkg(req):
+    log = col().import_anki_package(ImportAnkiPackageRequest(
+        package_path=req['path'],
+        options=ImportAnkiPackageOptions(with_scheduling=True, with_deck_configs=True),
+    )).log
+    return {
+        'new': len(log.new), 'updated': len(log.updated), 'duplicate': len(log.duplicate),
+        'conflicting': len(log.conflicting), 'first_field_match': len(log.first_field_match),
+        'missing_notetype': len(log.missing_notetype), 'empty_first_field': len(log.empty_first_field),
+        'found_notes': log.found_notes,
+    }
+
+
+def op_export_apkg(req):
+    return col().export_anki_package(
+        out_path=req['path'],
+        options=ExportAnkiPackageOptions(
+            with_scheduling=True, with_deck_configs=True, with_media=True, legacy=req['legacy']),
+        limit=None,
+    )
+
+
+def op_media(req):
+    folder = Path(col().media.dir())
+    return {p.name: base64.b64encode(p.read_bytes()).decode() for p in sorted(folder.iterdir()) if p.is_file()}
+
+
+def op_check_database(req):
+    return list(col()._backend.check_database())
+
+
+REQUIRED = {v: k for k, v in SyncCollectionResponse.ChangesRequired.items()}
+
+
+def op_sync(req):
+    c = col()
+    if state['auth'] is None:
+        state['auth'] = c.sync_login(req['user'], req['password'], req['endpoint'])
+    out = c.sync_collection(state['auth'], sync_media=False)
+    required = REQUIRED[out.required]
+    if required in ('FULL_UPLOAD', 'FULL_DOWNLOAD', 'FULL_SYNC'):
+        upload = {'FULL_UPLOAD': True, 'FULL_DOWNLOAD': False}.get(required, req.get('prefer_upload', False))
+        c.close_for_full_sync()
+        c.full_upload_or_download(auth=state['auth'], server_usn=out.server_media_usn, upload=upload)
+        c.reopen(after_full_sync=True)
+    if req.get('media'):
+        c.sync_media(state['auth'])
+        while c.media_sync_status().active:
+            pass
+    return required
+
+
+OPS = {
+    'open': op_open,
+    'apply': op_apply,
+    'export_db': op_export_db,
+    'find_notes': op_find,
+    'find_cards': op_find,
+    'render': op_render,
+    'import_apkg': op_import_apkg,
+    'export_apkg': op_export_apkg,
+    'media': op_media,
+    'check_database': op_check_database,
+    'sync': op_sync,
+}
+
+
+def main():
+    for line in sys.stdin:
+        req = json.loads(line)
+        try:
+            reply = {'ok': True, 'result': OPS[req['op']](req)}
+        except Exception as error:
+            reply = {'ok': False, 'error': str(error), 'kind': type(error).__name__,
+                     'trace': traceback.format_exc()}
+        sys.stdout.write(json.dumps(reply) + '\n')
+        sys.stdout.flush()
+    close()
+
+
+main()

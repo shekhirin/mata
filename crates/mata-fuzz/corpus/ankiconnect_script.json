@@ -1,0 +1,274 @@
+{
+  "about": "Scripted AnkiConnect edge cases sent to Mata and to the real add-on by diff/ankiconnect; upstream answers are captured in ankiconnect_upstream.json by `mata-fuzz --record`.",
+  "steps": [
+    {
+      "label": "version_v6",
+      "request": {
+        "action": "version",
+        "version": 6
+      }
+    },
+    {
+      "label": "version_v5_answers_6",
+      "request": {
+        "action": "version",
+        "version": 5
+      }
+    },
+    {
+      "label": "fresh_deck_list",
+      "request": {
+        "action": "deckNames",
+        "version": 6,
+        "params": {}
+      }
+    },
+    {
+      "label": "stock_notetypes",
+      "request": {
+        "action": "modelNames",
+        "version": 6
+      }
+    },
+    {
+      "label": "basic_fields",
+      "request": {
+        "action": "modelFieldNames",
+        "version": 6,
+        "params": {
+          "modelName": "Basic"
+        }
+      }
+    },
+    {
+      "label": "cloze_fields",
+      "request": {
+        "action": "modelFieldNames",
+        "version": 6,
+        "params": {
+          "modelName": "Cloze"
+        }
+      }
+    },
+    {
+      "label": "nested_deck",
+      "request": {
+        "action": "createDeck",
+        "version": 6,
+        "params": {
+          "deck": "Mining::Novels"
+        }
+      }
+    },
+    {
+      "label": "deck_list_after_nesting",
+      "request": {
+        "action": "deckNames",
+        "version": 6
+      }
+    },
+    {
+      "label": "unknown_action",
+      "request": {
+        "action": "fooBar",
+        "version": 6
+      }
+    },
+    {
+      "label": "unsupported_version",
+      "request": {
+        "action": "version",
+        "version": 99
+      }
+    },
+    {
+      "label": "params_must_be_an_object",
+      "request": {
+        "action": "deckNames",
+        "version": 6,
+        "params": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "label": "add_note",
+      "request": {
+        "action": "addNote",
+        "version": 6,
+        "params": {
+          "note": {
+            "deckName": "Mining::Novels",
+            "modelName": "Basic",
+            "fields": {
+              "Front": "猫",
+              "Back": "cat"
+            },
+            "tags": [
+              "animal"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "label": "duplicate_rejected",
+      "request": {
+        "action": "addNote",
+        "version": 6,
+        "params": {
+          "note": {
+            "deckName": "Mining::Novels",
+            "modelName": "Basic",
+            "fields": {
+              "Front": "猫",
+              "Back": "dup"
+            }
+          }
+        }
+      }
+    },
+    {
+      "label": "can_add_batch",
+      "request": {
+        "action": "canAddNotes",
+        "version": 6,
+        "params": {
+          "notes": [
+            {
+              "deckName": "Mining::Novels",
+              "modelName": "Basic",
+              "fields": {
+                "Front": "猫",
+                "Back": "x"
+              }
+            },
+            {
+              "deckName": "Mining::Novels",
+              "modelName": "Basic",
+              "fields": {
+                "Front": "犬",
+                "Back": "dog"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "label": "find_by_deck_and_tag",
+      "request": {
+        "action": "findNotes",
+        "version": 6,
+        "params": {
+          "query": "deck:Mining::Novels tag:animal"
+        }
+      }
+    },
+    {
+      "label": "tags",
+      "request": {
+        "action": "getTags",
+        "version": 6
+      }
+    },
+    {
+      "label": "missing_notetype",
+      "request": {
+        "action": "addNote",
+        "version": 6,
+        "params": {
+          "note": {
+            "deckName": "Default",
+            "modelName": "Nope",
+            "fields": {
+              "Front": "x"
+            }
+          }
+        }
+      }
+    },
+    {
+      "label": "store_media",
+      "request": {
+        "action": "storeMediaFile",
+        "version": 6,
+        "params": {
+          "filename": "_fuzz.mp3",
+          "data": "aGVsbG8="
+        }
+      }
+    },
+    {
+      "label": "retrieve_media",
+      "request": {
+        "action": "retrieveMediaFile",
+        "version": 6,
+        "params": {
+          "filename": "_fuzz.mp3"
+        }
+      }
+    },
+    {
+      "label": "list_media",
+      "request": {
+        "action": "getMediaFilesNames",
+        "version": 6,
+        "params": {
+          "pattern": "*.mp3"
+        }
+      }
+    },
+    {
+      "label": "delete_media",
+      "request": {
+        "action": "deleteMediaFile",
+        "version": 6,
+        "params": {
+          "filename": "_fuzz.mp3"
+        }
+      }
+    },
+    {
+      "label": "retrieve_deleted_media",
+      "request": {
+        "action": "retrieveMediaFile",
+        "version": 6,
+        "params": {
+          "filename": "_fuzz.mp3"
+        }
+      }
+    },
+    {
+      "label": "media_path_traversal",
+      "request": {
+        "action": "storeMediaFile",
+        "version": 6,
+        "params": {
+          "filename": "../evil.mp3",
+          "data": "aGVsbG8="
+        }
+      }
+    },
+    {
+      "label": "multi",
+      "request": {
+        "action": "multi",
+        "version": 6,
+        "params": {
+          "actions": [
+            {
+              "action": "version",
+              "version": 6
+            },
+            {
+              "action": "fooBar",
+              "version": 6
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

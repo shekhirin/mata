@@ -12,12 +12,12 @@ use serde_json::{Value, json};
 use crate::harness::{SuiteResult, guard, mutate_bytes, mutate_json, pass};
 
 const BASE_MS: i64 = 1_700_000_000_000;
-const JSON_MUTATIONS: u64 = 600;
+pub const JSON_MUTATIONS: u64 = 600;
 const BYTE_MUTATIONS: u64 = 300;
 
-const YOMITAN: &str = include_str!("../../../e2e/fixtures/ankiconnect/yomitan_corpus.json");
-const HOSHI: &str = include_str!("../../../e2e/fixtures/ankiconnect/hoshi_reader_corpus.json");
-const EXPECTED: &str = include_str!("../corpus/ankiconnect_expected.json");
+pub const YOMITAN: &str = include_str!("../../../e2e/fixtures/ankiconnect/yomitan_corpus.json");
+pub const HOSHI: &str = include_str!("../../../e2e/fixtures/ankiconnect/hoshi_reader_corpus.json");
+const SCRIPTED: &str = include_str!("../corpus/ankiconnect_script.json");
 
 /// A dispatcher over a fresh collection, provisioned the way `mata-server` provisions a
 /// new AnkiConnect user (stock notetypes). URL media sources are unreachable by design.
@@ -80,7 +80,7 @@ impl World {
     }
 }
 
-fn lapis_model(fields: &[String]) -> Value {
+pub fn lapis_model(fields: &[String]) -> Value {
     json!({
         "action": "createModel",
         "version": 6,
@@ -321,48 +321,9 @@ pub fn hoshi() -> SuiteResult {
     pass(cases + 1, "notes, duplicate scopes, media listing")
 }
 
-/// Mata's expected responses for a scripted session (`corpus/ankiconnect_expected.json`).
-pub fn expected_responses() -> SuiteResult {
-    let corpus: Value =
-        serde_json::from_str(EXPECTED).map_err(|e| format!("expected corpus: {e}"))?;
-    let mut world = World::new(3)?;
-    let steps = corpus["steps"].as_array().ok_or("expected corpus: steps")?;
-    for (idx, step) in steps.iter().enumerate() {
-        let name = step["name"].as_str().unwrap_or("?");
-        let resp = world.call(&step["request"], step["origin"].as_str())?;
-        check_envelope(name, &resp)?;
-        let fail = |why: &str| Err(format!("step {idx} `{name}`: {why}; got {resp:?}"));
-        if let Some(want) = step.get("result")
-            && (resp.error.is_some() || &resp.result != want)
-        {
-            return fail("result");
-        }
-        if let Some(want) = step.get("result_sorted") {
-            let mut have = resp.result.as_array().cloned().unwrap_or_default();
-            have.sort_by_key(|v| v.to_string());
-            let mut want = want.as_array().cloned().unwrap_or_default();
-            want.sort_by_key(|v| v.to_string());
-            if resp.error.is_some() || have != want {
-                return fail("sorted result");
-            }
-        }
-        if let Some(n) = step["result_len"].as_u64()
-            && (resp.error.is_some() || resp.result.as_array().map(Vec::len) != Some(n as usize))
-        {
-            return fail("result length");
-        }
-        if let Some(sub) = step["error_contains"].as_str()
-            && !resp.error.as_deref().is_some_and(|e| e.contains(sub))
-        {
-            return fail("error text");
-        }
-    }
-    pass(steps.len() as u64, "scripted requests")
-}
-
 fn corpus_requests() -> Result<Vec<Value>, String> {
     let yomitan: Value = serde_json::from_str(YOMITAN).map_err(|e| format!("yomitan: {e}"))?;
-    let expected: Value = serde_json::from_str(EXPECTED).map_err(|e| format!("expected: {e}"))?;
+    let scripted: Value = serde_json::from_str(SCRIPTED).map_err(|e| format!("script: {e}"))?;
     let mut out: Vec<Value> = yomitan["steps"]
         .as_array()
         .into_iter()
@@ -371,7 +332,7 @@ fn corpus_requests() -> Result<Vec<Value>, String> {
         .map(|s| json!({"action": s["action"], "version": s["version"], "params": s["params"]}))
         .collect();
     out.extend(
-        expected["steps"]
+        scripted["steps"]
             .as_array()
             .into_iter()
             .flatten()

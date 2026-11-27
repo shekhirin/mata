@@ -1,0 +1,4077 @@
+{
+  "about": "Real AnkiConnect's normalized answers to diff/ankiconnect's script (ids as `id#N` in order of first appearance, `mod` dropped). Regenerate with `mata-fuzz --record` after changing the script or the pins.",
+  "pins": {
+    "anki": "26.9.4",
+    "ankiconnect": {
+      "commit": "f0d96a8ac904c268e3ccde29f107aabfef2d2e4b",
+      "repository": "https://github.com/FooSoft/anki-connect",
+      "sha256": "cc0ba1b0a213b7d021adcf1d88f2c36c41f18ee5962f52d81d93c382a995c61e"
+    }
+  },
+  "steps": [
+    {
+      "label": "create_lapis",
+      "response": {
+        "body": {
+          "error": null,
+          "result": {
+            "css": ".card {\n    font-family: arial;\n    font-size: 20px;\n    line-height: 1.5;\n    text-align: center;\n    color: black;\n    background-color: white;\n}\n",
+            "did": null,
+            "flds": [
+              {
+                "collapsed": false,
+                "description": "",
+                "excludeFromSearch": false,
+                "font": "Arial",
+                "id": "field#0",
+                "name": "Expression",
+                "ord": 0,
+                "plainText": false,
+                "preventDeletion": false,
+                "rtl": false,
+                "size": 20,
+                "sticky": false,
+                "tag": null
+              },
+              {
+                "collapsed": false,
+                "description": "",
+                "excludeFromSearch": false,
+                "font": "Arial",
+                "id": "field#1",
+                "name": "ExpressionReading",
+                "ord": 1,
+                "plainText": false,
+                "preventDeletion": false,
+                "rtl": false,
+                "size": 20,
+                "sticky": false,
+                "tag": null
+              },
+              {
+                "collapsed": false,
+                "description": "",
+                "excludeFromSearch": false,
+                "font": "Arial",
+                "id": "field#2",
+                "name": "ExpressionFurigana",
+                "ord": 2,
+                "plainText": false,
+                "preventDeletion": false,
+                "rtl": false,
+                "size": 20,
+                "sticky": false,
+                "tag": null
+              },
+              {
+                "collapsed": false,
+                "description": "",
+                "excludeFromSearch": false,
+                "font": "Arial",
+                "id": "field#3",
+                "name": "Sentence",
+                "ord": 3,
+                "plainText": false,
+                "preventDeletion": false,
+                "rtl": false,
+                "size": 20,
+                "sticky": false,
+                "tag": null
+              },
+              {
+                "collapsed": false,
+                "description": "",
+                "excludeFromSearch": false,
+                "font": "Arial",
+                "id": "field#4",
+                "name": "SentenceAudio",
+                "ord": 4,
+                "plainText": false,
+                "preventDeletion": false,
+                "rtl": false,
+                "size": 20,
+                "sticky": false,
+                "tag": null
+              },
+              {
+                "collapsed": false,
+                "description": "",
+                "excludeFromSearch": false,
+                "font": "Arial",
+                "id": "field#5",
+                "name": "WordAudio",
+                "ord": 5,
+                "plainText": false,
+                "preventDeletion": false,
+                "rtl": false,
+                "size": 20,
+                "sticky": false,
+                "tag": null
+              },
+              {
+                "collapsed": false,
+                "description": "",
+                "excludeFromSearch": false,
+                "font": "Arial",
+                "id": "field#6",
+                "name": "Picture",
+                "ord": 6,
+                "plainText": false,
+                "preventDeletion": false,
+                "rtl": false,
+                "size": 20,
+                "sticky": false,
+                "tag": null
+              },
+              {
+                "collapsed": false,
+                "description": "",
+                "excludeFromSearch": false,
+                "font": "Arial",
+                "id": "field#7",
+                "name": "Glossary",
+                "ord": 7,
+                "plainText": false,
+                "preventDeletion": false,
+                "rtl": false,
+                "size": 20,
+                "sticky": false,
+                "tag": null
+              }
+            ],
+            "id": "model#0",
+            "latexPost": "\\end{document}",
+            "latexPre": "\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n",
+            "latexsvg": false,
+            "name": "Lapis",
+            "originalStockKind": 1,
+            "req": [
+              [
+                0,
+                "any",
+                [
+                  0
+                ]
+              ]
+            ],
+            "sortf": 0,
+            "tmpls": [
+              {
+                "afmt": "{{FrontSide}}<hr>{{Glossary}}",
+                "bafmt": "",
+                "bfont": "",
+                "bqfmt": "",
+                "bsize": 0,
+                "did": null,
+                "id": "template#0",
+                "name": "Mining",
+                "ord": 0,
+                "qfmt": "{{Expression}}"
+              }
+            ],
+            "type": 0,
+            "usn": -1
+          }
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "preflight_pna",
+      "response": {
+        "headers": {
+          "access-control-allow-origin": "chrome-extension://yomitan-e2e-test-origin",
+          "access-control-allow-private-network": "true"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "check_version",
+      "response": {
+        "body": {
+          "error": null,
+          "result": 6
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "request_permission",
+      "response": {
+        "body": {
+          "error": null,
+          "result": {
+            "permission": "granted",
+            "requireApikey": false,
+            "version": 6
+          }
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "create_mining_deck",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "deck#0"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "list_decks",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Default",
+            "Japanese",
+            "Japanese::YomitanMining"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "list_models",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Basic",
+            "Basic (and reversed card)",
+            "Basic (optional reversed card)",
+            "Basic (type in the answer)",
+            "Cloze",
+            "Image Occlusion",
+            "Lapis"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "get_lapis_fields",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Expression",
+            "ExpressionReading",
+            "ExpressionFurigana",
+            "Sentence",
+            "SentenceAudio",
+            "WordAudio",
+            "Picture",
+            "Glossary"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "preflight_can_add_detail",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            {
+              "canAdd": true
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "multi_mine_note_with_media",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            {
+              "error": null,
+              "result": "_yomitan_skip_placeholder.mp3"
+            },
+            {
+              "error": null,
+              "result": "note#0"
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "duplicate_rejected_second_pass",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "query_notes_info",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "note#0"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "gui_browse_query",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "card#0"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_deck_Japanese::Reading",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "deck#1"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_deck_Japanese::Reading::Novels",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "deck#2"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_add_0",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "note#1"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_info_0",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            {
+              "cards": [
+                "card#1"
+              ],
+              "fields": {
+                "Expression": {
+                  "order": 0,
+                  "value": "木漏れ日"
+                },
+                "ExpressionFurigana": {
+                  "order": 2,
+                  "value": "木[こ]漏[も]れ 日[び]"
+                },
+                "ExpressionReading": {
+                  "order": 1,
+                  "value": "こもれび"
+                },
+                "Glossary": {
+                  "order": 7,
+                  "value": "sunlight filtering through trees"
+                },
+                "Picture": {
+                  "order": 6,
+                  "value": "<img src=\"hoshi_cover_01.png\">"
+                },
+                "Sentence": {
+                  "order": 3,
+                  "value": "森の中で木漏れ日を浴びて歩いた。"
+                },
+                "SentenceAudio": {
+                  "order": 4,
+                  "value": ""
+                },
+                "WordAudio": {
+                  "order": 5,
+                  "value": "[sound:hoshi_komorebi.mp3]"
+                }
+              },
+              "modelName": "Lapis",
+              "noteId": "note#1",
+              "profile": "User 1",
+              "tags": [
+                "hoshi-reader",
+                "novel"
+              ]
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_add_1",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "note#2"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_info_1",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            {
+              "cards": [
+                "card#2"
+              ],
+              "fields": {
+                "Expression": {
+                  "order": 0,
+                  "value": "雰囲気"
+                },
+                "ExpressionFurigana": {
+                  "order": 2,
+                  "value": "雰[ふん]囲[い]気[き]"
+                },
+                "ExpressionReading": {
+                  "order": 1,
+                  "value": "ふんいき"
+                },
+                "Glossary": {
+                  "order": 7,
+                  "value": "atmosphere; mood"
+                },
+                "Picture": {
+                  "order": 6,
+                  "value": "<img src=\"hoshi_cover_02.png\">"
+                },
+                "Sentence": {
+                  "order": 3,
+                  "value": "この店は落ち着いた雰囲気がある。"
+                },
+                "SentenceAudio": {
+                  "order": 4,
+                  "value": ""
+                },
+                "WordAudio": {
+                  "order": 5,
+                  "value": "[sound:hoshi_funiki.mp3]"
+                }
+              },
+              "modelName": "Lapis",
+              "noteId": "note#2",
+              "profile": "User 1",
+              "tags": [
+                "hoshi-reader",
+                "novel"
+              ]
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_dup_0",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            false
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_dup_1",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            true
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "hoshi_media",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "hoshi_cover_01.png",
+            "hoshi_cover_02.png",
+            "hoshi_funiki.mp3",
+            "hoshi_komorebi.mp3"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "version_v6",
+      "response": {
+        "body": {
+          "error": null,
+          "result": 6
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "version_v5_answers_6",
+      "response": {
+        "body": {
+          "error": null,
+          "result": 6
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "fresh_deck_list",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Default",
+            "Japanese",
+            "Japanese::Reading",
+            "Japanese::Reading::Novels",
+            "Japanese::YomitanMining"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "stock_notetypes",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Basic",
+            "Basic (and reversed card)",
+            "Basic (optional reversed card)",
+            "Basic (type in the answer)",
+            "Cloze",
+            "Image Occlusion",
+            "Lapis"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "basic_fields",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Front",
+            "Back"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "cloze_fields",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Text",
+            "Back Extra"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "nested_deck",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "deck#3"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "deck_list_after_nesting",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Default",
+            "Japanese",
+            "Japanese::Reading",
+            "Japanese::Reading::Novels",
+            "Japanese::YomitanMining",
+            "Mining",
+            "Mining::Novels"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "unknown_action",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "unsupported_version",
+      "response": {
+        "body": {
+          "error": null,
+          "result": 6
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "params_must_be_an_object",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "add_note",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "note#3"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "duplicate_rejected",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "can_add_batch",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            false,
+            true
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "find_by_deck_and_tag",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "note#3"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "tags",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "animal",
+            "hoshi-reader",
+            "jlpt_n5",
+            "novel",
+            "yomitan"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "missing_notetype",
+      "response": {
+        "body": {
+          "error": "model was not found: Nope",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "store_media",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "_fuzz.mp3"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "retrieve_media",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "aGVsbG8="
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "list_media",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "_fuzz.mp3",
+            "_yomitan_skip_placeholder.mp3",
+            "hoshi_funiki.mp3",
+            "hoshi_komorebi.mp3",
+            "yomitan_toshokan.mp3"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "delete_media",
+      "response": {
+        "body": {
+          "error": null,
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "retrieve_deleted_media",
+      "response": {
+        "body": {
+          "error": null,
+          "result": false
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "media_path_traversal",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "evil.mp3"
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "multi",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            {
+              "error": null,
+              "result": 6
+            },
+            {
+              "error": "unsupported action",
+              "result": null
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_0",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_1",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_2",
+      "response": {
+        "body": {
+          "error": null,
+          "result": {
+            "permission": "granted",
+            "requireApikey": false,
+            "version": 6
+          }
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_3",
+      "response": {
+        "body": {
+          "error": "{'name': {}} is not valid under any of the given schemas",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_4",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_5",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_6",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.modelFieldNames() missing 1 required positional argument: 'modelName'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_7",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.canAddNotesWithErrorDetail() missing 1 required positional argument: 'notes'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_8",
+      "response": {
+        "body": {
+          "error": "['multi'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['multi']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_9",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_10",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'query': 'deck:Japanese::YomitanMining tag:yomitan'},\n     'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_11",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_12",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_13",
+      "response": {
+        "body": {
+          "error": "{} is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    {}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_14",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_15",
+      "response": {
+        "body": {
+          "error": "Expected a positive signed 64-bit decimal ID.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_16",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_17",
+      "response": {
+        "body": {
+          "error": "Must provide either \"notes\" or a \"query\"",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_18",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_19",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_20",
+      "response": {
+        "body": {
+          "error": "None is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    None",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_21",
+      "response": {
+        "body": {
+          "error": "['version'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['version']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_22",
+      "response": {
+        "body": {
+          "error": "3909773903355467854 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    3909773903355467854",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_23",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_24",
+      "response": {
+        "body": {
+          "error": "-4001894964726458290 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    -4001894964726458290",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_25",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_26",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_27",
+      "response": {
+        "body": {
+          "error": "{'name': {}} is not valid under any of the given schemas",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_28",
+      "response": {
+        "body": [
+          "Default",
+          "Japanese",
+          "Japanese::Reading",
+          "Japanese::Reading::Novels",
+          "Japanese::YomitanMining",
+          "Mining",
+          "Mining::Novels"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_29",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_30",
+      "response": {
+        "body": {
+          "error": "['version'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['version']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_31",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_32",
+      "response": {
+        "body": {
+          "error": "bad argument type for built-in operation",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_33",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_34",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'notes': [{'deckName': 'Mining::Novels',\n                           'fields': {'Back': 'x', 'Front': '猫'},\n                           'modelName': 'Basic'},\n                          {'deckName': 'Mining::Novels',\n                           'fields': {'Back': 'dog', 'Front': '犬'},\n                           'modelName': 'Basic'}]},\n     'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_35",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "note#3",
+            "note#0",
+            "note#1",
+            "note#2"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_36",
+      "response": {
+        "body": {
+          "error": "['getTags'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['getTags']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_37",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_38",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'data': 'aGVsbG8=', 'filename': '_fuzz.mp3'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_39",
+      "response": {
+        "body": {
+          "error": "1.5e+300 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    1.5e+300",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_40",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'pattern': '*.mp3'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_41",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'filename': '_fuzz.mp3'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_42",
+      "response": {
+        "body": {
+          "error": "['retrieveMediaFile'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['retrieveMediaFile']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_43",
+      "response": {
+        "body": {
+          "error": "False is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    False",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_44",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_45",
+      "response": {
+        "body": {
+          "error": "Model name already exists",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_46",
+      "response": {
+        "body": {
+          "error": "9223372036854775807 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    9223372036854775807",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_47",
+      "response": {
+        "body": {
+          "error": "9223372036854775807 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    9223372036854775807",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_48",
+      "response": {
+        "body": {
+          "error": "{} is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    {}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_49",
+      "response": {
+        "body": {
+          "error": "None is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    None",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_50",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Basic",
+            "Basic (and reversed card)",
+            "Basic (optional reversed card)",
+            "Basic (type in the answer)",
+            "Cloze",
+            "Image Occlusion",
+            "Lapis"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_51",
+      "response": {
+        "body": {
+          "error": "{'noteType': {'name': {}}} is not valid under any of the given schemas",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_52",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_53",
+      "response": {
+        "body": {
+          "error": "['multi'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['multi']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_54",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_55",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_56",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_57",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_58",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_59",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_60",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_61",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_62",
+      "response": {
+        "body": [
+          {
+            "cards": [
+              "card#2"
+            ],
+            "fields": {
+              "Expression": {
+                "order": 0,
+                "value": "雰囲気"
+              },
+              "ExpressionFurigana": {
+                "order": 2,
+                "value": "雰[ふん]囲[い]気[き]"
+              },
+              "ExpressionReading": {
+                "order": 1,
+                "value": "ふんいき"
+              },
+              "Glossary": {
+                "order": 7,
+                "value": "atmosphere; mood"
+              },
+              "Picture": {
+                "order": 6,
+                "value": "<img src=\"hoshi_cover_02.png\">"
+              },
+              "Sentence": {
+                "order": 3,
+                "value": "この店は落ち着いた雰囲気がある。"
+              },
+              "SentenceAudio": {
+                "order": 4,
+                "value": ""
+              },
+              "WordAudio": {
+                "order": 5,
+                "value": "[sound:hoshi_funiki.mp3]"
+              }
+            },
+            "modelName": "Lapis",
+            "noteId": "note#2",
+            "profile": "User 1",
+            "tags": [
+              "hoshi-reader",
+              "novel"
+            ]
+          }
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_63",
+      "response": {
+        "body": {
+          "error": "9223372036854775807 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    9223372036854775807",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_64",
+      "response": {
+        "body": [
+          true
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_65",
+      "response": {
+        "body": [
+          "hoshi_cover_01.png",
+          "hoshi_cover_02.png",
+          "hoshi_funiki.mp3",
+          "hoshi_komorebi.mp3"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_66",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_67",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_68",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_69",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_70",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_71",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_72",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_73",
+      "response": {
+        "body": [
+          "Default",
+          "Japanese",
+          "Japanese::Reading",
+          "Japanese::Reading::Novels",
+          "Japanese::YomitanMining",
+          "Mining",
+          "Mining::Novels"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_74",
+      "response": {
+        "body": {
+          "error": "['fooBar'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['fooBar']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_75",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_76",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_77",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_78",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_79",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'notes': [{'deckName': 'Mining::Novels',\n                           'fields': {'Back': 'x', 'Front': '猫'},\n                           'modelName': 'Basic'},\n                          {'deckName': 'Mining::Novels',\n                           'fields': {'Back': 'dog', 'Front': '犬'},\n                           'modelName': 'Basic'}]},\n     'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_80",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_81",
+      "response": {
+        "body": {
+          "error": "1.5e+300 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    1.5e+300",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_82",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_83",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_84",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_85",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_86",
+      "response": {
+        "body": {
+          "error": "{'filename': {}} is not valid under any of the given schemas",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_87",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'filename': '_fuzz.mp3'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_88",
+      "response": {
+        "body": "evil.mp3",
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_89",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_90",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.createModel() missing 3 required positional arguments: 'modelName', 'inOrderFields', and 'cardTemplates'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_91",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_92",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_93",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.createDeck() missing 1 required positional argument: 'deck'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_94",
+      "response": {
+        "body": {
+          "error": "1.5e+300 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    1.5e+300",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_95",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_96",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_97",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_98",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_99",
+      "response": {
+        "body": {
+          "error": "model was not found: \u001f::\u0000<b>x</b>",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_100",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_101",
+      "response": {
+        "body": {
+          "error": null,
+          "result": []
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_102",
+      "response": {
+        "body": {
+          "error": "['createDeck'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['createDeck']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_103",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'deck': 'Japanese::Reading::Novels'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_104",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_105",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'notes': [<id>]}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_106",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_107",
+      "response": {
+        "body": {
+          "error": "Must provide either \"notes\" or a \"query\"",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_108",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_109",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_110",
+      "response": {
+        "body": [
+          "hoshi_cover_01.png",
+          "hoshi_cover_02.png",
+          "hoshi_funiki.mp3",
+          "hoshi_komorebi.mp3"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_111",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_112",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_113",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_114",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_115",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'modelName': 'Basic'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_116",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'modelName': 'Cloze'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_117",
+      "response": {
+        "body": {
+          "error": "['createDeck'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['createDeck']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_118",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_119",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_120",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_121",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_122",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_123",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_124",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_125",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_126",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 6, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_127",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_128",
+      "response": {
+        "body": "_fuzz.mp3",
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_129",
+      "response": {
+        "body": {
+          "error": "expected str, bytes or os.PathLike object, not bool",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_130",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_131",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_132",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_133",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_134",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            {
+              "error": null,
+              "result": 6
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_135",
+      "response": {
+        "body": {
+          "error": "Model name already exists",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_136",
+      "response": {
+        "body": {
+          "error": "['version'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['version']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_137",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_138",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_139",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Default",
+            "Japanese",
+            "Japanese::Reading",
+            "Japanese::Reading::Novels",
+            "Japanese::YomitanMining",
+            "Mining",
+            "Mining::Novels"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_140",
+      "response": {
+        "body": [
+          "Basic",
+          "Basic (and reversed card)",
+          "Basic (optional reversed card)",
+          "Basic (type in the answer)",
+          "Cloze",
+          "Image Occlusion",
+          "Lapis"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_141",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.modelFieldNames() missing 1 required positional argument: 'modelName'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_142",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_143",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            {
+              "error": null,
+              "result": "_yomitan_skip_placeholder.mp3"
+            },
+            {
+              "error": "cannot create note because it is a duplicate",
+              "result": null
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_144",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.addNote() missing 1 required positional argument: 'note'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_145",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_146",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_147",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.createDeck() missing 1 required positional argument: 'deck'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_148",
+      "response": {
+        "body": {
+          "error": "{'name': ['Japanese::Reading::Novels']} is not valid under any of the given schemas",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_149",
+      "response": {
+        "body": {
+          "error": "Model name is required",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_150",
+      "response": {
+        "body": [
+          {
+            "cards": [
+              "card#1"
+            ],
+            "fields": {
+              "Expression": {
+                "order": 0,
+                "value": "木漏れ日"
+              },
+              "ExpressionFurigana": {
+                "order": 2,
+                "value": "木[こ]漏[も]れ 日[び]"
+              },
+              "ExpressionReading": {
+                "order": 1,
+                "value": "こもれび"
+              },
+              "Glossary": {
+                "order": 7,
+                "value": "sunlight filtering through trees"
+              },
+              "Picture": {
+                "order": 6,
+                "value": "<img src=\"hoshi_cover_01.png\">"
+              },
+              "Sentence": {
+                "order": 3,
+                "value": "森の中で木漏れ日を浴びて歩いた。"
+              },
+              "SentenceAudio": {
+                "order": 4,
+                "value": ""
+              },
+              "WordAudio": {
+                "order": 5,
+                "value": "[sound:hoshi_komorebi.mp3]"
+              }
+            },
+            "modelName": "Lapis",
+            "noteId": "note#1",
+            "profile": "User 1",
+            "tags": [
+              "hoshi-reader",
+              "novel"
+            ]
+          }
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_151",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_152",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_153",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_154",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.canAddNotes() missing 1 required positional argument: 'notes'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_155",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_156",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_157",
+      "response": {
+        "body": {
+          "error": "False is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    False",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_158",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Default",
+            "Japanese",
+            "Japanese::Reading",
+            "Japanese::Reading::Novels",
+            "Japanese::YomitanMining",
+            "Mining",
+            "Mining::Novels"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_159",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_160",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'modelName': 'Basic'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_161",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.modelFieldNames() missing 1 required positional argument: 'modelName'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_162",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_163",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_164",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_165",
+      "response": {
+        "body": {
+          "error": "9223372036854775807 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    9223372036854775807",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_166",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_167",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_168",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_169",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            false,
+            false
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_170",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_171",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 6, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_172",
+      "response": {
+        "body": {
+          "error": "'int' object is not iterable",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_173",
+      "response": {
+        "body": {
+          "error": "{} is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    {}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_174",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'filename': '_fuzz.mp3'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_175",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "_fuzz.mp3",
+            "_yomitan_skip_placeholder.mp3",
+            "evil.mp3",
+            "hoshi_cover_01.png",
+            "hoshi_cover_02.png",
+            "hoshi_funiki.mp3",
+            "hoshi_komorebi.mp3",
+            "yomitan_toshokan.mp3",
+            "yomitan_toshokan.png"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_176",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'filename': '_fuzz.mp3'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_177",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_178",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_179",
+      "response": {
+        "body": {
+          "error": "None is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    None",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_180",
+      "response": {
+        "body": {
+          "error": "Model name already exists",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_181",
+      "response": {
+        "body": {
+          "error": null,
+          "result": 6
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_182",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_183",
+      "response": {
+        "body": {
+          "error": "['createDeck'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['createDeck']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_184",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_185",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_186",
+      "response": {
+        "body": {
+          "error": "357266628167250251 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    357266628167250251",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_187",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_188",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            {
+              "error": null,
+              "result": "_yomitan_skip_placeholder.mp3"
+            },
+            {
+              "error": "AnkiConnect.addNote() missing 1 required positional argument: 'note'",
+              "result": null
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_189",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_190",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_191",
+      "response": {
+        "body": {
+          "error": "['guiBrowse'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['guiBrowse']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_192",
+      "response": {
+        "body": {
+          "error": "['createDeck'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['createDeck']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_193",
+      "response": {
+        "body": {
+          "error": "-1 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    -1",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_194",
+      "response": {
+        "body": {
+          "error": "cannot create note because it is a duplicate",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_195",
+      "response": {
+        "body": {
+          "error": "Must provide either \"notes\" or a \"query\"",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_196",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_197",
+      "response": {
+        "body": [
+          {
+            "cards": [
+              "card#2"
+            ],
+            "fields": {
+              "Expression": {
+                "order": 0,
+                "value": "雰囲気"
+              },
+              "ExpressionFurigana": {
+                "order": 2,
+                "value": "雰[ふん]囲[い]気[き]"
+              },
+              "ExpressionReading": {
+                "order": 1,
+                "value": "ふんいき"
+              },
+              "Glossary": {
+                "order": 7,
+                "value": "atmosphere; mood"
+              },
+              "Picture": {
+                "order": 6,
+                "value": "<img src=\"hoshi_cover_02.png\">"
+              },
+              "Sentence": {
+                "order": 3,
+                "value": "この店は落ち着いた雰囲気がある。"
+              },
+              "SentenceAudio": {
+                "order": 4,
+                "value": ""
+              },
+              "WordAudio": {
+                "order": 5,
+                "value": "[sound:hoshi_funiki.mp3]"
+              }
+            },
+            "modelName": "Lapis",
+            "noteId": "note#2",
+            "profile": "User 1",
+            "tags": [
+              "hoshi-reader",
+              "novel"
+            ]
+          }
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_198",
+      "response": {
+        "body": {
+          "error": null,
+          "result": []
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_199",
+      "response": {
+        "body": [
+          true
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_200",
+      "response": {
+        "body": {
+          "error": "None is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    None",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_201",
+      "response": {
+        "body": 6,
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_202",
+      "response": {
+        "body": {
+          "error": "'' should be non-empty\n\nFailed validating 'minLength' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ''",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_203",
+      "response": {
+        "body": [
+          "Default",
+          "Japanese",
+          "Japanese::Reading",
+          "Japanese::Reading::Novels",
+          "Japanese::YomitanMining",
+          "Mining",
+          "Mining::Novels"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_204",
+      "response": {
+        "body": [
+          "Basic",
+          "Basic (and reversed card)",
+          "Basic (optional reversed card)",
+          "Basic (type in the answer)",
+          "Cloze",
+          "Image Occlusion",
+          "Lapis"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_205",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_206",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_207",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_208",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_209",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_210",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_211",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_212",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_213",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_214",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            false,
+            false
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_215",
+      "response": {
+        "body": {
+          "error": null,
+          "result": []
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_216",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_217",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_218",
+      "response": {
+        "body": {
+          "error": "True is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    True",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_219",
+      "response": {
+        "body": {
+          "error": null,
+          "result": "aGVsbG8="
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_220",
+      "response": {
+        "body": [
+          "_fuzz.mp3",
+          "_yomitan_skip_placeholder.mp3",
+          "evil.mp3",
+          "hoshi_funiki.mp3",
+          "hoshi_komorebi.mp3",
+          "yomitan_toshokan.mp3"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_221",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_222",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_223",
+      "response": {
+        "body": {
+          "error": "2454615332150526486 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    2454615332150526486",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_224",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_225",
+      "response": {
+        "body": {
+          "error": "419491032039216182 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    419491032039216182",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_226",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_227",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_228",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_229",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "Default",
+            "Japanese",
+            "Japanese::Reading",
+            "Japanese::Reading::Novels",
+            "Japanese::YomitanMining",
+            "Mining",
+            "Mining::Novels"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_230",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_231",
+      "response": {
+        "body": {
+          "error": "9223372036854775807 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    9223372036854775807",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_232",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_233",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_234",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_235",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_236",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'query': 'deck:Japanese::YomitanMining'}, 'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_237",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_238",
+      "response": {
+        "body": {
+          "error": "{'name': ''} is not valid under any of the given schemas",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_239",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.addNote() missing 1 required positional argument: 'note'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_240",
+      "response": {
+        "body": {
+          "error": "Must provide either \"notes\" or a \"query\"",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_241",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_242",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_243",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_244",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_245",
+      "response": {
+        "body": [
+          "hoshi_cover_01.png",
+          "hoshi_cover_02.png",
+          "hoshi_funiki.mp3",
+          "hoshi_komorebi.mp3"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_246",
+      "response": {
+        "body": {
+          "error": "['version'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['version']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_247",
+      "response": {
+        "body": 6,
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_248",
+      "response": {
+        "body": [
+          "Default",
+          "Japanese",
+          "Japanese::Reading",
+          "Japanese::Reading::Novels",
+          "Japanese::YomitanMining",
+          "Mining",
+          "Mining::Novels"
+        ],
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_249",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_250",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_251",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.modelFieldNames() missing 1 required positional argument: 'modelName'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_252",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_253",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_254",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 6, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_255",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_256",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_257",
+      "response": {
+        "body": {
+          "error": "{} is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    {}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_258",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_259",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_260",
+      "response": {
+        "body": {
+          "error": "['findNotes'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['findNotes']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_261",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_262",
+      "response": {
+        "body": {
+          "error": "{} is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    {}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_263",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_264",
+      "response": {
+        "body": {
+          "error": "{} is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    {}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_265",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_266",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_267",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_268",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_269",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'actions': [{'action': 'version', 'version': 6},\n                            {'action': 'fooBar', 'version': 6}]},\n     'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_270",
+      "response": {
+        "body": {
+          "error": "bad argument type for built-in operation",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_271",
+      "response": {
+        "body": {
+          "error": "9223372036854775807 is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    9223372036854775807",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_272",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_273",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.createDeck() missing 1 required positional argument: 'deck'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_274",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_275",
+      "response": {
+        "body": {
+          "error": "unsupported action",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_276",
+      "response": {
+        "body": {
+          "error": "['modelFieldNames'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['modelFieldNames']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_277",
+      "response": {
+        "body": {
+          "error": null,
+          "result": []
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_278",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.multi() missing 1 required positional argument: 'actions'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_279",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'version': 4, 'params': {}}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_280",
+      "response": {
+        "body": {
+          "error": "'action' is a required property\n\nFailed validating 'required' in schema:\n    {'type': 'object',\n     'properties': {'action': {'type': 'string', 'minLength': 1},\n                    'version': {'type': 'integer'},\n                    'params': {'type': 'object'}},\n     'required': ['action']}\n\nOn instance:\n    {'params': {'query': 'deck:Japanese::YomitanMining tag:yomitan'},\n     'version': 6}",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_281",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_282",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_283",
+      "response": {
+        "body": {
+          "error": "params must be an object.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_284",
+      "response": {
+        "body": {
+          "error": "False is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    False",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_285",
+      "response": {
+        "body": {
+          "error": "['notesInfo'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['notesInfo']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_286",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.addNote() missing 1 required positional argument: 'note'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_287",
+      "response": {
+        "body": {
+          "error": "Expected a positive signed 64-bit decimal ID.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_288",
+      "response": {
+        "body": {
+          "error": null,
+          "result": []
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_289",
+      "response": {
+        "body": {
+          "error": "version must be an integer.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_290",
+      "response": {
+        "body": {
+          "error": null,
+          "result": [
+            "_fuzz.mp3",
+            "_yomitan_skip_placeholder.mp3",
+            "evil.mp3",
+            "hoshi_cover_01.png",
+            "hoshi_cover_02.png",
+            "hoshi_funiki.mp3",
+            "hoshi_komorebi.mp3",
+            "yomitan_toshokan.mp3",
+            "yomitan_toshokan.png"
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_291",
+      "response": {
+        "body": {
+          "error": "['version'] is not of type 'string'\n\nFailed validating 'type' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ['version']",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_292",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_293",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_294",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_295",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_296",
+      "response": {
+        "body": {
+          "error": "'' should be non-empty\n\nFailed validating 'minLength' in schema['properties']['action']:\n    {'type': 'string', 'minLength': 1}\n\nOn instance['action']:\n    ''",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_297",
+      "response": {
+        "body": {
+          "error": "AnkiConnect.createDeck() missing 1 required positional argument: 'deck'",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_298",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    },
+    {
+      "label": "mutation_299",
+      "response": {
+        "body": {
+          "error": "Legacy requests must be objects.",
+          "result": null
+        },
+        "status": 200
+      }
+    }
+  ]
+}

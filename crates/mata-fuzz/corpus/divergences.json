@@ -1,0 +1,4 @@
+{
+  "about": "Deliberate differences from upstream Anki/AnkiConnect, per differential suite. `pattern` matches whole failure lines (`*` = any run of characters) in the listed `suites`; every entry needs a `why` and must still match something in each suite.",
+  "divergences": []
+}
