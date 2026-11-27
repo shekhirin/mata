@@ -65,36 +65,59 @@ public struct FuriganaText: View {
     }
 
     public var body: some View {
+        let hasReadings = cells.contains { $0.reading != nil }
         FlowLayout(spacing: 0, lineSpacing: Spacing.xs) {
             ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
-                VStack(spacing: 0) {
-                    Text(cell.reading ?? " ")
-                        .font(TypeScale.furigana)
-                        .foregroundStyle(theme.palette.secondaryText)
-                        .opacity(cell.reading == nil || cell.hidden ? 0 : 1)
-                    Text(cell.base)
-                        .font(font)
-                        .fontWeight(cell.emphasized ? .bold : nil)
-                        .foregroundStyle(cell.emphasized ? theme.palette.accent : theme.palette.text)
-                        .opacity(cell.hidden ? 0 : 1)
-                        .overlay(alignment: .bottom) {
-                            if cell.hidden {
-                                Rectangle().fill(theme.palette.accent).frame(height: 2)
-                            }
-                        }
+                if let reading = cell.reading {
+                    RubyLayout(overhangLeading: cell.overhangLeading, overhangTrailing: cell.overhangTrailing) {
+                        Text(reading)
+                            .font(TypeScale.furigana)
+                            .foregroundStyle(theme.palette.secondaryText)
+                            .fixedSize()
+                            .opacity(cell.hidden ? 0 : 1)
+                        base(cell)
+                    }
+                } else if hasReadings {
+                    VStack(spacing: 0) {
+                        // Keeps lines without readings as tall as lines with them.
+                        Text(" ").font(TypeScale.furigana).hidden()
+                        base(cell)
+                    }
+                } else {
+                    base(cell)
                 }
             }
         }
     }
 
-    struct Cell {
+    private func base(_ cell: Cell) -> some View {
+        Text(cell.base)
+            .font(font)
+            .fontWeight(cell.emphasized ? .bold : nil)
+            .foregroundStyle(cell.emphasized ? theme.palette.accent : theme.palette.text)
+            .opacity(cell.hidden ? 0 : 1)
+            .overlay(alignment: .bottom) {
+                if cell.hidden {
+                    Rectangle().fill(theme.palette.accent).frame(height: 2)
+                }
+            }
+    }
+
+    struct Cell: Equatable {
         var base: String
         var reading: String?
         var emphasized: Bool
         var hidden: Bool
+        var overhangLeading = false
+        var overhangTrailing = false
     }
 
     static func cells(_ inlines: [RichInline], hideEmphasis: Bool) -> [Cell] {
+        RubyText.placeOverhangs(RubyText.attachClosingPunctuation(
+            RubyText.mergeCompounds(rawCells(inlines, hideEmphasis: hideEmphasis))))
+    }
+
+    private static func rawCells(_ inlines: [RichInline], hideEmphasis: Bool) -> [Cell] {
         inlines.flatMap { inline -> [Cell] in
             func chars(_ text: String, _ style: RichStyle) -> [Cell] {
                 let emphasized = style.contains(.emphasis) || style.contains(.bold)
@@ -108,12 +131,121 @@ public struct FuriganaText: View {
             case .ruby(let base, let reading, let style):
                 let emphasized = style.contains(.emphasis) || style.contains(.bold)
                 return [Cell(base: base, reading: reading, emphasized: emphasized, hidden: hideEmphasis && emphasized)]
-            case .link(let label, _), .chip(let label):
+            case .link(let label, _), .chip(let label), .symbol(let label, _):
                 return chars(label, [])
             case .lineBreak:
                 return []
             }
         }
+    }
+}
+
+// MARK: - Ruby
+
+/// WebKit-like ruby placement shared by furigana sentences and rich definitions.
+enum RubyText {
+    /// Consecutive annotated runs become one compound (頂[ちょう]上[じょう] → 頂上/ちょうじょう)
+    /// so the reading spreads over the whole word instead of pushing each kanji apart.
+    static func mergeCompounds(_ cells: [FuriganaText.Cell]) -> [FuriganaText.Cell] {
+        var out: [FuriganaText.Cell] = []
+        for cell in cells {
+            if let reading = cell.reading, let last = out.last, let lastReading = last.reading,
+               last.emphasized == cell.emphasized, last.hidden == cell.hidden {
+                out[out.count - 1].base += cell.base
+                out[out.count - 1].reading = lastReading + reading
+            } else {
+                out.append(cell)
+            }
+        }
+        return out
+    }
+
+    /// Characters a line may not start with (JIS X 4051 kinsoku): they stay with the
+    /// character before them instead of wrapping alone.
+    static func isLineStartProhibited(_ text: String) -> Bool {
+        guard text.count == 1, let scalar = text.unicodeScalars.first else { return false }
+        return "。、，．・：；？！」』）〕］｝〉》】ゝゞーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ…‥,.!?:;)]}".unicodeScalars.contains(scalar)
+    }
+
+    static func attachClosingPunctuation(_ cells: [FuriganaText.Cell]) -> [FuriganaText.Cell] {
+        var out: [FuriganaText.Cell] = []
+        for cell in cells {
+            if cell.reading == nil, isLineStartProhibited(cell.base), let last = out.last,
+               last.reading == nil, last.emphasized == cell.emphasized, last.hidden == cell.hidden {
+                out[out.count - 1].base += cell.base
+            } else {
+                out.append(cell)
+            }
+        }
+        return out
+    }
+
+    static func placeOverhangs(_ cells: [FuriganaText.Cell]) -> [FuriganaText.Cell] {
+        var out = cells
+        for index in out.indices where out[index].reading != nil {
+            out[index].overhangLeading = index > 0 && acceptsOverhang(out[index - 1].reading, out[index - 1].base)
+            out[index].overhangTrailing = index + 1 < out.count
+                && acceptsOverhang(out[index + 1].reading, out[index + 1].base)
+        }
+        return out
+    }
+
+    /// Readings may overhang a neighbouring kana or punctuation mark that has no reading
+    /// of its own (as in JIS X 4051 / WebKit), never kanji, whose own reading is ambiguous.
+    static func acceptsOverhang(_ reading: String?, _ base: String) -> Bool {
+        // A kana with punctuation attached (e.g. "た。") still takes an overhang.
+        guard reading == nil, let first = base.first, base.count <= 2 else { return false }
+        let base = String(first)
+        return base.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x3000...0x303F, 0x3040...0x309F, 0x30A0...0x30FF, 0xFF00...0xFFEF: true
+            default: false
+            }
+        }
+    }
+}
+
+/// Lays out a reading (first subview) over its base (second). A reading wider than its
+/// base overhangs neighbours that allow it by up to half a base character on each side
+/// before the base is spaced out.
+struct RubyLayout: Layout {
+    var overhangLeading: Bool
+    var overhangTrailing: Bool
+
+    struct Geometry: Equatable {
+        var width: CGFloat
+        var baseX: CGFloat
+        var readingX: CGFloat
+    }
+
+    static func geometry(base: CGSize, reading: CGSize, leading: Bool, trailing: Bool) -> Geometry {
+        // Half an em of the base font; its line height is a little over one em.
+        let allowance = base.height * 0.4
+        let left = leading ? allowance : 0
+        let right = trailing ? allowance : 0
+        let width = max(base.width, reading.width - left - right)
+        let baseX = (width - base.width) / 2
+        var readingX = baseX + (base.width - reading.width) / 2
+        readingX = max(readingX, -left)
+        readingX = min(readingX, width + right - reading.width)
+        return Geometry(width: width, baseX: baseX, readingX: readingX)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
+        let reading = subviews[0].sizeThatFits(.unspecified)
+        let base = subviews[1].sizeThatFits(.unspecified)
+        let g = Self.geometry(base: base, reading: reading, leading: overhangLeading, trailing: overhangTrailing)
+        return CGSize(width: g.width, height: reading.height + base.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let reading = subviews[0].sizeThatFits(.unspecified)
+        let base = subviews[1].sizeThatFits(.unspecified)
+        let g = Self.geometry(base: base, reading: reading, leading: overhangLeading, trailing: overhangTrailing)
+        subviews[0].place(at: CGPoint(x: bounds.minX + g.readingX, y: bounds.minY), proposal: .unspecified)
+        subviews[1].place(at: CGPoint(x: bounds.minX + g.baseX, y: bounds.minY + reading.height), proposal: .unspecified)
     }
 }
 
@@ -129,19 +261,29 @@ struct FlowLayout: Layout {
     /// Lines start at the leading edge instead of being centred (prose such as definitions).
     var leading: Bool = false
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let lines = arrange(width: proposal.width ?? .infinity, subviews: subviews)
+    /// Subview sizes, measured once per layout pass instead of on every arrange: card
+    /// sentences and glossaries hold hundreds of per-character cells.
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func updateCache(_ cache: inout [CGSize], subviews: Subviews) {
+        cache = makeCache(subviews: subviews)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        let lines = arrange(width: proposal.width ?? .infinity, subviews: subviews, sizes: cache)
         let width = lines.map(\.width).max() ?? 0
         let height = lines.map(\.height).reduce(0, +) + lineSpacing * CGFloat(max(0, lines.count - 1))
         return CGSize(width: width, height: height)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
         var y = bounds.minY
-        for line in arrange(width: bounds.width, subviews: subviews) {
+        for line in arrange(width: bounds.width, subviews: subviews, sizes: cache) {
             var x = leading ? bounds.minX : bounds.minX + (bounds.width - line.width) / 2
             for index in line.indices {
-                let size = subviews[index].sizeThatFits(.unspecified)
+                let size = cache[index]
                 subviews[index].place(at: CGPoint(x: x, y: y + line.height - size.height), proposal: .unspecified)
                 x += size.width + spacing
             }
@@ -155,7 +297,7 @@ struct FlowLayout: Layout {
         var height: CGFloat = 0
     }
 
-    private func arrange(width: CGFloat, subviews: Subviews) -> [Line] {
+    private func arrange(width: CGFloat, subviews: Subviews, sizes: [CGSize]) -> [Line] {
         var lines: [Line] = []
         var current = Line()
         for index in subviews.indices {
@@ -164,7 +306,7 @@ struct FlowLayout: Layout {
                 current = Line()
                 continue
             }
-            let size = subviews[index].sizeThatFits(.unspecified)
+            let size = sizes[index]
             let needed = current.indices.isEmpty ? size.width : current.width + spacing + size.width
             if needed > width, !current.indices.isEmpty {
                 lines.append(current)

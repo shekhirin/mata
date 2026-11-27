@@ -52,7 +52,10 @@ public struct LapisFields: Sendable, Hashable {
     public var picture: Int?
     public var definitionPicture: Int?
     public var pitchPosition: Int?
+    /// Per-dictionary frequency list (`<ul><li>JPDB: 1234</li>…`).
     public var frequency: Int?
+    /// Lapis' single sortable rank ("FreqSort"), shown as the card's frequency badge.
+    public var frequencySort: Int?
     public var miscInfo: Int?
     public var isSentenceCard: Int?
     public var isClickCard: Int?
@@ -199,7 +202,8 @@ struct FieldRoles {
             picture: self["picture"],
             definitionPicture: self["definitionpicture"],
             pitchPosition: self["pitchposition"],
-            frequency: first("frequency", "freqsort"),
+            frequency: self["frequency"],
+            frequencySort: self["freqsort"],
             miscInfo: self["miscinfo"],
             isSentenceCard: self["issentencecard"],
             isClickCard: self["isclickcard"],
@@ -235,5 +239,43 @@ public enum LapisCardStyle: Sendable, Hashable {
         } else {
             self = .word
         }
+    }
+}
+
+/// What a Lapis card's frequency badge shows: one rank up front, every dictionary's
+/// value on request.
+public struct LapisFrequency: Sendable, Hashable {
+    /// Lapis writes this rank into FreqSort when no dictionary knows the word.
+    static let unknownRank = "9999999"
+
+    public var rank: String
+    public var entries: [String]
+
+    public init?(fields: LapisFields, values: [String]) {
+        func value(_ index: Int?) -> String? {
+            guard let index, index < values.count else { return nil }
+            return values[index]
+        }
+        let entries = value(fields.frequency).map(RichHTML.listItems) ?? []
+        let sorted = value(fields.frequencySort).map(RichHTML.plainText)?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        let rank: String
+        if !sorted.isEmpty, sorted.contains(where: \.isNumber) {
+            guard sorted != Self.unknownRank else { return nil }
+            rank = sorted
+        } else if let first = entries.first, let number = Self.firstNumber(in: first) {
+            rank = number
+        } else {
+            return nil
+        }
+        self.rank = rank
+        self.entries = entries
+    }
+
+    /// "JPDBv2㋕: 1234" → "1234": the value after the dictionary name.
+    static func firstNumber(in entry: String) -> String? {
+        let value = entry.split(separator: ":", maxSplits: 1).last.map(String.init) ?? entry
+        let digits = value.drop { !$0.isNumber }.prefix { $0.isNumber }
+        return digits.isEmpty ? nil : String(digits)
     }
 }

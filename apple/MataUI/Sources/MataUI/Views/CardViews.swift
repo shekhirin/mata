@@ -169,9 +169,15 @@ struct LapisCardView: View {
 
     var body: some View {
         VStack(spacing: Spacing.l) {
+            if let frequency = LapisFrequency(fields: fields, values: card.fields) {
+                HStack {
+                    Spacer()
+                    FrequencyBadge(frequency: frequency)
+                }
+                .padding(.bottom, -Spacing.m)
+            }
             front
             if side == .answer {
-                Divider().overlay(theme.palette.divider)
                 back
             }
         }
@@ -220,7 +226,9 @@ struct LapisCardView: View {
     }
 
     @ViewBuilder private var back: some View {
-        VStack(alignment: .leading, spacing: Spacing.m) {
+        // Header: the word's pronunciation, then the sentence it was mined from — the
+        // context comes before the dictionary, as in Lapis.
+        VStack(spacing: Spacing.m) {
             HStack(alignment: .center, spacing: Spacing.m) {
                 // Styles whose front hid the headword reveal it here.
                 if style == .sentence || style == .click || style == .audio {
@@ -231,8 +239,18 @@ struct LapisCardView: View {
                     AudioButton(field: audio)
                 }
             }
-            .frame(maxWidth: .infinity)
+            if style == .word, let sentence = sentenceSource {
+                FuriganaText(sentence)
+            }
+            if let audio = card.value(fields.sentenceAudio) {
+                AudioButton(field: audio)
+            }
+        }
+        .frame(maxWidth: .infinity)
 
+        Divider().overlay(theme.palette.divider)
+
+        VStack(alignment: .leading, spacing: Spacing.m) {
             // Yomitan writes structured glossaries (senses, tags, examples); they render
             // natively. The full glossary is secondary when a main definition exists.
             if let main = card.value(fields.mainDefinition) {
@@ -247,26 +265,18 @@ struct LapisCardView: View {
             ForEach(card.images(fields.definitionPicture), id: \.self) { name in
                 MediaImage(filename: name, client: client).frame(maxHeight: 200)
             }
-            if style == .word, let sentence = sentenceSource {
-                VStack(spacing: Spacing.s) {
-                    FuriganaText(sentence)
-                    if let audio = card.value(fields.sentenceAudio) { AudioButton(field: audio) }
-                }
-                .frame(maxWidth: .infinity)
-            } else if let audio = card.value(fields.sentenceAudio) {
-                AudioButton(field: audio).frame(maxWidth: .infinity)
-            }
             ForEach(card.images(fields.picture), id: \.self) { name in
                 MediaImage(filename: name, client: client).frame(maxHeight: 240)
             }
-            if let frequency = card.value(fields.frequency) {
-                CollapsibleSection("Frequency", expanded: false) {
-                    RichHTMLView(frequency, font: TypeScale.caption, client: client)
-                }
-            }
             if let misc = card.value(fields.miscInfo) {
-                RichHTMLView(misc, font: .footnote, client: client)
-                    .foregroundStyle(theme.palette.secondaryText)
+                // Where the word was mined (a book, show or site), as a quiet footer.
+                Label {
+                    RichHTMLView(misc, font: .footnote, client: client)
+                } icon: {
+                    Image(systemName: "book.closed").font(.footnote)
+                }
+                .foregroundStyle(theme.palette.secondaryText)
+                .padding(.top, Spacing.s)
             }
         }
     }
@@ -279,6 +289,45 @@ struct LapisCardView: View {
                     PitchAccentView(accent: accent)
                 }
             }
+        }
+    }
+}
+
+/// A word's frequency rank as a small badge; tapping lists every dictionary's value.
+struct FrequencyBadge: View {
+    var frequency: LapisFrequency
+    @State private var showsEntries = false
+    @Environment(\.mataTheme) private var theme
+
+    var body: some View {
+        Button {
+            showsEntries = true
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "chart.bar.fill").imageScale(.small)
+                Text(frequency.rank).monospacedDigit()
+                if !frequency.entries.isEmpty {
+                    Image(systemName: "chevron.down").imageScale(.small)
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(theme.palette.secondaryText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(theme.palette.secondaryText.opacity(0.1), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(frequency.entries.isEmpty)
+        .accessibilityLabel("Frequency rank \(frequency.rank)")
+        .accessibilityIdentifier("card.frequency")
+        .popover(isPresented: $showsEntries) {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                ForEach(frequency.entries, id: \.self) { entry in
+                    Text(entry).font(.footnote).monospacedDigit()
+                }
+            }
+            .padding(Spacing.m)
+            .presentationCompactAdaptation(.popover)
         }
     }
 }

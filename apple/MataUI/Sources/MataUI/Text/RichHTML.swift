@@ -240,6 +240,8 @@ public enum RichInline: Sendable, Hashable {
     case link(String, url: URL?)
     /// A dictionary tag such as "5-dan" or "transitive".
     case chip(String)
+    /// A marker glyph with its meaning, e.g. Jitendex's "△" for "high priority form".
+    case symbol(String, label: String)
     case lineBreak
 
     var hasRuby: Bool {
@@ -277,27 +279,51 @@ public enum RichHTML {
         "button", "select", "textarea", "svg", "math", "details", "summary",
     ]
 
+    // SwiftUI rebuilds card views (and so these conversions) on every state change; a
+    // long Yomitan glossary re-parsed each time made opening a card visibly slow.
+    private static let representableCache = ConversionCache<Bool>(limit: 2048)
+    private static let blockCache = ConversionCache<[RichBlock]>(limit: 256)
+    private static let inlineCache = ConversionCache<[RichInline]>(limit: 1024)
+
     /// Whether `html` renders natively without losing content.
     public static func isRepresentable(_ html: String) -> Bool {
         guard html.contains("<") else { return true }
-        let nodes = HTMLParser.parse(html)
-        return !nodes.contains { node in
-            unsupportedTags.contains(node.tag ?? "")
-                || !node.descendants(where: { unsupportedTags.contains($0.tag ?? "") }).isEmpty
+        return representableCache.value(html) {
+            !HTMLParser.parse(html).contains { node in
+                unsupportedTags.contains(node.tag ?? "")
+                    || !node.descendants(where: { unsupportedTags.contains($0.tag ?? "") }).isEmpty
+            }
         }
     }
 
     /// Block content of a field such as a Yomitan glossary.
     public static func blocks(_ html: String, bracketFurigana: Bool = false) -> [RichBlock] {
-        var converter = Converter(bracketFurigana: bracketFurigana)
-        return converter.blocks(HTMLParser.parse(html))
+        blockCache.value((bracketFurigana ? "1|" : "0|") + html) {
+            var converter = Converter(bracketFurigana: bracketFurigana)
+            return converter.blocks(HTMLParser.parse(html))
+        }
     }
 
     /// Inline content of a one-line field such as a sentence: `<b>`/`.term` become
     /// emphasis, HTML ruby and (optionally) Anki bracket furigana become ruby.
     public static func inlines(_ html: String, bracketFurigana: Bool = true) -> [RichInline] {
-        var converter = Converter(bracketFurigana: bracketFurigana)
-        return Converter.trim(converter.inlines(HTMLParser.parse(html), style: []))
+        inlineCache.value((bracketFurigana ? "1|" : "0|") + html) {
+            var converter = Converter(bracketFurigana: bracketFurigana)
+            return Converter.trim(converter.inlines(HTMLParser.parse(html), style: []))
+        }
+    }
+
+    /// List items of a field such as Lapis' "Frequency" (`<ul><li>JPDB: 1234</li>…`),
+    /// or its lines when it is not a list.
+    public static func listItems(_ html: String) -> [String] {
+        let nodes = HTMLParser.parse(html)
+        let items = nodes.flatMap { ($0.tag == "li" ? [$0] : []) + $0.descendants(where: { $0.tag == "li" }) }
+        let texts = items.isEmpty
+            ? html.replacingOccurrences(of: "<br>", with: "\n").components(separatedBy: "\n").map(plainText)
+            : items.map(\.textContent)
+        return texts
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .filter { !$0.isEmpty }
     }
 
     /// Plain text of a field, readings dropped.
@@ -317,8 +343,9 @@ private struct Converter {
 
     static func isHidden(_ node: HTMLNode) -> Bool {
         let style = (node.attributes["style"] ?? "").replacingOccurrences(of: " ", with: "").lowercased()
+        // Tatoeba's "[1]" footnotes point at an attribution list Mata does not show.
         return style.contains("display:none") || node.tag == "style" || node.tag == "script"
-            || node.tag == "rp"
+            || node.tag == "rp" || content(node) == "attribution-footnote"
     }
 
     static func content(_ node: HTMLNode) -> String { node.attributes["data-sc-content"] ?? "" }
@@ -337,7 +364,8 @@ private struct Converter {
         guard node.tag == "span" || node.tag == "div" || node.tag == "code" else { return false }
         let content = content(node)
         if content.hasSuffix("-info"), node.attributes["data-sc-code"] != nil { return true }
-        if content == "tag" || (node.attributes["class"] ?? "").split(separator: " ").contains("tag") {
+        if content == "tag" || node.attributes["data-sc-class"] == "tag"
+            || (node.attributes["class"] ?? "").split(separator: " ").contains("tag") {
             return true
         }
         // Older Jitendex: a titled span with a filled background.
@@ -397,7 +425,11 @@ private struct Converter {
         let content = Converter.content(node)
 
         if content == "attribution" {
-            return [.attribution(Converter.trim(inlines(node.children, style: [])))]
+            let parts = inlines(node.children, style: []).filter { inline in
+                if case .link(let label, _) = inline { return !Converter.isFootnoteLabel(label) }
+                return true
+            }
+            return [.attribution(Converter.trim(Converter.dropDanglingSeparators(parts)))]
         }
         if content == "example-sentence" || hasExampleParts(node) {
             if let example = example(node) { return [example] }
@@ -441,11 +473,12 @@ private struct Converter {
             }
             return [.list(markers: markers, items: items.map { blocks($0.children) })]
         case "table":
-            let rows = node.descendants(where: { $0.tag == "tr" }).map { row in
+            var rows = node.descendants(where: { $0.tag == "tr" }).map { row in
                 row.children.filter { $0.tag == "td" || $0.tag == "th" }.map { cell in
-                    RichTableCell(content: Converter.trim(inlines(cell.children, style: [])), isHeader: cell.tag == "th")
+                    RichTableCell(content: tableCell(cell), isHeader: cell.tag == "th")
                 }
             }.filter { !$0.isEmpty }
+            rows = Converter.droppingEmpty(rows)
             return rows.isEmpty ? [] : [.table(rows)]
         default:
             return blocks(node.children)
@@ -484,6 +517,51 @@ private struct Converter {
             sentence: Converter.trim(inlines(a.children, style: [])),
             translation: b.map { Converter.trim(inlines($0.children, style: [])) } ?? []
         )
+    }
+
+    /// A table cell's content. Jitendex marks each spelling/reading combination in its
+    /// "forms" table with a titled glyph (older exports) or an empty titled span styled by
+    /// `data-sc-class` (newer ones); both become a symbol with its meaning.
+    mutating func tableCell(_ cell: HTMLNode) -> [RichInline] {
+        if let marker = FormMarker(cell: cell) {
+            return [.symbol(marker.glyph, label: marker.title)]
+        }
+        return Converter.trim(inlines(cell.children, style: []))
+    }
+
+    static func isFootnoteLabel(_ label: String) -> Bool {
+        let t = label.trimmingCharacters(in: .whitespaces)
+        return t.count >= 3 && t.first == "[" && t.last == "]" && t.dropFirst().dropLast().allSatisfy(\.isNumber)
+    }
+
+    /// "JMdict | Tatoeba [1][2]" loses its footnote links; a separator left with nothing
+    /// after it goes too.
+    static func dropDanglingSeparators(_ inlines: [RichInline]) -> [RichInline] {
+        var out = inlines
+        while let last = out.last, case .text(let text, let style) = last {
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed == "|" {
+                out.removeLast()
+            } else if trimmed.hasSuffix("|") {
+                out[out.count - 1] = .text(String(trimmed.dropLast()), style)
+                break
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
+    /// Removes rows and columns with no content at all (Yomitan pads tables).
+    static func droppingEmpty(_ rows: [[RichTableCell]]) -> [[RichTableCell]] {
+        let nonEmptyRows = rows.filter { $0.contains { !$0.content.isEmpty } }
+        let width = nonEmptyRows.map(\.count).max() ?? 0
+        let keep = (0..<width).filter { column in
+            nonEmptyRows.contains { column < $0.count && !$0[column].content.isEmpty }
+        }
+        // The header row's empty corner cell is part of the grid, not padding.
+        guard keep.count < width else { return nonEmptyRows }
+        return nonEmptyRows.map { row in keep.compactMap { $0 < row.count ? row[$0] : nil } }
     }
 
     // MARK: Inlines
@@ -611,5 +689,65 @@ private struct Converter {
             }
         }
         return out
+    }
+}
+
+/// Jitendex's "forms" table markers.
+struct FormMarker: Equatable {
+    var glyph: String
+    var title: String
+
+    /// Glyphs Jitendex shows for each marker (its stylesheet draws the same ones for the
+    /// newer empty-span export).
+    static let byTitle: [String: String] = [
+        "high priority form": "△",
+        "valid form/reading combination": "◇",
+        "rarely used form": "▽",
+        "irregular form": "✕",
+        "archaic or obsolete reading": "古",
+        "old kanji form (kyūjitai)": "旧",
+        "search-only form": "⌕",
+    ]
+    static let byClass: [String: String] = [
+        "form-pri": "high priority form",
+        "form-valid": "valid form/reading combination",
+        "form-rare": "rarely used form",
+        "form-irr": "irregular form",
+        "form-out": "archaic or obsolete reading",
+        "form-old": "old kanji form (kyūjitai)",
+        "form-search": "search-only form",
+    ]
+
+    init?(cell: HTMLNode) {
+        let titled = ([cell] + cell.descendants(where: { $0.attributes["title"] != nil }))
+            .first { $0.attributes["title"] != nil }
+        let title = titled?.attributes["title"]
+            ?? cell.attributes["data-sc-class"].flatMap { FormMarker.byClass[$0] }
+        guard let title, FormMarker.byTitle[title] != nil || cell.attributes["data-sc-class"]?.hasPrefix("form-") == true
+        else { return nil }
+        let shown = cell.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard shown.count <= 2 else { return nil }
+        self.glyph = shown.isEmpty ? (FormMarker.byTitle[title] ?? "•") : shown
+        self.title = title
+    }
+}
+
+/// Thread-safe memo of conversions keyed by the field HTML.
+final class ConversionCache<Value>: @unchecked Sendable {
+    private final class Box {
+        let value: Value
+        init(_ value: Value) { self.value = value }
+    }
+    private let cache = NSCache<NSString, Box>()
+
+    init(limit: Int) {
+        cache.countLimit = limit
+    }
+
+    func value(_ key: String, _ make: () -> Value) -> Value {
+        if let box = cache.object(forKey: key as NSString) { return box.value }
+        let value = make()
+        cache.setObject(Box(value), forKey: key as NSString)
+        return value
     }
 }

@@ -80,11 +80,12 @@ struct RichBlockView: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
                         ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                            RichInlineText(cell.content, font: TypeScale.caption, leading: true)
+                            let isMarker = cell.content.count == 1 && { if case .symbol = cell.content[0] { true } else { false } }()
+                            RichInlineText(cell.content, font: TypeScale.caption, leading: !isMarker)
                                 .fontWeight(cell.isHeader ? .semibold : nil)
                                 .padding(.horizontal, Spacing.s)
                                 .padding(.vertical, Spacing.xs)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, alignment: isMarker ? .center : .leading)
                                 .overlay(Rectangle().stroke(theme.palette.divider, lineWidth: 0.5))
                         }
                     }
@@ -145,7 +146,7 @@ struct RichInlineText: View {
     private var needsCells: Bool {
         inlines.contains {
             switch $0 {
-            case .ruby, .chip: true
+            case .ruby, .chip, .symbol: true
             default: false
             }
         }
@@ -183,6 +184,8 @@ struct RichInlineText: View {
                 out += part
             case .chip(let label):
                 out += styled(label, .secondary)
+            case .symbol(let glyph, _):
+                out += styled(glyph, .secondary)
             case .lineBreak:
                 out += AttributedString("\n")
             }
@@ -206,28 +209,50 @@ struct RichInlineText: View {
 
     // MARK: Cells
 
-    enum Cell {
+    enum Cell: Equatable {
         case word(String, RichStyle)
-        case ruby(base: String, reading: String, RichStyle)
+        case ruby(base: String, reading: String, RichStyle, overhangLeading: Bool, overhangTrailing: Bool)
         case link(String, URL?)
         case chip(String)
+        case symbol(String, label: String)
         case lineBreak
     }
 
-    private var cells: [Cell] {
+    private var cells: [Cell] { Self.cells(inlines) }
+
+    static func cells(_ inlines: [RichInline]) -> [Cell] {
         var out: [Cell] = []
         for inline in inlines {
             switch inline {
             case .text(let text, let style):
-                out += Self.tokens(text).map { .word($0, style) }
+                out += tokens(text).map { .word($0, style) }
             case .ruby(let base, let reading, let style):
-                out.append(.ruby(base: base, reading: reading, style))
+                // Consecutive readings form one compound, as in `FuriganaText`.
+                if case .ruby(let lastBase, let lastReading, let lastStyle, _, _)? = out.last, lastStyle == style {
+                    out[out.count - 1] = .ruby(base: lastBase + base, reading: lastReading + reading, style,
+                                               overhangLeading: false, overhangTrailing: false)
+                } else {
+                    out.append(.ruby(base: base, reading: reading, style, overhangLeading: false, overhangTrailing: false))
+                }
             case .link(let label, let url):
                 out.append(.link(label, url))
             case .chip(let label):
                 out.append(.chip(label))
+            case .symbol(let glyph, let label):
+                out.append(.symbol(glyph, label: label))
             case .lineBreak:
                 out.append(.lineBreak)
+            }
+        }
+        func acceptsOverhang(_ index: Int) -> Bool {
+            guard out.indices.contains(index), case .word(let text, _) = out[index] else { return false }
+            return RubyText.acceptsOverhang(nil, text)
+        }
+        for index in out.indices {
+            if case .ruby(let base, let reading, let style, _, _) = out[index] {
+                out[index] = .ruby(base: base, reading: reading, style,
+                                   overhangLeading: acceptsOverhang(index - 1),
+                                   overhangTrailing: acceptsOverhang(index + 1))
             }
         }
         return out
@@ -243,6 +268,14 @@ struct RichInlineText: View {
                 if c.isWhitespace {
                     out.append(word)
                     word = ""
+                }
+            } else if RubyText.isLineStartProhibited(String(c)), !word.isEmpty || !out.isEmpty {
+                // "。" and friends never start a line: keep them with what precedes.
+                if !word.isEmpty {
+                    out.append(word + String(c))
+                    word = ""
+                } else {
+                    out[out.count - 1] += String(c)
                 }
             } else {
                 if !word.isEmpty {
@@ -260,8 +293,8 @@ struct RichInlineText: View {
         switch cell {
         case .word(let text, let style):
             Text(styled(text, style)).font(font)
-        case .ruby(let base, let reading, let style):
-            VStack(spacing: 0) {
+        case .ruby(let base, let reading, let style, let leading, let trailing):
+            RubyLayout(overhangLeading: leading, overhangTrailing: trailing) {
                 Text(reading)
                     .font(TypeScale.furigana)
                     .foregroundStyle(theme.palette.secondaryText)
@@ -283,6 +316,12 @@ struct RichInlineText: View {
                 .background(theme.palette.secondaryText.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
                 .padding(.trailing, 4)
                 .padding(.bottom, 2)
+        case .symbol(let glyph, let label):
+            Text(glyph)
+                .font(font)
+                .foregroundStyle(theme.palette.secondaryText)
+                .accessibilityLabel(label)
+                .help(label)
         case .lineBreak:
             Color.clear.frame(width: 0, height: 0).layoutValue(key: FlowLineBreak.self, value: true)
         }
