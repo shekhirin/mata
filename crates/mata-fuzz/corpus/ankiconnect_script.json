@@ -269,6 +269,69 @@
           ]
         }
       }
+    },
+    {
+      "label": "create_model_cloze_template_without_flag",
+      "request": {
+        "action": "createModel",
+        "version": 6,
+        "params": {
+          "modelName": "ClozeNoFlag",
+          "inOrderFields": [
+            "Text",
+            "Extra"
+          ],
+          "cardTemplates": [
+            {
+              "Name": "C",
+              "Front": "{{cloze:Text}}",
+              "Back": "{{cloze:Text}}<br>{{Extra}}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "label": "create_model_cloze_flag",
+      "request": {
+        "action": "createModel",
+        "version": 6,
+        "params": {
+          "modelName": "ClozeFlag",
+          "inOrderFields": [
+            "Text",
+            "Extra"
+          ],
+          "isCloze": true,
+          "cardTemplates": [
+            {
+              "Name": "C",
+              "Front": "{{cloze:Text}}",
+              "Back": "{{cloze:Text}}<br>{{Extra}}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "label": "create_deck_empty_name",
+      "request": {
+        "action": "createDeck",
+        "version": 6,
+        "params": {
+          "deck": ""
+        }
+      }
+    },
+    {
+      "label": "create_deck_blank_name",
+      "request": {
+        "action": "createDeck",
+        "version": 6,
+        "params": {
+          "deck": "  "
+        }
+      }
     }
   ]
 }

@@ -631,6 +631,13 @@ fn handle_create_deck(
     params: Option<&Value>,
 ) -> Result<Value, AnkiConnectError> {
     let deck_name = required_string(params, "deck")?;
+    // Upstream's `decks.create` schema demands a non-empty name (`minLength: 1`); a
+    // whitespace-only one is accepted and normalized like any other.
+    if deck_name.is_empty() {
+        return Err(AnkiConnectError::InvalidRequest(
+            "{'name': ''} is not valid under any of the given schemas".to_string(),
+        ));
+    }
     let deck = col.create_deck(deck_name, clock)?;
     Ok(json!(deck.id))
 }
@@ -717,22 +724,24 @@ fn handle_create_model(
 
     let created = col.create_notetype(&input.model_name, &input.in_order_fields, &specs, clock)?;
 
-    let custom_css = input.css.clone();
-    let force_cloze = input.is_cloze.unwrap_or(false);
-    if custom_css.is_some() || force_cloze {
-        let mut all_changes = extract_changes_since_usn(col, -1)?;
-        if let Some(mut nt_row) = all_changes
-            .notetypes
-            .into_iter()
-            .find(|n| n.id == created.id)
-        {
-            let mut cfg = decode_notetype_config(&nt_row.config)?;
-            if let Some(css) = &custom_css {
-                cfg.css = css.clone();
-            }
-            if force_cloze {
-                cfg.kind = 1;
-            }
+    // Upstream builds every model from Basic: Basic's CSS unless `css` is given, and
+    // cloze only when `isCloze` says so, whatever the templates contain. The core infers
+    // cloze from `{{cloze:}}` templates, so the kind and CSS are set explicitly here.
+    let want_css = input
+        .css
+        .clone()
+        .unwrap_or_else(|| NotetypeConfig::default_preset().css);
+    let want_kind = i32::from(input.is_cloze.unwrap_or(false));
+    let mut all_changes = extract_changes_since_usn(col, -1)?;
+    if let Some(mut nt_row) = all_changes
+        .notetypes
+        .into_iter()
+        .find(|n| n.id == created.id)
+    {
+        let mut cfg = decode_notetype_config(&nt_row.config)?;
+        if cfg.css != want_css || cfg.kind != want_kind {
+            cfg.css = want_css;
+            cfg.kind = want_kind;
             nt_row.config = encode_notetype_config(&cfg);
             all_changes.fields.retain(|f| f.ntid == created.id);
             all_changes.templates.retain(|t| t.ntid == created.id);
@@ -1840,6 +1849,32 @@ mod tests {
         let mut clash = req;
         clash["params"]["cardTemplates"] = json!([{"Front": "{{A}}"}]);
         assert_eq!(error(&w.call(clash)?), "Model name already exists");
+        Ok(())
+    }
+
+    #[test]
+    fn create_model_kind_follows_is_cloze_and_empty_deck_names_fail() -> Result<(), String> {
+        let mut w = World::new()?;
+        let model = |name: &str, cloze: bool| {
+            json!({"action": "createModel", "version": 6, "params": {
+                "modelName": name, "inOrderFields": ["Text"], "isCloze": cloze,
+                "cardTemplates": [{"Front": "{{cloze:Text}}", "Back": "{{cloze:Text}}"}]}})
+        };
+        let plain = w.call(model("NoFlag", false))?;
+        let cloze = w.call(model("Flag", true))?;
+        assert_eq!(plain["result"]["type"], json!(0));
+        assert_eq!(cloze["result"]["type"], json!(1));
+        assert_eq!(plain["result"]["css"], cloze["result"]["css"]);
+        assert!(
+            !plain["result"]["css"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(".cloze")
+        );
+        assert_eq!(
+            error(&w.call(json!({"action": "createDeck", "version": 6, "params": {"deck": ""}}))?),
+            "{'name': ''} is not valid under any of the given schemas"
+        );
         Ok(())
     }
 }

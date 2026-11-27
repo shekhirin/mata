@@ -274,8 +274,12 @@ impl Normalizer {
     /// error text masked, `mod` timestamps dropped.
     pub fn normalize(&mut self, request: &Value, body: &Value) -> Value {
         let action = request["action"].as_str().unwrap_or_default();
-        let Some(m) = body.as_object() else {
-            return self.walk(body, "id", "");
+        // A version <= 4 success is the bare result, which takes the action's id kind.
+        let enveloped = body
+            .as_object()
+            .is_some_and(|m| m.len() == 2 && m.contains_key("result") && m.contains_key("error"));
+        let Some(m) = body.as_object().filter(|_| enveloped) else {
+            return self.walk(body, result_kind(action), "");
         };
         let mut out = Map::new();
         for (k, v) in m {
