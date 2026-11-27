@@ -10,8 +10,12 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
     var fullSyncScript: [SyncProgress] = []
     var syncError: MataCoreError?
     private(set) var fullSyncDirections: [FullSyncDirection] = []
+    private(set) var syncCount = 0
 
-    func sync() -> AsyncThrowingStream<SyncProgress, Error> { play(syncScript, error: syncError) }
+    func sync() -> AsyncThrowingStream<SyncProgress, Error> {
+        syncCount += 1
+        return play(syncScript, error: syncError)
+    }
 
     func fullSync(_ direction: FullSyncDirection) -> AsyncThrowingStream<SyncProgress, Error> {
         fullSyncDirections.append(direction)
@@ -38,6 +42,30 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
     func addTags(noteIDs: [NoteID], tags: [String]) async throws {}
     func removeTags(noteIDs: [NoteID], tags: [String]) async throws {}
     func mediaData(named filename: String) async throws -> Data? { nil }
+}
+
+/// Stands in for UIKit's background task grants: the first `expiringGrants` grants expire
+/// as soon as they begin, as when the user leaves the app right after tapping Sync.
+@MainActor
+final class FakeBackground {
+    var expiringGrants = 0
+    var active = false
+    private(set) var begun = 0
+    private(set) var released = 0
+
+    var execution: BackgroundExecution {
+        BackgroundExecution(
+            begin: { [self] _, onExpiry in
+                begun += 1
+                if expiringGrants > 0 {
+                    expiringGrants -= 1
+                    onExpiry()
+                }
+                return { [self] in released += 1 }
+            },
+            isActive: { [self] in active }
+        )
+    }
 }
 
 @MainActor
@@ -109,5 +137,58 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
         client.syncError = nil
         await sync.sync()
         #expect(sync.phase == .failed("sync ended without a result"))
+    }
+
+    @Test func suspensionPausesAndActivationResumes() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [.connecting]
+        client.syncError = .sync("The network connection was lost.")
+        let background = FakeBackground()
+        background.expiringGrants = 1
+        let sync = SyncCoordinator(client: client, background: background.execution)
+        await sync.sync()
+        #expect(sync.phase == .interrupted)
+        #expect(sync.statusText == "Sync paused in background")
+        #expect(background.released == background.begun)
+
+        client.syncScript = [.connecting, .finished(.synced)]
+        client.syncError = nil
+        await sync.resumeIfInterrupted()
+        #expect(sync.phase == .done(.synced))
+        #expect(client.syncCount == 2)
+
+        // Only an interrupted sync is resumed.
+        await sync.resumeIfInterrupted()
+        #expect(client.syncCount == 2)
+    }
+
+    /// The dropped request may only fail after the app is active again, past the
+    /// activation that would have resumed it.
+    @Test func suspensionNoticedWhileActiveResumesAtOnce() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [.connecting]
+        client.syncError = .sync("The network connection was lost.")
+        let background = FakeBackground()
+        background.expiringGrants = 1
+        background.active = true
+        let sync = SyncCoordinator(client: client, background: background.execution)
+        await sync.sync()
+        // The rerun was not suspended, so its error is a real failure, and it stops there.
+        #expect(sync.phase == .failed("The network connection was lost."))
+        #expect(client.syncCount == 2)
+        #expect(background.begun == 2)
+        #expect(background.released == 2)
+    }
+
+    @Test func errorsWithoutSuspensionStillFail() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [.connecting]
+        client.syncError = .sync("The network connection was lost.")
+        let background = FakeBackground()
+        let sync = SyncCoordinator(client: client, background: background.execution)
+        await sync.sync()
+        #expect(sync.phase == .failed("The network connection was lost."))
+        await sync.resumeIfInterrupted()
+        #expect(client.syncCount == 1)
     }
 }

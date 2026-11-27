@@ -13,6 +13,8 @@ final class SyncCoordinator {
         case needsFullSyncChoice
         case done(SyncOutcome)
         case failed(String)
+        /// iOS suspended the app mid-sync; it reruns when the app is active again.
+        case interrupted
     }
 
     private(set) var phase: Phase = .idle
@@ -21,10 +23,16 @@ final class SyncCoordinator {
     /// the tapped button's action runs; only an explicit cancel or a new sync withdraws it.
     private var fullSyncOffered = false
     private let client: any MataCoreClient
+    private let background: BackgroundExecution
     private let onFinished: @MainActor () async -> Void
 
-    init(client: any MataCoreClient, onFinished: @escaping @MainActor () async -> Void = {}) {
+    init(
+        client: any MataCoreClient,
+        background: BackgroundExecution = .foregroundOnly,
+        onFinished: @escaping @MainActor () async -> Void = {}
+    ) {
         self.client = client
+        self.background = background
         self.onFinished = onFinished
     }
 
@@ -51,6 +59,7 @@ final class SyncCoordinator {
         case .done(.synced): "Synced"
         case .done(.fullSyncRequired): "Full sync required"
         case .failed(let message): "Sync failed: \(message)"
+        case .interrupted: "Sync paused in background"
         }
     }
 
@@ -58,6 +67,14 @@ final class SyncCoordinator {
         guard !isRunning else { return }
         fullSyncOffered = false
         await run(client.sync())
+    }
+
+    /// Reruns a sync that iOS cut off by suspending the app. A rerun is a normal sync even
+    /// after an interrupted full sync: the server then asks for the full sync again rather
+    /// than the earlier choice being applied to a collection that may have changed since.
+    func resumeIfInterrupted() async {
+        guard phase == .interrupted else { return }
+        await sync()
     }
 
     /// Runs the full sync the server asked for; a no-op unless it asked.
@@ -82,6 +99,8 @@ final class SyncCoordinator {
     private func run(_ stream: AsyncThrowingStream<SyncProgress, Error>) async {
         guard !isRunning else { return }
         phase = .running(.connecting)
+        var suspended = false
+        let release = background.begin("Sync") { suspended = true }
         do {
             for try await progress in stream {
                 switch progress {
@@ -99,9 +118,17 @@ final class SyncCoordinator {
                 phase = .failed("sync ended without a result")
             }
         } catch {
-            phase = .failed(Self.describe(error))
+            // After background time expires, suspension drops the sync's sockets; the
+            // resulting error says nothing about the server or the network.
+            phase = suspended ? .interrupted : .failed(Self.describe(error))
         }
+        release()
         await onFinished()
+        // The app may have come back before the dropped request surfaced as an error, so
+        // the activation that would resume it has already passed.
+        if phase == .interrupted, background.isActive() {
+            await sync()
+        }
     }
 
     static func describe(_ error: Error) -> String {

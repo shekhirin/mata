@@ -26,7 +26,9 @@ struct MataApp: App {
                         .task { await app.launch() }
                         .onOpenURL { url in Task { await app.importPackage(at: url) } }
                         .onChange(of: scenePhase) { _, phase in
-                            if phase == .active { Task { await app.refreshTimeZone() } }
+                            guard phase == .active else { return }
+                            Task { await app.refreshTimeZone() }
+                            Task { await app.sync?.resumeIfInterrupted() }
                         }
                 } else {
                     ContentUnavailableView("Mata cannot start", systemImage: "exclamationmark.triangle", description: Text(launchError ?? ""))

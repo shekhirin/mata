@@ -73,7 +73,7 @@ final class AppModel {
         do {
             let client = try await MataCoreFFIClient.open(directory: configuration.collectionDirectory)
             state = .ready(client)
-            sync = SyncCoordinator(client: client) { [weak self] in
+            sync = SyncCoordinator(client: client, background: .application) { [weak self] in
                 await self?.adoptMovedSyncEndpoint()
                 self?.collectionChanged()
             }
