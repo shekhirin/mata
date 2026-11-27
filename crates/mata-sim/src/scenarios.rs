@@ -13,25 +13,129 @@ use mata_core::{
     import_apkg_bytes, mark_synced, render_template, replace_from_sqlite_bytes, verify_schema_v18,
 };
 
-pub fn run_seed_sweep(seed_count: u64) -> Result<(), String> {
-    for seed in 0..seed_count {
-        run_collection_determinism(seed)?;
-        run_template_scenarios(seed)?;
-        run_sidecar_isolation(seed)?;
-        run_apkg_roundtrip_scenario(seed)?;
-        run_review_undo_rwkv_scenario(seed)?;
-        run_search_parity_scenario(seed)?;
-        run_sync_delta_sanity_scenario(seed)?;
-        crate::sync_dst::run_multi_device_sync(seed)?;
-    }
-    Ok(())
+/// A seeded simulation; `name` is the stable handle used by `--scenario` and replay lines.
+pub struct Scenario {
+    pub name: &'static str,
+    pub run: fn(u64) -> Result<(), String>,
+}
+
+/// A deliberately injected fault; succeeds only when our invariants catch it.
+pub struct Canary {
+    pub name: &'static str,
+    pub run: fn() -> Result<(), String>,
+}
+
+pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: "collection_determinism",
+        run: run_collection_determinism,
+    },
+    Scenario {
+        name: "templates",
+        run: run_template_scenarios,
+    },
+    Scenario {
+        name: "sidecar_isolation",
+        run: run_sidecar_isolation,
+    },
+    Scenario {
+        name: "apkg_roundtrip",
+        run: run_apkg_roundtrip_scenario,
+    },
+    Scenario {
+        name: "review_undo_rwkv",
+        run: run_review_undo_rwkv_scenario,
+    },
+    Scenario {
+        name: "search_parity",
+        run: run_search_parity_scenario,
+    },
+    Scenario {
+        name: "sync_delta_sanity",
+        run: run_sync_delta_sanity_scenario,
+    },
+    Scenario {
+        name: "multi_device_sync",
+        run: crate::sync_dst::run_multi_device_sync,
+    },
+];
+
+pub const CANARIES: &[Canary] = &[
+    Canary {
+        name: "schema_pollution",
+        run: canary_schema_pollution,
+    },
+    Canary {
+        name: "duplicate_note_rejected",
+        run: canary_duplicate_note_rejected,
+    },
+    Canary {
+        name: "template_depth_bound",
+        run: canary_template_depth_bound,
+    },
+    Canary {
+        name: "apkg_path_traversal_rejected",
+        run: canary_apkg_path_traversal_rejected,
+    },
+    Canary {
+        name: "undo_empty_rejected",
+        run: canary_undo_empty_rejected,
+    },
+    Canary {
+        name: "search_depth_bound",
+        run: canary_search_depth_bound,
+    },
+    Canary {
+        name: "sync_sanity_mismatch_detected",
+        run: canary_sync_sanity_mismatch_detected,
+    },
+    Canary {
+        name: "sync_swallowed_chunk_detected",
+        run: canary_sync_swallowed_chunk_detected,
+    },
+    Canary {
+        name: "sync_usn_regression_detected",
+        run: canary_sync_usn_regression_detected,
+    },
+    Canary {
+        name: "sync_stale_finish_rejected",
+        run: canary_sync_stale_finish_rejected,
+    },
+    Canary {
+        name: "rwkv_stale_engine_detected",
+        run: canary_rwkv_stale_engine_detected,
+    },
+    Canary {
+        name: "apkg_zstd_bomb",
+        run: canary_apkg_zstd_bomb,
+    },
+    Canary {
+        name: "apkg_corrupt_media_sha1",
+        run: canary_apkg_corrupt_media_sha1,
+    },
+    Canary {
+        name: "template_rendering_rejects_unknown_targets",
+        run: canary_template_rendering_rejects_unknown_targets,
+    },
+];
+
+const BASE_MS: i64 = 1_700_000_000_000;
+const MS_PER_DAY: u64 = 86_400_000;
+
+/// Seeds spread start times `step_ms` apart across one day, so runs land at different
+/// points relative to Anki's day rollover. Wrapping within the day keeps any `u64` seed
+/// (fuzzing draws them at random) from overflowing the timestamp, and seeds below
+/// `MS_PER_DAY / step_ms` keep the start times they always had.
+fn start_ms(seed: u64, step_ms: u64) -> i64 {
+    // The offset is below `MS_PER_DAY`, so the cast cannot wrap.
+    BASE_MS + ((seed % (MS_PER_DAY / step_ms)) * step_ms) as i64
 }
 
 /// Verifies that identical seeds produce bit-identical IDs, GUIDs, checksums,
 /// and deck/note/card state while passing Anki Schema v18 sanity checks.
 fn run_collection_determinism(seed: u64) -> Result<(), String> {
     let run_once = |s: u64| -> Result<(Vec<i64>, Vec<String>), String> {
-        let mut clock = DeterministicClock::new(1_700_000_000_000 + (s as i64) * 1_000);
+        let mut clock = DeterministicClock::new(start_ms(s, 1_000));
         let mut rng = DeterministicRng::from_seed(s ^ 0xA5A5_5A5A_1234_5678);
 
         let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
@@ -52,7 +156,8 @@ fn run_collection_determinism(seed: u64) -> Result<(), String> {
         let lapis_templates = vec![TemplateSpec {
             name: "Recognition".to_string(),
             qfmt: "{{Expression}}".to_string(),
-            afmt: "{{FrontSide}}<hr>{{furigana:ExpressionFurigana}}<br>{{MainDefinition}}".to_string(),
+            afmt: "{{FrontSide}}<hr>{{furigana:ExpressionFurigana}}<br>{{MainDefinition}}"
+                .to_string(),
         }];
         let notetype = col
             .create_notetype("Lapis", &lapis_fields, &lapis_templates, &clock)
@@ -130,16 +235,17 @@ fn run_collection_determinism(seed: u64) -> Result<(), String> {
 fn run_template_scenarios(seed: u64) -> Result<(), String> {
     let mut fields = BTreeMap::new();
     fields.insert("Expression".to_string(), "食べる".to_string());
-    fields.insert(
-        "ExpressionFurigana".to_string(),
-        "食[た]べる".to_string(),
-    );
+    fields.insert("ExpressionFurigana".to_string(), "食[た]べる".to_string());
     fields.insert(
         "ClozeText".to_string(),
         "I {{c1::eat::verb}} {{c2::ramen}}.".to_string(),
     );
     // Every note carries all of its notetype's fields; an unfilled one is empty.
-    let hint = if seed.is_multiple_of(2) { "ichidan" } else { "" };
+    let hint = if seed.is_multiple_of(2) {
+        "ichidan"
+    } else {
+        ""
+    };
     fields.insert("Hint".to_string(), hint.to_string());
 
     let front_ctx = RenderContext {
@@ -161,7 +267,9 @@ fn run_template_scenarios(seed: u64) -> Result<(), String> {
         "食べる [no-hint]"
     };
     if front != expected_front {
-        return Err(format!("seed {seed}: front mismatch: {front:?} != {expected_front:?}"));
+        return Err(format!(
+            "seed {seed}: front mismatch: {front:?} != {expected_front:?}"
+        ));
     }
 
     let back_ctx = RenderContext {
@@ -273,25 +381,6 @@ fn run_template_rendering_isolation(seed: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Mutation canaries: deliberately inject known faults and prove our invariants catch them.
-pub fn run_canaries() -> Result<(), String> {
-    canary_schema_pollution()?;
-    canary_duplicate_note_rejected()?;
-    canary_template_depth_bound()?;
-    canary_apkg_path_traversal_rejected()?;
-    canary_undo_empty_rejected()?;
-    canary_search_depth_bound()?;
-    canary_sync_sanity_mismatch_detected()?;
-    canary_sync_swallowed_chunk_detected()?;
-    canary_sync_usn_regression_detected()?;
-    canary_sync_stale_finish_rejected()?;
-    canary_rwkv_stale_engine_detected()?;
-    canary_apkg_zstd_bomb()?;
-    canary_apkg_corrupt_media_sha1()?;
-    canary_template_rendering_rejects_unknown_targets()?;
-    Ok(())
-}
-
 /// A rendering for a template that does not exist, or that is not JSON, must be refused
 /// rather than stored where the apps would later fail to apply it.
 fn canary_template_rendering_rejects_unknown_targets() -> Result<(), String> {
@@ -356,7 +445,9 @@ fn canary_duplicate_note_rejected() -> Result<(), String> {
     let clock = DeterministicClock::new(1_700_000_000_000);
     let mut rng = DeterministicRng::from_seed(99);
     let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
-    let deck = col.create_deck("Default", &clock).map_err(|e| e.to_string())?;
+    let deck = col
+        .create_deck("Default", &clock)
+        .map_err(|e| e.to_string())?;
     let nt = col
         .create_notetype(
             "Basic",
@@ -419,7 +510,7 @@ fn canary_template_depth_bound() -> Result<(), String> {
 }
 
 fn run_apkg_roundtrip_scenario(seed: u64) -> Result<(), String> {
-    let mut clock = DeterministicClock::new(1_700_000_000_000 + (seed as i64) * 1_000);
+    let mut clock = DeterministicClock::new(start_ms(seed, 1_000));
     let mut rng = DeterministicRng::from_seed(seed ^ 0x1111_2222_3333_4444);
 
     let mut src = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
@@ -477,17 +568,26 @@ fn run_apkg_roundtrip_scenario(seed: u64) -> Result<(), String> {
         let pkg_a = export_apkg_bytes(&src, &src_media, format).map_err(|e| e.to_string())?;
         let pkg_b = export_apkg_bytes(&src, &src_media, format).map_err(|e| e.to_string())?;
         if pkg_a != pkg_b {
-            return Err(format!("seed {seed}: {format:?} export was not bit-identical"));
+            return Err(format!(
+                "seed {seed}: {format:?} export was not bit-identical"
+            ));
         }
 
         let mut dst = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
         let mut dst_media = InMemoryMediaStore::new();
         let report = import_apkg_bytes(&pkg_a, &mut dst, &mut dst_media, &clock)
             .map_err(|e| e.to_string())?;
-        if report.notes_imported != count || report.cards_imported != count || report.media_imported != 1 {
+        if report.notes_imported != count
+            || report.cards_imported != count
+            || report.media_imported != 1
+        {
             return Err(format!("seed {seed}: unexpected import counts {report:?}"));
         }
-        if dst_media.get_media("voice.mp3").map_err(|e| e.to_string())? != Some(audio_bytes.clone()) {
+        if dst_media
+            .get_media("voice.mp3")
+            .map_err(|e| e.to_string())?
+            != Some(audio_bytes.clone())
+        {
             return Err(format!("seed {seed}: media bytes mismatch on {format:?}"));
         }
 
@@ -503,7 +603,9 @@ fn run_apkg_roundtrip_scenario(seed: u64) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "imported note missing".to_string())?;
             if note.checksum != expected_csums[idx] {
-                return Err(format!("seed {seed}: checksum mismatch after {format:?} roundtrip"));
+                return Err(format!(
+                    "seed {seed}: checksum mismatch after {format:?} roundtrip"
+                ));
             }
         }
         dst.sanity_check().map_err(|e| e.to_string())?;
@@ -513,7 +615,7 @@ fn run_apkg_roundtrip_scenario(seed: u64) -> Result<(), String> {
 }
 
 fn run_review_undo_rwkv_scenario(seed: u64) -> Result<(), String> {
-    let mut clock = DeterministicClock::new(1_700_000_000_000 + (seed as i64) * 5_000);
+    let mut clock = DeterministicClock::new(start_ms(seed, 5_000));
     let mut rng = DeterministicRng::from_seed(seed ^ 0x9999_AAAA_BBBB_CCCC);
 
     let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
@@ -605,20 +707,28 @@ fn run_review_undo_rwkv_scenario(seed: u64) -> Result<(), String> {
     for step in (0..steps).rev() {
         let undo = col.undo_last_review().map_err(|e| e.to_string())?;
         if undo.removed_revlog_id != expected_rev_ids[step] {
-            return Err(format!("seed {seed}: LIFO revlog id mismatch at step {step}"));
+            return Err(format!(
+                "seed {seed}: LIFO revlog id mismatch at step {step}"
+            ));
         }
         if undo.restored_card != expected_cards[step] {
-            return Err(format!("seed {seed}: restored card mismatch at step {step}"));
+            return Err(format!(
+                "seed {seed}: restored card mismatch at step {step}"
+            ));
         }
         if undo.restored_rwkv_state != expected_states[step] {
-            return Err(format!("seed {seed}: restored rwkv state mismatch at step {step}"));
+            return Err(format!(
+                "seed {seed}: restored rwkv state mismatch at step {step}"
+            ));
         }
         let persisted_state = col
             .sidecar()
             .get_rwkv_state(1, initial_card.id)
             .map_err(|e| e.to_string())?;
         if persisted_state != expected_states[step] {
-            return Err(format!("seed {seed}: sidecar state mismatch at step {step}"));
+            return Err(format!(
+                "seed {seed}: sidecar state mismatch at step {step}"
+            ));
         }
     }
 
@@ -635,7 +745,7 @@ fn run_review_undo_rwkv_scenario(seed: u64) -> Result<(), String> {
 
 fn run_search_parity_scenario(seed: u64) -> Result<(), String> {
     let run_once = |s: u64| -> Result<Vec<Vec<i64>>, String> {
-        let mut clock = DeterministicClock::new(1_700_000_000_000 + (s as i64) * 1_000);
+        let mut clock = DeterministicClock::new(start_ms(s, 1_000));
         let mut rng = DeterministicRng::from_seed(s ^ 0xCAFE_BABE_1234_5678);
         let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
         let d1 = col
@@ -737,13 +847,15 @@ fn run_search_parity_scenario(seed: u64) -> Result<(), String> {
     let first = run_once(seed)?;
     let second = run_once(seed)?;
     if first != second {
-        return Err(format!("seed {seed}: search results were non-deterministic"));
+        return Err(format!(
+            "seed {seed}: search results were non-deterministic"
+        ));
     }
     Ok(())
 }
 
 fn run_sync_delta_sanity_scenario(seed: u64) -> Result<(), String> {
-    let mut clock = DeterministicClock::new(1_700_000_000_000 + (seed as i64) * 2_000);
+    let mut clock = DeterministicClock::new(start_ms(seed, 2_000));
     let mut rng = DeterministicRng::from_seed(seed ^ 0x5555_6666_7777_8888);
 
     let mut peer_a = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
@@ -999,7 +1111,9 @@ fn canary_sync_sanity_mismatch_detected() -> Result<(), String> {
     let counts_a = compute_sanity_counts(&peer_a, &clock).map_err(|e| e.to_string())?;
     let counts_b = compute_sanity_counts(&peer_b, &clock).map_err(|e| e.to_string())?;
     if counts_a.matches_remote(&counts_b) {
-        return Err("canary_sync_sanity_mismatch_detected failed: mismatch went undetected".to_string());
+        return Err(
+            "canary_sync_sanity_mismatch_detected failed: mismatch went undetected".to_string(),
+        );
     }
     Ok(())
 }
@@ -1039,7 +1153,9 @@ fn canary_sync_swallowed_chunk_detected() -> Result<(), String> {
     use crate::sync_dst::{FaultRates, Mutation, run_scenario};
     match run_scenario(1, FaultRates::NONE, Mutation::SwallowApplyChunk) {
         Err(_) => Ok(()),
-        Ok(_) => Err("canary_sync_swallowed_chunk_detected failed: lost chunks went unnoticed".to_string()),
+        Ok(_) => Err(
+            "canary_sync_swallowed_chunk_detected failed: lost chunks went unnoticed".to_string(),
+        ),
     }
 }
 
@@ -1098,9 +1214,12 @@ fn canary_sync_usn_regression_detected() -> Result<(), String> {
     let mut server = InMemorySyncServer::new(clock.clone(), 77, 1);
     server.add_user("canary", "pw").map_err(|e| e.to_string())?;
     let mut rng = DeterministicRng::from_seed(78);
-    let client = SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
+    let client =
+        SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
     let mut col = sim_collection_with_note(&clock, 79)?;
-    client.full_upload(&mut server, &mut col).map_err(|e| e.to_string())?;
+    client
+        .full_upload(&mut server, &mut col)
+        .map_err(|e| e.to_string())?;
     col.create_deck("Bump", &clock).map_err(|e| e.to_string())?;
     client
         .sync(&mut server, &mut col, &clock, &mut rng)
@@ -1127,18 +1246,28 @@ fn canary_sync_stale_finish_rejected() -> Result<(), String> {
     let clock = DeterministicClock::new(1_700_000_000_000);
     let mut server = InMemorySyncServer::new(clock.clone(), 91, 1);
     server.add_user("canary", "pw").map_err(|e| e.to_string())?;
-    let client = SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
+    let client =
+        SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
     let mut col = sim_collection_with_note(&clock, 92)?;
-    client.full_upload(&mut server, &mut col).map_err(|e| e.to_string())?;
+    client
+        .full_upload(&mut server, &mut col)
+        .map_err(|e| e.to_string())?;
 
     let request = |endpoint, body: &[u8]| -> Result<SyncRequest, String> {
         Ok(SyncRequest {
             endpoint,
-            header: Some(SyncHeader::new(client.host_key(), "canary", "stale-session")),
+            header: Some(SyncHeader::new(
+                client.host_key(),
+                "canary",
+                "stale-session",
+            )),
             body: encode_body(body).map_err(|e| e.to_string())?,
         })
     };
-    let start = server.handle(request(SyncEndpoint::Start, br#"{"minUsn":0,"lnewer":false}"#)?);
+    let start = server.handle(request(
+        SyncEndpoint::Start,
+        br#"{"minUsn":0,"lnewer":false}"#,
+    )?);
     let finish = server.handle(request(SyncEndpoint::Finish, b"{}")?);
     let replay = server.handle(request(SyncEndpoint::Finish, b"{}")?);
     if start.status != 200 || finish.status != 200 {
