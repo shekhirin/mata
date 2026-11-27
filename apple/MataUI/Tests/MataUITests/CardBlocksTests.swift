@@ -21,7 +21,7 @@ import Testing
     static let kaishi = Notetype(id: 1, name: "Kaishi 1.5k", fields: [
         "Word", "Word Reading", "Word Meaning", "Word Furigana", "Word Audio", "Sentence",
         "Sentence Meaning", "Sentence Audio", "Pitch Accent", "Notes",
-    ], templates: [])
+    ], templates: [TemplateSpec(name: "Card", qfmt: "{{Expression}}", afmt: "")])
 
     @Test func kaishiHidesReadingsUntilTheAnswer() throws {
         let card = Fixtures.card(Self.kaishi, [
@@ -67,7 +67,7 @@ import Testing
     static let lapis = Notetype(id: 2, name: "Lapis", fields: [
         "Expression", "ExpressionFurigana", "ExpressionReading", "ExpressionAudio", "MainDefinition",
         "Sentence", "Glossary", "Hint", "IsClickCard", "IsAudioCard", "FreqSort", "MiscInfo",
-    ], templates: [])
+    ], templates: [TemplateSpec(name: "Card", qfmt: "{{Expression}}", afmt: "")])
 
     func lapisCard(click: Bool = false, audio: Bool = false, main: String = "reading", freq: String = "") -> StudyCard {
         Fixtures.card(Self.lapis, [
@@ -79,7 +79,7 @@ import Testing
     @Test func lapisWordCardFrontAndBack() throws {
         let card = lapisCard(freq: "1234")
         #expect(try children(card, .question) == [
-            .frequency(try #require(LapisFrequency(fields: FieldRoles(Self.lapis.fields).lapis()!, values: card.fields))),
+            .frequency(try #require(LapisFrequency(rank: "1234", entries: nil))),
             .text("読書", .headword, .primary, .leading),
             .text("a hint", .caption, .secondary, .leading),
         ])
@@ -144,7 +144,8 @@ import Testing
     }
 
     @Test func webRendererHasNoBlocks() {
-        let card = Fixtures.card(Fixtures.reversed, ["a", "b"], ord: 1)
+        let other = Notetype(id: 8, name: "Other", fields: ["A", "B"], templates: [TemplateSpec(name: "C", qfmt: "{{A}}<br>{{B}}", afmt: "")])
+        let card = Fixtures.card(other, ["a", "b"])
         #expect(registry.renderer(for: card).blocks(for: card, side: .question) == nil)
     }
 }

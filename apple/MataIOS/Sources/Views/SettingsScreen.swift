@@ -34,6 +34,19 @@ struct SettingsScreen: View {
                 SyncAccountView()
             }
 
+            if let client = app.client, let rendering = app.rendering {
+                Section {
+                    NavigationLink("Note Types") {
+                        NotetypeSettingsView(client: client, settings: rendering)
+                    }
+                    .accessibilityIdentifier("settings.notetypes")
+                } header: {
+                    Text("Cards")
+                } footer: {
+                    Text("Choose how each card type looks: Mata's native layout or the note type's own HTML.")
+                }
+            }
+
             Section("Appearance") {
                 Picker("Theme", selection: $theme) {
                     ForEach(Appearance.allCases) { Text($0.rawValue.capitalized).tag($0) }

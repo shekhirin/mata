@@ -1,14 +1,79 @@
 import Foundation
 
-/// Which renderer shows a card. Native variants carry resolved field indices so
-/// views never look fields up by name at render time.
+/// How one card renders.
 public enum CardRenderer: Sendable, Hashable {
-    case kaishi(KaishiFields)
-    case lapis(LapisFields)
-    case basic(front: Int, back: Int)
-    case cloze(text: Int, extra: Int?)
+    case native(TemplateLayout, source: LayoutSource)
     /// Anki-compatible `WKWebView` rendering of the template HTML.
-    case web
+    case web(WebReason)
+}
+
+/// Where a native layout came from.
+public enum LayoutSource: Sendable, Hashable {
+    case preset(name: String)
+    case custom
+}
+
+/// Why a card uses its notetype's HTML.
+public enum WebReason: Sendable, Hashable {
+    /// The user chose the notetype's own HTML for this card type.
+    case chosen
+    /// Automatic, and no built-in layout matches the notetype.
+    case noPreset
+    /// This card's `field` holds markup the native layout cannot reproduce.
+    case unsupportedMarkup(field: String)
+    /// The custom layout reads fields the notetype no longer has.
+    case missingFields([String])
+}
+
+/// Picks a renderer per card from the user's per-template choices, falling back to
+/// built-in presets for templates the user has not configured.
+public struct CardRendererRegistry: Sendable {
+    public var renderings: [TemplateKey: TemplateRendering]
+
+    public init(renderings: [TemplateKey: TemplateRendering] = [:]) {
+        self.renderings = renderings
+    }
+
+    /// How a template renders before any card's content is considered.
+    public func renderer(for notetype: Notetype, templateIndex: Int) -> CardRenderer {
+        let layout: TemplateLayout
+        let source: LayoutSource
+        switch renderings[TemplateKey(notetypeID: notetype.id, templateIndex: templateIndex)] {
+        case .web:
+            return .web(.chosen)
+        case .native(let custom):
+            (layout, source) = (custom, .custom)
+        case nil:
+            guard let preset = LayoutPresets.preset(for: notetype, templateIndex: templateIndex) else {
+                return .web(.noPreset)
+            }
+            (layout, source) = (preset.layout, .preset(name: preset.name))
+        }
+        let missing = layout.referencedFields.filter { $0.index(in: notetype) == nil }
+        guard missing.isEmpty else { return .web(.missingFields(missing.map(\.name))) }
+        return .native(layout, source: source)
+    }
+
+    public func renderer(for card: StudyCard) -> CardRenderer {
+        switch renderer(for: card.notetype, templateIndex: card.templateIndex) {
+        case .web(let reason):
+            return .web(reason)
+        case .native(let layout, let source):
+            // Mining notetypes render natively through `RichHTML` (Yomitan glossaries, HTML
+            // ruby, tag chips, examples); only markup it cannot reproduce (scripts, embeds)
+            // falls back to the notetype's own HTML, per card.
+            let supported: (String) -> Bool = switch layout.markup {
+            case .rich: RichHTML.isRepresentable
+            case .simple: AnkiFieldText.isSimpleHTML
+            }
+            for ref in layout.displayedFields {
+                if let index = ref.index(in: card.notetype), index < card.fields.count, !supported(card.fields[index]) {
+                    return .web(.unsupportedMarkup(field: ref.name))
+                }
+            }
+            return .native(layout, source: source)
+        }
+    }
 }
 
 /// Field roles of the Kaishi 1.5k notetype.
@@ -26,14 +91,6 @@ public struct KaishiFields: Sendable, Hashable {
     public var picture: Int?
     public var pitchAccent: Int?
     public var notes: Int?
-}
-
-extension KaishiFields {
-    /// Fields whose text the native view shows (audio/picture fields only name media).
-    var displayedFields: [Int?] {
-        [word, meaning, reading, furigana, sentence, sentenceReading, sentenceFurigana,
-         sentenceMeaning, pitchAccent, notes]
-    }
 }
 
 /// Field roles of the Lapis mining notetype (Yomitan / Hoshi Reader exports).
@@ -61,84 +118,6 @@ public struct LapisFields: Sendable, Hashable {
     public var isClickCard: Int?
     public var isAudioCard: Int?
     public var isWordAndSentenceCard: Int?
-}
-
-/// Picks a renderer per card.
-///
-/// Matching is by notetype name plus a field signature, never name alone, so a
-/// user's renamed or modified notetype falls back to the web renderer rather than
-/// a native view that would drop fields. Field names are compared after
-/// normalization because published versions of these notetypes differ in
-/// spacing ("Word Reading" vs "WordReading").
-public struct CardRendererRegistry: Sendable {
-    /// Notetypes the user forced onto the web renderer ("Anki Web View" toggle).
-    public var webViewNotetypes: Set<NotetypeID>
-
-    public init(webViewNotetypes: Set<NotetypeID> = []) {
-        self.webViewNotetypes = webViewNotetypes
-    }
-
-    public func renderer(for card: StudyCard) -> CardRenderer {
-        let notetype = card.notetype
-        if webViewNotetypes.contains(notetype.id) {
-            return .web
-        }
-        let roles = FieldRoles(notetype.fields)
-        let name = notetype.name.lowercased()
-
-        // Mining notetypes render natively through `RichHTML` (Yomitan glossaries, HTML
-        // ruby, tag chips, examples); only markup it cannot reproduce (scripts, embeds)
-        // falls back to the notetype's own web template.
-        if let kaishi = roles.kaishi(), name.contains("kaishi") {
-            guard isRepresentable(card.fields, kaishi.displayedFields) else { return .web }
-            return .kaishi(kaishi)
-        }
-        if let lapis = roles.lapis(), name.contains("lapis") {
-            guard isRepresentable(card.fields, lapis.displayedFields) else { return .web }
-            return .lapis(lapis)
-        }
-        if let text = roles["text"], isCloze(notetype) {
-            guard isSimple(card.fields, [text, roles["backextra"]]) else { return .web }
-            return .cloze(text: text, extra: roles["backextra"])
-        }
-        if let basic = basicFields(notetype, roles) {
-            guard isSimple(card.fields, [basic.front, basic.back]) else { return .web }
-            return .basic(front: basic.front, back: basic.back)
-        }
-        return .web
-    }
-
-    private func isCloze(_ notetype: Notetype) -> Bool {
-        notetype.templates.count == 1
-            && notetype.templates[0].qfmt.trimmingCharacters(in: .whitespacesAndNewlines) == "{{cloze:Text}}"
-    }
-
-    /// Only the stock single-template "Basic": other Basic variants show the back on
-    /// the front for reversed cards, which the native view does not model.
-    private func basicFields(_ notetype: Notetype, _ roles: FieldRoles) -> (front: Int, back: Int)? {
-        guard notetype.fields.count == 2,
-              let front = roles["front"], let back = roles["back"],
-              notetype.templates.count == 1,
-              notetype.templates[0].qfmt.trimmingCharacters(in: .whitespacesAndNewlines) == "{{Front}}"
-        else { return nil }
-        return (front, back)
-    }
-
-    private func isRepresentable(_ fields: [String], _ indices: [Int?]) -> Bool {
-        indices.compactMap { $0 }.allSatisfy { $0 < fields.count && RichHTML.isRepresentable(fields[$0]) }
-    }
-
-    private func isSimple(_ fields: [String], _ indices: [Int?]) -> Bool {
-        indices.compactMap { $0 }.allSatisfy { $0 < fields.count && AnkiFieldText.isSimpleHTML(fields[$0]) }
-    }
-}
-
-extension LapisFields {
-    /// Fields whose text the native view shows (flags, audio and pictures excluded).
-    var displayedFields: [Int?] {
-        [expression, definition, mainDefinition, reading, furigana, hint, selectionText,
-         sentence, sentenceFurigana, pitchPosition, frequency, miscInfo]
-    }
 }
 
 /// Normalized field name → index.
@@ -214,34 +193,6 @@ struct FieldRoles {
     }
 }
 
-/// Lapis card variants, chosen by its flag fields (non-empty means set).
-public enum LapisCardStyle: Sendable, Hashable {
-    case word
-    case sentence
-    case wordAndSentence
-    /// Sentence shown; the target word is revealed on click/tap.
-    case click
-    case audio
-
-    public init(fields: LapisFields, values: [String]) {
-        func isSet(_ index: Int?) -> Bool {
-            guard let index, index < values.count else { return false }
-            return !AnkiFieldText.plainText(values[index]).isEmpty
-        }
-        if isSet(fields.isAudioCard) {
-            self = .audio
-        } else if isSet(fields.isSentenceCard) {
-            self = .sentence
-        } else if isSet(fields.isClickCard) {
-            self = .click
-        } else if isSet(fields.isWordAndSentenceCard) {
-            self = .wordAndSentence
-        } else {
-            self = .word
-        }
-    }
-}
-
 /// What a Lapis card's frequency badge shows: one rank up front, every dictionary's
 /// value on request.
 public struct LapisFrequency: Sendable, Hashable {
@@ -251,13 +202,10 @@ public struct LapisFrequency: Sendable, Hashable {
     public var rank: String
     public var entries: [String]
 
-    public init?(fields: LapisFields, values: [String]) {
-        func value(_ index: Int?) -> String? {
-            guard let index, index < values.count else { return nil }
-            return values[index]
-        }
-        let entries = value(fields.frequency).map(RichHTML.listItems) ?? []
-        let sorted = value(fields.frequencySort).map(RichHTML.plainText)?
+    /// `rank` is a sortable rank field ("FreqSort"); `entries` a per-dictionary list.
+    public init?(rank rankField: String?, entries entriesField: String?) {
+        let entries = entriesField.map(RichHTML.listItems) ?? []
+        let sorted = rankField.map(RichHTML.plainText)?
             .trimmingCharacters(in: .whitespaces) ?? ""
         let rank: String
         if !sorted.isEmpty, sorted.contains(where: \.isNumber) {

@@ -30,18 +30,18 @@ public indirect enum CardBlock: Sendable, Hashable {
     case divider
 }
 
-public enum CardAlignment: Sendable, Hashable {
+public enum CardAlignment: String, Sendable, Hashable, Codable, CaseIterable {
     case leading
     case center
 }
 
-public enum CardSpacing: Sendable, Hashable {
+public enum CardSpacing: String, Sendable, Hashable, Codable, CaseIterable {
     case s
     case m
     case l
 }
 
-public enum CardFont: Sendable, Hashable {
+public enum CardFont: String, Sendable, Hashable, Codable, CaseIterable {
     case headword
     case title
     case body
@@ -50,25 +50,17 @@ public enum CardFont: Sendable, Hashable {
     case footnote
 }
 
-public enum CardTone: Sendable, Hashable {
+public enum CardTone: String, Sendable, Hashable, Codable, CaseIterable {
     case primary
     case secondary
 }
 
 extension CardRenderer {
-    /// The native block tree for `side`, or nil for the web renderer.
+    /// The native block tree for `side`, or nil when the card uses its HTML.
     func blocks(for card: StudyCard, side: CardSide) -> CardBlock? {
         switch self {
-        case .kaishi(let fields):
-            CardBlocks.kaishi(card, fields, side)
-        case .lapis(let fields):
-            CardBlocks.lapis(card, fields, side)
-        case .basic(let front, let back):
-            CardBlocks.basic(card, front: front, back: back, side)
-        case .cloze(let text, let extra):
-            CardBlocks.cloze(card, text: text, extra: extra, side)
-        case .web:
-            nil
+        case .native(let layout, _): CardBlocks.layout(layout, card, side)
+        case .web: nil
         }
     }
 }
@@ -94,152 +86,91 @@ enum CardBlocks {
         }
     }
 
-    /// Readings stay hidden on the front: recognising the word is the test.
-    static func headword(_ card: StudyCard, text: Int, furigana: Int?, _ side: CardSide) -> CardBlock {
-        if side == .answer, let furigana = card.value(furigana) {
+    /// The furigana form when given and filled, else the plain word.
+    static func headword(_ card: StudyCard, text: Int, furigana: Int?) -> CardBlock {
+        if let furigana = card.value(furigana) {
             return .furigana(furigana, .headword, hideEmphasis: false)
         }
         return .text(AnkiFieldText.plainText(card.fields[text]), .headword, .primary, .leading)
     }
+}
 
-    /// A simple field: text, its images, and an audio button.
-    static func field(_ card: StudyCard, _ index: Int, font: CardFont) -> CardBlock {
-        let value = card.fields[index]
-        let text = AnkiFieldText.plainText(value)
-        var children: [CardBlock] = text.isEmpty ? [] : [.text(text, font, .primary, .center)]
-        children += images(card, index, maxHeight: 280)
-        children += audio(value)
-        return .column(.center, spacing: .m, fill: false, children)
+// MARK: - Layouts
+
+extension CardBlocks {
+    /// The block tree a native layout draws for `side` of `card`.
+    ///
+    /// Every field the layout references must resolve in the card's notetype; the
+    /// registry checks that before choosing a layout, so a field that vanished here is a
+    /// programming error, not user data.
+    static func layout(_ layout: TemplateLayout, _ card: StudyCard, _ side: CardSide) -> CardBlock {
+        let resolver = LayoutResolver(card: card, side: side)
+        let active = layout.variants.first { resolver.value($0.when) != nil }?.layout ?? layout.base
+        return .column(.center, spacing: .l, fill: false, resolver.blocks(active.nodes))
+    }
+}
+
+private struct LayoutResolver {
+    var card: StudyCard
+    var side: CardSide
+
+    func index(_ ref: FieldRef) -> Int {
+        guard let index = ref.index(in: card.notetype) else {
+            preconditionFailure("layout field \(ref.name) is not in notetype \(card.notetype.name)")
+        }
+        return index
     }
 
-    // MARK: Kaishi 1.5k
-
-    static func kaishi(_ card: StudyCard, _ fields: KaishiFields, _ side: CardSide) -> CardBlock {
-        var head: [CardBlock] = [headword(card, text: fields.word, furigana: fields.furigana, side)]
-        guard side == .answer else {
-            return .column(.center, spacing: .l, fill: false, [.column(.center, spacing: .s, fill: false, head)])
-        }
-        if let reading = card.value(fields.reading), card.value(fields.furigana) == nil {
-            head.append(.text(AnkiFieldText.plainText(reading), .body, .secondary, .leading))
-        }
-        head += pitch(card, pitch: fields.pitchAccent, reading: fields.reading)
-        head += audio(card.value(fields.audio))
-
-        var answer: [CardBlock] = [
-            .column(.center, spacing: .s, fill: true, [
-                .text(AnkiFieldText.plainText(card.fields[fields.meaning]), .title, .primary, .leading),
-            ]),
-        ]
-        if let sentence = card.value(fields.sentenceFurigana) ?? card.value(fields.sentence) {
-            var lines: [CardBlock] = [.furigana(sentence, .sentence, hideEmphasis: false)]
-            if let meaning = card.value(fields.sentenceMeaning) {
-                lines.append(.text(AnkiFieldText.plainText(meaning), .caption, .secondary, .leading))
-            }
-            lines += audio(card.value(fields.sentenceAudio))
-            answer.append(.column(.center, spacing: .s, fill: true, lines))
-        }
-        answer += images(card, fields.picture, maxHeight: 240)
-        if let notes = card.value(fields.notes) {
-            answer.append(.section(title: "Notes", expanded: false, [.rich(notes, .caption)]))
-        }
-        return .column(.center, spacing: .l, fill: false, [
-            .column(.center, spacing: .s, fill: false, head),
-            .divider,
-            .column(.leading, spacing: .m, fill: false, answer),
-        ])
+    func value(_ ref: FieldRef?) -> String? {
+        ref.flatMap { card.value(index($0)) }
     }
 
-    // MARK: Lapis
-
-    static func lapis(_ card: StudyCard, _ fields: LapisFields, _ side: CardSide) -> CardBlock {
-        let style = LapisCardStyle(fields: fields, values: card.fields)
-        let sentence = card.value(fields.sentenceFurigana).flatMap { side == .answer ? $0 : nil }
-            ?? card.value(fields.sentence)
-        let expression = headword(card, text: fields.expression, furigana: fields.furigana, side)
-
-        var blocks: [CardBlock] = []
-        if let frequency = LapisFrequency(fields: fields, values: card.fields) {
-            blocks.append(.frequency(frequency))
+    func isShown(_ node: LayoutNode) -> Bool {
+        guard node.sides.includes(side) else { return false }
+        switch node.condition {
+        case nil: return true
+        case .anyFilled(let refs): return refs.contains { value($0) != nil }
+        case .allEmpty(let refs): return refs.allSatisfy { value($0) == nil }
         }
-        switch style {
-        case .word:
-            blocks.append(expression)
-        case .sentence:
-            blocks.append(sentence.map { .furigana($0, .sentence, hideEmphasis: false) } ?? expression)
-        case .wordAndSentence:
-            blocks.append(expression)
-            if let sentence { blocks.append(.furigana(sentence, .sentence, hideEmphasis: false)) }
-        case .click:
-            // The mined word is blanked until the answer side.
-            blocks.append(sentence.map { .furigana($0, .sentence, hideEmphasis: side == .question) } ?? expression)
-        case .audio:
-            // The answer side's header shows the expression, so only the prompt lives here.
-            if side == .question {
-                blocks += audio(card.value(fields.audio))
-            }
-        }
-        if side == .question, let hint = card.value(fields.hint) {
-            blocks.append(.text(AnkiFieldText.plainText(hint), .caption, .secondary, .leading))
-        }
-        guard side == .answer else {
-            return .column(.center, spacing: .l, fill: false, blocks)
-        }
-
-        // Header: the word's pronunciation, then the sentence it was mined from — the
-        // context comes before the dictionary, as in Lapis.
-        var pronunciation: [CardBlock] = []
-        // Styles whose front hid the headword reveal it here.
-        if style == .sentence || style == .click || style == .audio {
-            pronunciation.append(expression)
-        }
-        pronunciation += pitch(card, pitch: fields.pitchPosition, reading: fields.reading)
-        pronunciation += audio(card.value(fields.audio))
-        var header: [CardBlock] = [.row(spacing: .m, pronunciation)]
-        if style == .word, let sentence {
-            header.append(.furigana(sentence, .sentence, hideEmphasis: false))
-        }
-        header += audio(card.value(fields.sentenceAudio))
-        blocks.append(.column(.center, spacing: .m, fill: true, header))
-        blocks.append(.divider)
-
-        // Yomitan writes structured glossaries (senses, tags, examples); they render
-        // natively. The full glossary is secondary when a main definition exists.
-        var definitions: [CardBlock] = []
-        let main = card.value(fields.mainDefinition)
-        if let main {
-            definitions.append(.rich(main, .body))
-        }
-        if fields.definition != fields.mainDefinition, let glossary = card.value(fields.definition) {
-            definitions.append(.section(
-                title: main == nil ? "Definition" : "Glossary",
-                expanded: main == nil,
-                [.rich(glossary, .body)]
-            ))
-        }
-        definitions += images(card, fields.definitionPicture, maxHeight: 200)
-        definitions += images(card, fields.picture, maxHeight: 240)
-        if let misc = card.value(fields.miscInfo) {
-            definitions.append(.source(misc))
-        }
-        blocks.append(.column(.leading, spacing: .m, fill: false, definitions))
-        return .column(.center, spacing: .l, fill: false, blocks)
     }
 
-    // MARK: Basic & Cloze
-
-    static func basic(_ card: StudyCard, front: Int, back: Int, _ side: CardSide) -> CardBlock {
-        var blocks = [field(card, front, font: .headword)]
-        if side == .answer {
-            blocks += [.divider, field(card, back, font: .title)]
-        }
-        return .column(.center, spacing: .l, fill: false, blocks)
+    func blocks(_ nodes: [LayoutNode]) -> [CardBlock] {
+        nodes.filter(isShown).flatMap { blocks($0.element) }
     }
 
-    static func cloze(_ card: StudyCard, text: Int, extra: Int?, _ side: CardSide) -> CardBlock {
-        var blocks: [CardBlock] = [.cloze(Cloze.render(card.fields[text], clozeNumber: card.ord + 1, side: side))]
-        if side == .answer, let extra, card.value(extra) != nil {
-            blocks += [.divider, field(card, extra, font: .body)]
+    func blocks(_ element: LayoutElement) -> [CardBlock] {
+        switch element {
+        case .column(let alignment, let spacing, let fill, let children):
+            return [.column(alignment, spacing: spacing, fill: fill, blocks(children))]
+        case .row(let spacing, let children):
+            return [.row(spacing: spacing, blocks(children))]
+        case .headword(let text, let furigana, let furiganaOn):
+            return [CardBlocks.headword(card, text: index(text), furigana: furiganaOn.includes(side) ? furigana.map(index) : nil)]
+        case .sentence(let text, let furigana, let furiganaOn, let hideTarget):
+            let source = (furiganaOn.includes(side) ? value(furigana) : nil) ?? value(text)
+            return source.map { [.furigana($0, .sentence, hideEmphasis: hideTarget && side == .question)] } ?? []
+        case .text(let field, let font, let tone, let alignment):
+            guard let value = value(field) else { return [] }
+            let text = AnkiFieldText.plainText(value)
+            return text.isEmpty ? [] : [.text(text, font, tone, alignment)]
+        case .rich(let field, let font):
+            return value(field).map { [.rich($0, font)] } ?? []
+        case .section(let title, let expanded, let field, let font):
+            return value(field).map { [.section(title: title, expanded: expanded, [.rich($0, font)])] } ?? []
+        case .pitch(let pitch, let reading):
+            return CardBlocks.pitch(card, pitch: index(pitch), reading: index(reading))
+        case .audio(let field):
+            return CardBlocks.audio(value(field))
+        case .images(let field, let maxHeight):
+            return CardBlocks.images(card, index(field), maxHeight: maxHeight)
+        case .frequency(let rank, let entries):
+            return LapisFrequency(rank: value(rank), entries: value(entries)).map { [.frequency($0)] } ?? []
+        case .source(let field):
+            return value(field).map { [.source($0)] } ?? []
+        case .cloze(let field):
+            return [.cloze(Cloze.render(card.fields[index(field)], clozeNumber: card.ord + 1, side: side))]
+        case .divider:
+            return [.divider]
         }
-        return .column(.center, spacing: .l, fill: false, blocks)
     }
 }

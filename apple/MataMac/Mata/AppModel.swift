@@ -46,6 +46,8 @@ final class AppModel {
     nonisolated static let ankiWebSyncEndpoint = "https://sync.ankiweb.net/"
     private(set) var launchState: LaunchState = .loading
     private(set) var client: MataCoreFFIClient?
+    /// Per-card-type rendering choices; set once the collection is open.
+    private(set) var rendering: RenderingSettings?
     private(set) var collection: MataCollection?
     private var environment: AppEnvironment?
     private var ankiConnectService: AnkiConnectService?
@@ -91,6 +93,9 @@ final class AppModel {
             try await client.setTimeZone(.current)
             self.collection = collection
             self.client = client
+            let rendering = RenderingSettings(client: client)
+            self.rendering = rendering
+            await rendering.load()
 
             if let seed = environment.seedPackage {
                 try await importPackage(data: seed, named: "uitest-seed.apkg")

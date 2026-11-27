@@ -39,6 +39,8 @@ final class AppModel {
     /// Bumped after imports, sync and edits so deck lists reload.
     private(set) var collectionVersion = 0
     private(set) var sync: SyncCoordinator?
+    /// Per-card-type rendering choices; set once the collection is open.
+    private(set) var rendering: RenderingSettings?
 
     let configuration: LaunchConfiguration
     private let keychain: KeychainStore
@@ -73,6 +75,9 @@ final class AppModel {
         do {
             let client = try await MataCoreFFIClient.open(directory: configuration.collectionDirectory)
             state = .ready(client)
+            let rendering = RenderingSettings(client: client)
+            self.rendering = rendering
+            await rendering.load()
             sync = SyncCoordinator(client: client, background: .application) { [weak self] in
                 await self?.adoptMovedSyncEndpoint()
                 self?.collectionChanged()

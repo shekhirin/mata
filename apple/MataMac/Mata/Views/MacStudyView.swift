@@ -10,7 +10,6 @@ struct MacStudyView: View {
     @State private var audio: AudioPlaybackController?
     @FocusState private var focused: Bool
     let deckID: DeckID
-    private let registry = CardRendererRegistry()
 
     var body: some View {
         Group {
@@ -90,7 +89,7 @@ struct MacStudyView: View {
         case .question(let card, _), .answer(let card, _), .advancing(let card, _):
             let side = session.phase.shownSide ?? .question
             // Same identity while `.advancing` holds the card, so it is not rebuilt.
-            CardView(card: card, side: side, registry: registry, client: client)
+            CardView(card: card, side: side, registry: model.rendering?.registry ?? CardRendererRegistry(), client: client)
                 .id(side == .question ? "q\(card.id)" : "a\(card.id)")
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(side == .question ? "study.question" : "study.answer")

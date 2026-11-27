@@ -57,25 +57,14 @@ import Testing
     }
 
     @Test func frequencyBadgePrefersFreqSortAndListsEntries() {
-        var notetype = Fixtures.lapis
-        notetype.fields += ["Frequency", "FreqSort"]
-        let fields = FieldRolesProbe.lapis(notetype)
-        var values = Array(repeating: "", count: notetype.fields.count)
-        values[0] = "語"
-        values[7] = "gloss"
-        values[8] = "<ul><li>DictA2㋕: 812</li><li>DictB: 1903㋕</li></ul>"
-        values[9] = "812"
-        let frequency = LapisFrequency(fields: fields, values: values)
+        let entries = "<ul><li>DictA2㋕: 812</li><li>DictB: 1903㋕</li></ul>"
+        let frequency = LapisFrequency(rank: "812", entries: entries)
         #expect(frequency?.rank == "812")
         #expect(frequency?.entries == ["DictA2㋕: 812", "DictB: 1903㋕"])
 
-        values[9] = ""
-        #expect(LapisFrequency(fields: fields, values: values)?.rank == "812")
-        values[9] = LapisFrequency.unknownRank
-        #expect(LapisFrequency(fields: fields, values: values) == nil)
-        values[8] = ""
-        values[9] = ""
-        #expect(LapisFrequency(fields: fields, values: values) == nil)
+        #expect(LapisFrequency(rank: "", entries: entries)?.rank == "812")
+        #expect(LapisFrequency(rank: LapisFrequency.unknownRank, entries: entries) == nil)
+        #expect(LapisFrequency(rank: nil, entries: nil) == nil)
     }
 
     @MainActor @Test func consecutiveReadingsFormOneCompoundThatMayOverhangKana() {
@@ -117,12 +106,5 @@ import Testing
         let html = "<ul data-sc-content=\"glossary\"><li>one</li><li>two</li></ul>"
         #expect(RichHTML.blocks(html) == RichHTML.blocks(html))
         #expect(RichHTML.isRepresentable(html))
-    }
-}
-
-/// Resolves Lapis roles the same way the registry does.
-enum FieldRolesProbe {
-    static func lapis(_ notetype: Notetype) -> LapisFields {
-        FieldRoles(notetype.fields).lapis()!
     }
 }

@@ -7,6 +7,7 @@ struct SettingsView: View {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }
             SyncSettingsView().tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
             AnkiConnectSettingsView().tabItem { Label("AnkiConnect", systemImage: "puzzlepiece.extension") }
+            NotetypeSettingsTab().tabItem { Label("Note Types", systemImage: "rectangle.on.rectangle") }
         }
         .frame(width: 520)
         .padding(Spacing.m)
@@ -138,5 +139,21 @@ struct AnkiConnectSettingsView: View {
         model.preferences.ankiConnectPort = configuration.port
         model.preferences.ankiConnectAllowedOrigins = configuration.allowedOrigins
         await model.applyAnkiConnect()
+    }
+}
+
+/// MataUI's note type settings in the Settings window, which needs its own navigation.
+struct NotetypeSettingsTab: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let client = model.client, let rendering = model.rendering {
+            NavigationStack {
+                NotetypeSettingsView(client: client, settings: rendering)
+            }
+            .frame(minHeight: 480)
+        } else {
+            ProgressView()
+        }
     }
 }

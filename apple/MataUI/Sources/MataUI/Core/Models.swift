@@ -51,15 +51,27 @@ public struct Notetype: Sendable, Hashable, Codable, Identifiable {
     public var id: NotetypeID
     public var name: String
     public var fields: [String]
+    /// Anki's stable field ids, parallel to `fields`; nil for fields without one.
+    public var fieldIDs: [Int64?]
     public var templates: [TemplateSpec]
     public var css: String
 
-    public init(id: NotetypeID, name: String, fields: [String], templates: [TemplateSpec], css: String = "") {
+    public init(
+        id: NotetypeID, name: String, fields: [String], fieldIDs: [Int64?]? = nil,
+        templates: [TemplateSpec], css: String = ""
+    ) {
+        precondition(fieldIDs.map { $0.count == fields.count } ?? true, "fieldIDs must parallel fields")
         self.id = id
         self.name = name
         self.fields = fields
+        self.fieldIDs = fieldIDs ?? Array(repeating: nil, count: fields.count)
         self.templates = templates
         self.css = css
+    }
+
+    /// The stable id of the field at `index`; nil when it has none.
+    public func fieldID(at index: Int) -> Int64? {
+        fieldIDs.indices.contains(index) ? fieldIDs[index] : nil
     }
 }
 
