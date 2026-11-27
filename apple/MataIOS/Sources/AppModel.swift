@@ -3,6 +3,7 @@ import MataCore
 import MataCoreFFIClient
 import MataUI
 import Observation
+import WidgetKit
 
 /// App-wide state: the open collection, scheduler/model status, sync account and
 /// imports. Screens observe it; all core work goes through `MataCoreFFIClient`.
@@ -84,6 +85,7 @@ final class AppModel {
             }
             await applyScheduler(schedulerChoice, client: client)
             await restoreSyncAccount(client: client)
+            await refreshWidgets()
             if let fixture = configuration.fixturePackage {
                 await importPackage(data: fixture, filename: "fixture.apkg")
             }
@@ -95,10 +97,28 @@ final class AppModel {
     /// Re-reads the device time zone (the day boundary depends on it), e.g. on foreground.
     func refreshTimeZone() async {
         try? await client?.setTimeZone(.current)
+        await refreshWidgets()
     }
 
     func collectionChanged() {
         collectionVersion += 1
+        Task { await refreshWidgets() }
+    }
+
+    // MARK: Widgets
+
+    /// 53 weeks: GitHub's year grid, wider than any widget family draws.
+    private static let widgetHistoryDays: UInt32 = 53 * 7
+
+    /// Rewrites the review-activity snapshot the widgets draw and asks them to redraw.
+    func refreshWidgets() async {
+        guard let client, let store = configuration.reviewActivityStore else { return }
+        do {
+            try store.save(try await client.reviewActivity(days: Self.widgetHistoryDays))
+            WidgetCenter.shared.reloadAllTimelines()
+        } catch {
+            // The widgets keep showing the previous snapshot; the next change retries.
+        }
     }
 
     // MARK: Scheduler

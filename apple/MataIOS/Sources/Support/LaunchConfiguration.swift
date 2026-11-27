@@ -1,4 +1,5 @@
 import Foundation
+import MataUI
 
 /// Where the collection lives and how the app was launched.
 ///
@@ -11,6 +12,8 @@ struct LaunchConfiguration {
     /// `.apkg` bytes to import at launch (UI tests only).
     var fixturePackage: Data?
     var defaults: UserDefaults
+    /// Where the widgets read review activity; `nil` keeps tests off the real snapshot.
+    var reviewActivityStore: ReviewActivityStore? = nil
 
     static func current(processInfo: ProcessInfo = .processInfo) throws -> LaunchConfiguration {
         let env = processInfo.environment
@@ -35,6 +38,9 @@ struct LaunchConfiguration {
         )
         let dir = support.appending(path: "Mata/collection", directoryHint: .isDirectory)
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        return LaunchConfiguration(collectionDirectory: dir, isUITest: false, fixturePackage: nil, defaults: .standard)
+        return LaunchConfiguration(
+            collectionDirectory: dir, isUITest: false, fixturePackage: nil, defaults: .standard,
+            reviewActivityStore: .shared
+        )
     }
 }

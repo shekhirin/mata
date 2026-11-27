@@ -26,6 +26,7 @@ struct MataApp: App {
                         .task { await app.launch() }
                         .onOpenURL { url in Task { await app.importPackage(at: url) } }
                         .onChange(of: scenePhase) { _, phase in
+                            if phase == .background { Task { await app.refreshWidgets() } }
                             guard phase == .active else { return }
                             Task { await app.refreshTimeZone() }
                             Task { await app.sync?.resumeIfInterrupted() }

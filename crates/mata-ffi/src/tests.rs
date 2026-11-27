@@ -1392,3 +1392,40 @@ async fn next_card_matches_the_separate_calls() -> Result<(), MataFfiError> {
     assert!(session.next_card().await?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn review_activity_counts_answers_per_study_day() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("activity");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut cards = Vec::new();
+    for word in ["一", "二", "三"] {
+        cards.extend(col.add_note(basic(1, basic_id, word, "n")).await?.card_ids);
+    }
+    let session = col.review_session(1, SchedulerKind::Fsrs).await?;
+    // Day 0 (22:13 UTC, before the 4am rollover): two answers.
+    session.answer(cards[0], Rating::Again, 1_000).await?;
+    session.answer(cards[1], Rating::Good, 1_000).await?;
+    // Day 2: one answer, then "today" is day 3 with none.
+    clock.advance_days(2);
+    session.answer(cards[2], Rating::Good, 1_000).await?;
+    clock.advance_days(1);
+
+    let activity = col.review_activity(5).await?;
+    assert_eq!(activity.daily_reviews, vec![0, 2, 0, 1, 0]);
+    let rollover_secs = (START_MS / 1000 / DAY_SECS + 1) * DAY_SECS + 4 * 3600;
+    assert_eq!(activity.today_start_secs, rollover_secs + 2 * DAY_SECS);
+    assert_eq!(col.review_activity(1).await?.daily_reviews, vec![0]);
+
+    // In UTC+6 22:13 UTC is 04:13 local, just past the rollover: today began 13 minutes
+    // ago, and every answer still falls on the same relative day.
+    col.set_utc_offset(6 * 3600).await?;
+    let shifted = col.review_activity(5).await?;
+    assert_eq!(shifted.today_start_secs, rollover_secs + 3 * DAY_SECS - 6 * 3600);
+    assert_eq!(shifted.daily_reviews, vec![0, 2, 0, 1, 0]);
+    assert!(matches!(
+        col.review_activity(0).await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
+    Ok(())
+}

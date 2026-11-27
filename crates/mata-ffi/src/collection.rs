@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use mata_core::schema_proto::{NotetypeConfig, decode_notetype_config};
 use mata_core::{
-    Clock, Collection, DeterministicRng, FsMediaStore, MediaStore, NewNote, RenderContext,
+    Clock, Collection, DeterministicRng, FsMediaStore, MataError, MediaStore, NewNote, RenderContext,
     SpecialFields, card_field_map, extract_changes_since_usn, import_apkg_bytes, render_template,
 };
 
@@ -19,11 +19,12 @@ use crate::sync::{
 };
 use crate::types::{
     CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
-    NotetypeInfo, RenderedCard,
+    NotetypeInfo, RenderedCard, ReviewActivity,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
 
 const ANKI_DB_FILE: &str = "collection.anki2";
+const SECS_PER_DAY: i64 = 86_400;
 const SIDECAR_DB_FILE: &str = "mata_state.db";
 const MEDIA_DIR: &str = "collection.media";
 /// Anki `notetype.config.kind` for cloze notetypes.
@@ -383,6 +384,29 @@ impl MataCollection {
         }
     }
 
+    // ---- statistics --------------------------------------------------------------------
+
+    /// Answers on each of the last `days` study days (today included), for a review
+    /// heatmap. Days follow the scheduler's boundary, so "today" matches the deck counts.
+    pub async fn review_activity(&self, days: u32) -> FfiResult<ReviewActivity> {
+        if days == 0 {
+            return Err(MataFfiError::invalid("review activity needs at least one day"));
+        }
+        self.worker
+            .call(move |state| {
+                let timing = scheduling::timing(state, state.clock.now_epoch_ms())?;
+                let today_start_secs = timing.next_day_at_secs - SECS_PER_DAY;
+                let first_day_secs = today_start_secs - (i64::from(days) - 1) * SECS_PER_DAY;
+                let daily_reviews =
+                    daily_review_counts(&state.col, first_day_secs, timing.next_day_at_secs, days)?;
+                Ok(ReviewActivity {
+                    today_start_secs,
+                    daily_reviews,
+                })
+            })
+            .await
+    }
+
     pub async fn model(&self) -> FfiResult<Option<ModelInfo>> {
         self.worker
             .call(|state| Ok(scheduling::model_info(state)))
@@ -553,6 +577,41 @@ fn note_info(col: &Collection, note_id: i64) -> FfiResult<Option<NoteInfo>> {
         .map(|c| c.id)
         .collect();
     Ok(Some(NoteInfo::new(note, card_ids)))
+}
+
+/// Answers per day from `first_day_secs` (a day boundary) up to `end_secs`. Ease 0 marks
+/// upstream's manual and rescheduled entries, which are not answers. Reviews stamped after
+/// `end_secs` (another device's clock running ahead) belong to no day yet.
+fn daily_review_counts(
+    col: &Collection,
+    first_day_secs: i64,
+    end_secs: i64,
+    days: u32,
+) -> FfiResult<Vec<u32>> {
+    let mut counts = vec![0u32; days as usize];
+    let mut stmt = col
+        .anki_connection()
+        .prepare(
+            "SELECT (id / 1000 - ?1) / ?3, COUNT(*) FROM revlog
+             WHERE id >= ?1 * 1000 AND id < ?2 * 1000 AND ease > 0
+             GROUP BY 1",
+        )
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([first_day_secs, end_secs, SECS_PER_DAY], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(MataError::from)?;
+    for row in rows {
+        let (day, count) = row.map_err(MataError::from)?;
+        let slot = usize::try_from(day)
+            .ok()
+            .and_then(|day| counts.get_mut(day))
+            .ok_or_else(|| MataFfiError::invalid(format!("review day {day} outside the range")))?;
+        *slot = u32::try_from(count)
+            .map_err(|_| MataFfiError::invalid(format!("{count} reviews on one day")))?;
+    }
+    Ok(counts)
 }
 
 /// Styling for `notetype_id`, loading every notetype config once per cache generation.

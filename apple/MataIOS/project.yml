@@ -21,6 +21,10 @@ settings:
     CODE_SIGN_IDENTITY[sdk=iphonesimulator*]: "-"
     # The model bundling phase reads the anki-rwkv checkout outside SRCROOT.
     ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    # Project-wide because App Store Connect rejects an app whose embedded widget
+    # extension carries a different version or build number.
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "26"
 packages:
   MataUI:
     path: ../MataUI
@@ -39,12 +43,16 @@ targets:
       - package: MataCoreFFI
         product: MataCore
       - package: MataCoreFFIClient
+      - target: MataWidgets
+    entitlements:
+      path: Sources/Mata.entitlements
+      properties:
+        # Shares the review-activity snapshot with the widgets.
+        com.apple.security.application-groups: [group.com.shekhirin.mata]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.shekhirin.mata
         PRODUCT_NAME: Mata
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "26"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: "NO"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -57,7 +65,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Mata
-        # Single source of truth: bump MARKETING_VERSION / CURRENT_PROJECT_VERSION above.
+        # Single source of truth: bump MARKETING_VERSION / CURRENT_PROJECT_VERSION in the
+        # project settings above.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # Only HTTPS via the OS (URLSession) — exempt from export documentation.
@@ -115,6 +124,31 @@ targets:
         - MataTests
         - MataUITests
       gatherCoverageData: false
+  MataWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widgets
+    dependencies:
+      - package: MataUI
+    entitlements:
+      path: Widgets/MataWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.shekhirin.mata]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shekhirin.mata.widgets
+        PRODUCT_NAME: MataWidgets
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: "NO"
+    info:
+      path: Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: Mata
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
   MataTests:
     type: bundle.unit-test
     platform: iOS

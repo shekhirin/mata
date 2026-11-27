@@ -88,6 +88,17 @@ public actor MataCoreFFIClient: MataCoreClient {
         syncSettings = SyncSettings(endpoint: endpoint, hostKey: settings.hostKey, syncMedia: settings.syncMedia)
     }
 
+    // MARK: Statistics
+
+    /// Answers on each of the last `days` study days, today last.
+    public func reviewActivity(days: UInt32) async throws -> MataUI.ReviewActivity {
+        let activity = try await mapped { try await collection.reviewActivity(days: days) }
+        return MataUI.ReviewActivity(
+            todayStart: Date(timeIntervalSince1970: TimeInterval(activity.todayStartSecs)),
+            dailyReviews: activity.dailyReviews.map(Int.init)
+        )
+    }
+
     // MARK: Decks & notetypes
 
     public func decks() async throws -> [DeckSummary] {
