@@ -101,6 +101,21 @@ public struct Note: Sendable, Hashable, Codable, Identifiable {
     }
 }
 
+/// Today's study counts for a deck tree, as its queue would present them: under
+/// RWKV-Instant reviews are the cards below their target recall now, so one answer can
+/// move the count by more than one.
+public struct StudyCounts: Sendable, Hashable {
+    public var newCount: Int
+    public var learnCount: Int
+    public var reviewCount: Int
+
+    public init(newCount: Int = 0, learnCount: Int = 0, reviewCount: Int = 0) {
+        self.newCount = newCount
+        self.learnCount = learnCount
+        self.reviewCount = reviewCount
+    }
+}
+
 /// One card ready to study. `questionHTML`/`answerHTML` come from
 /// `mata_core::render_template`; native renderers use `fields` instead.
 public struct StudyCard: Sendable, Hashable, Identifiable {
@@ -116,6 +131,8 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
     public var answerHTML: String
     /// Predicted interval label per rating ("10m", "4d"), as AnkiConnect `nextReviews`.
     public var nextIntervals: [Rating: String]
+    /// What is left of today's queue, this card included.
+    public var remaining: StudyCounts
 
     public init(
         id: CardID,
@@ -127,7 +144,8 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
         tags: [String] = [],
         questionHTML: String,
         answerHTML: String,
-        nextIntervals: [Rating: String] = [:]
+        nextIntervals: [Rating: String] = [:],
+        remaining: StudyCounts = StudyCounts()
     ) {
         self.id = id
         self.noteID = noteID
@@ -139,6 +157,7 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
         self.questionHTML = questionHTML
         self.answerHTML = answerHTML
         self.nextIntervals = nextIntervals
+        self.remaining = remaining
     }
 
     /// Field value by notetype field name.

@@ -48,6 +48,27 @@ public struct DeckListView: View {
     }
 }
 
+/// New, learning and review counts in the deck list's colors.
+public struct StudyCountsView: View {
+    var counts: StudyCounts
+    @Environment(\.mataTheme) private var theme
+
+    public init(_ counts: StudyCounts) {
+        self.counts = counts
+    }
+
+    public var body: some View {
+        HStack(spacing: 0) {
+            CountBadge(count: counts.newCount, color: theme.palette.accent)
+            CountBadge(count: counts.learnCount, color: theme.palette.pitchHigh)
+            CountBadge(count: counts.reviewCount, color: .green)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(counts.newCount) new, \(counts.learnCount) learning, \(counts.reviewCount) to review")
+        .accessibilityIdentifier("study.remaining")
+    }
+}
+
 struct CountBadge: View {
     var count: Int
     var color: Color
@@ -97,6 +118,8 @@ public struct StudyView: View {
                     .padding(.horizontal, Spacing.m)
                     .accessibilityIdentifier("study.audioError")
             }
+            StudyCountsView(model.remaining)
+                .padding(.top, Spacing.s)
             controls
                 .padding(Spacing.m)
         }

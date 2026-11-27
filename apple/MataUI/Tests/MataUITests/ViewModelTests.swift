@@ -39,6 +39,18 @@ import Testing
         #expect(log == ["1:3", "2:4"])
     }
 
+    @Test func remainingFollowsTheQueue() async {
+        let model = StudySessionViewModel(deckID: 1, client: makeClient())
+        await model.start()
+        #expect(model.remaining == StudyCounts(reviewCount: 2))
+        model.reveal()
+        await model.answer(.good)
+        #expect(model.remaining == StudyCounts(reviewCount: 1))
+        model.reveal()
+        await model.answer(.good)
+        #expect(model.remaining == StudyCounts())
+    }
+
     @Test func againRequeuesAndUndoRestores() async {
         let client = makeClient()
         let model = StudySessionViewModel(deckID: 1, client: client)

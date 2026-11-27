@@ -91,7 +91,8 @@ public actor MataCoreFFIClient: MataCoreClient {
     // MARK: Decks & notetypes
 
     public func decks() async throws -> [DeckSummary] {
-        try await mapped { try await collection.decks() }.map(DeckSummary.init)
+        let kind = scheduler
+        return try await mapped { try await collection.decks(scheduler: kind) }.map(DeckSummary.init)
     }
 
     public func createDeck(named name: String) async throws -> DeckSummary {
@@ -138,6 +139,7 @@ public actor MataCoreFFIClient: MataCoreClient {
             throw MataCoreError.notFound("card \(next.cardId)")
         }
         let preview = try await mapped { try await study.preview(cardId: next.cardId) }
+        let counts = try await mapped { try await study.counts() }
         let info = try await notetype(rendered.notetypeId)
         return StudyCard(
             id: card.id,
@@ -154,7 +156,12 @@ public actor MataCoreFFIClient: MataCoreClient {
                 .hard: IntervalLabel.format(seconds: preview.hardSecs),
                 .good: IntervalLabel.format(seconds: preview.goodSecs),
                 .easy: IntervalLabel.format(seconds: preview.easySecs),
-            ]
+            ],
+            remaining: StudyCounts(
+                newCount: Int(counts.newCount),
+                learnCount: Int(counts.learnCount),
+                reviewCount: Int(counts.reviewCount)
+            )
         )
     }
 

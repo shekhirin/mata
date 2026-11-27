@@ -12,7 +12,7 @@ use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnect
 use crate::clock::{SystemClock, entropy_seed};
 use crate::error::{FfiResult, MataFfiError};
 use crate::review::ReviewSession;
-use crate::scheduling::{self, ModelInfo, ModelPrecision, QueueKind, SchedulerKind};
+use crate::scheduling::{self, ModelInfo, ModelPrecision, QueueCounts, SchedulerKind};
 use crate::sync::{
     self, FullSyncDirection, SyncCancellation, SyncHttpTransport, SyncProgressListener, SyncReport,
     SyncSettings,
@@ -91,26 +91,30 @@ impl MataCollection {
     // ---- decks -------------------------------------------------------------------------
 
     /// All decks with today's counts (each including its subdecks, after deck-options daily
-    /// limits), sorted by name. Review counts are calendar-due: ranking every review card
-    /// by the model for a deck list would be needlessly expensive.
-    pub async fn decks(&self) -> FfiResult<Vec<DeckInfo>> {
+    /// limits), sorted by name, as `scheduler` would queue them: under RWKV-Instant the
+    /// review count is the cards below their target recall now (one collection-wide ranking
+    /// serves every deck), otherwise calendar-due. RWKV schedulers need a model installed
+    /// with [`Self::load_model`].
+    pub async fn decks(&self, scheduler: SchedulerKind) -> FfiResult<Vec<DeckInfo>> {
         self.worker
-            .call(|state| {
+            .call(move |state| {
+                if scheduler != SchedulerKind::Fsrs && state.model.is_none() {
+                    return Err(MataFfiError::invalid(
+                        "RWKV schedulers need a model: call load_model first",
+                    ));
+                }
                 let now = state.clock.now_epoch_ms();
                 let decks = state.col.list_decks()?;
                 let mut out = Vec::with_capacity(decks.len());
                 for deck in &decks {
-                    let queue =
-                        scheduling::build_queue(state, deck.id, SchedulerKind::Fsrs, false, now)?;
-                    let count = |kind: QueueKind| -> u32 {
-                        queue.iter().filter(|q| q.kind == kind).count() as u32
-                    };
+                    let queue = scheduling::build_queue(state, deck.id, scheduler, true, now)?;
+                    let counts = QueueCounts::of(&queue)?;
                     out.push(DeckInfo {
                         id: deck.id,
                         name: deck.name.clone(),
-                        new_count: count(QueueKind::New),
-                        learn_count: count(QueueKind::Learning),
-                        review_count: count(QueueKind::Review),
+                        new_count: counts.new_count,
+                        learn_count: counts.learn_count,
+                        review_count: counts.review_count,
                     });
                 }
                 out.sort_by(|a, b| a.name.cmp(&b.name));

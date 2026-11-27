@@ -142,6 +142,7 @@ struct MacStudyView: View {
 
     private func footer(session: StudySessionViewModel) -> some View {
         HStack {
+            StudyCountsView(session.remaining)
             Text("\(session.reviewedCount) reviewed")
                 .accessibilityIdentifier("study.reviewedCount")
             Spacer()

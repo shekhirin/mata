@@ -622,7 +622,6 @@ pub(crate) fn answer(
         )));
     }
     let planned = plan_answers(state, kind, &card, now_ms, answer_ms)?[rating.index()];
-    let before = state.col.change_token()?;
     let last_ivl = state
         .col
         .answered_state_interval(&card)?
@@ -649,16 +648,9 @@ pub(crate) fn answer(
         // an undo removes the revlog row and the next engine sync rebuilds.
         None,
     )?;
-    // This answer is the only write since `before`: a ranking that was current stays
-    // current without the answered card (its new state is far from due).
-    let after = state.col.change_token()?;
-    state.instant_ranking = state.instant_ranking.take().and_then(|mut cache| {
-        (cache.token == before).then(|| {
-            cache.token = after;
-            cache.answered.insert(card_id);
-            cache
-        })
-    });
+    // The answer moved the deck, note, preset and user states that every prediction reads,
+    // so other cards' recall changed too: the next queue ranks again instead of reusing.
+    state.instant_ranking = None;
     Ok((planned, revlog.id))
 }
 
@@ -935,29 +927,65 @@ fn complete_rwkv_rebuild(state: &mut State) -> FfiResult<()> {
     Ok(())
 }
 
-/// An RWKV-Instant ranking of a deck tree's review cards, reused across queue builds.
+/// An RWKV-Instant ranking of every review card in the collection, reused across queue
+/// builds and deck counts.
 ///
-/// Ranking scores every review card (thousands), so rebuilding it per card made opening
-/// each card slow. Like upstream's cached `CardQueues`, a session keeps it and pops from
-/// it: it stays valid while no other write touched the collection (the session's own
-/// answers keep it current — the answered card leaves it) and for one learn-ahead window
-/// (`collapseTime`), the span within which Anki already treats cards as due "now".
+/// Ranking scores every review card (thousands), so the deck list ranks once for all of
+/// its decks and the calls between two answers (queue, counts, deck list) share one
+/// ranking. It stays valid while nothing wrote to the collection — any answer, the
+/// session's own included, moves the model states other cards' recall depends on — and
+/// for one learn-ahead window (`collapseTime`), the span within which Anki already treats
+/// cards as due "now".
 pub(crate) struct RankingCache {
-    root: i64,
     token: ChangeToken,
     timing: SchedTiming,
     built_at_ms: i64,
     scores: Vec<CardScore>,
-    answered: BTreeSet<i64>,
 }
 
 impl RankingCache {
-    fn valid_for(&self, root: i64, token: ChangeToken, timing: SchedTiming, now_ms: i64, window_ms: i64) -> bool {
-        self.root == root
-            && self.token == token
+    fn valid_for(&self, token: ChangeToken, timing: SchedTiming, now_ms: i64, window_ms: i64) -> bool {
+        self.token == token
             && self.timing == timing
             && (self.built_at_ms..self.built_at_ms.saturating_add(window_ms)).contains(&now_ms)
     }
+}
+
+/// Today's study counts: a queue's entries by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct QueueCounts {
+    pub new_count: u32,
+    pub learn_count: u32,
+    pub review_count: u32,
+}
+
+impl QueueCounts {
+    pub(crate) fn of(queue: &[QueuedCard]) -> FfiResult<Self> {
+        let count = |kind: QueueKind| -> FfiResult<u32> {
+            let n = queue.iter().filter(|q| q.kind == kind).count();
+            u32::try_from(n).map_err(|_| MataFfiError::invalid(format!("{n} queued cards exceed u32")))
+        };
+        Ok(Self {
+            new_count: count(QueueKind::New)?,
+            learn_count: count(QueueKind::Learning)?,
+            review_count: count(QueueKind::Review)?,
+        })
+    }
+}
+
+/// Every review card in the collection, whatever deck is being studied, so one ranking
+/// serves every deck.
+fn review_card_ids(col: &Collection) -> FfiResult<Vec<i64>> {
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT id FROM cards WHERE queue = ?1 ORDER BY id")
+        .map_err(MataError::from)?;
+    let ids = stmt
+        .query_map([QUEUE_REVIEW], |row| row.get(0))
+        .map_err(MataError::from)?
+        .collect::<Result<Vec<i64>, _>>()
+        .map_err(MataError::from)?;
+    Ok(ids)
 }
 
 /// Today's study queue for the deck tree under `root`, in study order. With
@@ -1022,53 +1050,47 @@ pub(crate) fn build_queue(
     let cache_valid = state
         .instant_ranking
         .as_ref()
-        .is_some_and(|c| c.valid_for(root, token, timing, now_ms, window_ms));
+        .is_some_and(|c| c.valid_for(token, timing, now_ms, window_ms));
     let model_ready = kind == SchedulerKind::RwkvInstant
         && rank_by_model
         && (cache_valid || rwkv_ready(state, &timing, std::time::Duration::ZERO)?);
     if model_ready {
         let by_id: BTreeMap<i64, &CardRow> = reviews.iter().map(|c| (c.id, *c)).collect();
-        let ids: Vec<i64> = by_id.keys().copied().collect();
-        // The day boundary feeds the model's features, so it must be the collection's; the
-        // retention/interval fields are unused by ranking (filtering below is per deck).
-        let config = SchedulerConfig {
-            rollover_hour: rollover_hour(&state.col)?,
-            utc_offset_secs: state.utc_offset_secs,
-            ..SchedulerConfig::default()
+        let cached = state.instant_ranking.take().filter(|_| cache_valid);
+        let cache = match cached {
+            Some(cache) => cache,
+            None => {
+                // The day boundary feeds the model's features, so it must be the
+                // collection's; the retention/interval fields are unused by ranking
+                // (filtering below is per deck).
+                let config = SchedulerConfig {
+                    rollover_hour: rollover_hour(&state.col)?,
+                    utc_offset_secs: state.utc_offset_secs,
+                    ..SchedulerConfig::default()
+                };
+                let ids = review_card_ids(&state.col)?;
+                let col = &state.col;
+                let model = state.model.as_mut().ok_or_else(|| {
+                    MataFfiError::invalid("RWKV-Instant needs a loaded RWKV model")
+                })?;
+                let scores = rank_instant(
+                    col,
+                    &mut model.engine,
+                    model.backend.as_ref(),
+                    &ids,
+                    now_ms,
+                    &config,
+                )?;
+                RankingCache {
+                    token,
+                    timing,
+                    built_at_ms: now_ms,
+                    scores,
+                }
+            }
         };
-        let cached = state.instant_ranking.as_ref().filter(|_| cache_valid);
-        let ranked: Vec<CardScore> = if let Some(cache) = cached {
-            cache
-                .scores
-                .iter()
-                .filter(|s| !cache.answered.contains(&s.card_id))
-                .cloned()
-                .collect()
-        } else {
-            let col = &state.col;
-            let model = state
-                .model
-                .as_mut()
-                .ok_or_else(|| MataFfiError::invalid("RWKV-Instant needs a loaded RWKV model"))?;
-            let scores = rank_instant(
-                col,
-                &mut model.engine,
-                model.backend.as_ref(),
-                &ids,
-                now_ms,
-                &config,
-            )?;
-            state.instant_ranking = Some(RankingCache {
-                root,
-                token,
-                timing,
-                built_at_ms: now_ms,
-                scores: scores.clone(),
-                answered: BTreeSet::new(),
-            });
-            scores
-        };
-        for score in ranked {
+        let cache = state.instant_ranking.insert(cache);
+        for score in &cache.scores {
             let Some(card) = by_id.get(&score.card_id) else {
                 continue;
             };

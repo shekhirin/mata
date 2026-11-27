@@ -39,6 +39,9 @@ public protocol StudyFeedback: AnyObject {
 public final class StudySessionViewModel {
     public private(set) var phase: StudyPhase = .idle
     public private(set) var reviewedCount = 0
+    /// What is left of today's queue (the shown card included); kept while the next card
+    /// loads so the counts do not flicker.
+    public private(set) var remaining = StudyCounts()
     /// Set when the user asks to edit the current note; the view presents the editor.
     public var editingNoteID: NoteID?
     public var lastError: String?
@@ -117,8 +120,10 @@ public final class StudySessionViewModel {
         phase = .loading
         do {
             if let card = try await client.nextCard(in: deckID) {
+                remaining = card.remaining
                 phase = .question(card, shownAt: now())
             } else {
+                remaining = StudyCounts()
                 phase = .finished
             }
         } catch {

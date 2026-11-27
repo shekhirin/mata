@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use mata_sync::{SyncEndpoint, SyncHeader, SyncRequest};
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectSettings};
 use crate::collection::MataCollection;
 use crate::error::MataFfiError;
-use crate::scheduling::{ModelPrecision, QueueKind, QueuedCard, Rating, SchedulerKind};
+use crate::scheduling::{ModelPrecision, QueueCounts, QueueKind, QueuedCard, Rating, SchedulerKind};
 use crate::sync::{
     CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
@@ -160,7 +161,7 @@ async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
     assert_eq!(rendered.question_html, "<b>食べる</b>");
     assert!(rendered.answer_html.contains("to eat"));
 
-    let decks = col.decks().await?;
+    let decks = col.decks(SchedulerKind::Fsrs).await?;
     let parent = decks
         .iter()
         .find(|d| d.name == "Japanese")
@@ -297,7 +298,7 @@ async fn daily_limits_follow_deck_options() -> Result<(), MataFfiError> {
         after.iter().filter(|q| q.kind == QueueKind::New).count(),
         19
     );
-    assert_eq!(col.decks().await?[0].new_count, 19);
+    assert_eq!(col.decks(SchedulerKind::Fsrs).await?[0].new_count, 19);
     Ok(())
 }
 
@@ -1176,7 +1177,7 @@ async fn collection_stays_usable_while_media_syncs() -> Result<(), MataFfiError>
         .map_err(|e| MataFfiError::unavailable(e.to_string()))?;
 
     // The collection part is done: decks and the downloaded note must be readable now.
-    let decks = tokio::time::timeout(std::time::Duration::from_secs(2), b.decks()).await;
+    let decks = tokio::time::timeout(std::time::Duration::from_secs(2), b.decks(SchedulerKind::Fsrs)).await;
     let notes = tokio::time::timeout(std::time::Duration::from_secs(2), b.find_notes("猫".into())).await;
     let _ = release_tx.send(());
     let report = downloading.await.map_err(|e| MataFfiError::unavailable(e.to_string()))??;
@@ -1202,9 +1203,9 @@ impl crate::scheduling::SchedulerPrepareListener for PrepareProgress {
 
 /// Opening cards on a freshly downloaded collection must not wait for the RWKV replay:
 /// RWKV-Instant serves calendar order until `prepare_scheduler` finishes, then ranks, and
-/// keeps its ranking across the session's own answers (the answered card leaves it).
+/// ranks again after every answer, since an answer moves the states other cards read.
 #[tokio::test]
-async fn instant_queue_falls_back_until_prepared_and_reuses_its_ranking() -> Result<(), MataFfiError> {
+async fn instant_queue_falls_back_until_prepared_and_reranks_after_answers() -> Result<(), MataFfiError> {
     let dir = TempDir::new("rwkv-cold");
     let (col, clock) = open(&dir)?;
     let basic_id = notetype_id(&col, "Basic").await?;
@@ -1242,22 +1243,37 @@ async fn instant_queue_falls_back_until_prepared_and_reuses_its_ranking() -> Res
     let ranked = instant.queue(100).await?;
     let reviews: Vec<&QueuedCard> = ranked.iter().filter(|q| q.kind == QueueKind::Review).collect();
     assert!(reviews.iter().all(|q| q.retrievability.is_some()));
+    let counts = instant.counts().await?;
+    assert_eq!(counts, QueueCounts::of(&ranked)?);
+    let deck_counts = col.decks(SchedulerKind::RwkvInstant).await?;
+    assert_eq!(
+        deck_counts.iter().find(|d| d.id == 1).map(|d| d.review_count),
+        Some(counts.review_count),
+        "the deck list counts reviews the way the RWKV-Instant session queues them"
+    );
     let Some(first) = reviews.first() else {
         return Ok(()); // random weights may predict everything above target
     };
     let answered = first.card_id;
+    let before = rank_all(&col).await?;
     instant.answer(answered, Rating::Good, 1_000).await?;
-    let after: Vec<QueuedCard> = instant
-        .queue(100)
+    let after = rank_all(&col).await?;
+    assert!(
+        after.iter().any(|(id, r)| *id != answered && before.get(id).is_some_and(|b| b != r)),
+        "an answer re-ranks the other cards: the model states they read moved"
+    );
+    let after_queue = instant.queue(100).await?;
+    assert_eq!(instant.counts().await?, QueueCounts::of(&after_queue)?);
+    Ok(())
+}
+
+/// The review cards a fresh RWKV-Instant session queues, with their predicted recall.
+async fn rank_all(col: &MataCollection) -> Result<BTreeMap<i64, f32>, MataFfiError> {
+    let session = col.review_session(1, SchedulerKind::RwkvInstant).await?;
+    Ok(session
+        .queue(u32::MAX)
         .await?
         .into_iter()
-        .filter(|q| q.kind == QueueKind::Review)
-        .collect();
-    let expected: Vec<i64> = reviews.iter().skip(1).map(|q| q.card_id).collect();
-    assert_eq!(
-        after.iter().map(|q| q.card_id).collect::<Vec<_>>(),
-        expected,
-        "the cached ranking is reused without the answered card"
-    );
-    Ok(())
+        .filter_map(|q| q.retrievability.map(|r| (q.card_id, r)))
+        .collect())
 }

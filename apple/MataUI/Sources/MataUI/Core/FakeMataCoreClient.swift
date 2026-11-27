@@ -39,7 +39,9 @@ public actor FakeMataCoreClient: MataCoreClient {
     public func notetypes() async throws -> [Notetype] { notetypeList }
 
     public func nextCard(in deckID: DeckID) async throws -> StudyCard? {
-        queues[deckID]?.first
+        guard let queue = queues[deckID], var card = queue.first else { return nil }
+        card.remaining = StudyCounts(reviewCount: queue.count)
+        return card
     }
 
     public func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome {

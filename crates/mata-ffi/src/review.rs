@@ -1,7 +1,7 @@
 //! Review session: study queue, interval preview, answering and LIFO undo.
 
 use crate::error::{FfiResult, MataFfiError};
-use crate::scheduling::{self, QueuedCard, Rating, SchedulerKind};
+use crate::scheduling::{self, QueueCounts, QueuedCard, Rating, SchedulerKind};
 use crate::types::{CardInfo, CardQueue};
 use crate::worker::Worker;
 
@@ -83,6 +83,18 @@ impl ReviewSession {
                 let mut queue = scheduling::build_queue(state, deck_id, kind, true, now)?;
                 queue.truncate(limit as usize);
                 Ok(queue)
+            })
+            .await
+    }
+
+    /// What is left of today's queue, by kind: the whole of [`Self::queue`], counted.
+    /// Under RWKV-Instant every answer re-ranks, so reviews can change by more than one.
+    pub async fn counts(&self) -> FfiResult<QueueCounts> {
+        let (deck_id, kind) = (self.deck_id, self.kind);
+        self.worker
+            .call(move |state| {
+                let now = state.clock.now_epoch_ms();
+                QueueCounts::of(&scheduling::build_queue(state, deck_id, kind, true, now)?)
             })
             .await
     }
