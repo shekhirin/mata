@@ -1003,6 +1003,14 @@ pub(crate) fn build_queue(
     now_ms: i64,
 ) -> FfiResult<Vec<QueuedCard>> {
     let timing = timing(state, now_ms)?;
+    // Upstream unburies when it builds the queues for a new study day.
+    let today = u32::try_from(timing.days_elapsed).map_err(|_| {
+        MataFfiError::invalid(format!(
+            "study day {} is before the collection was created",
+            timing.days_elapsed
+        ))
+    })?;
+    state.col.unbury_if_day_rolled_over(today, state.clock.as_ref())?;
     let learn_ahead = config_i64(&state.col, "collapseTime", DEFAULT_LEARN_AHEAD_SECS)?;
     let tree = DeckTree::new(&state.col, root)?;
     let mut configs = DeckConfigs::default();

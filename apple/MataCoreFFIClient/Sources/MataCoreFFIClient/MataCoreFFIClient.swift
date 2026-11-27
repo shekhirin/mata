@@ -239,7 +239,8 @@ public actor MataCoreFFIClient: MataCoreClient {
                 reviewCount: Int(counts.reviewCount)
             ),
             vocab: try rendered.vocabJson.map(Self.decodeVocab),
-            templateError: rendered.templateError
+            templateError: rendered.templateError,
+            flag: Self.flag(of: card)
         )
     }
 
@@ -280,6 +281,47 @@ public actor MataCoreFFIClient: MataCoreClient {
         }
     }
 
+    // MARK: Card states
+
+    public func suspendCards(_ cardIDs: [CardID]) async throws -> Int {
+        Int(try await mapped { try await collection.suspendCards(cardIds: cardIDs) })
+    }
+
+    public func buryCards(_ cardIDs: [CardID]) async throws -> Int {
+        Int(try await mapped { try await collection.buryCards(cardIds: cardIDs) })
+    }
+
+    public func restoreCards(_ cardIDs: [CardID]) async throws -> Int {
+        Int(try await mapped { try await collection.restoreCards(cardIds: cardIDs) })
+    }
+
+    public func setFlag(_ flag: MataUI.CardFlag, on cardIDs: [CardID]) async throws -> Int {
+        let core: MataCore.CardFlag = switch flag {
+        case .none: .none
+        case .red: .red
+        case .orange: .orange
+        case .green: .green
+        case .blue: .blue
+        case .pink: .pink
+        case .turquoise: .turquoise
+        case .purple: .purple
+        }
+        return Int(try await mapped { try await collection.setCardFlag(cardIds: cardIDs, flag: core) })
+    }
+
+    /// The low three bits of `cards.flags` are the user flag, so every value names one.
+    static func flag(of card: MataCore.CardInfo) -> MataUI.CardFlag {
+        MataUI.CardFlag(rawValue: Int(card.flags & 0b111)) ?? .none
+    }
+
+    static func visibility(of card: MataCore.CardInfo) -> CardVisibility {
+        switch card.queue {
+        case .suspended: .suspended
+        case .userBuried, .schedulerBuried: .buried
+        case .new, .learning, .review, .dayLearning, .preview: .active
+        }
+    }
+
     // MARK: Browser & notes
 
     public func findCards(query: String) async throws -> [CardID] {
@@ -303,7 +345,9 @@ public actor MataCoreFFIClient: MataCoreClient {
                 sortField: AnkiFieldText.plainText(note.fields.first ?? ""),
                 due: card.due,
                 interval: card.intervalDays,
-                tags: note.tags
+                tags: note.tags,
+                flag: Self.flag(of: card),
+                visibility: Self.visibility(of: card)
             ))
         }
         return rows

@@ -30,6 +30,14 @@ public protocol MataCoreClient: Sendable {
     func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome
     func undoLastReview() async throws -> UndoOutcome
 
+    // Card states, as Anki's Suspend, Bury and Flag; each returns how many cards changed.
+    func suspendCards(_ cardIDs: [CardID]) async throws -> Int
+    /// Until the next study day; suspended cards stay suspended.
+    func buryCards(_ cardIDs: [CardID]) async throws -> Int
+    /// Unsuspends and unburies.
+    func restoreCards(_ cardIDs: [CardID]) async throws -> Int
+    func setFlag(_ flag: CardFlag, on cardIDs: [CardID]) async throws -> Int
+
     // Browser (`Collection::find_cards` with Anki search syntax + card info).
     func findCards(query: String) async throws -> [CardID]
     func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow]

@@ -18,7 +18,7 @@ use crate::sync::{
     CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
 };
-use crate::types::{CardKind, CardQueue, NewNoteInput};
+use crate::types::{CardFlag, CardKind, CardQueue, NewNoteInput};
 
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
@@ -269,6 +269,34 @@ async fn learn_ahead_cards_wait_behind_new_and_due_cards() -> Result<(), MataFfi
     clock.advance_ms(10 * MINUTE_MS);
     let queue = session.queue(10).await?;
     assert_eq!((queue[0].card_id, queue[0].kind), (first, QueueKind::Learning));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hidden_cards_leave_the_queue_and_buried_ones_return_next_day() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("card-states");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let buried = col.add_note(basic(1, basic_id, "一", "one")).await?.card_ids[0];
+    let suspended = col.add_note(basic(1, basic_id, "二", "two")).await?.card_ids[0];
+    let flagged = col.add_note(basic(1, basic_id, "三", "three")).await?.card_ids[0];
+    let session = col.review_session(1, SchedulerKind::Fsrs).await?;
+    let queued = |q: Vec<QueuedCard>| q.iter().map(|c| c.card_id).collect::<Vec<_>>();
+    assert_eq!(queued(session.queue(10).await?), vec![buried, suspended, flagged]);
+
+    assert_eq!(col.bury_cards(vec![buried, buried]).await?, 1);
+    assert_eq!(col.suspend_cards(vec![suspended]).await?, 1);
+    assert_eq!(col.set_card_flag(vec![flagged], CardFlag::Purple).await?, 1);
+    assert_eq!(queued(session.queue(10).await?), vec![flagged]);
+    assert_eq!(col.decks(SchedulerKind::Fsrs).await?[0].new_count, 1);
+    assert_eq!(card(&col, buried).await?.queue, CardQueue::UserBuried);
+    assert_eq!(card(&col, flagged).await?.flags, 7);
+
+    // The next study day the buried card is back; the suspended one waits for restore.
+    clock.advance_days(1);
+    assert_eq!(queued(session.queue(10).await?), vec![buried, flagged]);
+    assert_eq!(col.restore_cards(vec![suspended, flagged]).await?, 1);
+    assert_eq!(queued(session.queue(10).await?), vec![buried, suspended, flagged]);
     Ok(())
 }
 

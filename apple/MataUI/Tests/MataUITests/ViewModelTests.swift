@@ -69,6 +69,53 @@ import Testing
         #expect(model.phase.card?.id == 1)
     }
 
+    @Test func buryAndSuspendMoveOnWithoutCountingAReview() async throws {
+        let client = makeClient()
+        let model = StudySessionViewModel(deckID: 1, client: client)
+        await model.start()
+        await model.handle(.bury)
+        #expect(model.phase.card?.id == 2)
+        #expect(model.reviewedCount == 0)
+        #expect(!model.canUndo)
+        await model.handle(.suspend)
+        #expect(model.phase == .finished)
+        // Nothing is shown, so there is nothing to hide.
+        await model.handle(.bury)
+        #expect(model.phase == .finished)
+        let rows = try await client.browserRows(for: [1, 2])
+        #expect(rows.map(\.visibility) == [.buried, .suspended])
+        #expect(try await client.restoreCards([1, 2]) == 2)
+        #expect(try await client.restoreCards([1, 2]) == 0)
+    }
+
+    @Test func flagTogglesOnTheShownCard() async throws {
+        let client = makeClient()
+        let model = StudySessionViewModel(deckID: 1, client: client)
+        await model.start()
+        await model.handle(.flag(.red))
+        #expect(model.phase.card?.flag == .red)
+        guard case .question = model.phase else { Issue.record("flagging keeps the side"); return }
+        model.reveal()
+        await model.handle(.flag(.blue))
+        #expect(model.phase.card?.flag == .blue)
+        guard case .answer = model.phase else { Issue.record("flagging keeps the side"); return }
+        // The same flag again clears it, as in Anki.
+        await model.handle(.flag(.blue))
+        #expect(model.phase.card?.flag == CardFlag.none)
+        await model.handle(.flag(.green))
+        #expect(try await client.browserRows(for: [1]).first?.flag == .green)
+    }
+
+    @Test func browserApplyReRunsTheSearch() async throws {
+        let client = makeClient()
+        let browser = BrowserViewModel(client: client)
+        await browser.search()
+        await browser.apply(.suspend, to: [1])
+        #expect(browser.rows.first { $0.id == 1 }?.visibility == .suspended)
+        await browser.apply(.restore, to: [1])
+        #expect(browser.rows.first { $0.id == 1 }?.visibility == .active)
+    }
+
     @Test func timeTakenUsesInjectedClock() async {
         final class Box: @unchecked Sendable { var now = Date(timeIntervalSince1970: 0) }
         let box = Box()
@@ -110,6 +157,15 @@ import Testing
         #expect(StudyKeyMap.command(forKey: "5", command: false, phase: answer) == nil)
         #expect(StudyKeyMap.command(forKey: "z", command: true, phase: .finished) == .undo)
         #expect(StudyKeyMap.command(forKey: "E", command: false, phase: question) == .edit)
+        #expect(StudyKeyMap.command(forKey: "-", command: false, phase: answer) == .bury)
+        #expect(StudyKeyMap.command(forKey: "@", command: false, phase: question) == .suspend)
+        #expect(StudyKeyMap.command(forKey: "1", command: true, phase: question) == .flag(.red))
+        #expect(StudyKeyMap.command(forKey: "7", command: true, phase: answer) == .flag(.purple))
+        // ⌘0 and ⌘8 name no flag, and with no card there is nothing to flag.
+        #expect(StudyKeyMap.command(forKey: "0", command: true, phase: answer) == nil)
+        #expect(StudyKeyMap.command(forKey: "8", command: true, phase: answer) == nil)
+        #expect(StudyKeyMap.command(forKey: "1", command: true, phase: .finished) == nil)
+        #expect(StudyKeyMap.command(forKey: "-", command: false, phase: .finished) == nil)
     }
 
     @Test func swipes() {
@@ -247,6 +303,10 @@ private actor PhaseProbeClient: MataCoreClient {
         try await inner.answer(card: cardID, rating: rating, timeTakenMs: timeTakenMs)
     }
     func undoLastReview() async throws -> UndoOutcome { try await inner.undoLastReview() }
+    func suspendCards(_ cardIDs: [CardID]) async throws -> Int { try await inner.suspendCards(cardIDs) }
+    func buryCards(_ cardIDs: [CardID]) async throws -> Int { try await inner.buryCards(cardIDs) }
+    func restoreCards(_ cardIDs: [CardID]) async throws -> Int { try await inner.restoreCards(cardIDs) }
+    func setFlag(_ flag: CardFlag, on cardIDs: [CardID]) async throws -> Int { try await inner.setFlag(flag, on: cardIDs) }
     func findCards(query: String) async throws -> [CardID] { try await inner.findCards(query: query) }
     func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow] { try await inner.browserRows(for: cardIDs) }
     func note(id: NoteID) async throws -> Note { try await inner.note(id: id) }

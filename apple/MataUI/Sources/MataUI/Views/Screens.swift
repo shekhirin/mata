@@ -163,6 +163,9 @@ public struct StudyView: View {
                 .disabled(model.phase.shownCard == nil)
                 .accessibilityIdentifier("study.edit")
             }
+            ToolbarItem {
+                cardMenu
+            }
         }
         .sheet(item: Binding(
             get: { model.editingNoteID.map(EditingNote.init) },
@@ -193,6 +196,35 @@ public struct StudyView: View {
             Task { await model.handle(command) }
             return .handled
         }
+    }
+
+    /// Bury, Suspend and Flag for the shown card. The label shows the card's flag when it
+    /// has one, so a flag set here stays visible while studying.
+    private var cardMenu: some View {
+        let flag = model.phase.shownCard?.flag ?? .none
+        return Menu {
+            Button("Bury Card", systemImage: "arrow.down.to.line") { Task { await model.handle(.bury) } }
+                .accessibilityIdentifier("study.bury")
+            Button("Suspend Card", systemImage: "pause.circle") { Task { await model.handle(.suspend) } }
+                .accessibilityIdentifier("study.suspend")
+            Menu("Flag") {
+                ForEach(CardFlag.flags) { option in
+                    Button {
+                        Task { await model.handle(.flag(option)) }
+                    } label: {
+                        Label(option.label, systemImage: option == flag ? "checkmark" : "flag")
+                    }
+                }
+            }
+        } label: {
+            if let color = flag.color {
+                Label("Card", systemImage: "flag.fill").foregroundStyle(color)
+            } else {
+                Label("Card", systemImage: "ellipsis.circle")
+            }
+        }
+        .disabled(model.phase.card == nil)
+        .accessibilityIdentifier("study.cardMenu")
     }
 
     @ViewBuilder private var content: some View {
@@ -278,9 +310,17 @@ public struct BrowserView: View {
         List(model.rows) { row in
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 Text(row.sortField).font(TypeScale.body).lineLimit(1)
-                Text("\(row.deckName) · \(row.notetypeName)")
-                    .font(TypeScale.caption)
-                    .foregroundStyle(theme.palette.secondaryText)
+                HStack(spacing: Spacing.s) {
+                    Text("\(row.deckName) · \(row.notetypeName)")
+                        .font(TypeScale.caption)
+                        .foregroundStyle(theme.palette.secondaryText)
+                    CardStateBadge(flag: row.flag, visibility: row.visibility)
+                }
+            }
+            .contextMenu {
+                CardStateMenuItems(rows: [row]) { action in
+                    Task { await model.apply(action, to: [row.id]) }
+                }
             }
         }
         .searchable(text: $model.query, prompt: "deck:Japanese tag:N3 is:due")

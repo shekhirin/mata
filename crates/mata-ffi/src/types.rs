@@ -111,6 +111,34 @@ pub struct RemoveDecksSummary {
     pub removed_cards: u64,
 }
 
+/// Anki's user flag (the low three bits of `cards.flags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CardFlag {
+    None,
+    Red,
+    Orange,
+    Green,
+    Blue,
+    Pink,
+    Turquoise,
+    Purple,
+}
+
+impl From<CardFlag> for mata_core::CardFlag {
+    fn from(flag: CardFlag) -> Self {
+        match flag {
+            CardFlag::None => Self::None,
+            CardFlag::Red => Self::Red,
+            CardFlag::Orange => Self::Orange,
+            CardFlag::Green => Self::Green,
+            CardFlag::Blue => Self::Blue,
+            CardFlag::Pink => Self::Pink,
+            CardFlag::Turquoise => Self::Turquoise,
+            CardFlag::Purple => Self::Purple,
+        }
+    }
+}
+
 /// Anki card lifecycle (`cards.type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum CardKind {

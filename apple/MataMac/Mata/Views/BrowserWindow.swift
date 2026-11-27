@@ -14,7 +14,12 @@ struct BrowserWindow: View {
     var body: some View {
         @Bindable var model = model
         Table(rows, selection: $selection, sortOrder: $sortOrder) {
-            TableColumn("Sort Field", value: \.sortField)
+            TableColumn("Sort Field", value: \.sortField) { row in
+                HStack(spacing: 6) {
+                    Text(row.sortField)
+                    CardStateBadge(flag: row.flag, visibility: row.visibility)
+                }
+            }
             TableColumn("Deck", value: \.deckName)
             TableColumn("Note Type", value: \.notetypeName)
             TableColumn("Due", value: \.due) { Text("\($0.due)").monospacedDigit() }
@@ -23,6 +28,10 @@ struct BrowserWindow: View {
         }
         .contextMenu(forSelectionType: CardID.self) { ids in
             Button("Edit Note") { edit(ids) }.disabled(ids.count != 1)
+            Divider()
+            CardStateMenuItems(rows: rows.filter { ids.contains($0.id) }) { action in
+                Task { await apply(action, to: ids) }
+            }
         } primaryAction: { ids in
             edit(ids)
         }
@@ -61,6 +70,18 @@ struct BrowserWindow: View {
             rows = []
             self.error = String(describing: error)
         }
+    }
+
+    private func apply(_ action: CardStateAction, to ids: Set<CardID>) async {
+        guard let client = model.client else { return }
+        do {
+            _ = try await client.apply(action, to: ids.sorted())
+        } catch {
+            self.error = String(describing: error)
+            return
+        }
+        // A state can move a card out of the query (is:suspended, flag:1).
+        await search()
     }
 
     private func edit(_ ids: Set<CardID>) {

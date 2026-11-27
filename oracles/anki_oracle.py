@@ -121,6 +121,20 @@ def apply_one(op):
         # Every deck before removal, native names, so the caller can name the graves.
         before = c.db.all('select id, name from decks')
         return {'removed': c.decks.remove(dids).count, 'decks': before}
+    if kind == 'card_state':
+        # Cards come as (note id, template ordinal); a deleted note, or an ordinal the
+        # note has no card for, names nothing.
+        cids = [cid for nid, ord in op['cards']
+                for cid in c.db.list('select id from cards where nid = ? and ord = ?', nid, ord)]
+        change = op['change']
+        if change == 'suspend':
+            return c.sched.suspend_cards(cids).count
+        if change == 'bury':
+            return c.sched.bury_cards(cids, manual=True).count
+        if change == 'restore':
+            c.sched.unsuspend_cards(cids)
+            return None
+        return c.set_user_flag_for_cards(op['flag'], cids).count
     if kind == 'put_media':
         return c.media.write_data(op['name'], base64.b64decode(op['data']))
     raise ValueError('unknown apply op ' + kind)

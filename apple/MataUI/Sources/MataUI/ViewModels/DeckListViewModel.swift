@@ -121,4 +121,16 @@ public final class BrowserViewModel {
             lastError = String(describing: error)
         }
     }
+
+    /// Changes the cards' state, then re-runs the search, as a state can move a card out
+    /// of it (is:suspended, flag:1).
+    public func apply(_ action: CardStateAction, to cardIDs: [CardID]) async {
+        do {
+            _ = try await client.apply(action, to: cardIDs)
+        } catch {
+            lastError = String(describing: error)
+            return
+        }
+        await search()
+    }
 }

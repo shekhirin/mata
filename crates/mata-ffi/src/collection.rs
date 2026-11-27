@@ -18,7 +18,7 @@ use crate::sync::{
     SyncSettings,
 };
 use crate::types::{
-    CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
+    CardFlag, CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
     NotetypeInfo, RemoveDecksSummary, RenderedCard, VocabRefreshInfo,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
@@ -358,6 +358,41 @@ impl MataCollection {
                     .get_card(card_id)?
                     .map(CardInfo::try_from)
                     .transpose()
+            })
+            .await
+    }
+
+    /// Suspends the cards (Anki's "Toggle Suspend" on unsuspended cards); returns how many
+    /// changed. Missing ids are skipped, as upstream's search-based lookup does.
+    pub async fn suspend_cards(&self, card_ids: Vec<i64>) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| Ok(state.col.suspend_cards(&card_ids, state.clock.as_ref())? as u64))
+            .await
+    }
+
+    /// Buries the cards until the next study day; suspended cards stay suspended.
+    /// Returns how many changed.
+    pub async fn bury_cards(&self, card_ids: Vec<i64>) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| Ok(state.col.bury_cards(&card_ids, state.clock.as_ref())? as u64))
+            .await
+    }
+
+    /// Unsuspends and unburies the cards (upstream `restore_buried_and_suspended_cards`);
+    /// returns how many changed.
+    pub async fn restore_cards(&self, card_ids: Vec<i64>) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| Ok(state.col.restore_cards(&card_ids, state.clock.as_ref())? as u64))
+            .await
+    }
+
+    /// Sets the cards' user flag (`None` clears it); returns how many changed.
+    pub async fn set_card_flag(&self, card_ids: Vec<i64>, flag: CardFlag) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| {
+                Ok(state
+                    .col
+                    .set_card_flag(&card_ids, flag.into(), state.clock.as_ref())? as u64)
             })
             .await
     }

@@ -75,7 +75,7 @@ pub fn canaries() -> SuiteResult {
     }
     Ok(Verdict::Pass {
         cases: 4,
-        note: "corrupted note, drifted sync device, wrong AnkiConnect id, stale divergence: all caught"
+        note: "corrupted note and card flag, drifted sync device, wrong AnkiConnect id, stale divergence: all caught"
             .to_string(),
     })
 }

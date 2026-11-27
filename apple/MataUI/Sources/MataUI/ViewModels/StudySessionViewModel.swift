@@ -7,6 +7,10 @@ public enum StudyCommand: Sendable, Hashable {
     case answer(Rating)
     case undo
     case edit
+    case bury
+    case suspend
+    /// Sets the flag, or clears it when the card already has it (Anki's toggle).
+    case flag(CardFlag)
 }
 
 /// Review session state. Each phase carries only what it owns, so e.g. answering
@@ -99,6 +103,47 @@ public final class StudySessionViewModel {
         case .answer(let rating): await answer(rating)
         case .undo: await undo()
         case .edit: editingNoteID = phase.card?.noteID
+        case .bury: await hide { try await $0.buryCards($1) }
+        case .suspend: await hide { try await $0.suspendCards($1) }
+        case .flag(let flag): await toggleFlag(flag)
+        }
+    }
+
+    /// Takes the shown card out of today's queue and moves on. Not an undoable review:
+    /// undo still steps back through answers only.
+    private func hide(_ action: (any MataCoreClient, [CardID]) async throws -> Int) async {
+        guard let card = phase.card else { return }
+        let previous = phase
+        phase = phase.held
+        do {
+            _ = try await action(client, [card.id])
+            await loadNext()
+        } catch {
+            lastError = String(describing: error)
+            phase = previous
+        }
+    }
+
+    private func toggleFlag(_ flag: CardFlag) async {
+        guard let card = phase.card else { return }
+        let next = card.flag == flag ? CardFlag.none : flag
+        do {
+            _ = try await client.setFlag(next, on: [card.id])
+        } catch {
+            lastError = String(describing: error)
+            return
+        }
+        // The card stays on screen; only its flag changed. The phase may have moved on
+        // while the flag was written, so only the same card is updated.
+        switch phase {
+        case .question(var shown, let shownAt) where shown.id == card.id:
+            shown.flag = next
+            phase = .question(shown, shownAt: shownAt)
+        case .answer(var shown, let shownAt) where shown.id == card.id:
+            shown.flag = next
+            phase = .answer(shown, shownAt: shownAt)
+        default:
+            break
         }
     }
 
@@ -166,8 +211,9 @@ public final class StudySessionViewModel {
 }
 
 /// Keyboard mapping (macOS): Space reveals then answers Good, 1–4 rate, ⌘Z undoes,
-/// E edits — the same keys Anki desktop uses so muscle memory carries over. With two
-/// buttons, 1 fails and 2/3 pass (the second button is Good).
+/// E edits, - buries, @ suspends, ⌘1–⌘7 toggle a flag — the same keys Anki desktop uses
+/// so muscle memory carries over. With two buttons, 1 fails and 2/3 pass (the second
+/// button is Good).
 public enum StudyKeyMap {
     public static func command(
         forKey key: String,
@@ -177,9 +223,16 @@ public enum StudyKeyMap {
     ) -> StudyCommand? {
         let key = key.lowercased()
         if commandModifier {
-            return key == "z" ? .undo : nil
+            if key == "z" { return .undo }
+            guard phase.card != nil, let digit = Int(key), let flag = CardFlag(rawValue: digit), flag != .none
+            else { return nil }
+            return .flag(flag)
         }
         switch (key, phase) {
+        case ("-", .question), ("-", .answer):
+            return .bury
+        case ("@", .question), ("@", .answer):
+            return .suspend
         case (" ", .question), ("\r", .question):
             return .reveal
         case (" ", .answer), ("\r", .answer):

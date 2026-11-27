@@ -40,6 +40,10 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
     func nextCard(in deckID: DeckID) async throws -> StudyCard? { nil }
     func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome { throw MataCoreError.invalidInput("unused") }
     func undoLastReview() async throws -> UndoOutcome { throw MataCoreError.nothingToUndo }
+    func suspendCards(_ cardIDs: [CardID]) async throws -> Int { 0 }
+    func buryCards(_ cardIDs: [CardID]) async throws -> Int { 0 }
+    func restoreCards(_ cardIDs: [CardID]) async throws -> Int { 0 }
+    func setFlag(_ flag: CardFlag, on cardIDs: [CardID]) async throws -> Int { 0 }
     func findCards(query: String) async throws -> [CardID] { [] }
     func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow] { [] }
     func note(id: NoteID) async throws -> Note { throw MataCoreError.notFound("unused") }

@@ -2,7 +2,7 @@
 //! upstream Anki must leave identical canonical collections and accept/reject the same
 //! operations.
 
-use mata_core::{Collection, DeterministicClock, DeterministicRng, NewNote, TemplateSpec};
+use mata_core::{CardFlag, Collection, DeterministicClock, DeterministicRng, NewNote, TemplateSpec};
 use serde_json::{Value, json};
 
 use crate::harness::{SuiteResult, pick};
@@ -60,6 +60,8 @@ struct Pair<'a> {
     msyms: Symbols,
     usyms: Symbols,
     failures: Vec<String>,
+    /// Cards the last `CardState` op changed on Mata's side.
+    changed: Option<usize>,
     accepted: u64,
     rejected: u64,
 }
@@ -96,6 +98,20 @@ enum Op {
         parent: Option<String>,
     },
     RemoveDecks(Vec<String>),
+    /// Cards are named by note index and template ordinal, which both sides resolve when
+    /// the op runs; an ordinal the note has no card for names nothing on either side.
+    CardState {
+        cards: Vec<(usize, i64)>,
+        change: CardChange,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CardChange {
+    Suspend,
+    Bury,
+    Restore,
+    Flag(CardFlag),
 }
 
 fn some(rng: &mut DeterministicRng, from: &[&str], max: usize) -> Vec<String> {
@@ -124,7 +140,7 @@ impl Pair<'_> {
                 .collect();
             set.into_iter().collect()
         };
-        match pick(seed_rng, 11) {
+        match pick(seed_rng, 14) {
             0 => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
             1 if step % 7 == 1 => {
                 let n = 1 + pick(seed_rng, 3);
@@ -205,8 +221,55 @@ impl Pair<'_> {
                     _ => Op::RemoveDecks(decks(seed_rng)),
                 }
             }
+            // Weighted so suspend, bury and restore meet the same card within a seed.
+            11..=13 if notes > 0 => {
+                // Mostly cards that exist, so the changes land and repeat on one card;
+                // sometimes an ordinal its note lacks or a note since deleted.
+                let live: Vec<(usize, i64)> = self
+                    .mata
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, id)| Some((k, (*id)?)))
+                    .flat_map(|(k, id)| {
+                        let cards = self.col.list_cards_for_note(id).unwrap_or_default();
+                        cards.into_iter().map(move |c| (k, c.ord))
+                    })
+                    .collect();
+                let cards: std::collections::BTreeSet<(usize, i64)> = (0..1 + pick(seed_rng, 3))
+                    .map(|_| {
+                        if live.is_empty() || pick(seed_rng, 5) == 0 {
+                            (pick(seed_rng, notes), pick(seed_rng, 3) as i64)
+                        } else {
+                            live[pick(seed_rng, live.len())]
+                        }
+                    })
+                    .collect();
+                let change = match pick(seed_rng, 4) {
+                    0 => CardChange::Suspend,
+                    1 => CardChange::Bury,
+                    2 => CardChange::Restore,
+                    _ => CardChange::Flag(CardFlag::ALL[pick(seed_rng, CardFlag::ALL.len())]),
+                };
+                Op::CardState {
+                    cards: cards.into_iter().collect(),
+                    change,
+                }
+            }
             _ => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
         }
+    }
+
+    fn mata_card_ids(&self, cards: &[(usize, i64)]) -> Result<Vec<i64>, String> {
+        let mut out = Vec::new();
+        for &(note, ord) in cards {
+            let Some(id) = self.mata.notes.get(note).copied().flatten() else {
+                continue;
+            };
+            let found = self.col.list_cards_for_note(id).map_err(|e| e.to_string())?;
+            out.extend(found.iter().filter(|c| c.ord == ord).map(|c| c.id));
+        }
+        Ok(out)
     }
 
     fn ids(side: &Side, notes: &[usize]) -> Vec<i64> {
@@ -322,6 +385,19 @@ impl Pair<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 col.remove_decks(&ids, clock).map(|_| None).map_err(err)
             }
+            Op::CardState { cards, change } => {
+                let ids = self.mata_card_ids(cards)?;
+                let (col, clock) = (&mut self.col, &self.clock);
+                let changed = match change {
+                    CardChange::Suspend => col.suspend_cards(&ids, clock),
+                    CardChange::Bury => col.bury_cards(&ids, clock),
+                    CardChange::Restore => col.restore_cards(&ids, clock),
+                    CardChange::Flag(flag) => col.set_card_flag(&ids, *flag, clock),
+                }
+                .map_err(err)?;
+                self.changed = Some(changed);
+                Ok(None)
+            }
         }
     }
 
@@ -359,6 +435,22 @@ impl Pair<'_> {
                 json!({"op": "reparent_decks", "decks": decks, "parent": parent})
             }
             Op::RemoveDecks(decks) => json!({"op": "remove_decks", "decks": decks}),
+            Op::CardState { cards, change } => {
+                let cards: Vec<Value> = cards
+                    .iter()
+                    .filter_map(|&(note, ord)| {
+                        let id = self.upstream.notes.get(note).copied().flatten()?;
+                        Some(json!([id, ord]))
+                    })
+                    .collect();
+                let (change, flag) = match change {
+                    CardChange::Suspend => ("suspend", 0),
+                    CardChange::Bury => ("bury", 0),
+                    CardChange::Restore => ("restore", 0),
+                    CardChange::Flag(flag) => ("flag", flag.bits()),
+                };
+                json!({"op": "card_state", "cards": cards, "change": change, "flag": flag})
+            }
         })
     }
 
@@ -378,6 +470,7 @@ impl Pair<'_> {
                 mata_decks.push(row.map_err(|e| e.to_string())?);
             }
         }
+        self.changed = None;
         let mata = self.apply_mata(op);
         // Only a removal that ran: upstream reports its decks only then.
         if mata.is_ok() {
@@ -460,6 +553,14 @@ impl Pair<'_> {
                 }
             }
         }
+        // Upstream's unsuspend/unbury reports no count; the others must agree on theirs.
+        if let (Some(m), Ok(Value::Number(u))) = (self.changed, &upstream)
+            && u.as_u64() != Some(m as u64)
+        {
+            self.failures.push(format!(
+                "seed {seed} op {step} {op:?}: mata changed {m} cards, upstream {u}"
+            ));
+        }
         match (&mata, &upstream) {
             (Ok(_), Ok(_)) => self.accepted += 1,
             (Err(_), Err(_)) => self.rejected += 1,
@@ -516,6 +617,7 @@ pub fn core_ops() -> SuiteResult {
             msyms: Symbols::default(),
             usyms: Symbols::default(),
             failures: Vec::new(),
+            changed: None,
             accepted: 0,
             rejected: 0,
         };
@@ -745,6 +847,7 @@ fn build_pair<'a>(seed: u64, up: &'a mut Pylib) -> Result<Pair<'a>, String> {
         msyms: Symbols::default(),
         usyms: Symbols::default(),
         failures: Vec::new(),
+        changed: None,
         accepted: 0,
         rejected: 0,
     };
@@ -969,6 +1072,20 @@ pub fn canary_collection(up: &mut Pylib, work: &std::path::Path) -> Result<(), S
     let found = canon::diff(&mata, &upstream);
     if found.len() <= clean.len() || !found.iter().any(|d| d.contains("canary")) {
         return Err("corrupted Mata note text went unnoticed".to_string());
+    }
+    // Card state lives in `cards` columns the dump compares: a flag set behind upstream's
+    // back must show.
+    pair.col
+        .anki_connection()
+        .execute(
+            "UPDATE cards SET flags = flags + 8 WHERE id = (SELECT min(id) FROM cards)",
+            [],
+        )
+        .map_err(|e| format!("canary flag: {e}"))?;
+    let mata = canon::dump(pair.col.anki_connection(), &mut msyms, Guids::Symbolic)?;
+    let upstream = upstream_dump(pair.up, work, &mut usyms, Guids::Symbolic)?;
+    if !canon::diff(&mata, &upstream).iter().any(|d| d.contains(".flags")) {
+        return Err("corrupted Mata card flag went unnoticed".to_string());
     }
     Ok(())
 }

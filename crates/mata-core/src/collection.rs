@@ -21,8 +21,10 @@ use crate::schema_proto::{
 use crate::template::renders_with_fields;
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
 
+mod card_states;
 mod decks;
 
+pub use card_states::CardFlag;
 pub use decks::RemoveDecksReport;
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older

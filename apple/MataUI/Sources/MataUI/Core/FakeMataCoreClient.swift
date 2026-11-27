@@ -11,6 +11,9 @@ public actor FakeMataCoreClient: MataCoreClient {
     private var notes: [NoteID: Note]
     private var media: [String: Data]
     private var answered: [(card: StudyCard, deckID: DeckID, revlogID: Int64)] = []
+    /// Cards out of their queue, by id; restoring puts them back at its end.
+    private var hidden: [CardID: (card: StudyCard, visibility: CardVisibility)] = [:]
+    private var flags: [CardID: CardFlag] = [:]
     private var nextRevlogID: Int64 = 1_700_000_000_000
     public private(set) var answerLog: [(CardID, Rating)] = []
     public var syncScript: [SyncProgress] = [.connecting, .collection(sentChunks: 1, receivedChunks: 1), .finished(.synced)]
@@ -92,7 +95,51 @@ public actor FakeMataCoreClient: MataCoreClient {
     public func nextCard(in deckID: DeckID) async throws -> StudyCard? {
         guard let queue = queues[deckID], var card = queue.first else { return nil }
         card.remaining = StudyCounts(reviewCount: queue.count)
+        card.flag = flags[card.id] ?? .none
         return card
+    }
+
+    public func suspendCards(_ cardIDs: [CardID]) async throws -> Int {
+        hide(cardIDs, as: .suspended)
+    }
+
+    public func buryCards(_ cardIDs: [CardID]) async throws -> Int {
+        hide(cardIDs, as: .buried)
+    }
+
+    private func hide(_ cardIDs: [CardID], as visibility: CardVisibility) -> Int {
+        var changed = 0
+        for id in Set(cardIDs) {
+            if let entry = hidden[id] {
+                guard entry.visibility == .buried, visibility == .suspended else { continue }
+                hidden[id] = (entry.card, visibility)
+            } else {
+                guard let (deckID, index) = locate(id) else { continue }
+                hidden[id] = (queues[deckID]!.remove(at: index), visibility)
+            }
+            changed += 1
+        }
+        return changed
+    }
+
+    public func restoreCards(_ cardIDs: [CardID]) async throws -> Int {
+        var changed = 0
+        for id in Set(cardIDs) {
+            guard let entry = hidden.removeValue(forKey: id) else { continue }
+            queues[entry.card.deckID, default: []].append(entry.card)
+            changed += 1
+        }
+        return changed
+    }
+
+    public func setFlag(_ flag: CardFlag, on cardIDs: [CardID]) async throws -> Int {
+        let known = Set(allCards.map(\.id))
+        var changed = 0
+        for id in Set(cardIDs) where known.contains(id) && (flags[id] ?? .none) != flag {
+            flags[id] = flag
+            changed += 1
+        }
+        return changed
     }
 
     public func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome {
@@ -136,7 +183,9 @@ public actor FakeMataCoreClient: MataCoreClient {
                 sortField: AnkiFieldText.plainText(card.fields.first ?? ""),
                 due: 0,
                 interval: 0,
-                tags: card.tags
+                tags: card.tags,
+                flag: flags[id] ?? .none,
+                visibility: hidden[id]?.visibility ?? .active
             )
         }
     }
@@ -197,7 +246,7 @@ public actor FakeMataCoreClient: MataCoreClient {
     }
 
     private var allCards: [StudyCard] {
-        queues.values.flatMap { $0 } + answered.map(\.card)
+        queues.values.flatMap { $0 } + answered.map(\.card) + hidden.values.map(\.card)
     }
 
     private func locate(_ cardID: CardID) -> (DeckID, Int)? {

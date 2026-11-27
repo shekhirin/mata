@@ -163,6 +163,44 @@ public struct StudyCounts: Sendable, Hashable {
 
 /// One card ready to study. `questionHTML`/`answerHTML` come from
 /// `mata_core::render_template`; native renderers use `fields` instead.
+/// Anki's user flag; raw values are Anki's flag numbers (the low bits of `cards.flags`).
+public enum CardFlag: Int, Sendable, Hashable, CaseIterable, Identifiable {
+    case none = 0
+    case red
+    case orange
+    case green
+    case blue
+    case pink
+    case turquoise
+    case purple
+
+    public var id: Int { rawValue }
+
+    public var label: String {
+        switch self {
+        case .none: "No Flag"
+        case .red: "Red"
+        case .orange: "Orange"
+        case .green: "Green"
+        case .blue: "Blue"
+        case .pink: "Pink"
+        case .turquoise: "Turquoise"
+        case .purple: "Purple"
+        }
+    }
+
+    /// The flags a card can carry, in Anki's menu order (⌘1–⌘7).
+    public static var flags: [CardFlag] { allCases.filter { $0 != .none } }
+}
+
+/// Whether a card is in its queue or hidden from study until restored (suspended) or
+/// until the next study day (buried).
+public enum CardVisibility: Sendable, Hashable {
+    case active
+    case suspended
+    case buried
+}
+
 public struct StudyCard: Sendable, Hashable, Identifiable {
     public var id: CardID
     public var noteID: NoteID
@@ -182,6 +220,7 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
     public var vocab: VocabNote?
     /// Why the template HTML could not be rendered (vocab notes still show natively).
     public var templateError: String?
+    public var flag: CardFlag
 
     public init(
         id: CardID,
@@ -196,10 +235,12 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
         nextIntervals: [Rating: String] = [:],
         remaining: StudyCounts = StudyCounts(),
         vocab: VocabNote? = nil,
-        templateError: String? = nil
+        templateError: String? = nil,
+        flag: CardFlag = .none
     ) {
         self.vocab = vocab
         self.templateError = templateError
+        self.flag = flag
         self.id = id
         self.noteID = noteID
         self.deckID = deckID
@@ -274,6 +315,8 @@ public struct BrowserRow: Sendable, Hashable, Identifiable {
     public var due: Int64
     public var interval: Int64
     public var tags: [String]
+    public var flag: CardFlag
+    public var visibility: CardVisibility
 
     public init(
         id: CardID,
@@ -283,7 +326,9 @@ public struct BrowserRow: Sendable, Hashable, Identifiable {
         sortField: String,
         due: Int64,
         interval: Int64,
-        tags: [String]
+        tags: [String],
+        flag: CardFlag = .none,
+        visibility: CardVisibility = .active
     ) {
         self.id = id
         self.noteID = noteID
@@ -293,6 +338,8 @@ public struct BrowserRow: Sendable, Hashable, Identifiable {
         self.due = due
         self.interval = interval
         self.tags = tags
+        self.flag = flag
+        self.visibility = visibility
     }
 }
 
