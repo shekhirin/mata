@@ -7,11 +7,13 @@
 #     --job-secs  target wall time of one mata-sim run; seed batches adapt to it (default 60)
 #     --out       output directory (default output/sim-fuzz), cleared first
 # Writes DIR/results.jsonl (one line per mata-sim run), DIR/failures.jsonl (one line per
-# failing seed), DIR/summary.md, and DIR/logs/ for failing runs. Exits 1 if any seed failed.
+# failing seed), DIR/summary.md, and DIR/logs/ for failing runs.
+# Exit status: 0 no failures; 1 failing seeds (in DIR/failures.jsonl); 2 bad usage;
+# 3 could not fuzz (build failed, no scenarios, no run finished in the budget).
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$root" || exit 1
+cd "$root" || exit 3
 
 budget=""
 jobs=""
@@ -19,7 +21,7 @@ job_secs=60
 out=output/sim-fuzz
 
 usage() {
-  sed -n '2,10p' "$0" >&2
+  sed -n '2,12p' "$0" >&2
   exit 2
 }
 
@@ -47,12 +49,12 @@ positive "$jobs" || { echo "scripts/fuzz: --jobs requires a positive integer" >&
 echo "fuzz: building mata-sim ([profile.fuzz])"
 locked_flag=()
 [ -f Cargo.lock ] && locked_flag=(--locked)
-cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fuzz -p mata-sim || exit 1
+cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fuzz -p mata-sim || exit 3
 target_dir=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
 bin="$target_dir/fuzz/mata-sim"
 
 mapfile -t scenarios < <("$bin" --list | sed -n 's/^SCENARIO //p')
-[ "${#scenarios[@]}" -gt 0 ] || { echo "scripts/fuzz: mata-sim --list reported no scenarios" >&2; exit 1; }
+[ "${#scenarios[@]}" -gt 0 ] || { echo "scripts/fuzz: mata-sim --list reported no scenarios" >&2; exit 3; }
 
 rm -rf "$out"
 mkdir -p "$out/logs" "$out/workers"
@@ -152,7 +154,7 @@ cat "$out"/workers/*.failures >"$out/failures.jsonl"
 rm -rf "$out/workers"
 if [ ! -s "$out/results.jsonl" ]; then
   echo "scripts/fuzz: no mata-sim run completed within the budget" >&2
-  exit 1
+  exit 3
 fi
 
 jq -rs --arg commit "$commit" '

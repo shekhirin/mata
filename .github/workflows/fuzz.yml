@@ -3,6 +3,9 @@
 # and scripts/fuzz-issues). Runs on the self-hosted `mata-box` runner set (box-infra),
 # whose /cache volume keeps sccache warm between runs and whose RUNNER_CPUS is the CPU
 # share a job may use (containers see every host CPU).
+#
+# Failing seeds do not fail the run: they are tracked in their issues. The run is red only
+# when fuzzing itself broke (build, runner, script) or the failures could not be filed.
 name: Fuzz
 
 on:
@@ -45,7 +48,17 @@ jobs:
         id: fuzz
         env:
           BUDGET: ${{ inputs.budget || '3000' }}
-        run: nix develop --command scripts/fuzz --budget "$BUDGET" --jobs "$RUNNER_CPUS"
+        # Exit 1 is scripts/fuzz reporting failing seeds, but `nix develop` also exits 1 when
+        # it breaks, so a recorded failures.jsonl is what tells the two apart.
+        run: |
+          status=0
+          nix develop --command scripts/fuzz --budget "$BUDGET" --jobs "$RUNNER_CPUS" || status=$?
+          if [ "$status" -eq 1 ] && [ -s output/sim-fuzz/failures.jsonl ]; then
+            echo "found=true" >>"$GITHUB_OUTPUT"
+            echo "::notice::scripts/fuzz recorded $(wc -l <output/sim-fuzz/failures.jsonl) failing seeds; filing them as issues"
+            exit 0
+          fi
+          exit "$status"
 
       - name: Summary
         if: success() || failure()
@@ -55,13 +68,13 @@ jobs:
           fi
 
       - name: File failures as issues
-        if: failure() && hashFiles('output/sim-fuzz/failures.jsonl') != ''
+        if: steps.fuzz.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: nix develop --command scripts/fuzz-issues output/sim-fuzz/failures.jsonl
 
       - name: Upload failing runs
-        if: failure()
+        if: steps.fuzz.outputs.found == 'true' || failure()
         uses: actions/upload-artifact@v4
         with:
           name: sim-fuzz
