@@ -244,7 +244,7 @@ async fn handle_post(
         }
     };
 
-    let req = match AnkiConnectRequest::from_value(&value, None) {
+    let req = match AnkiConnectRequest::from_value(&value) {
         Ok(r) => r,
         Err(err) => {
             return (

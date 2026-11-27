@@ -293,6 +293,32 @@ fn resolve_target_filename(
     })
 }
 
+/// Characters upstream's media writer strips from a name (`MEDIA_ILLEGAL_CHARACTERS`).
+const MEDIA_ILLEGAL_CHARACTERS: &[char] = &[
+    '[', ']', '>', '<', ':', '"', '/', '?', '*', '^', '\\', '|', '\0', '\r', '\n',
+];
+
+/// The name upstream stores an incoming file under: the basename of what the client sent
+/// (GSM passes full paths), minus illegal characters, NFC-normalized. Anki desktop takes
+/// the host basename, which on macOS and Linux splits on `/` only.
+pub fn legacy_media_name(filename: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let base = filename.rsplit('/').next().unwrap_or(filename);
+    base.nfc()
+        .filter(|c| !MEDIA_ILLEGAL_CHARACTERS.contains(c))
+        .collect()
+}
+
+/// Upstream's check on names that address an existing file (and on list patterns).
+pub fn require_media_basename(filename: &str) -> Result<(), AnkiConnectError> {
+    if filename == "." || filename == ".." || filename.contains(['/', '\\', '\0']) {
+        return Err(AnkiConnectError::InvalidMedia(
+            "Expected a media basename.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn store_media_file(
     media: &mut dyn MediaStore,
@@ -304,6 +330,7 @@ pub fn store_media_file(
     skip_hash: Option<&str>,
     delete_existing: bool,
 ) -> Result<String, AnkiConnectError> {
+    let filename = &legacy_media_name(filename);
     validate_media_filename(filename)?;
     let bytes = resolve_media_bytes(fetcher, data, path, url)?;
     if should_skip_by_hash(&bytes, skip_hash) {
@@ -319,6 +346,9 @@ pub fn retrieve_media_file(
     media: &dyn MediaStore,
     filename: &str,
 ) -> Result<Option<String>, AnkiConnectError> {
+    // Upstream takes the basename first, so a path retrieves its last component.
+    let filename = filename.rsplit('/').next().unwrap_or(filename);
+    require_media_basename(filename)?;
     validate_media_filename(filename)?;
     let Some(bytes) = media.get_media(filename)? else {
         return Ok(None);
@@ -330,6 +360,7 @@ pub fn delete_media_file(
     media: &mut dyn MediaStore,
     filename: &str,
 ) -> Result<(), AnkiConnectError> {
+    require_media_basename(filename)?;
     validate_media_filename(filename)?;
     let _ = media.delete_media(filename)?;
     Ok(())
@@ -339,6 +370,7 @@ pub fn get_media_files_names(
     media: &dyn MediaStore,
     pattern: &str,
 ) -> Result<Vec<String>, AnkiConnectError> {
+    require_media_basename(pattern)?;
     let all = media.list_media()?;
     Ok(all
         .into_iter()
@@ -372,7 +404,8 @@ pub fn prepare_note_attachments(
         let Some(items) = group else {
             continue;
         };
-        for item in items.into_vec() {
+        for mut item in items.into_vec() {
+            item.filename = legacy_media_name(&item.filename);
             validate_media_filename(&item.filename)?;
             let bytes = resolve_media_bytes(
                 fetcher,

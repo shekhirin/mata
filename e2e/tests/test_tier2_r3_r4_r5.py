@@ -187,13 +187,14 @@ def test_t2_r3_1_02(ctx: E2EContext) -> None:
     case_id="T2-R3.1-03",
     tier=2,
     feature="R3.1",
-    desc="Unsupported API version (99 or 1) returns HTTP 200 error envelope",
+    desc="Any integer API version is accepted as upstream does: <= 4 answers bare, newer enveloped",
 )
 def test_t2_r3_1_03(ctx: E2EContext) -> None:
     with process.MataServerHandle(ctx.make_subdir("data"), ctx.make_subdir("logs")) as srv:
-        for bad_ver in (1, 99):
-            st, _, body = _ac_post(srv, "version", {}, version=bad_ver)
-            oracles.assert_ankiconnect_error(st, body)
+        st, _, body = _ac_post(srv, "version", {}, version=1)
+        assert st == 200 and body == 6, body
+        st, _, body = _ac_post(srv, "version", {}, version=99)
+        assert st == 200 and body == {"result": 6, "error": None}, body
 
 
 @e2e_case(

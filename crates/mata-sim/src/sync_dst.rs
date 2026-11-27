@@ -19,14 +19,14 @@ use mata_core::{
     Clock, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MediaStore,
     NewNote, Rng,
 };
-use mata_sync::client::{ClientError, ClientMediaState, SyncClient, SyncTransport, TransportError};
-use mata_sync::collection::{CLOCK_SKEW_SECS_MAX, read_markers};
-use mata_sync::memory::InMemorySyncServer;
 use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
     ComputeBackend, CpuBackend, ModelBundle, Rating, RwkvEngine, SchedTiming, SchedulerConfig,
     SchedulingMode, canonical_history, query_card, rank_instant, review_card,
 };
+use mata_sync::client::{ClientError, ClientMediaState, SyncClient, SyncTransport, TransportError};
+use mata_sync::collection::{CLOCK_SKEW_SECS_MAX, read_markers};
+use mata_sync::memory::InMemorySyncServer;
 use mata_sync::{SyncEndpoint, SyncRequest, SyncResponse};
 use std::sync::OnceLock;
 
@@ -216,7 +216,8 @@ fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
 impl World {
     fn new(seed: u64, rates: FaultRates, mutation: Mutation) -> Result<Self, String> {
         let clock = DeterministicClock::new(BASE_MS);
-        let mut server = InMemorySyncServer::new(clock.clone(), seed ^ 0x5eed, SIM_PASSWORD_ITERATIONS);
+        let mut server =
+            InMemorySyncServer::new(clock.clone(), seed ^ 0x5eed, SIM_PASSWORD_ITERATIONS);
         server.add_user(USER, PASSWORD).map_err(err("add user"))?;
         let mut devices = Vec::with_capacity(DEVICES);
         for idx in 0..DEVICES {
@@ -384,7 +385,8 @@ impl World {
             return Ok(());
         };
         let by_rank = self.op_rng.next_range_u64(2) == 0;
-        let rating = Rating::ALL[usize::try_from(self.op_rng.next_range_u64(4)).map_err(err("rating"))?];
+        let rating =
+            Rating::ALL[usize::try_from(self.op_rng.next_range_u64(4)).map_err(err("rating"))?];
         let cpu = sim_cpu()?;
         let config = SchedulerConfig::default();
         let dev = &mut self.devices[idx];
@@ -394,7 +396,10 @@ impl World {
             // whole deck on every review (forward passes dominate the sweep at opt-level 0).
             let all = card_ids(&dev.col)?;
             let mut cards: Vec<i64> = (0..RANK_SAMPLE.min(all.len()))
-                .map(|i| all[(i * 7 + usize::try_from(random_card.unsigned_abs() % 101).unwrap_or(0)) % all.len()])
+                .map(|i| {
+                    all[(i * 7 + usize::try_from(random_card.unsigned_abs() % 101).unwrap_or(0))
+                        % all.len()]
+                })
                 .collect();
             cards.sort_unstable();
             cards.dedup();
@@ -410,7 +415,8 @@ impl World {
             .get_card(card_id)
             .map_err(err("get card"))?
             .ok_or("card vanished")?;
-        self.trace.push(format!("  rwkv review card {card_id} {rating:?}"));
+        self.trace
+            .push(format!("  rwkv review card {card_id} {rating:?}"));
         review_card(
             &mut dev.col,
             &mut dev.engine,
@@ -443,19 +449,16 @@ impl World {
         let Some(user) = users.get_mut(USER) else {
             return Ok(());
         };
-        let req = AnkiConnectRequest::from_value(
-            &serde_json::json!({
-                "action": "addNote",
-                "version": 6,
-                "params": {"note": {
-                    "deckName": "Default",
-                    "modelName": "Basic",
-                    "fields": {"Front": word, "Back": "server"},
-                    "options": {"allowDuplicate": true}
-                }}
-            }),
-            None,
-        )
+        let req = AnkiConnectRequest::from_value(&serde_json::json!({
+            "action": "addNote",
+            "version": 6,
+            "params": {"note": {
+                "deckName": "Default",
+                "modelName": "Basic",
+                "fields": {"Front": word, "Back": "server"},
+                "options": {"allowDuplicate": true}
+            }}
+        }))
         .map_err(err("ankiconnect request"))?;
         let fetcher = MockMediaSourceFetcher::new();
         let config = AnkiConnectConfig::default();
@@ -569,7 +572,14 @@ impl World {
         if self.mutation == Mutation::StaleRwkvEngine {
             // Guarantee device 0 pulls a peer's review after its engine last advanced,
             // while every collection still converges.
-            for (idx, op) in [(0, "review"), (0, "sync"), (1, "review"), (1, "sync"), (0, "sync"), (2, "sync")] {
+            for (idx, op) in [
+                (0, "review"),
+                (0, "sync"),
+                (1, "review"),
+                (1, "sync"),
+                (0, "sync"),
+                (2, "sync"),
+            ] {
                 self.tick();
                 if op == "review" {
                     self.review(idx, false)?;
@@ -704,7 +714,10 @@ fn check_rwkv_convergence(world: &mut World, seed: u64) -> Result<String, String
     let timing = SchedTiming::for_collection(server_col, now, 4, 0).map_err(err("timing"))?;
     let mut replayed = RwkvEngine::new(bundle).map_err(err("engine"))?;
     replayed
-        .replay(&canonical_history(server_col).map_err(err("history"))?, &timing)
+        .replay(
+            &canonical_history(server_col).map_err(err("history"))?,
+            &timing,
+        )
         .map_err(err("replay"))?;
     let expected = rwkv_scores(server_col, &mut replayed, now, false)?;
     for (idx, dev) in world.devices.iter_mut().enumerate() {
@@ -744,16 +757,16 @@ fn sim_bundle() -> Result<&'static ModelBundle, String> {
 /// The CPU scorer for [`sim_bundle`], built once: decoding the weights dominates otherwise.
 fn sim_cpu() -> Result<&'static CpuBackend, String> {
     static CPU: OnceLock<Result<CpuBackend, String>> = OnceLock::new();
-    CPU.get_or_init(|| {
-        CpuBackend::new(sim_bundle()?).map_err(|e| format!("sim RWKV backend: {e}"))
-    })
-    .as_ref()
-    .map_err(Clone::clone)
+    CPU.get_or_init(|| CpuBackend::new(sim_bundle()?).map_err(|e| format!("sim RWKV backend: {e}")))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn card_ids(col: &Collection) -> Result<Vec<i64>, String> {
     let conn = col.anki_connection();
-    let mut stmt = conn.prepare("SELECT id FROM cards ORDER BY id").map_err(err("cards"))?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM cards ORDER BY id")
+        .map_err(err("cards"))?;
     let rows = stmt.query_map([], |r| r.get(0)).map_err(err("cards"))?;
     rows.collect::<Result<_, _>>().map_err(err("cards"))
 }
@@ -761,7 +774,12 @@ fn card_ids(col: &Collection) -> Result<Vec<i64>, String> {
 type ScoreBits = Vec<(i64, u32, [u32; 4])>;
 
 /// Scores every card at `now`; `sync = false` uses the engine as-is (stale-state canary).
-fn rwkv_scores(col: &Collection, engine: &mut RwkvEngine, now: i64, sync: bool) -> Result<ScoreBits, String> {
+fn rwkv_scores(
+    col: &Collection,
+    engine: &mut RwkvEngine,
+    now: i64,
+    sync: bool,
+) -> Result<ScoreBits, String> {
     let timing = SchedTiming::for_collection(col, now, 4, 0).map_err(err("timing"))?;
     if sync {
         engine.sync(col, &timing).map_err(err("engine sync"))?;
@@ -769,12 +787,22 @@ fn rwkv_scores(col: &Collection, engine: &mut RwkvEngine, now: i64, sync: bool) 
     let mut rows = Vec::new();
     for card_id in card_ids(col)? {
         let (_, query) = query_card(col, card_id).map_err(err("query card"))?;
-        rows.push(engine.query(col, &query, now, &timing).map_err(err("query"))?);
+        rows.push(
+            engine
+                .query(col, &query, now, &timing)
+                .map_err(err("query"))?,
+        );
     }
     let scores = sim_cpu()?.score(&rows).map_err(err("score"))?;
     Ok(scores
         .iter()
-        .map(|s| (s.card_id, s.retrievability.to_bits(), s.button_probabilities.map(f32::to_bits)))
+        .map(|s| {
+            (
+                s.card_id,
+                s.retrievability.to_bits(),
+                s.button_probabilities.map(f32::to_bits),
+            )
+        })
         .collect())
 }
 

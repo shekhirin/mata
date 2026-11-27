@@ -4,113 +4,152 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::error::AnkiConnectError;
-use crate::{ANKICONNECT_API_VERSION, ANKICONNECT_MIN_VERSION};
 
 /// Standard AnkiConnect JSON-RPC request envelope.
+///
+/// `version` is whatever integer the client sent (upstream checks no range); it only
+/// selects the reply shape: `<= 4` answers successes with the bare result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnkiConnectRequest {
     pub action: String,
-    pub version: u32,
+    pub version: i64,
     #[serde(default)]
     pub params: Option<Value>,
     #[serde(default)]
     pub key: Option<Value>,
 }
 
+/// Upstream's version when a request names none (the pre-envelope API).
+pub const LEGACY_DEFAULT_VERSION: i64 = 4;
+
+/// Highest version whose successful replies are the bare result, without the envelope.
+pub const BARE_RESULT_VERSION_MAX: i64 = 4;
+
+/// JavaScript's `Number.MAX_SAFE_INTEGER`: upstream accepts an integral float version
+/// only up to here, where every float is still an exact integer.
+const FLOAT_INTEGER_MAX: f64 = 9_007_199_254_740_991.0;
+
+/// Upstream's `legacy.integer`: decimal strings and integral floats become integers;
+/// anything else (including booleans) is not one.
+pub(crate) fn legacy_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i)
+            } else if let Some(u) = n.as_u64() {
+                Some(i64::try_from(u).unwrap_or(i64::MAX))
+            } else {
+                let f = n.as_f64()?;
+                (f.fract() == 0.0 && f.abs() <= FLOAT_INTEGER_MAX).then_some(f as i64)
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+            if digits.is_empty() || digits.len() > 19 || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            // 19 digits can exceed i64; only `<= 4` matters downstream, so saturate.
+            Some(
+                t.parse::<i128>()
+                    .ok()?
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            )
+        }
+        _ => None,
+    }
+}
+
 impl AnkiConnectRequest {
-    /// Parses and validates a raw JSON value into an `AnkiConnectRequest`.
-    ///
-    /// When `default_version` is `Some(v)` (used for sub-actions inside `multi`),
-    /// an omitted `version` field inherits `v`. Top-level HTTP requests pass `None`
-    /// so missing or non-integer `version` is rejected explicitly.
-    pub fn from_value(
-        value: &Value,
-        default_version: Option<u32>,
-    ) -> Result<Self, AnkiConnectError> {
-        let Some(obj) = value.as_object() else {
-            return Err(AnkiConnectError::InvalidRequest(
-                "request payload must be a JSON object".to_string(),
-            ));
-        };
-
-        let Some(action_val) = obj.get("action") else {
-            return Err(AnkiConnectError::InvalidRequest(
-                "missing required field 'action'".to_string(),
-            ));
-        };
-        let Some(action) = action_val.as_str() else {
-            return Err(AnkiConnectError::InvalidRequest(
-                "field 'action' must be a string".to_string(),
-            ));
-        };
-        if action.trim().is_empty() {
-            return Err(AnkiConnectError::InvalidRequest(
-                "field 'action' cannot be empty".to_string(),
-            ));
+    /// A top-level HTTP request: upstream's `legacy_request` envelope normalization, then
+    /// its JSON schema (`action` a non-empty string).
+    pub fn from_value(value: &Value) -> Result<Self, AnkiConnectError> {
+        let mut req = Self::from_legacy(value)?;
+        let obj = value.as_object().ok_or_else(Self::not_object)?;
+        match obj.get("action") {
+            None => {
+                return Err(AnkiConnectError::InvalidRequest(
+                    "'action' is a required property".to_string(),
+                ));
+            }
+            Some(Value::String(a)) if !a.is_empty() => req.action = a.clone(),
+            Some(Value::String(_)) => {
+                return Err(AnkiConnectError::InvalidRequest(
+                    "'action' should be non-empty".to_string(),
+                ));
+            }
+            Some(other) => {
+                return Err(AnkiConnectError::InvalidRequest(format!(
+                    "{other} is not of type 'string'"
+                )));
+            }
         }
+        Ok(req)
+    }
 
+    /// A `multi` sub-request: the same envelope normalization, but no schema; an action
+    /// that is not a string resolves to no action (`unsupported action`).
+    pub fn from_multi_item(value: &Value) -> Result<Self, AnkiConnectError> {
+        Self::from_legacy(value)
+    }
+
+    fn not_object() -> AnkiConnectError {
+        AnkiConnectError::InvalidRequest("Legacy requests must be objects.".to_string())
+    }
+
+    fn from_legacy(value: &Value) -> Result<Self, AnkiConnectError> {
+        let obj = value.as_object().ok_or_else(Self::not_object)?;
         let version = match obj.get("version") {
-            Some(ver_val) => {
-                let Some(ver_u64) = ver_val.as_u64() else {
-                    return Err(AnkiConnectError::InvalidRequest(
-                        "field 'version' must be an integer".to_string(),
-                    ));
-                };
-                let Ok(ver_u32) = u32::try_from(ver_u64) else {
-                    return Err(AnkiConnectError::InvalidRequest(
-                        "field 'version' is out of range".to_string(),
-                    ));
-                };
-                ver_u32
-            }
-            None => match default_version {
-                Some(v) => v,
-                None => {
-                    return Err(AnkiConnectError::InvalidRequest(
-                        "missing required field 'version'".to_string(),
-                    ));
-                }
-            },
+            None | Some(Value::Null) => LEGACY_DEFAULT_VERSION,
+            Some(v) => legacy_integer(v).ok_or_else(|| {
+                AnkiConnectError::InvalidRequest("version must be an integer.".to_string())
+            })?,
         };
-
-        if !(ANKICONNECT_MIN_VERSION..=ANKICONNECT_API_VERSION).contains(&version) {
-            return Err(AnkiConnectError::UnsupportedVersion(version));
-        }
-
-        let key = match obj.get("key") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(k)) => Some(Value::String(k.clone())),
-            Some(_) => {
-                return Err(AnkiConnectError::InvalidRequest(
-                    "field 'key' must be a string or null".to_string(),
-                ));
-            }
-        };
-
         let params = match obj.get("params") {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(_)) => obj.get("params").cloned(),
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(Value::Array(a)) if a.is_empty() => Value::Object(serde_json::Map::new()),
+            Some(p @ Value::Object(_)) => p.clone(),
             Some(_) => {
                 return Err(AnkiConnectError::InvalidRequest(
-                    "field 'params' must be an object or null".to_string(),
+                    "params must be an object.".to_string(),
                 ));
             }
         };
-
         Ok(Self {
-            action: action.to_string(),
+            action: obj
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             version,
-            params,
-            key,
+            params: Some(params),
+            key: obj.get("key").cloned().filter(|k| !k.is_null()),
         })
     }
 }
 
-/// Standard AnkiConnect JSON-RPC response envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Standard AnkiConnect JSON-RPC response envelope. A success to a request of version
+/// `<= 4` serializes as the bare result, as upstream answers the pre-envelope API.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AnkiConnectResponse {
     pub result: Value,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub bare: bool,
+}
+
+impl Serialize for AnkiConnectResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        if self.bare && self.error.is_none() {
+            return self.result.serialize(serializer);
+        }
+        let mut st = serializer.serialize_struct("AnkiConnectResponse", 2)?;
+        st.serialize_field("result", &self.result)?;
+        st.serialize_field("error", &self.error)?;
+        st.end()
+    }
 }
 
 impl AnkiConnectResponse {
@@ -118,6 +157,7 @@ impl AnkiConnectResponse {
         Self {
             result,
             error: None,
+            bare: false,
         }
     }
 
@@ -125,7 +165,14 @@ impl AnkiConnectResponse {
         Self {
             result: Value::Null,
             error: Some(message.into()),
+            bare: false,
         }
+    }
+
+    /// The reply shape `version` asks for.
+    pub fn for_version(mut self, version: i64) -> Self {
+        self.bare = version <= BARE_RESULT_VERSION_MAX;
+        self
     }
 }
 
@@ -232,6 +279,8 @@ pub struct UpdateNoteInput {
 #[serde(rename_all = "camelCase")]
 pub struct CanAddErrorDetail {
     pub can_add: bool,
+    /// Absent (not null) when the note can be added, as upstream answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 

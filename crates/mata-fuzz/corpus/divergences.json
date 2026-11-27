@@ -1,4 +1,30 @@
 {
   "about": "Deliberate differences from upstream Anki/AnkiConnect, per differential suite. `pattern` matches whole failure lines (`*` = any run of characters) in the listed `suites`; every entry needs a `why` and must still match something in each suite.",
-  "divergences": []
+  "divergences": [
+    {
+      "suites": ["diff/ankiconnect", "ankiconnect/upstream-captures"],
+      "pattern": "*body.error: mata \"*\" upstream \"*Failed validating *",
+      "why": "Upstream rejects a malformed request envelope with Python jsonschema's message: a Python repr of the value plus a pretty-printed dump of its internal schema. Mata rejects exactly the same requests (missing, non-string or empty `action`) and leads with the same first clause, but does not reproduce Python reprs or the schema dump, which no client parses."
+    },
+    {
+      "suites": ["diff/ankiconnect", "ankiconnect/upstream-captures"],
+      "pattern": "*body.error: mata \"*\" upstream \"*is not valid under any of the given schemas\"",
+      "why": "Upstream's v1 service layer validates params with jsonschema and reports the Python repr of the rejected object (`{'name': {}}`); Mata rejects the same inputs with its own parameter-type message."
+    },
+    {
+      "suites": ["diff/ankiconnect", "ankiconnect/upstream-captures"],
+      "pattern": "*body.error: mata \"*\" upstream \"bad argument type for built-in operation\"",
+      "why": "A non-string model name reaches a CPython builtin inside upstream and surfaces as the interpreter's internal TypeError text; Mata rejects the same input with a typed parameter error."
+    },
+    {
+      "suites": ["diff/ankiconnect", "ankiconnect/upstream-captures"],
+      "pattern": "*body.error: mata \"*\" upstream \"'int' object is not iterable\"",
+      "why": "`addNote` with a number for `note` crashes inside upstream with a Python TypeError; Mata rejects it with a typed note-payload error."
+    },
+    {
+      "suites": ["diff/ankiconnect", "ankiconnect/upstream-captures"],
+      "pattern": "*body.error: mata \"*\" upstream \"expected str, bytes or os.PathLike object, not *\"",
+      "why": "A non-string media filename reaches Python's os.path inside upstream and surfaces as its TypeError text; Mata rejects it with a typed parameter error."
+    }
+  ]
 }

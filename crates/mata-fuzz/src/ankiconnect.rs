@@ -95,6 +95,10 @@ pub fn lapis_model(fields: &[String]) -> Value {
 /// A response must be the AnkiConnect envelope: exactly `result` and `error`, with a
 /// null result whenever there is an error.
 fn check_envelope(what: &str, resp: &AnkiConnectResponse) -> Result<(), String> {
+    // Version <= 4 successes are the bare result by design (upstream's legacy shape).
+    if resp.bare && resp.error.is_none() {
+        return Ok(());
+    }
     let value = serde_json::to_value(resp).map_err(|e| format!("{what}: encode response: {e}"))?;
     let keys: Vec<&String> = value
         .as_object()

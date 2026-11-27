@@ -171,7 +171,7 @@ def test_r3_2_request_permission_granted(ctx: E2EContext) -> None:
     with _server(ctx) as srv:
         res = _ac_ok(srv.ankiconnect_port, "requestPermission", origin="chrome-extension://yomitan")
         assert res["permission"] == "granted"
-        assert res["requireApiKey"] is False
+        assert res["requireApikey"] is False
         assert res["version"] == 6
 
 
@@ -422,7 +422,7 @@ def test_r3_5_can_add_notes_with_error_detail(ctx: E2EContext) -> None:
                 ]
             },
         )
-        assert res[0] == {"canAdd": True, "error": None}
+        assert res[0] == {"canAdd": True}
         assert res[1]["canAdd"] is False
         assert isinstance(res[1]["error"], str) and len(res[1]["error"]) > 0
 

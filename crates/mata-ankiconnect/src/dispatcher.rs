@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use mata_core::schema_proto::{NotetypeConfig, decode_notetype_config, encode_notetype_config};
 use mata_core::sync_support::{CollectionChanges, apply_changes, extract_changes_since_usn};
 use mata_core::{
-    Clock, Collection, DuplicateScope, MediaStore, NewNote, NotetypeRecord,
-    PACKAGE_SQLITE_BYTES_MAX, RenderContext, Rng, TemplateSpec, import_apkg_bytes, render_template,
+    Clock, Collection, DuplicateScope, MediaStore, NewNote, NotetypeRecord, NotetypeRows,
+    PACKAGE_SQLITE_BYTES_MAX, RenderContext, Rng, TemplateSpec, import_apkg_bytes,
+    notetype_to_schema11, render_template,
 };
 use serde_json::{Value, json};
 
@@ -20,7 +21,7 @@ use crate::types::{
     AnkiConnectRequest, AnkiConnectResponse, CanAddErrorDetail, CardInfoDto, CreateModelParams,
     FieldInfoDto, NoteInfoDto, NoteInput, UpdateNoteInput,
 };
-use crate::{ANKICONNECT_API_VERSION, ANKICONNECT_MIN_VERSION, MULTI_ACTIONS_MAX, MULTI_DEPTH_MAX};
+use crate::{ANKICONNECT_API_VERSION, MULTI_ACTIONS_MAX, MULTI_DEPTH_MAX};
 
 const SUPPORTED_ACTIONS: &[&str] = &[
     "addNote",
@@ -127,7 +128,7 @@ impl AnkiConnectDispatcher {
                 return AnkiConnectResponse::err(format!("invalid JSON request: {err}"));
             }
         };
-        let req = match AnkiConnectRequest::from_value(&value, None) {
+        let req = match AnkiConnectRequest::from_value(&value) {
             Ok(r) => r,
             Err(err) => return AnkiConnectResponse::err(err.to_string()),
         };
@@ -151,7 +152,7 @@ impl AnkiConnectDispatcher {
         inherited_auth: bool,
     ) -> AnkiConnectResponse {
         match Self::execute(ctx, req, origin, multi_depth, inherited_auth) {
-            Ok(result) => AnkiConnectResponse::ok(result),
+            Ok(result) => AnkiConnectResponse::ok(result).for_version(req.version),
             Err(err) => AnkiConnectResponse::err(err.to_string()),
         }
     }
@@ -163,13 +164,15 @@ impl AnkiConnectDispatcher {
         multi_depth: usize,
         inherited_auth: bool,
     ) -> Result<Value, AnkiConnectError> {
-        validate_request_envelope(req)?;
-
-        if !inherited_auth && req.action != "version" && req.action != "requestPermission" {
+        if !inherited_auth && req.action != "requestPermission" {
             verify_api_key(ctx.config.api_key.as_deref(), req.key.as_ref())?;
         }
 
-        let params = req.params.as_ref();
+        let bound = normalize_params(
+            &req.action,
+            bind_params(&req.action, req.params.as_ref(), multi_depth > 0)?,
+        )?;
+        let params = Some(&bound);
 
         match req.action.as_str() {
             "version" => Ok(json!(ANKICONNECT_API_VERSION)),
@@ -200,46 +203,299 @@ impl AnkiConnectDispatcher {
             "retrieveMediaFile" => handle_retrieve_media_file(ctx.media, params),
             "deleteMediaFile" => handle_delete_media_file(ctx.media, params),
             "getMediaFilesNames" => handle_get_media_files_names(ctx.media, params),
-            "multi" => handle_multi(ctx, req.version, params, origin, multi_depth),
+            "multi" => handle_multi(ctx, params, origin, multi_depth),
             "guiBrowse" => handle_gui_browse(ctx, params),
             "guiAddCards" => handle_gui_add_cards(ctx, params),
             "sync" => handle_sync(ctx),
             "apiReflect" => handle_api_reflect(params),
             "getProfiles" => Ok(json!([ctx.config.profile_name])),
             "importPackage" => handle_import_package(ctx, params),
-            other => Err(AnkiConnectError::InvalidRequest(format!(
-                "unsupported action: {other}"
-            ))),
+            // `bind_params` admits only the actions listed in `SIGNATURES`.
+            _ => Err(unsupported_action()),
         }
     }
 }
 
-fn validate_request_envelope(req: &AnkiConnectRequest) -> Result<(), AnkiConnectError> {
-    if req.action.trim().is_empty() {
-        return Err(AnkiConnectError::InvalidRequest(
-            "field 'action' cannot be empty".to_string(),
-        ));
-    }
-    if !(ANKICONNECT_MIN_VERSION..=ANKICONNECT_API_VERSION).contains(&req.version) {
-        return Err(AnkiConnectError::UnsupportedVersion(req.version));
-    }
-    match &req.key {
-        None | Some(Value::Null) | Some(Value::String(_)) => {}
-        Some(_) => {
-            return Err(AnkiConnectError::InvalidRequest(
-                "field 'key' must be a string or null".to_string(),
-            ));
+fn unsupported_action() -> AnkiConnectError {
+    AnkiConnectError::InvalidRequest("unsupported action".to_string())
+}
+
+/// Upstream's declared parameters per action, in order, and whether each has a default.
+/// Its dispatcher binds request params to these Python signatures: unknown keys are
+/// dropped, `null` for a defaulted parameter means the default, and a missing required
+/// one fails with Python's own binder message.
+const SIGNATURES: &[(&str, &[(&str, bool)])] = &[
+    ("version", &[]),
+    ("requestPermission", &[("origin", true), ("allowed", true)]),
+    ("getProfiles", &[]),
+    ("sync", &[]),
+    ("multi", &[("actions", true)]),
+    ("deckNames", &[]),
+    ("deckNamesAndIds", &[]),
+    ("createDeck", &[("deck", true)]),
+    (
+        "storeMediaFile",
+        &[
+            ("filename", true),
+            ("data", false),
+            ("path", false),
+            ("url", false),
+            ("skipHash", false),
+            ("deleteExisting", false),
+        ],
+    ),
+    ("retrieveMediaFile", &[("filename", true)]),
+    ("getMediaFilesNames", &[("pattern", false)]),
+    ("deleteMediaFile", &[("filename", true)]),
+    ("addNote", &[("note", true)]),
+    ("updateNoteFields", &[("note", true)]),
+    (
+        "addTags",
+        &[("notes", true), ("tags", true), ("add", false)],
+    ),
+    ("removeTags", &[("notes", true), ("tags", true)]),
+    ("getTags", &[]),
+    ("modelNames", &[]),
+    (
+        "createModel",
+        &[
+            ("modelName", true),
+            ("inOrderFields", true),
+            ("cardTemplates", true),
+            ("css", false),
+            ("isCloze", false),
+        ],
+    ),
+    ("modelNamesAndIds", &[]),
+    ("modelFieldNames", &[("modelName", true)]),
+    ("modelTemplates", &[("modelName", true)]),
+    ("modelStyling", &[("modelName", true)]),
+    ("findNotes", &[("query", false)]),
+    ("findCards", &[("query", false)]),
+    ("cardsInfo", &[("cards", true), ("fields", false)]),
+    ("notesInfo", &[("notes", false), ("query", false)]),
+    ("deleteNotes", &[("notes", true)]),
+    ("guiBrowse", &[("query", false), ("reorderCards", false)]),
+    ("guiAddCards", &[("note", false)]),
+    ("addNotes", &[("notes", true)]),
+    ("canAddNotes", &[("notes", true)]),
+    ("canAddNotesWithErrorDetail", &[("notes", true)]),
+    ("importPackage", &[("path", true)]),
+    ("apiReflect", &[("scopes", false), ("actions", false)]),
+];
+
+/// Binds `params` to `action`'s upstream signature (see [`SIGNATURES`]). Top-level
+/// `requestPermission` gets `origin`/`allowed` from the HTTP layer, as upstream injects
+/// them; inside `multi` nothing does, so it fails to bind there exactly as upstream.
+fn bind_params(
+    action: &str,
+    params: Option<&Value>,
+    nested: bool,
+) -> Result<Value, AnkiConnectError> {
+    let (_, signature) = SIGNATURES
+        .iter()
+        .find(|(name, _)| *name == action)
+        .ok_or_else(unsupported_action)?;
+    let empty = serde_json::Map::new();
+    let given = params.and_then(Value::as_object).unwrap_or(&empty);
+    let mut bound = serde_json::Map::new();
+    let mut missing = Vec::new();
+    for (name, required) in signature.iter() {
+        let injected = action == "requestPermission" && !nested;
+        match given.get(*name) {
+            Some(Value::Null) if !required => {}
+            Some(v) => {
+                bound.insert((*name).to_string(), v.clone());
+            }
+            None if *required && !injected => missing.push(format!("'{name}'")),
+            None => {}
         }
     }
-    match &req.params {
-        None | Some(Value::Null) | Some(Value::Object(_)) => {}
-        Some(_) => {
-            return Err(AnkiConnectError::InvalidRequest(
-                "field 'params' must be an object or null".to_string(),
-            ));
+    if !missing.is_empty() {
+        let n = missing.len();
+        let list = match missing.as_slice() {
+            [one] => one.clone(),
+            [a, b] => format!("{a} and {b}"),
+            [init @ .., last] => format!("{}, and {last}", init.join(", ")),
+            [] => String::new(),
+        };
+        return Err(AnkiConnectError::InvalidRequest(format!(
+            "AnkiConnect.{action}() missing {n} required positional argument{}: {list}",
+            if n == 1 { "" } else { "s" }
+        )));
+    }
+    Ok(Value::Object(bound))
+}
+
+fn invalid_id() -> AnkiConnectError {
+    AnkiConnectError::InvalidRequest("Expected a positive signed 64-bit decimal ID.".to_string())
+}
+
+/// Upstream's `Legacy.identifier`: a positive signed 64-bit id, also as a decimal string.
+fn legacy_identifier(value: &Value) -> Result<Value, AnkiConnectError> {
+    if value.is_boolean() {
+        return Err(invalid_id());
+    }
+    match crate::types::legacy_integer(value) {
+        Some(id) if id > 0 => Ok(json!(id)),
+        _ => Err(invalid_id()),
+    }
+}
+
+/// Upstream's `Legacy.boolean`: null is the default; `"true"`/`"false"`/`"1"`/`"0"` and
+/// the integers 0/1 count as booleans.
+fn legacy_boolean(value: &Value, default: bool, label: &str) -> Result<Value, AnkiConnectError> {
+    let b = match value {
+        Value::Null => Some(default),
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(n) => match n.as_i64() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
+        _ => None,
+    };
+    b.map(Value::Bool)
+        .ok_or_else(|| AnkiConnectError::InvalidRequest(format!("{label} must be boolean")))
+}
+
+/// A scalar where upstream wants a list becomes a one-element list; null becomes empty.
+fn legacy_array(value: &Value) -> Value {
+    match value {
+        Value::Null => json!([]),
+        Value::Array(_) => value.clone(),
+        other => json!([other]),
+    }
+}
+
+/// Upstream's `Legacy.normalize_note`: null option objects mean empty ones, attachment
+/// lists accept a single attachment, and attachment `deleteExisting` defaults to false.
+fn legacy_note(note: &Value) -> Result<Value, AnkiConnectError> {
+    let Some(map) = note.as_object() else {
+        return Ok(note.clone());
+    };
+    let mut map = map.clone();
+    if let Some(id) = map.get("id") {
+        let id = crate::types::legacy_integer(id)
+            .filter(|_| !id.is_boolean())
+            .map_or_else(|| id.clone(), |i| json!(i));
+        map.insert("id".to_string(), id);
+    }
+    let mut options = match map.get("options") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(o)) => o.clone(),
+        Some(other) => {
+            map.insert("options".to_string(), other.clone());
+            return finish_note_media(map);
+        }
+    };
+    if matches!(
+        options.get("duplicateScopeOptions"),
+        None | Some(Value::Null)
+    ) {
+        options.insert("duplicateScopeOptions".to_string(), json!({}));
+    }
+    map.insert("options".to_string(), Value::Object(options));
+    finish_note_media(map)
+}
+
+fn finish_note_media(mut map: serde_json::Map<String, Value>) -> Result<Value, AnkiConnectError> {
+    for kind in ["audio", "video", "picture"] {
+        let Some(v) = map.get(kind) else { continue };
+        if !truthy(v) {
+            continue;
+        }
+        let mut entries = Vec::new();
+        for entry in legacy_array(v).as_array().into_iter().flatten() {
+            let mut entry = entry.clone();
+            if let Some(obj) = entry.as_object_mut() {
+                let flag = obj.get("deleteExisting").cloned().unwrap_or(Value::Null);
+                obj.insert(
+                    "deleteExisting".to_string(),
+                    legacy_boolean(&flag, false, "deleteExisting")?,
+                );
+            }
+            entries.push(entry);
+        }
+        map.insert(kind.to_string(), Value::Array(entries));
+    }
+    Ok(Value::Object(map))
+}
+
+/// Python truthiness of a JSON value.
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// Upstream's `Legacy.normalize_params`, for the actions Mata implements: list
+/// coercion, id validation and boolean coercion before any handler runs.
+fn normalize_params(action: &str, bound: Value) -> Result<Value, AnkiConnectError> {
+    let Value::Object(mut p) = bound else {
+        return Ok(bound);
+    };
+    let note_lists = matches!(
+        action,
+        "addNotes" | "canAddNotes" | "canAddNotesWithErrorDetail"
+    );
+    for key in ["cards", "notes", "inOrderFields", "cardTemplates"] {
+        if let Some(v) = p.get(key)
+            && !(action == "notesInfo" && key == "notes" && v.is_null())
+        {
+            let arr = legacy_array(v);
+            p.insert(key.to_string(), arr);
         }
     }
-    Ok(())
+    for key in ["cards", "notes"] {
+        if key == "notes" && note_lists {
+            continue;
+        }
+        if let Some(Value::Array(items)) = p.get(key) {
+            let ids = items
+                .iter()
+                .map(legacy_identifier)
+                .collect::<Result<Vec<_>, _>>()?;
+            p.insert(key.to_string(), Value::Array(ids));
+        }
+    }
+    if let Some(note) = p.get("note")
+        && !note.is_object()
+        && !note.is_boolean()
+        && let Some(i) = crate::types::legacy_integer(note)
+    {
+        p.insert("note".to_string(), json!(i));
+    }
+    for (key, default) in [("deleteExisting", true), ("add", true), ("isCloze", false)] {
+        if let Some(v) = p.get(key) {
+            let b = legacy_boolean(v, default, key)?;
+            p.insert(key.to_string(), b);
+        }
+    }
+    if let Some(note) = p.get("note")
+        && note.is_object()
+    {
+        let n = legacy_note(note)?;
+        p.insert("note".to_string(), n);
+    }
+    if note_lists && let Some(Value::Array(notes)) = p.get("notes") {
+        let notes = notes
+            .iter()
+            .map(legacy_note)
+            .collect::<Result<Vec<_>, _>>()?;
+        p.insert("notes".to_string(), Value::Array(notes));
+    }
+    Ok(Value::Object(p))
 }
 
 fn verify_api_key(
@@ -308,7 +564,8 @@ fn handle_request_permission(origin: Option<&str>, config: &AnkiConnectConfig) -
     if is_trusted_origin(origin, &config.allowed_origins) {
         json!({
             "permission": "granted",
-            "requireApiKey": config.api_key.is_some(),
+            // Upstream's spelling, which Yomitan reads.
+            "requireApikey": config.api_key.is_some(),
             "version": ANKICONNECT_API_VERSION,
         })
     } else {
@@ -417,29 +674,27 @@ fn handle_create_model(
     let val = params.ok_or_else(|| {
         AnkiConnectError::InvalidRequest("missing required parameters for createModel".to_string())
     })?;
+    // Upstream's order: list emptiness, then a name clash, then template parsing.
+    for (key, what) in [("inOrderFields", "field"), ("cardTemplates", "card")] {
+        if val[key].as_array().is_some_and(Vec::is_empty) {
+            return Err(AnkiConnectError::InvalidRequest(format!(
+                "Must provide at least one {what} for {key}"
+            )));
+        }
+    }
+    if let Some(name) = val["modelName"].as_str()
+        && col.get_notetype_by_name(name)?.is_some()
+    {
+        return Err(AnkiConnectError::InvalidRequest(
+            "Model name already exists".to_string(),
+        ));
+    }
     let input: CreateModelParams = serde_json::from_value(val.clone()).map_err(|err| {
         AnkiConnectError::InvalidRequest(format!("invalid createModel params: {err}"))
     })?;
-
     if input.model_name.trim().is_empty() {
         return Err(AnkiConnectError::InvalidRequest(
             "modelName cannot be empty".to_string(),
-        ));
-    }
-    if col.get_notetype_by_name(&input.model_name)?.is_some() {
-        return Err(AnkiConnectError::InvalidRequest(format!(
-            "model name already exists: {}",
-            input.model_name
-        )));
-    }
-    if input.in_order_fields.is_empty() {
-        return Err(AnkiConnectError::InvalidRequest(
-            "inOrderFields cannot be empty".to_string(),
-        ));
-    }
-    if input.card_templates.is_empty() {
-        return Err(AnkiConnectError::InvalidRequest(
-            "cardTemplates cannot be empty".to_string(),
         ));
     }
 
@@ -491,34 +746,30 @@ fn handle_create_model(
         }
     }
 
-    let effective_css = custom_css.unwrap_or_else(|| NotetypeConfig::default_preset().css);
-    let flds_json: Vec<Value> = created
+    // Upstream answers with the full legacy notetype dict, as `findModelsById` would.
+    let changes = extract_changes_since_usn(col, -1)?;
+    let notetype = changes
+        .notetypes
+        .into_iter()
+        .find(|n| n.id == created.id)
+        .ok_or_else(|| AnkiConnectError::Storage("created notetype vanished".to_string()))?;
+    let mut fields: Vec<_> = changes
         .fields
-        .iter()
-        .enumerate()
-        .map(|(ord, name)| json!({"name": name, "ord": ord}))
+        .into_iter()
+        .filter(|f| f.ntid == created.id)
         .collect();
-    let tmpls_json: Vec<Value> = created
+    fields.sort_by_key(|f| f.ord);
+    let mut templates: Vec<_> = changes
         .templates
-        .iter()
-        .enumerate()
-        .map(|(ord, tpl)| {
-            json!({
-                "name": tpl.name,
-                "ord": ord,
-                "qfmt": tpl.qfmt,
-                "afmt": tpl.afmt,
-            })
-        })
+        .into_iter()
+        .filter(|t| t.ntid == created.id)
         .collect();
-
-    Ok(json!({
-        "id": created.id,
-        "name": created.name,
-        "css": effective_css,
-        "flds": flds_json,
-        "tmpls": tmpls_json,
-    }))
+    templates.sort_by_key(|t| t.ord);
+    Ok(notetype_to_schema11(&NotetypeRows {
+        notetype,
+        fields,
+        templates,
+    })?)
 }
 
 fn handle_model_templates(
@@ -668,6 +919,31 @@ fn add_single_note_input(
     Ok(created_note.id)
 }
 
+/// A note object as upstream's `created_note` reads it: names are checked for presence
+/// first, and an empty attachment list (or object) means no attachments.
+fn parse_note_input(raw: &Value) -> Result<NoteInput, AnkiConnectError> {
+    if let Some(map) = raw.as_object() {
+        for (key, label) in [("modelName", "Model"), ("deckName", "Deck")] {
+            if !map.contains_key(key) {
+                return Err(AnkiConnectError::InvalidRequest(format!(
+                    "{label} name is required"
+                )));
+            }
+        }
+        let mut map = map.clone();
+        for kind in ["audio", "video", "picture"] {
+            if map.get(kind).is_some_and(|v| !truthy(v)) {
+                map.remove(kind);
+            }
+        }
+        return serde_json::from_value(Value::Object(map)).map_err(|err| {
+            AnkiConnectError::InvalidRequest(format!("invalid note payload: {err}"))
+        });
+    }
+    serde_json::from_value(raw.clone())
+        .map_err(|err| AnkiConnectError::InvalidRequest(format!("invalid note payload: {err}")))
+}
+
 fn handle_add_note(
     ctx: &mut AnkiConnectContext<'_>,
     params: Option<&Value>,
@@ -678,8 +954,7 @@ fn handle_add_note(
             "missing required parameter 'note'".to_string(),
         ));
     };
-    let note: NoteInput = serde_json::from_value(note_val.clone())
-        .map_err(|err| AnkiConnectError::InvalidRequest(format!("invalid note payload: {err}")))?;
+    let note = parse_note_input(note_val)?;
     let note_id = add_single_note_input(ctx, note)?;
     Ok(json!(note_id))
 }
@@ -719,8 +994,7 @@ fn check_can_add_value(
     ctx: &AnkiConnectContext<'_>,
     raw_note: &Value,
 ) -> Result<(), AnkiConnectError> {
-    let note: NoteInput = serde_json::from_value(raw_note.clone())
-        .map_err(|err| AnkiConnectError::InvalidRequest(format!("invalid note payload: {err}")))?;
+    let note = parse_note_input(raw_note)?;
     let _ = validate_note_candidate(ctx, note, true)?;
     Ok(())
 }
@@ -787,7 +1061,10 @@ fn handle_find_notes(
     clock: &dyn Clock,
     params: Option<&Value>,
 ) -> Result<Value, AnkiConnectError> {
-    let query = optional_string(params, "query")?.unwrap_or("");
+    // Upstream answers a missing query with no notes, not with every note.
+    let Some(query) = optional_string(params, "query")? else {
+        return Ok(json!([]));
+    };
     let ids = col.find_notes(query, clock)?;
     Ok(json!(ids))
 }
@@ -797,7 +1074,9 @@ fn handle_find_cards(
     clock: &dyn Clock,
     params: Option<&Value>,
 ) -> Result<Value, AnkiConnectError> {
-    let query = optional_string(params, "query")?.unwrap_or("");
+    let Some(query) = optional_string(params, "query")? else {
+        return Ok(json!([]));
+    };
     let ids = col.find_cards(query, clock)?;
     Ok(json!(ids))
 }
@@ -821,20 +1100,21 @@ fn handle_notes_info(
     params: Option<&Value>,
 ) -> Result<Value, AnkiConnectError> {
     let map = params_map(params)?;
-    let note_ids = if let Some(notes_val) = map.get("notes") {
+    // A query wins over ids, as upstream reads them.
+    let note_ids = if let Some(query_val) = map.get("query") {
+        let query = query_val.as_str().ok_or_else(|| {
+            AnkiConnectError::InvalidRequest("parameter 'query' must be a string".to_string())
+        })?;
+        col.find_notes(query, clock)?
+    } else if let Some(notes_val) = map.get("notes").filter(|v| !v.is_null()) {
         serde_json::from_value::<Vec<i64>>(notes_val.clone()).map_err(|err| {
             AnkiConnectError::InvalidRequest(format!(
                 "parameter 'notes' must be an integer array: {err}"
             ))
         })?
-    } else if let Some(query_val) = map.get("query") {
-        let query = query_val.as_str().ok_or_else(|| {
-            AnkiConnectError::InvalidRequest("parameter 'query' must be a string".to_string())
-        })?;
-        col.find_notes(query, clock)?
     } else {
         return Err(AnkiConnectError::InvalidRequest(
-            "missing required parameter 'notes'".to_string(),
+            "Must provide either \"notes\" or a \"query\"".to_string(),
         ));
     };
 
@@ -1188,22 +1468,46 @@ fn validate_multi_bounds(actions: &[Value], start_depth: usize) -> Result<(), An
     Ok(())
 }
 
+/// Upstream's `validate_multi` preflight: the whole tree must be arrays of request
+/// objects before any action runs. Items that fail to resolve get their own error slot.
+fn validate_multi_shape(actions: &Value) -> Result<(), AnkiConnectError> {
+    let Some(items) = actions.as_array() else {
+        return Err(AnkiConnectError::InvalidRequest(
+            "multi actions must be an array".to_string(),
+        ));
+    };
+    for item in items {
+        if !item.is_object() {
+            return Err(AnkiConnectError::InvalidRequest(
+                "multi actions must be request objects".to_string(),
+            ));
+        }
+        let Ok(sub) = AnkiConnectRequest::from_multi_item(item) else {
+            continue;
+        };
+        if sub.action == "multi"
+            && let Ok(bound) = bind_params("multi", sub.params.as_ref(), true)
+        {
+            validate_multi_shape(&bound["actions"])?;
+        }
+    }
+    Ok(())
+}
+
 fn handle_multi(
     ctx: &mut AnkiConnectContext<'_>,
-    outer_version: u32,
     params: Option<&Value>,
     origin: Option<&str>,
     current_depth: usize,
 ) -> Result<Value, AnkiConnectError> {
     let map = params_map(params)?;
-    let Some(actions_val) = map.get("actions") else {
-        return Err(AnkiConnectError::InvalidRequest(
-            "missing required parameter 'actions'".to_string(),
-        ));
-    };
+    let actions_val = map.get("actions").unwrap_or(&Value::Null);
+    if current_depth == 0 {
+        validate_multi_shape(actions_val)?;
+    }
     let Some(actions) = actions_val.as_array() else {
         return Err(AnkiConnectError::InvalidRequest(
-            "parameter 'actions' must be an array".to_string(),
+            "multi actions must be an array".to_string(),
         ));
     };
 
@@ -1218,7 +1522,7 @@ fn handle_multi(
 
     let mut responses = Vec::with_capacity(actions.len());
     for raw_action in actions {
-        let sub_resp = match AnkiConnectRequest::from_value(raw_action, Some(outer_version)) {
+        let sub_resp = match AnkiConnectRequest::from_multi_item(raw_action) {
             Ok(sub_req) => {
                 let inherited_auth = sub_req.key.is_none();
                 AnkiConnectDispatcher::dispatch_inner(
@@ -1244,8 +1548,12 @@ fn handle_gui_browse(
     ctx: &AnkiConnectContext<'_>,
     params: Option<&Value>,
 ) -> Result<Value, AnkiConnectError> {
-    let query = optional_string(params, "query")?.unwrap_or("");
-    let card_ids = ctx.col.find_cards(query, ctx.clock)?;
+    let query = optional_string(params, "query")?;
+    let card_ids = match query {
+        Some(q) => ctx.col.find_cards(q, ctx.clock)?,
+        None => Vec::new(),
+    };
+    let query = query.unwrap_or("");
     if let Some(hooks) = ctx.gui_hooks {
         hooks.on_gui_browse(query, &card_ids)?;
     }
@@ -1348,4 +1656,190 @@ fn handle_import_package(
     let bytes = ctx.fetcher.read_path(path, PACKAGE_SQLITE_BYTES_MAX)?;
     let _report = import_apkg_bytes(&bytes, ctx.col, ctx.media, ctx.clock)?;
     Ok(Value::Bool(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use mata_core::{DeterministicClock, DeterministicRng, InMemoryMediaStore};
+    use serde_json::{Value, json};
+
+    use super::{AnkiConnectConfig, AnkiConnectContext, AnkiConnectDispatcher};
+    use crate::media::MockMediaSourceFetcher;
+
+    struct World {
+        col: mata_core::Collection,
+        media: InMemoryMediaStore,
+        clock: DeterministicClock,
+        rng: DeterministicRng,
+        fetcher: MockMediaSourceFetcher,
+        config: AnkiConnectConfig,
+    }
+
+    impl World {
+        fn new() -> Result<Self, String> {
+            let clock = DeterministicClock::new(1_700_000_000_000);
+            let mut col =
+                mata_core::Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+            col.add_stock_notetypes(&clock).map_err(|e| e.to_string())?;
+            Ok(Self {
+                col,
+                media: InMemoryMediaStore::new(),
+                clock,
+                rng: DeterministicRng::from_seed(7),
+                fetcher: MockMediaSourceFetcher::new(),
+                config: AnkiConnectConfig::default(),
+            })
+        }
+
+        /// The serialized HTTP body for `request`.
+        fn call(&mut self, request: Value) -> Result<Value, String> {
+            self.clock.advance_ms(1_000);
+            let mut ctx = AnkiConnectContext {
+                col: &mut self.col,
+                media: &mut self.media,
+                clock: &self.clock,
+                rng: &mut self.rng,
+                fetcher: &self.fetcher,
+                gui_hooks: None,
+                sync_trigger: None,
+                config: &self.config,
+            };
+            let raw = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+            let resp = AnkiConnectDispatcher::dispatch_bytes(&mut ctx, &raw, None);
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+    }
+
+    fn error(body: &Value) -> &str {
+        body["error"].as_str().unwrap_or_default()
+    }
+
+    #[test]
+    fn version_selects_reply_shape_and_is_never_rejected() -> Result<(), String> {
+        let mut w = World::new()?;
+        assert_eq!(w.call(json!({"action": "version"}))?, json!(6));
+        assert_eq!(
+            w.call(json!({"action": "version", "version": "4"}))?,
+            json!(6)
+        );
+        assert_eq!(
+            w.call(json!({"action": "version", "version": 99}))?,
+            json!({"result": 6, "error": null})
+        );
+        assert_eq!(
+            error(&w.call(json!({"action": "version", "version": true}))?),
+            "version must be an integer."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn envelope_errors_match_upstream() -> Result<(), String> {
+        let mut w = World::new()?;
+        assert_eq!(
+            error(&w.call(json!([1]))?),
+            "Legacy requests must be objects."
+        );
+        assert_eq!(
+            error(&w.call(json!({"action": "deckNames", "version": 6, "params": 3}))?),
+            "params must be an object."
+        );
+        assert_eq!(
+            error(&w.call(json!({"action": "fooBar", "version": 6}))?),
+            "unsupported action"
+        );
+        assert_eq!(
+            w.call(json!({"action": "deckNames", "version": 6, "params": []}))?,
+            json!({"result": ["Default"], "error": null})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn params_bind_like_upstream_signatures() -> Result<(), String> {
+        let mut w = World::new()?;
+        assert_eq!(
+            error(&w.call(json!({"action": "createDeck", "version": 6, "params": {"name": "x"}}))?),
+            "AnkiConnect.createDeck() missing 1 required positional argument: 'deck'"
+        );
+        assert_eq!(
+            error(&w.call(json!({"action": "createModel", "version": 6}))?),
+            "AnkiConnect.createModel() missing 3 required positional arguments: 'modelName', \
+             'inOrderFields', and 'cardTemplates'"
+        );
+        assert_eq!(
+            error(&w.call(
+                json!({"action": "deleteNotes", "version": 6, "params": {"notes": ["x"]}})
+            )?),
+            "Expected a positive signed 64-bit decimal ID."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_items_default_to_the_bare_legacy_shape() -> Result<(), String> {
+        let mut w = World::new()?;
+        let body = w.call(
+            json!({"action": "multi", "version": 6, "params": {"actions": [
+                {"action": "version"},
+                {"action": "version", "version": 6},
+                {"action": 5},
+                {"action": "requestPermission"},
+            ]}}),
+        )?;
+        let r = &body["result"];
+        assert_eq!(r[0], json!(6));
+        assert_eq!(r[1], json!({"result": 6, "error": null}));
+        assert_eq!(error(&r[2]), "unsupported action");
+        assert!(error(&r[3]).contains("missing 2 required positional arguments"));
+        assert_eq!(
+            error(&w.call(json!({"action": "multi", "version": 6, "params": {"actions": [1]}}))?),
+            "multi actions must be request objects"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn permission_media_and_queries_match_upstream() -> Result<(), String> {
+        let mut w = World::new()?;
+        let perm = w.call(json!({"action": "requestPermission", "version": 6}))?;
+        assert_eq!(perm["result"]["requireApikey"], json!(false));
+        let stored = w.call(json!({"action": "storeMediaFile", "version": 6,
+            "params": {"filename": "../a<b>.mp3", "data": "aGk="}}))?;
+        assert_eq!(stored["result"], json!("ab.mp3"));
+        assert_eq!(
+            w.call(json!({"action": "findNotes", "version": 6}))?["result"],
+            json!([])
+        );
+        assert_eq!(
+            error(&w.call(json!({"action": "notesInfo", "version": 6}))?),
+            "Must provide either \"notes\" or a \"query\""
+        );
+        let detail = w.call(json!({"action": "canAddNotesWithErrorDetail", "version": 6,
+            "params": {"notes": [{"deckName": "Default", "modelName": "Basic",
+                "fields": {"Front": "f", "Back": "b"}}]}}))?;
+        assert_eq!(detail["result"], json!([{"canAdd": true}]));
+        assert_eq!(
+            error(&w.call(json!({"action": "addNote", "version": 6,
+                "params": {"note": {"deckName": "Default", "fields": {}}}}))?),
+            "Model name is required"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn create_model_answers_the_full_model_and_rejects_clashes_first() -> Result<(), String> {
+        let mut w = World::new()?;
+        let req = json!({"action": "createModel", "version": 6, "params": {
+            "modelName": "M", "inOrderFields": ["A"],
+            "cardTemplates": [{"Name": "C", "Front": "{{A}}", "Back": "{{A}}"}]}});
+        let created = w.call(req.clone())?;
+        assert_eq!(created["result"]["name"], json!("M"));
+        assert!(created["result"]["latexPre"].is_string());
+        assert!(created["result"]["flds"][0]["font"].is_string());
+        let mut clash = req;
+        clash["params"]["cardTemplates"] = json!([{"Front": "{{A}}"}]);
+        assert_eq!(error(&w.call(clash)?), "Model name already exists");
+        Ok(())
+    }
 }
