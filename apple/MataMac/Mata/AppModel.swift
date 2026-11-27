@@ -177,6 +177,34 @@ final class AppModel {
         }
     }
 
+    func renameDeck(_ deck: DeckSummary, to name: String) async {
+        await editDecks { try await $0.renameDeck(deck.id, to: name) }
+    }
+
+    /// `nil` moves the deck to the top level.
+    func moveDeck(_ deck: DeckSummary, under parent: DeckSummary?) async {
+        await editDecks { _ = try await $0.moveDecks([deck.id], under: parent?.id) }
+    }
+
+    func deleteDeck(_ deck: DeckSummary) async {
+        await editDecks { client in
+            let deletion = try await client.deleteDecks([deck.id])
+            statusMessage = "Deleted \(deletion.removedDecks) deck(s) and \(deletion.removedCards) card(s)."
+        }
+    }
+
+    private func editDecks(_ body: (MataCoreFFIClient) async throws -> Void) async {
+        guard let client else { return }
+        do {
+            try await body(client)
+            // A study session may hold the removed deck or cards whose deck changed.
+            studyingDeckID = nil
+        } catch {
+            statusMessage = String(describing: error)
+        }
+        await refresh()
+    }
+
     /// Imports an `.apkg`/`.colpkg` the user picked or dropped (security-scoped in the sandbox).
     func importPackage(at url: URL) async {
         let scoped = url.startAccessingSecurityScopedResource()

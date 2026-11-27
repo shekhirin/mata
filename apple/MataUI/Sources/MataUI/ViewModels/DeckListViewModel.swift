@@ -38,8 +38,25 @@ public final class DeckListViewModel {
     }
 
     public func createDeck(named name: String) async {
+        await edit { _ = try await client.createDeck(named: name) }
+    }
+
+    public func renameDeck(_ deck: DeckSummary, to name: String) async {
+        await edit { try await client.renameDeck(deck.id, to: name) }
+    }
+
+    /// `nil` moves the deck to the top level.
+    public func moveDeck(_ deck: DeckSummary, under parent: DeckSummary?) async {
+        await edit { _ = try await client.moveDecks([deck.id], under: parent?.id) }
+    }
+
+    public func deleteDeck(_ deck: DeckSummary) async {
+        await edit { _ = try await client.deleteDecks([deck.id]) }
+    }
+
+    private func edit(_ body: () async throws -> Void) async {
         do {
-            _ = try await client.createDeck(named: name)
+            try await body()
             await load()
         } catch {
             lastError = String(describing: error)

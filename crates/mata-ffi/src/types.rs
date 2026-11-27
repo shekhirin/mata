@@ -104,6 +104,13 @@ pub struct DeleteNotesSummary {
     pub deleted_cards: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RemoveDecksSummary {
+    /// Subdecks included; the Default deck is emptied rather than removed, and not counted.
+    pub removed_decks: u64,
+    pub removed_cards: u64,
+}
+
 /// Anki card lifecycle (`cards.type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum CardKind {

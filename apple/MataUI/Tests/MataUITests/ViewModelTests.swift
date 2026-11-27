@@ -164,6 +164,35 @@ import Testing
         #expect(rows.map(\.depth) == [0, 0, 1, 1])
     }
 
+    @Test func moveTargetsExcludeOwnSubtreeAndCurrentParent() {
+        func deck(_ id: DeckID, _ name: String) -> DeckSummary {
+            DeckSummary(id: id, name: name, newCount: 0, learnCount: 0, reviewCount: 0)
+        }
+        let decks = [deck(1, "Default"), deck(2, "A"), deck(3, "A::B"), deck(4, "A::B::C"), deck(5, "AB")]
+        #expect(decks[2].moveTargets(in: decks).map(\.id) == [1, 5])
+        #expect(decks[1].moveTargets(in: decks).map(\.id) == [1, 5])
+        #expect(decks[3].moveTargets(in: decks).map(\.id) == [1, 2, 5])
+    }
+
+    @Test func deckEditsCarrySubdecksAndReload() async throws {
+        func deck(_ id: DeckID, _ name: String) -> DeckSummary {
+            DeckSummary(id: id, name: name, newCount: 0, learnCount: 0, reviewCount: 0)
+        }
+        let client = FakeMataCoreClient(decks: [deck(1, "Default"), deck(2, "A"), deck(3, "A::B"), deck(4, "Z")], notetypes: [], cards: [])
+        let model = DeckListViewModel(client: client)
+        await model.load()
+
+        await model.renameDeck(deck(2, "A"), to: "Japanese")
+        #expect(model.rows.map(\.deck.name) == ["Default", "Japanese", "Japanese::B", "Z"])
+
+        await model.moveDeck(deck(2, "Japanese"), under: deck(4, "Z"))
+        #expect(model.rows.map(\.deck.name) == ["Default", "Z", "Z::Japanese", "Z::Japanese::B"])
+
+        await model.deleteDeck(deck(4, "Z"))
+        #expect(model.rows.map(\.deck.name) == ["Default"])
+        #expect(model.lastError == nil)
+    }
+
     @Test func syncReportsOutcome() async {
         let model = DeckListViewModel(client: FakeMataCoreClient.preview())
         await model.sync()
@@ -204,6 +233,11 @@ private actor PhaseProbeClient: MataCoreClient {
 
     func decks() async throws -> [DeckSummary] { try await inner.decks() }
     func createDeck(named name: String) async throws -> DeckSummary { try await inner.createDeck(named: name) }
+    func renameDeck(_ deckID: DeckID, to name: String) async throws { try await inner.renameDeck(deckID, to: name) }
+    func moveDecks(_ deckIDs: [DeckID], under parentID: DeckID?) async throws -> Int {
+        try await inner.moveDecks(deckIDs, under: parentID)
+    }
+    func deleteDecks(_ deckIDs: [DeckID]) async throws -> DeckDeletion { try await inner.deleteDecks(deckIDs) }
     func notetypes() async throws -> [Notetype] { try await inner.notetypes() }
     func htmlNotetypes() async throws -> Set<NotetypeID> { try await inner.htmlNotetypes() }
     func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws {

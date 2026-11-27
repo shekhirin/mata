@@ -94,6 +94,7 @@ struct DeckSidebar: View {
     @Environment(\.mataTheme) private var theme
     @State private var newDeckName = ""
     @State private var isAddingDeck = false
+    @State private var pendingEdit: PendingDeckEdit?
 
     var body: some View {
         @Bindable var model = model
@@ -106,9 +107,22 @@ struct DeckSidebar: View {
                         // identifier onto every child (name and each count label).
                         .accessibilityElement(children: .combine)
                         .accessibilityIdentifier("deck.\(deck.name)")
+                        .contextMenu {
+                            DeckEditMenu(deck: deck, decks: model.decks, begin: { pendingEdit = $0 }) { parent in
+                                Task { await model.moveDeck(deck, under: parent) }
+                            }
+                        }
                 }
             }
         }
+        .onDeleteCommand {
+            if let deck = model.selectedDeck { pendingEdit = .delete(deck) }
+        }
+        .deckEditPrompts(
+            $pendingEdit,
+            rename: { deck, name in Task { await model.renameDeck(deck, to: name) } },
+            delete: { deck in Task { await model.deleteDeck(deck) } }
+        )
         .onChange(of: model.selectedDeckID) { model.studyingDeckID = nil }
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: Spacing.xs) {

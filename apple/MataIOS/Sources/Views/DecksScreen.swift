@@ -11,6 +11,7 @@ struct DecksScreen: View {
     @State private var showingImporter = false
     @State private var addingNote = false
     @State private var newDeckName: String?
+    @State private var pendingEdit: PendingDeckEdit?
 
     init(client: MataCoreFFIClient) {
         self.client = client
@@ -45,7 +46,29 @@ struct DecksScreen: View {
                     }
                 }
                 .accessibilityIdentifier("deck.\(row.deck.name)")
+                .contextMenu {
+                    DeckEditMenu(deck: row.deck, decks: decks.rows.map(\.deck), begin: { pendingEdit = $0 }) { parent in
+                        edit { await decks.moveDeck(row.deck, under: parent) }
+                    }
+                }
+                .swipeActions {
+                    Button("Delete", systemImage: "trash") { pendingEdit = .delete(row.deck) }
+                        .tint(.red)
+                }
             }
+        }
+        .deckEditPrompts(
+            $pendingEdit,
+            rename: { deck, name in edit { await decks.renameDeck(deck, to: name) } },
+            delete: { deck in edit { await decks.deleteDeck(deck) } }
+        )
+        .alert(
+            "Couldn’t Change Decks",
+            isPresented: Binding(get: { decks.lastError != nil }, set: { if !$0 { decks.lastError = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(decks.lastError ?? "")
         }
         .overlay {
             if decks.rows.isEmpty {
@@ -135,6 +158,14 @@ struct DecksScreen: View {
             await decks.load()
         }
         .task(id: app.collectionVersion) { await decks.load() }
+    }
+
+    /// Deck edits change counts the rest of the app shows (badge, widgets, sync state).
+    private func edit(_ body: @escaping @MainActor () async -> Void) {
+        Task {
+            await body()
+            app.collectionChanged()
+        }
     }
 
     static let packageTypes: [UTType] = [

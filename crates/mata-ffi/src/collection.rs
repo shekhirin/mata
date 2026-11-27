@@ -18,7 +18,7 @@ use crate::sync::{
     SyncSettings,
 };
 use crate::types::{
-    CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
+    CardInfo, DeckInfo, DeleteNotesSummary, RemoveDecksSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
     NotetypeInfo, RenderedCard, ReviewActivity, VocabRefreshInfo,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
@@ -145,6 +145,44 @@ impl MataCollection {
     pub async fn create_deck(&self, name: String) -> FfiResult<i64> {
         self.worker
             .call(move |state| Ok(state.col.create_deck(&name, state.clock.as_ref())?.id))
+            .await
+    }
+
+    /// Renames the deck and its subdecks as Anki does: a taken name gets `+` appended,
+    /// and `::` paths create missing parents.
+    pub async fn rename_deck(&self, deck_id: i64, name: String) -> FfiResult<()> {
+        self.worker
+            .call(move |state| {
+                state.col.rename_deck(deck_id, &name, state.clock.as_ref())?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Moves the decks (with their subdecks) under `new_parent`, or to the top level for
+    /// `None`; returns how many moved. Moves into a deck's own subtree are skipped.
+    pub async fn reparent_decks(&self, deck_ids: Vec<i64>, new_parent: Option<i64>) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| {
+                let moved = state
+                    .col
+                    .reparent_decks(&deck_ids, new_parent, state.clock.as_ref())?;
+                Ok(moved as u64)
+            })
+            .await
+    }
+
+    /// Deletes the decks, their subdecks and every card in them (notes left without cards
+    /// too). The Default deck is emptied and renamed back to "Default" instead.
+    pub async fn remove_decks(&self, deck_ids: Vec<i64>) -> FfiResult<RemoveDecksSummary> {
+        self.worker
+            .call(move |state| {
+                let report = state.col.remove_decks(&deck_ids, state.clock.as_ref())?;
+                Ok(RemoveDecksSummary {
+                    removed_decks: report.removed_decks as u64,
+                    removed_cards: report.removed_cards as u64,
+                })
+            })
             .await
     }
 

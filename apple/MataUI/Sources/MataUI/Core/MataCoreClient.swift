@@ -6,9 +6,15 @@ import Foundation
 /// `mata-scheduler` / `mata-sync`; the Rust side owns the collection on a dedicated
 /// worker, so every call is `async` and the UI never blocks on SQLite.
 public protocol MataCoreClient: Sendable {
-    // Decks (`Collection::list_decks`, `create_deck`).
+    // Decks (`Collection::list_decks`, `create_deck`, `rename_deck`, `reparent_decks`,
+    // `remove_decks`). Edits carry subdecks along, as in Anki.
     func decks() async throws -> [DeckSummary]
     func createDeck(named name: String) async throws -> DeckSummary
+    func renameDeck(_ deckID: DeckID, to name: String) async throws
+    /// Moves the decks under `parentID`, or to the top level for `nil`; returns how many moved.
+    func moveDecks(_ deckIDs: [DeckID], under parentID: DeckID?) async throws -> Int
+    /// Deletes the decks, their subdecks and all their cards. Default is emptied, not deleted.
+    func deleteDecks(_ deckIDs: [DeckID]) async throws -> DeckDeletion
 
     // Notetypes (`Collection::list_notetypes`).
     func notetypes() async throws -> [Notetype]

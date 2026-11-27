@@ -36,6 +36,46 @@ public actor FakeMataCoreClient: MataCoreClient {
         return deck
     }
 
+    /// Plain renames only: no `+` suffixes or parent creation, which the core owns.
+    public func renameDeck(_ deckID: DeckID, to name: String) async throws {
+        guard let deck = deckList.first(where: { $0.id == deckID }) else { throw MataCoreError.notFound("deck \(deckID)") }
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { throw MataCoreError.invalidInput("deck name cannot be empty") }
+        replacePrefix(of: deck, with: trimmed.components(separatedBy: "::"))
+    }
+
+    public func moveDecks(_ deckIDs: [DeckID], under parentID: DeckID?) async throws -> Int {
+        let parent = parentID.flatMap { id in deckList.first { $0.id == id } }
+        var moved = 0
+        for id in deckIDs {
+            guard let deck = deckList.first(where: { $0.id == id }), parent.map({ !$0.isWithin(deck) }) ?? true else { continue }
+            replacePrefix(of: deck, with: (parent?.pathComponents ?? []) + [deck.pathComponents.last ?? deck.name])
+            moved += 1
+        }
+        return moved
+    }
+
+    public func deleteDecks(_ deckIDs: [DeckID]) async throws -> DeckDeletion {
+        var deletion = DeckDeletion(removedDecks: 0, removedCards: 0)
+        for id in deckIDs {
+            guard let deck = deckList.first(where: { $0.id == id }) else { continue }
+            for removed in deckList.filter({ $0.isWithin(deck) }) {
+                deletion.removedCards += queues.removeValue(forKey: removed.id)?.count ?? 0
+                if removed.isDefault { continue }
+                deckList.removeAll { $0.id == removed.id }
+                deletion.removedDecks += 1
+            }
+        }
+        return deletion
+    }
+
+    private func replacePrefix(of deck: DeckSummary, with path: [String]) {
+        let depth = deck.pathComponents.count
+        for (index, other) in deckList.enumerated() where other.isWithin(deck) {
+            deckList[index].name = (path + other.pathComponents.dropFirst(depth)).joined(separator: "::")
+        }
+    }
+
     public func notetypes() async throws -> [Notetype] { notetypeList }
 
     private var htmlNotetypeIDs: Set<NotetypeID> = []

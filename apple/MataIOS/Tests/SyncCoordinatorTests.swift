@@ -31,6 +31,9 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
 
     func decks() async throws -> [DeckSummary] { [] }
     func createDeck(named name: String) async throws -> DeckSummary { throw MataCoreError.invalidInput("unused") }
+    func renameDeck(_ deckID: DeckID, to name: String) async throws {}
+    func moveDecks(_ deckIDs: [DeckID], under parentID: DeckID?) async throws -> Int { 0 }
+    func deleteDecks(_ deckIDs: [DeckID]) async throws -> DeckDeletion { DeckDeletion(removedDecks: 0, removedCards: 0) }
     func notetypes() async throws -> [Notetype] { [] }
     func htmlNotetypes() async throws -> Set<NotetypeID> { [] }
     func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws {}

@@ -85,6 +85,17 @@ enum Op {
     DeleteNotes(Vec<usize>),
     AddTags(Vec<usize>, Vec<String>),
     RemoveTags(Vec<usize>, Vec<String>),
+    /// Decks are named rather than indexed: both sides resolve the name when the op runs,
+    /// so a deck an earlier rename or removal moved away is missing on both.
+    RenameDeck {
+        deck: String,
+        name: String,
+    },
+    ReparentDecks {
+        decks: Vec<String>,
+        parent: Option<String>,
+    },
+    RemoveDecks(Vec<String>),
 }
 
 fn some(rng: &mut DeterministicRng, from: &[&str], max: usize) -> Vec<String> {
@@ -113,7 +124,7 @@ impl Pair<'_> {
                 .collect();
             set.into_iter().collect()
         };
-        match pick(seed_rng, 10) {
+        match pick(seed_rng, 11) {
             0 => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
             1 if step % 7 == 1 => {
                 let n = 1 + pick(seed_rng, 3);
@@ -158,6 +169,42 @@ impl Pair<'_> {
             7 if notes > 0 => Op::DeleteNotes(pick_notes(seed_rng)),
             8 if notes > 0 => Op::AddTags(pick_notes(seed_rng), some(seed_rng, TAGS, 2)),
             9 if notes > 0 => Op::RemoveTags(pick_notes(seed_rng), some(seed_rng, TAGS, 2)),
+            10 => {
+                // Mostly decks that exist (as Mata names them now), so the edits land
+                // instead of both sides rejecting an unknown name.
+                let existing: Vec<String> = self
+                    .col
+                    .list_decks()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.name)
+                    .collect();
+                let deck = |rng: &mut DeterministicRng| -> String {
+                    if existing.is_empty() || pick(rng, 4) == 0 {
+                        DECK_NAMES[pick(rng, DECK_NAMES.len())].to_string()
+                    } else {
+                        existing[pick(rng, existing.len())].clone()
+                    }
+                };
+                let decks = |rng: &mut DeterministicRng| -> Vec<String> {
+                    (0..1 + pick(rng, 2)).map(|_| deck(rng)).collect()
+                };
+                match pick(seed_rng, 3) {
+                    0 => Op::RenameDeck {
+                        deck: deck(seed_rng),
+                        name: if pick(seed_rng, 2) == 0 {
+                            DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()
+                        } else {
+                            format!("{}::Sub", deck(seed_rng))
+                        },
+                    },
+                    1 => Op::ReparentDecks {
+                        decks: decks(seed_rng),
+                        parent: (pick(seed_rng, 4) != 0).then(|| deck(seed_rng)),
+                    },
+                    _ => Op::RemoveDecks(decks(seed_rng)),
+                }
+            }
             _ => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
         }
     }
@@ -167,6 +214,14 @@ impl Pair<'_> {
             .iter()
             .filter_map(|&i| side.notes.get(i).copied().flatten())
             .collect()
+    }
+
+    fn mata_deck_id(col: &Collection, name: &str) -> Result<i64, String> {
+        Ok(col
+            .get_deck_by_name(name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no deck {name}"))?
+            .id)
     }
 
     /// Mata's outcome: `Ok(created note id)` or the error text.
@@ -243,6 +298,30 @@ impl Pair<'_> {
                 .remove_tags(&Self::ids(&self.mata, n), t, clock)
                 .map(|()| None)
                 .map_err(err),
+            Op::RenameDeck { deck, name } => {
+                let id = Self::mata_deck_id(col, deck)?;
+                col.rename_deck(id, name, clock).map(|_| None).map_err(err)
+            }
+            Op::ReparentDecks { decks, parent } => {
+                let ids = decks
+                    .iter()
+                    .map(|d| Self::mata_deck_id(col, d))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let parent = parent
+                    .as_deref()
+                    .map(|p| Self::mata_deck_id(col, p))
+                    .transpose()?;
+                col.reparent_decks(&ids, parent, clock)
+                    .map(|_| None)
+                    .map_err(err)
+            }
+            Op::RemoveDecks(decks) => {
+                let ids = decks
+                    .iter()
+                    .map(|d| Self::mata_deck_id(col, d))
+                    .collect::<Result<Vec<_>, _>>()?;
+                col.remove_decks(&ids, clock).map(|_| None).map_err(err)
+            }
         }
     }
 
@@ -273,11 +352,41 @@ impl Pair<'_> {
             Op::DeleteNotes(n) => json!({"op": "delete_notes", "notes": ids(n)}),
             Op::AddTags(n, t) => json!({"op": "add_tags", "notes": ids(n), "tags": t}),
             Op::RemoveTags(n, t) => json!({"op": "remove_tags", "notes": ids(n), "tags": t}),
+            Op::RenameDeck { deck, name } => {
+                json!({"op": "rename_deck", "deck": deck, "name": name})
+            }
+            Op::ReparentDecks { decks, parent } => {
+                json!({"op": "reparent_decks", "decks": decks, "parent": parent})
+            }
+            Op::RemoveDecks(decks) => json!({"op": "remove_decks", "decks": decks}),
         })
     }
 
     fn step(&mut self, seed: u64, step: usize, op: &Op) -> Result<(), String> {
+        // Decks get their symbols (by name) when a collection is dumped; name the ones a
+        // removal is about to delete so their graves still resolve.
+        let mut mata_decks = Vec::new();
+        if let Op::RemoveDecks(_) = op {
+            let conn = self.col.anki_connection();
+            let mut stmt = conn
+                .prepare("SELECT id, name FROM decks")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                mata_decks.push(row.map_err(|e| e.to_string())?);
+            }
+        }
         let mata = self.apply_mata(op);
+        // Only a removal that ran: upstream reports its decks only then.
+        if mata.is_ok() {
+            for (id, name) in mata_decks {
+                if self.msyms.get(Kind::Deck, id).is_none() {
+                    self.msyms.insert(Kind::Deck, id, format!("deck:{name}"));
+                }
+            }
+        }
         // An op that references a note neither side created is not sent upstream either.
         let upstream = match self.upstream_request(op) {
             Ok(req) => {
@@ -317,6 +426,37 @@ impl Pair<'_> {
                     for (ord, card) in cards.into_iter().enumerate() {
                         syms.insert(Kind::Card, card, format!("note#{k}/c{ord}"));
                     }
+                }
+            }
+        }
+        // An edit can generate cards (a new cloze number); name them now so their graves
+        // still resolve if the note is deleted later.
+        if let Op::UpdateNote { note, .. } = op {
+            if let Some(id) = self.mata.notes.get(*note).copied().flatten() {
+                let cards = self.col.list_cards_for_note(id).map_err(|e| e.to_string())?;
+                for card in cards {
+                    if self.msyms.get(Kind::Card, card.id).is_none() {
+                        let symbol = format!("note#{note}/c{}", card.ord);
+                        self.msyms.insert(Kind::Card, card.id, symbol);
+                    }
+                }
+            }
+            if let Ok(reply) = &upstream {
+                for card in reply["cards"].as_array().into_iter().flatten() {
+                    if let (Some(id), Some(ord)) = (card[0].as_i64(), card[1].as_i64())
+                        && self.usyms.get(Kind::Card, id).is_none()
+                    {
+                        self.usyms.insert(Kind::Card, id, format!("note#{note}/c{ord}"));
+                    }
+                }
+            }
+        }
+        if let (Op::RemoveDecks(_), Ok(reply)) = (op, &upstream) {
+            for deck in reply["decks"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(name)) = (deck[0].as_i64(), deck[1].as_str())
+                    && self.usyms.get(Kind::Deck, id).is_none()
+                {
+                    self.usyms.insert(Kind::Deck, id, format!("deck:{name}"));
                 }
             }
         }

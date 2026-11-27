@@ -20,7 +20,7 @@ pub mod timing;
 pub mod vocab;
 
 pub use collection::{
-    CardRecord, ChangeToken, Collection, DeckRecord, DeleteNotesReport, DuplicateScope, NewNote, NoteRecord,
+    CardRecord, ChangeToken, Collection, DeckRecord, DeleteNotesReport, RemoveDecksReport, DuplicateScope, NewNote, NoteRecord,
     NoteKeys, NotetypeRecord, ReviewCommit, ReviewLogRecord, TemplateSpec, UndoResult,
     compute_field_checksum, derive_note_keys, strip_html_for_checksum, validate_card_state,
 };

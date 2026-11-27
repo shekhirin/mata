@@ -15,11 +15,15 @@ use crate::schema_proto::{
     CARD_REQUIREMENT_ALL, CARD_REQUIREMENT_ANY, CARD_REQUIREMENT_NONE, CardRequirement,
     DeckConfigProto, FieldConfig, NotetypeConfig, OriginalStockKind, TemplateConfig, deck_kind,
     decode_deck_config, decode_deck_kind, decode_field_config, decode_notetype_config,
-    decode_template_config, default_deck_common_bytes, default_deck_kind_bytes,
+    decode_template_config,
     encode_field_config, encode_notetype_config, encode_template_config, template_config_from_spec,
 };
 use crate::template::renders_with_fields;
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
+
+mod decks;
+
+pub use decks::RemoveDecksReport;
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
 /// clients use to decide which cards a note generates: upstream's
@@ -408,27 +412,12 @@ impl Collection {
                 last_deck = Some(existing);
                 continue;
             }
-            let id = self.id_gen.next_id(clock);
-            let mtime_secs = clock.now_epoch_secs();
-            let usn = -1i64;
-            self.anki_conn.execute(
-                "INSERT INTO decks (id, name, mtime_secs, usn, common, kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (
-                    id,
-                    &path,
-                    mtime_secs,
-                    usn,
-                    default_deck_common_bytes(),
-                    default_deck_kind_bytes(1),
-                ),
-            )?;
-            last_deck = Some(DeckRecord {
-                id,
-                name: human_deck_name(&path),
-                mtime_secs,
-                usn,
-            });
+            last_deck = Some(decks::insert_normal_deck(
+                &self.anki_conn,
+                &mut self.id_gen,
+                &path,
+                clock,
+            )?);
             current = Some(path);
         }
         Ok(last_deck.unwrap_or_else(|| unreachable!("split always yields a component")))

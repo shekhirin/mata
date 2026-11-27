@@ -99,6 +99,35 @@ public struct DeckSummary: Sendable, Hashable, Codable, Identifiable {
 
     /// Anki separates deck hierarchy levels with `::`.
     public var pathComponents: [String] { name.components(separatedBy: "::") }
+
+    /// Anki's built-in deck (id 1): deleting it empties it and restores its name instead.
+    public var isDefault: Bool { id == 1 }
+
+    public var isTopLevel: Bool { pathComponents.count == 1 }
+
+    /// Whether `self` is `other` or one of its subdecks.
+    public func isWithin(_ other: DeckSummary) -> Bool {
+        pathComponents.starts(with: other.pathComponents)
+    }
+
+    /// Decks `self` can move under: not itself or its own subdecks (Anki refuses those),
+    /// and not its current parent (nothing would change).
+    public func moveTargets(in decks: [DeckSummary]) -> [DeckSummary] {
+        let parent = Array(pathComponents.dropLast())
+        return decks.filter { !$0.isWithin(self) && $0.pathComponents != parent }
+    }
+}
+
+/// Mirrors `mata_core::RemoveDecksReport`.
+public struct DeckDeletion: Sendable, Hashable {
+    /// Subdecks included; an emptied Default deck is not counted.
+    public var removedDecks: Int
+    public var removedCards: Int
+
+    public init(removedDecks: Int, removedCards: Int) {
+        self.removedDecks = removedDecks
+        self.removedCards = removedCards
+    }
 }
 
 /// Mirrors `mata_core::NoteRecord` (fields are ordered like the notetype's fields).

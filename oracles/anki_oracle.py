@@ -76,6 +76,13 @@ def add_notetype(spec):
     return mm.add_dict(m).id
 
 
+def deck_id(name):
+    did = col().decks.id_for_name(name)
+    if did is None:
+        raise NoSuchDeck('no deck ' + name)
+    return did
+
+
 def apply_one(op):
     kind = op['op']
     c = col()
@@ -96,13 +103,24 @@ def apply_one(op):
         note = c.get_note(op['note'])
         note.fields = list(op['fields'])
         c.update_note(note)
-        return None
+        return {'cards': [[card.id, card.ord] for card in note.cards()]}
     if kind == 'delete_notes':
         return c.remove_notes(op['notes']).count
     if kind == 'add_tags':
         return c.tags.bulk_add(op['notes'], ' '.join(op['tags'])).count
     if kind == 'remove_tags':
         return c.tags.bulk_remove(op['notes'], ' '.join(op['tags'])).count
+    if kind == 'rename_deck':
+        c.decks.rename(deck_id(op['deck']), op['name'])
+        return None
+    if kind == 'reparent_decks':
+        parent = 0 if op['parent'] is None else deck_id(op['parent'])
+        return c.decks.reparent([deck_id(d) for d in op['decks']], parent).count
+    if kind == 'remove_decks':
+        dids = [deck_id(d) for d in op['decks']]
+        # Every deck before removal, native names, so the caller can name the graves.
+        before = c.db.all('select id, name from decks')
+        return {'removed': c.decks.remove(dids).count, 'decks': before}
     if kind == 'put_media':
         return c.media.write_data(op['name'], base64.b64decode(op['data']))
     raise ValueError('unknown apply op ' + kind)

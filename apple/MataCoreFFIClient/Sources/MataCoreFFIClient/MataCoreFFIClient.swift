@@ -114,6 +114,19 @@ public actor MataCoreFFIClient: MataCoreClient {
         return deck
     }
 
+    public func renameDeck(_ deckID: DeckID, to name: String) async throws {
+        try await mapped { try await collection.renameDeck(deckId: deckID, name: name) }
+    }
+
+    public func moveDecks(_ deckIDs: [DeckID], under parentID: DeckID?) async throws -> Int {
+        Int(try await mapped { try await collection.reparentDecks(deckIds: deckIDs, newParent: parentID) })
+    }
+
+    public func deleteDecks(_ deckIDs: [DeckID]) async throws -> DeckDeletion {
+        let summary = try await mapped { try await collection.removeDecks(deckIds: deckIDs) }
+        return DeckDeletion(removedDecks: Int(summary.removedDecks), removedCards: Int(summary.removedCards))
+    }
+
     public func notetypes() async throws -> [Notetype] {
         try await loadNotetypes().values.sorted { $0.name < $1.name }.map { Notetype(info: $0, css: "") }
     }

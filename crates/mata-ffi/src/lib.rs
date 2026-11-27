@@ -28,7 +28,7 @@ pub use sync::{
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncReport, SyncSettings, SyncStage,
 };
 pub use types::{
-    CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, FieldValue,
+    CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, RemoveDecksSummary, FieldValue,
     ImportSummary, MataVersions, NewNoteInput, NoteInfo, NotetypeInfo, PackageKind, RenderedCard,
     ReviewActivity, VocabRefreshInfo,
 };
