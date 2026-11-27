@@ -20,6 +20,8 @@
 	<dict>
 		<key>com.shekhirin.mata</key>
 		<string>Mata iOS App Store</string>
+		<key>com.shekhirin.mata.widgets</key>
+		<string>Mata iOS Widgets App Store</string>
 	</dict>
 	<key>uploadSymbols</key>
 	<true/>

@@ -74,9 +74,15 @@ its key). Release builds require the RWKV models (`MATA_REQUIRE_RWKV_MODELS=1`).
 within a platform (iOS and macOS count separately).
 
 Signing is manual: team API keys may not use Apple's cloud-managed distribution
-certificate, so export uses the local "Apple Distribution" identity and the
-"Mata iOS App Store" profile (macOS: "Mata macOS App Store", and the
-"3rd Party Mac Developer Installer" identity signs the `.pkg`). To (re)create them:
+certificate or create development profiles, so iOS Release archives and exports sign
+with the local "Apple Distribution" identity and the "Mata iOS App Store" profile, plus
+"Mata iOS Widgets App Store" for the embedded `com.shekhirin.mata.widgets` extension
+(macOS: "Mata macOS App Store", and the "3rd Party Mac Developer Installer" identity
+signs the `.pkg`). The app and the widgets share the `group.com.shekhirin.mata` App
+Group; assigning a group to a bundle ID needs the Developer Portal (web UI, or
+`asc web app-groups`) and invalidates its profiles. Install profiles into Xcode's
+`~/Library/Developer/Xcode/UserData/Provisioning Profiles` (`--install-dir`). To
+(re)create them:
 
 ```sh
 asc certificates list --certificate-type DISTRIBUTION     # note the certificate id
@@ -84,6 +90,10 @@ asc profiles create --name "Mata iOS App Store" --profile-type IOS_APP_STORE \
   --bundle N23VWZJ3PL --certificate <CERT_ID>
 asc profiles download --id <PROFILE_ID> --output output/mata.mobileprovision
 asc profiles local install --path output/mata.mobileprovision
+asc profiles create --name "Mata iOS Widgets App Store" --profile-type IOS_APP_STORE \
+  --bundle M5824YX227 --certificate <CERT_ID>
+asc profiles download --id <PROFILE_ID> --output output/mata-widgets.mobileprovision
+asc profiles local install --path output/mata-widgets.mobileprovision
 
 # macOS
 asc profiles create --name "Mata macOS App Store" --profile-type MAC_APP_STORE \
