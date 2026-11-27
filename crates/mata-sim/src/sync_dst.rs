@@ -78,11 +78,20 @@ fn roll(rng: &mut DeterministicRng, per_mille: u64) -> bool {
     per_mille > 0 && rng.next_range_u64(1000) < per_mille
 }
 
-/// Requests that are safe to deliver again later: they are guarded by a
-/// session key or are read-only. Full uploads/downloads and media uploads are
-/// state-replacing and are never replayed (no client resends those either).
-fn replayable(endpoint: SyncEndpoint) -> bool {
-    !matches!(
+/// Requests whose redelivery the protocol can tell apart or absorb. `chunk`
+/// is a cursor read whose body is always `{}`: a redelivered one is
+/// indistinguishable from the request for the next chunk, so any server
+/// (upstream's included) would silently skip a chunk. Its lost responses are
+/// still exercised by dropped responses, which restart the session.
+fn redeliverable(endpoint: SyncEndpoint) -> bool {
+    endpoint != SyncEndpoint::Chunk
+}
+
+/// Full uploads/downloads and media uploads replace state and are never
+/// replayed later (no client resends those either); other requests are
+/// guarded by a session key or are read-only.
+fn state_replacing(endpoint: SyncEndpoint) -> bool {
+    matches!(
         endpoint,
         SyncEndpoint::HostKey
             | SyncEndpoint::Upload
@@ -157,7 +166,12 @@ impl SyncTransport for FaultyNetwork<'_> {
                 old.endpoint.path()
             ));
         }
-        if replayable(request.endpoint) && roll(self.rng, self.rates.stale_replay) {
+        // `redeliverable` is checked after the roll so that excluding an
+        // endpoint leaves the rest of a seed's fault stream unchanged.
+        if !state_replacing(request.endpoint)
+            && roll(self.rng, self.rates.stale_replay)
+            && redeliverable(request.endpoint)
+        {
             self.stale = Some(request.clone());
         }
         if roll(self.rng, self.rates.drop_request) {
@@ -165,7 +179,7 @@ impl SyncTransport for FaultyNetwork<'_> {
             return Err(TransportError::Disconnected("request dropped".to_string()));
         }
         let mut response = self.server.handle(request.clone());
-        if roll(self.rng, self.rates.duplicate) {
+        if roll(self.rng, self.rates.duplicate) && redeliverable(request.endpoint) {
             self.trace.push(format!(
                 "  {label}: duplicated (first -> {})",
                 response.status
