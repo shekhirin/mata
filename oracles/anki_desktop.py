@@ -25,6 +25,9 @@ ADDON_DIR = '2055492159'
 os.environ['ANKI_SINGLE_INSTANCE_KEY'] = 'mata-oracle-' + uuid.uuid4().hex
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ['ANKI_NOHIGHDPI'] = '1'
+# Ubuntu 24.04 forbids the unprivileged user namespaces Chromium's sandbox needs, which
+# crashes Qt WebEngine on Linux CI. The oracle only renders Anki's own local pages.
+os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 
 base.mkdir(parents=True)
 addon = base / 'addons21' / ADDON_DIR
