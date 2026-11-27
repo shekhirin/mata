@@ -76,10 +76,16 @@ enum SanityState {
 struct ActiveSession {
     key: String,
     working: Collection,
-    client_usn: i64,
+    /// Rows a client must still receive have `usn >= client_usn` (upstream's
+    /// `is_pending_sync` on the server); core extractors take `usn > min_usn`, so
+    /// this is the client's usn minus one.
+    since_usn: i64,
     /// Decides which side's config and creation stamp win (`lnewer`).
     client_is_newer: bool,
-    /// Usn every row touched in this session receives at `finish`.
+    /// Usn every row touched in this session receives at `finish`: the server's
+    /// usn at `start`. Upstream's server stamps that too and only then increments
+    /// `col.usn`, and it is what the client stamped its own pushed rows with, so
+    /// both ends agree on every row's usn.
     pending_usn: i64,
     /// An empty server collection is normally replaced by a full upload; an
     /// incremental session against it is only committed after `sanityCheck2`
@@ -209,17 +215,16 @@ impl CollectionSyncServer {
         }
         self.abort();
         let markers = read_markers(col)?;
-        let pending_usn = markers
-            .usn
-            .checked_add(1)
-            .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
+        let pending_usn = markers.usn;
+        // `client_usn >= 0` was checked above, so this cannot underflow.
+        let since_usn = req.client_usn - 1;
 
         let mut working = Collection::open_in_memory(clock)?;
         replace_from_sqlite_bytes(&mut working, &export_sqlite_bytes(col)?)?;
         // Rows written locally since the last sync (e.g. via AnkiConnect) get the
         // usn they will carry after `finish`, so peers receive final usns.
         mark_synced_as_server(&mut working, pending_usn, markers.modified_ms)?;
-        let graves = extract_graves_since_usn(&working, req.client_usn)?;
+        let graves = extract_graves_since_usn(&working, since_usn)?;
         if let Some(legacy) = req.deprecated_client_graves {
             let legacy: GraveBatch = legacy.into();
             apply_graves(&mut working, &legacy).map_err(SyncError::from_peer_data)?;
@@ -229,7 +234,7 @@ impl CollectionSyncServer {
         self.slot = SessionSlot::Active(Box::new(ActiveSession {
             key: session_key.to_string(),
             working,
-            client_usn: req.client_usn,
+            since_usn,
             client_is_newer: req.local_is_newer,
             pending_usn,
             started_empty: !markers.has_cards,
@@ -264,7 +269,7 @@ impl CollectionSyncServer {
             let mut incoming = changes_from_wire(&changes, -1, clock.now_epoch_secs())?;
             mark_changes_pending(&mut incoming);
             validate_changes(&s.working, &incoming)?;
-            let ours = extract_changes_since_usn(&s.working, s.client_usn)?;
+            let ours = extract_changes_since_usn(&s.working, s.since_usn)?;
             let (config, creation_stamp) = if s.client_is_newer {
                 (None, None)
             } else {
@@ -289,7 +294,7 @@ impl CollectionSyncServer {
             let before = s.cursor.clone();
             let mut rows = extract_chunk(
                 &s.working,
-                s.client_usn,
+                s.since_usn,
                 &mut s.cursor,
                 SYNC_CHUNK_BYTES_MAX - reserve,
             )?;
@@ -362,6 +367,14 @@ impl CollectionSyncServer {
         let previous_mod = read_markers(col)?.modified_ms;
         let now_ms = clock.now_epoch_ms().max(previous_mod.saturating_add(1));
         mark_synced_as_server(&mut session.working, session.pending_usn, now_ms)?;
+        let next_usn = session
+            .pending_usn
+            .checked_add(1)
+            .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
+        session
+            .working
+            .anki_connection()
+            .execute("UPDATE col SET usn = ?1 WHERE id = 1", [next_usn])?;
         let bytes = export_sqlite_bytes(&session.working)?;
         replace_from_sqlite_bytes(col, &bytes).map_err(SyncError::from_peer_data)?;
         self.last_finished_key = Some(session.key.clone());

@@ -562,10 +562,12 @@ pub fn changes_from_wire(
             .push(deck_config_from_schema11(conf).map_err(SyncError::from_peer_data)?);
     }
     for tag in &changes.tags {
+        // Upstream registers a peer's tag as `Tag::new(name, latest_usn)`, whose
+        // `expanded: false` is stored as collapsed = 1; existing tags stay untouched.
         rows.tags.push(SyncTagRow {
             tag: tag.clone(),
             usn: latest_usn,
-            collapsed: 0,
+            collapsed: 1,
             config: None,
         });
     }

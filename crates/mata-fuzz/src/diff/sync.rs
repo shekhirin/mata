@@ -158,20 +158,48 @@ fn upstream_edit(up: &mut Pylib, seed: u64, round: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Tables whose rows a receiving client stamps with *its own* sync's server usn rather
+/// than the row's (rslib `apply_changes(remote, latest_usn)`: notetypes, decks, tags,
+/// config; deck configs and templates travel inside them), plus `col`, whose usn and
+/// last-sync time record that client's latest sync. Two upstream clients syncing the same
+/// edits through upstream's own server end up with different values there (checked by
+/// hand: a tag has usn 2 on its author, 3 on the peer), so only notes, cards, revlog and
+/// graves usns, which keep the server's stamp, are compared across clients.
+const CLIENT_LOCAL_USN_TABLES: &[&str] = &[
+    "col",
+    "notetypes",
+    "templates",
+    "decks",
+    "deck_config",
+    "tags",
+    "config",
+];
+
+fn without_client_local_usns(mut dump: Value) -> Value {
+    for table in CLIENT_LOCAL_USN_TABLES {
+        for row in dump[*table].as_array_mut().into_iter().flatten() {
+            if let Some(m) = row.as_object_mut() {
+                m.remove("usn");
+            }
+        }
+    }
+    dump
+}
+
 fn upstream_state(up: &mut Pylib, work: &Path) -> Result<(Value, Value), String> {
     let path = work.join("upstream-client.anki2");
     let _ = std::fs::remove_file(&path);
     up.ok(json!({"op": "export_db", "path": path}))?;
     let dump = canon::dump(&canon::open(&path)?, &mut Symbols::default(), Guids::Exact)?;
-    Ok((dump, up.ok(json!({"op": "media"}))?))
+    Ok((without_client_local_usns(dump), up.ok(json!({"op": "media"}))?))
 }
 
 fn mata_state(dev: &MataDevice) -> Result<(Value, Value), String> {
-    let dump = canon::dump(
+    let dump = without_client_local_usns(canon::dump(
         dev.col.anki_connection(),
         &mut Symbols::default(),
         Guids::Exact,
-    )?;
+    )?);
     let mut media = serde_json::Map::new();
     for name in dev.media.list_media().map_err(|e| e.to_string())? {
         let data = dev

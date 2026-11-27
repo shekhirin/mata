@@ -134,6 +134,7 @@ mod tests {
 
     use super::*;
     use crate::client::{ClientError, ClientMediaState, SyncClient, SyncOutcome};
+    use crate::collection::read_markers;
 
     fn note(
         col: &mut Collection,
@@ -236,6 +237,66 @@ mod tests {
         cb.sync_media(&mut server, &mut mb, &mut sb)?;
         ca.sync_media(&mut server, &mut ma, &mut sa)?;
         assert_eq!(ma.get_media("a.mp3")?, None);
+        Ok(())
+    }
+
+    fn server_usn(server: &InMemorySyncServer) -> Result<i64, ClientError> {
+        let user = server.users.get("alice").ok_or(ClientError::MediaSanityFailed)?;
+        Ok(read_markers(&user.col)?.usn)
+    }
+
+    /// Upstream's server stamps a session's rows with its usn at `start` (what the
+    /// client stamped its pushed rows with) and only then advances `col.usn`; a peer's
+    /// new tags arrive collapsed, as `Tag::new` registers them.
+    #[test]
+    fn session_rows_carry_the_start_usn_and_peer_tags_arrive_collapsed()
+    -> Result<(), ClientError> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
+        let mut rng = DeterministicRng::from_seed(6);
+        let mut a = Collection::open_in_memory(&clock)?;
+        let nt = a.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+        note(&mut a, nt.id, "one", &clock, &mut rng);
+        let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
+        let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
+        ca.full_upload(&mut server, &mut a)?;
+        let mut b = Collection::open_in_memory(&clock)?;
+        cb.full_download(&mut server, &mut b)?;
+
+        clock.advance_ms(1_000);
+        server.clock = clock.clone();
+        let fresh = note(&mut a, nt.id, "two", &clock, &mut rng);
+        a.add_tags(&[fresh], &["peer".to_string()], &clock)?;
+        let usn_at_start = server_usn(&server)?;
+        ca.sync(&mut server, &mut a, &clock, &mut rng)?;
+        cb.sync(&mut server, &mut b, &clock, &mut rng)?;
+
+        let usn_of = |col: &Collection| -> Result<i64, mata_core::MataError> {
+            Ok(col.anki_connection().query_row(
+                "SELECT usn FROM notes WHERE id = ?1",
+                [fresh],
+                |r| r.get(0),
+            )?)
+        };
+        assert_eq!(usn_of(&a)?, usn_at_start);
+        assert_eq!(usn_of(&b)?, usn_at_start);
+        // One finished session from each device.
+        assert_eq!(server_usn(&server)?, usn_at_start + 2);
+        let collapsed: bool = b
+            .anki_connection()
+            .query_row("SELECT collapsed FROM tags WHERE tag = 'peer'", [], |r| r.get(0))
+            .map_err(mata_core::MataError::from)?;
+        assert!(collapsed, "a peer's new tag must arrive collapsed");
         Ok(())
     }
 
