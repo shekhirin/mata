@@ -1,0 +1,71 @@
+# Nightly release gate + full E2E. Both run `scripts/check --full` (E2E several times over,
+# inside its release-gate cases), which now includes the differential suites against
+# upstream Anki/AnkiConnect, so they are too slow to run on every change locally.
+name: Nightly
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  full:
+    # Metal, Swift and the offscreen Anki desktop oracle need macOS on Apple silicon.
+    runs-on: macos-15
+    timeout-minutes: 300
+    env:
+      CARGO_TERM_COLOR: never
+      # The scheduler's golden parity and rwkv/reference-vectors read anki-rwkv's
+      # published vectors; without them those checks skip.
+      MATA_RWKV_REFERENCE_DIR: ${{ github.workspace }}/output/anki-rwkv
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out the anki-rwkv reference vectors
+        uses: actions/checkout@v4
+        with:
+          repository: JSchoreels/anki
+          ref: afa298cbe077b61fc42d214b2bf5898e300d3c98
+          path: output/anki-rwkv
+          sparse-checkout: qt/aqt/rwkv_inference
+          persist-credentials: false
+
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - uses: DeterminateSystems/magic-nix-cache-action@v8
+
+      - name: Cache upstream oracles
+        id: oracles
+        uses: actions/cache@v4
+        with:
+          path: output/oracles
+          key: oracles-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('oracles/pins.json', 'oracles/uv.lock') }}
+
+      - name: Fetch upstream oracles
+        if: steps.oracles.outputs.cache-hit != 'true'
+        run: nix develop --command scripts/fetch-oracles
+
+      - name: Release gate
+        run: nix develop --command scripts/check --full
+
+      - name: E2E (all tiers)
+        if: success() || failure()
+        run: nix develop --command e2e/run --all
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-logs
+          path: |
+            output/check/
+            output/fuzz/*.log
+            output/e2e/
+          if-no-files-found: ignore
+          retention-days: 14
