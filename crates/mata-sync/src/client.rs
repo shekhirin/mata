@@ -182,6 +182,22 @@ fn has_pending_changes(col: &Collection) -> ClientResult<bool> {
     Ok(false)
 }
 
+/// Media sync progress in changes: server changes applied plus local files uploaded.
+/// `total` is the server's announced backlog plus pending uploads, so it is exact unless
+/// the server gains changes mid-sync (then `total` grows, never below `done`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaProgress {
+    pub done: u64,
+    pub total: u64,
+}
+
+impl MediaProgress {
+    fn advance(&mut self, by: u64) {
+        self.done += by;
+        self.total = self.total.max(self.done);
+    }
+}
+
 /// HTTP 308 Permanent Redirect (RFC 9110 §15.4.9): the only redirect the protocol uses.
 const PERMANENT_REDIRECT: u16 = 308;
 
@@ -530,6 +546,18 @@ impl SyncClient {
         media: &mut dyn MediaStore,
         state: &mut ClientMediaState,
     ) -> ClientResult<()> {
+        self.sync_media_with_progress(transport, media, state, &mut |_| {})
+    }
+
+    /// [`Self::sync_media`], reporting progress after each server change applied and
+    /// each upload batch sent.
+    pub fn sync_media_with_progress(
+        &self,
+        transport: &mut dyn SyncTransport,
+        media: &mut dyn MediaStore,
+        state: &mut ClientMediaState,
+        progress: &mut dyn FnMut(MediaProgress),
+    ) -> ClientResult<()> {
         let begin: MediaBeginResponse = self.call_json(
             transport,
             SyncEndpoint::MediaBegin,
@@ -538,6 +566,13 @@ impl SyncClient {
         )?;
 
         let mut server_usn = begin.data.usn;
+        // The server's media usn advances by one per change, so the gap to it counts the
+        // changes still to apply; uploads are added once the folder has been scanned.
+        let mut tally = MediaProgress {
+            done: 0,
+            total: u64::try_from(server_usn.saturating_sub(state.last_usn)).unwrap_or(0),
+        };
+        progress(tally);
         while state.last_usn < server_usn {
             let resp: MediaChangesResponse = self.call_json(
                 transport,
@@ -571,6 +606,9 @@ impl SyncClient {
                 batch_usn = batch_usn.max(change.usn());
                 server_usn = server_usn.max(change.usn());
             }
+            // Changes needing no download are done once seen; downloads count as they land.
+            tally.advance(u64::try_from(resp.data.len() - to_download.len()).unwrap_or(0));
+            progress(tally);
             for batch in to_download.chunks(MEDIA_FILES_PER_ZIP_MAX) {
                 let zip = self.call(
                     transport,
@@ -585,6 +623,8 @@ impl SyncClient {
                     media.put_media(&fname, &data)?;
                     state.synced.insert(fname, sha1_hex(&data));
                 }
+                tally.advance(u64::try_from(batch.len()).unwrap_or(0));
+                progress(tally);
             }
             // Only now is every change up to `batch_usn` reflected locally; an
             // interrupted download must be fetched again next time.
@@ -607,6 +647,8 @@ impl SyncClient {
                 });
             }
         }
+        tally.total = tally.done + u64::try_from(uploads.len()).unwrap_or(0);
+        progress(tally);
         for batch in uploads.chunks(MEDIA_FILES_PER_ZIP_MAX) {
             let zip = zip_files_for_upload(batch)?;
             let _: serde_json::Value =
@@ -621,6 +663,8 @@ impl SyncClient {
                     }
                 }
             }
+            tally.advance(u64::try_from(batch.len()).unwrap_or(0));
+            progress(tally);
         }
 
         let local_count = media.list_media()?.len();
@@ -827,6 +871,58 @@ mod client_version_tests {
                    Some("anki,26.08.1 (mata-0.1.0),ios"));
         assert_eq!(body_of(SyncEndpoint::MediaBegin).and_then(|b| b["v"].as_str().map(str::to_string)).as_deref(),
                    Some("anki,26.08.1 (mata-0.1.0),ios"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod media_progress_tests {
+    use mata_core::{DeterministicClock, InMemoryMediaStore, MediaStore};
+
+    use super::*;
+    use crate::memory::InMemorySyncServer;
+
+    /// 30 files: more than one 25-file zip batch each way.
+    const FILES: usize = 30;
+
+    fn record(
+        client: &SyncClient,
+        server: &mut InMemorySyncServer,
+        media: &mut InMemoryMediaStore,
+    ) -> ClientResult<Vec<MediaProgress>> {
+        let mut seen = Vec::new();
+        client.sync_media_with_progress(server, media, &mut ClientMediaState::default(), &mut |p| seen.push(p))?;
+        Ok(seen)
+    }
+
+    fn assert_steady(seen: &[MediaProgress], expected_total: u64) {
+        assert!(seen.windows(2).all(|w| w[1].done >= w[0].done), "done never goes back: {seen:?}");
+        assert!(seen.iter().all(|p| p.done <= p.total), "done never exceeds total: {seen:?}");
+        let last = seen.last().copied().unwrap_or_default();
+        assert_eq!((last.done, last.total), (expected_total, expected_total), "{seen:?}");
+    }
+
+    #[test]
+    fn upload_and_download_report_counts_that_reach_the_total() -> ClientResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 3, 1);
+        server.add_user("alice", "pw")?;
+        let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
+
+        let mut a = InMemoryMediaStore::new();
+        for i in 0..FILES {
+            a.put_media(&format!("f{i}.mp3"), format!("audio {i}").as_bytes())?;
+        }
+        let up = record(&client, &mut server, &mut a)?;
+        assert_steady(&up, FILES as u64);
+        assert!(up.len() >= 3, "upload reported per batch: {up:?}");
+
+        let mut b = InMemoryMediaStore::new();
+        let down = record(&client, &mut server, &mut b)?;
+        assert_steady(&down, FILES as u64);
+        // The announced backlog is known before the first download lands.
+        assert_eq!(down.first().map(|p| (p.done, p.total)), Some((0, FILES as u64)));
+        assert_eq!(b.list_media()?.len(), FILES);
         Ok(())
     }
 }

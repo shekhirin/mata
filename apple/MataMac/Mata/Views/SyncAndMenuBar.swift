@@ -9,7 +9,12 @@ struct SyncSheet: View {
         VStack(spacing: Spacing.m) {
             switch model.syncPhase {
             case .running(let progress):
-                ProgressView()
+                if case .media(let done, let total)? = progress, total > 0 {
+                    ProgressView(value: min(1, Double(done) / Double(total)))
+                        .frame(width: 240)
+                } else {
+                    ProgressView()
+                }
                 Text(progressText(progress))
             case .needsFullSync:
                 Text("Full sync required").font(.headline)

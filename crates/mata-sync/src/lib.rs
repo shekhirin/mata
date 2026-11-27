@@ -28,7 +28,7 @@ pub const UPSTREAM_ANKI_VERSION: &str = "26.08.1";
 pub use mata_core::{SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX};
 
 pub use auth::AccountRegistry;
-pub use client::{ClientVersion, SyncClient, SyncOutcome, SyncTransport, TransportError};
+pub use client::{ClientVersion, MediaProgress, SyncClient, SyncOutcome, SyncTransport, TransportError};
 pub use collection::CollectionSyncServer;
 pub use error::{SyncError, SyncResult};
 pub use framing::{SyncEndpoint, SyncHeader, SyncRequest, SyncResponse};

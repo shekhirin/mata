@@ -33,6 +33,12 @@ final class SyncCoordinator {
         return false
     }
 
+    /// Media sync fraction (0…1) while files transfer with a known total, else nil.
+    var mediaFraction: Double? {
+        guard case .running(.media(let done, let total)) = phase, total > 0 else { return nil }
+        return min(1, Double(done) / Double(total))
+    }
+
     var statusText: String? {
         switch phase {
         case .idle: nil

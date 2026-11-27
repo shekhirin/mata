@@ -20,10 +20,17 @@ struct DecksScreen: View {
     var body: some View {
         List {
             if let status = app.sync?.statusText {
-                Text(status)
-                    .font(TypeScale.caption)
-                    .foregroundStyle(theme.palette.secondaryText)
-                    .accessibilityIdentifier("sync.status")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(status)
+                        .font(TypeScale.caption)
+                        .foregroundStyle(theme.palette.secondaryText)
+                        .accessibilityIdentifier("sync.status")
+                    // Media can take minutes after a full download; studying stays possible.
+                    if let fraction = app.sync?.mediaFraction {
+                        ProgressView(value: fraction)
+                            .accessibilityIdentifier("sync.mediaProgress")
+                    }
+                }
             }
             ForEach(decks.rows) { row in
                 NavigationLink(value: row.deck) {

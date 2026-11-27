@@ -575,13 +575,28 @@ pub(crate) fn sync_media_detached(
     cancel: Option<&SyncCancellation>,
 ) -> FfiResult<()> {
     let http = Http::new(transport)?;
-    let mut t = Transport::new(&http, &plan.base, cancel, listener)?;
+    // No listener on the transport: its per-request reports carry no totals and would
+    // flicker the UI between "N/M" and an indeterminate state.
+    let mut t = Transport::new(&http, &plan.base, cancel, None)?;
     let mut media = mata_core::FsMediaStore::open_dir_tagged(media_root, "sync")?;
     let client = SyncClient::from_host_key(&settings.host_key, client_version());
+    let report = |stage: SyncStage, completed: u64, total: Option<u64>| {
+        if let Some(listener) = listener {
+            listener.on_progress(SyncProgress {
+                stage,
+                completed,
+                total,
+                chunks_sent: 0,
+                chunks_received: 0,
+            });
+        }
+    };
     client
-        .sync_media(&mut t, &mut media, &mut plan.state)
+        .sync_media_with_progress(&mut t, &mut media, &mut plan.state, &mut |p| {
+            report(SyncStage::Media, p.done, Some(p.total));
+        })
         .map_err(|err| map_client_error(err, cancel, t.failure.take()))?;
-    t.report(SyncStage::Finished);
+    report(SyncStage::Finished, 0, None);
     Ok(())
 }
 
