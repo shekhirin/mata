@@ -8,20 +8,16 @@ use mata_core::{
 use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
     BundleErrorKind, ComputeBackend, MODULE_LAYERS, CpuBackend, ModelBundle, Rating, RwkvEngine, SchedTiming,
-    SchedulerConfig, SyncOutcome, SyncStart, WeightPrecision, canonical_history,
+    SchedulerConfig, SyncOutcome, SyncStart, canonical_history,
     card_history, query_card, rank_instant, review_card,
 };
 
 const T0: i64 = 1_700_000_000_000;
 const DAY: i64 = 86_400_000;
 
-fn bundle(seed: u64, precision: WeightPrecision) -> ModelBundle {
+fn bundle(seed: u64) -> ModelBundle {
     let b = synthetic_bundle(seed);
-    let weights = match precision {
-        WeightPrecision::F32 => &b.weights_f32,
-        WeightPrecision::Int8 => &b.weights_int8,
-    };
-    ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, weights)
+    ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, &b.weights_f32)
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -80,14 +76,10 @@ fn study(col: &mut Collection, engine: &mut RwkvEngine, cards: &[i64]) {
 }
 
 #[test]
-fn synthetic_bundles_load_at_both_precisions() {
-    for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
-        let b = bundle(11, precision);
-        let s = b.summary();
-        assert_eq!(s.precision, precision);
-        assert_eq!(s.module_layers, MODULE_LAYERS);
-        assert_eq!(s.model_hash.len(), 64);
-    }
+fn synthetic_bundle_loads() {
+    let s = bundle(11).summary();
+    assert_eq!(s.module_layers, MODULE_LAYERS);
+    assert_eq!(s.model_hash.len(), 64);
 }
 
 #[test]
@@ -121,7 +113,7 @@ fn bundle_validation_errors_are_typed() {
 
 #[test]
 fn cached_state_equals_full_replay_and_survives_reopen() {
-    let b = bundle(21, WeightPrecision::F32);
+    let b = bundle(21);
     let (mut col, cards) = collection(6);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
     study(&mut col, &mut engine, &cards);
@@ -147,7 +139,7 @@ fn cached_state_equals_full_replay_and_survives_reopen() {
 
 #[test]
 fn undo_and_model_change_trigger_rebuild() {
-    let b = bundle(5, WeightPrecision::F32);
+    let b = bundle(5);
     let (mut col, cards) = collection(3);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
     study(&mut col, &mut engine, &cards);
@@ -156,14 +148,14 @@ fn undo_and_model_change_trigger_rebuild() {
     assert_eq!(engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::Rebuilt(11));
     assert_eq!(engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::UpToDate);
 
-    let other = bundle(6, WeightPrecision::F32);
+    let other = bundle(6);
     let mut switched = RwkvEngine::new(&other).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(switched.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::Rebuilt(11));
 }
 
 #[test]
 fn instant_ranks_lowest_recall_first_and_answers_write_shadow_intervals() {
-    let b = bundle(9, WeightPrecision::F32);
+    let b = bundle(9);
     let backend = CpuBackend::new(&b).unwrap_or_else(|e| panic!("{e}"));
     let (mut col, cards) = collection(8);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
@@ -183,32 +175,9 @@ fn instant_ranks_lowest_recall_first_and_answers_write_shadow_intervals() {
 }
 
 #[test]
-fn int8_tracks_f32_closely() {
-    let f = CpuBackend::new(&bundle(13, WeightPrecision::F32)).unwrap_or_else(|e| panic!("{e}"));
-    let q = CpuBackend::new(&bundle(13, WeightPrecision::Int8)).unwrap_or_else(|e| panic!("{e}"));
-    let b = bundle(13, WeightPrecision::F32);
-    let (mut col, cards) = collection(4);
-    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards);
-    let timing = SchedTiming::for_collection(&col, T0 + 15 * DAY, 4, 0).unwrap_or_else(|e| panic!("{e}"));
-    let rows: Vec<_> = cards
-        .iter()
-        .map(|&c| {
-            let (_, qc) = query_card(&col, c).unwrap_or_else(|e| panic!("{e}"));
-            engine.query(&col, &qc, T0 + 15 * DAY, &timing).unwrap_or_else(|e| panic!("{e}"))
-        })
-        .collect();
-    let a = f.score(&rows).unwrap_or_else(|e| panic!("{e}"));
-    let b = q.score(&rows).unwrap_or_else(|e| panic!("{e}"));
-    for (x, y) in a.iter().zip(&b) {
-        assert!((x.retrievability - y.retrievability).abs() < 0.05, "{x:?} vs {y:?}");
-    }
-}
-
-#[test]
 fn corrupt_cache_records_heal_by_rebuilding() {
     use mata_scheduler::{RWKV_SCOPE_CARD, RWKV_SCOPE_GLOBAL};
-    let b = bundle(31, WeightPrecision::F32);
+    let b = bundle(31);
     let backend = CpuBackend::new(&b).unwrap_or_else(|e| panic!("{e}"));
     let (mut col, cards) = collection(3);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
@@ -232,7 +201,7 @@ fn corrupt_cache_records_heal_by_rebuilding() {
 
 #[test]
 fn card_history_matches_the_full_history_per_card() {
-    let b = bundle(31, WeightPrecision::F32);
+    let b = bundle(31);
     let (mut col, cards) = collection(5);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
     study(&mut col, &mut engine, &cards);
@@ -255,7 +224,7 @@ fn card_history_matches_the_full_history_per_card() {
 
 #[test]
 fn sliced_rebuild_equals_one_shot_sync() {
-    let b = bundle(41, WeightPrecision::F32);
+    let b = bundle(41);
     let (mut col, cards) = collection(5);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
     study(&mut col, &mut engine, &cards);
@@ -265,7 +234,7 @@ fn sliced_rebuild_equals_one_shot_sync() {
     let rows = canonical_history(&col).unwrap_or_else(|e| panic!("{e}"));
 
     // A different model has no usable cache, so this engine must replay everything.
-    let other = bundle(42, WeightPrecision::F32);
+    let other = bundle(42);
     let mut sliced = RwkvEngine::new(&other).unwrap_or_else(|e| panic!("{e}"));
     let mut reference = RwkvEngine::new(&other).unwrap_or_else(|e| panic!("{e}"));
     reference.replay(&rows, &timing).unwrap_or_else(|e| panic!("{e}"));
@@ -293,7 +262,7 @@ fn sliced_rebuild_equals_one_shot_sync() {
 
 #[test]
 fn sync_fast_path_still_sees_new_reviews() {
-    let b = bundle(51, WeightPrecision::F32);
+    let b = bundle(51);
     let (mut col, cards) = collection(3);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
     study(&mut col, &mut engine, &cards);
@@ -348,7 +317,7 @@ fn commit_answer(col: &mut Collection, engine: &mut RwkvEngine, timing: &SchedTi
 
 #[test]
 fn following_own_answers_equals_full_replay() {
-    let b = bundle(61, WeightPrecision::F32);
+    let b = bundle(61);
     let (mut col, cards) = collection(4);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
     study(&mut col, &mut engine, &cards);

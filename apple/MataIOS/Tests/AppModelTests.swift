@@ -21,7 +21,6 @@ import Testing
     }
 
     static func makeModel(
-        models: ModelLocator = .bundled,
         defaults: UserDefaults? = nil,
         sharedStore: UserDefaults? = nil,
         keychain: KeychainStore? = nil
@@ -35,33 +34,15 @@ import Testing
             sharing: .thisDevice,
             sharedStore: sharedStore ?? suite()
         )
-        let model = AppModel(configuration: configuration, keychain: keychain ?? testKeychain(), models: models)
+        let model = AppModel(configuration: configuration, keychain: keychain ?? testKeychain())
         return (model, dir)
     }
 
-    @Test func missingModelIsReportedAndNothingCanBeStudied() async throws {
-        let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil))
-        defer { try? FileManager.default.removeItem(at: dir) }
-        await app.launch()
-        let client = try #require(app.client)
-        guard case .unavailable(let message) = app.modelStatus else {
-            Issue.record("expected unavailable, got \(app.modelStatus)")
-            return
-        }
-        #expect(message.contains("SM98"))
-        await #expect(throws: MataCoreError.self) { try await client.decks() }
-    }
-
-    @Test func bundledModelLoads() async throws {
-        // The build phase fails without the model, so the app always carries it.
+    @Test func builtInModelIsSM98() async throws {
         let (app, dir) = try Self.makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }
         await app.launch()
-        guard case .loaded(let label, _) = app.modelStatus else {
-            Issue.record("expected loaded model, got \(app.modelStatus)")
-            return
-        }
-        #expect(!label.isEmpty)
+        #expect(app.model?.label == "sm98-inst-e35st-st-dec1ep32k")
         #expect(try await app.client?.decks() != nil)
     }
 
@@ -90,7 +71,7 @@ import Testing
     }
 
     @Test func rejectsNonPackageFiles() async throws {
-        let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil))
+        let (app, dir) = try Self.makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }
         await app.launch()
         await app.importPackage(data: Data("hello".utf8), filename: "notes.txt")
@@ -101,7 +82,7 @@ import Testing
     }
 
     @Test func loginRejectsNonHTTPURLsWithoutTouchingTheNetwork() async throws {
-        let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil))
+        let (app, dir) = try Self.makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }
         await app.launch()
         await #expect(throws: MataCoreError.self) {
@@ -129,7 +110,7 @@ import Testing
         let account = SyncAccount(endpoint: try #require(URL(string: "https://sync7.ankiweb.net/")), username: "me@example.com")
         let elsewhere = SharedSettings(store: store, scope: .thisDevice)
         try elsewhere.setSyncAccount(.signedIn(account))
-        let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil), sharedStore: store, keychain: keychain)
+        let (app, dir) = try Self.makeModel(sharedStore: store, keychain: keychain)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         await app.launch()
@@ -201,17 +182,6 @@ import Testing
         try store.write("key3", account: "you")
         try store.deleteAll()
         #expect(try store.read(account: "you") == nil)
-    }
-
-    @Test func modelLocatorRequiresManifest() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "models-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root) }
-        try FileManager.default.createDirectory(at: root.appending(path: "sm98"), withIntermediateDirectories: true)
-        let locator = ModelLocator(root: root)
-        #expect(locator.bundle(named: "sm98") == nil)
-        try Data("{}".utf8).write(to: root.appending(path: "sm98/manifest.json"))
-        #expect(locator.bundle(named: ModelLocator.instantModel) != nil)
-        #expect(locator.bundle(named: "other") == nil)
     }
 }
 

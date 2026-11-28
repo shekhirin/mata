@@ -5,8 +5,6 @@ import MataUI
 struct AppEnvironment: Sendable {
     /// The collection directory (Anki SQLite, `mata_state.db`, media folder).
     var collectionDirectory: URL
-    /// Bundled anki-rwkv models (`<Resources>/Models/<name>`), when the build bundled them.
-    var modelsDirectory: URL?
     /// Synthetic deck to import at launch (UI tests only).
     var seedPackage: Data?
     /// UI tests run without AnkiConnect/sync so they never touch port 8765 or the user's
@@ -38,11 +36,9 @@ struct AppEnvironment: Sendable {
         }
         try fileManager.createDirectory(at: collection, withIntermediateDirectories: true)
 
-        let models = bundle.resourceURL?.appending(path: "Models", directoryHint: .isDirectory)
         let seed = environment[UITestLaunch.seedPackage].flatMap { Data(base64Encoded: $0) }
         return AppEnvironment(
             collectionDirectory: collection,
-            modelsDirectory: models.flatMap { fileManager.fileExists(atPath: $0.path(percentEncoded: false)) ? $0 : nil },
             seedPackage: seed,
             isUITest: isUITest,
             // UI tests must never read or write the user's iCloud settings.
@@ -71,9 +67,4 @@ enum UITestLaunch {
     /// Base64 `.apkg` bytes: the sandbox cannot read the test bundle, so the deck travels
     /// in the environment and is imported through the normal import path.
     static let seedPackage = "MATA_UI_TEST_SEED_APKG"
-}
-
-/// The anki-rwkv bundle RWKV-Instant runs on: SM98, anki-rwkv's instant-only export.
-enum ModelCatalog {
-    static let instantModel = "sm98"
 }

@@ -12,7 +12,7 @@ use mata_scheduler::synthetic::{SyntheticBundle, synthetic_bundle};
 use mata_scheduler::{
     ComputeBackend, CpuBackend, ModelBundle, ModuleState, PROB_CLAMP, QueryOutput, QueryRow,
     Rating, RwkvEngine, SchedTiming, SchedulerConfig, SrsModel, StreamStates,
-    WeightPrecision, canonical_history, query_card, rank_instant, review_card,
+    WEIGHT_FILE_NAME, canonical_history, query_card, rank_instant, review_card,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ const HOUR_MS: i64 = 3_600_000;
 const REFERENCE_TOLERANCE: f32 = 1e-5;
 /// The one release model Mata runs: upstream's Small Instant-Only model.
 const REFERENCE_PACKAGES: [&str; 1] = ["sm98"];
-/// Rows replayed per model and precision: a prefix of the users in file order. The
+/// Rows replayed per model: a prefix of the users in file order. The
 /// complete vector files run in `cargo test` (mata-scheduler `reference_parity`); the
 /// replay keeps a fixed prefix so the gate stays fast at opt-level 0.
 const REFERENCE_ROWS_PER_MODEL: usize = 250;
@@ -37,12 +37,8 @@ fn e<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> String + '_ {
     move |err| format!("{what}: {err}")
 }
 
-fn bundle_from(syn: &SyntheticBundle, precision: WeightPrecision) -> Result<ModelBundle, String> {
-    let weights = match precision {
-        WeightPrecision::F32 => &syn.weights_f32,
-        WeightPrecision::Int8 => &syn.weights_int8,
-    };
-    ModelBundle::from_parts(&syn.architecture_json, &syn.manifest_json, weights)
+fn bundle_from(syn: &SyntheticBundle) -> Result<ModelBundle, String> {
+    ModelBundle::from_parts(&syn.architecture_json, &syn.manifest_json, &syn.weights_f32)
         .map_err(e("synthetic bundle"))
 }
 
@@ -172,22 +168,17 @@ fn metal_vs_cpu(
     Ok(Some(diff))
 }
 
-/// Synthetic SM98-shaped bundles at both precisions: a studied collection's queries score
+/// Synthetic SM98-shaped bundles: a studied collection's queries score
 /// identically after a from-scratch replay (state is a pure function of revlog), and the
 /// Metal backend matches the CPU reference.
 pub fn synthetic_parity() -> SuiteResult {
     let mut cases = 0u64;
     let mut metal_checked = 0;
-    // Two weight seeds per precision, each studied with its own history.
-    for (seed, precision) in [
-        (2027, WeightPrecision::F32),
-        (2027, WeightPrecision::Int8),
-        (2028, WeightPrecision::F32),
-        (2028, WeightPrecision::Int8),
-    ] {
-        let what = format!("synthetic seed {seed} {precision:?}");
+    // Four weight seeds, each studied with its own history.
+    for seed in 2027..2031 {
+        let what = format!("synthetic seed {seed}");
         let syn = synthetic_bundle(seed);
-        let bundle = bundle_from(&syn, precision)?;
+        let bundle = bundle_from(&syn)?;
         let (col, mut engine, now) =
             guard(&what, || studied_collection(&bundle, seed - 2026))?.map_err(e(&what))?;
         let cpu = CpuBackend::new(&bundle).map_err(e(&what))?;
@@ -252,7 +243,7 @@ fn floats(v: &Value) -> Vec<f32> {
         .collect()
 }
 
-/// CPU forward pass vs anki-rwkv's published vectors for SM98 at both precisions; the same rows then go through Metal and must match the CPU.
+/// CPU forward pass vs anki-rwkv's published f32 vectors for SM98; the same rows then go through Metal and must match the CPU.
 pub fn reference_vectors() -> SuiteResult {
     let Some(root) = reference_dir()? else {
         return Ok(Verdict::Skip(
@@ -260,7 +251,7 @@ pub fn reference_vectors() -> SuiteResult {
         ));
     };
     let mut cases = 0u64;
-    let mut worst = [0.0_f32; 2];
+    let mut worst = 0.0_f32;
     for package in REFERENCE_PACKAGES {
         let gz_path = root.join(format!("rslib/src/rwkv/testdata/{package}-vectors.json.gz"));
         let gz = std::fs::read(&gz_path).map_err(e(package))?;
@@ -270,26 +261,21 @@ pub fn reference_vectors() -> SuiteResult {
             .map_err(e(package))?;
         let users: Value = serde_json::from_slice(&json).map_err(e(package))?;
         let dir = root.join("qt/aqt/rwkv_inference").join(package);
-        for (slot, precision) in [WeightPrecision::F32, WeightPrecision::Int8]
-            .into_iter()
-            .enumerate()
-        {
-            let what = format!("{package} {precision:?}");
-            let bundle = ModelBundle::load_dir(&dir, precision).map_err(e(&what))?;
-            let model = SrsModel::new(&bundle).map_err(e(&what))?;
-            let metal = metal_backend(&bundle)?;
-            let mut done = 0usize;
-            for user in users.as_array().into_iter().flatten() {
-                if done >= REFERENCE_ROWS_PER_MODEL {
-                    break;
-                }
-                let limit = REFERENCE_ROWS_PER_MODEL - done;
-                let (rows, cpu_out, max) = replay_user(&what, &model, user, slot, limit)?;
-                worst[slot] = worst[slot].max(max);
-                metal_vs_cpu(metal.as_ref(), &rows, &cpu_out).map_err(e(&what))?;
-                done += rows.len();
-                cases += rows.len() as u64;
+        let what = package.to_string();
+        let bundle = ModelBundle::load_dir(&dir).map_err(e(&what))?;
+        let model = SrsModel::new(&bundle).map_err(e(&what))?;
+        let metal = metal_backend(&bundle)?;
+        let mut done = 0usize;
+        for user in users.as_array().into_iter().flatten() {
+            if done >= REFERENCE_ROWS_PER_MODEL {
+                break;
             }
+            let limit = REFERENCE_ROWS_PER_MODEL - done;
+            let (rows, cpu_out, max) = replay_user(&what, &model, user, limit)?;
+            worst = worst.max(max);
+            metal_vs_cpu(metal.as_ref(), &rows, &cpu_out).map_err(e(&what))?;
+            done += rows.len();
+            cases += rows.len() as u64;
         }
     }
     let metal = if cfg!(target_vendor = "apple") {
@@ -300,10 +286,8 @@ pub fn reference_vectors() -> SuiteResult {
     pass(
         cases,
         format!(
-            "rows (prefix of each user set) of {} within {REFERENCE_TOLERANCE:e} (f32 max {:.1e}, int8 max {:.1e}){metal}",
+            "rows (prefix of each user set) of {} within {REFERENCE_TOLERANCE:e} (max {worst:.1e}){metal}",
             REFERENCE_PACKAGES.join(", "),
-            worst[0],
-            worst[1]
         ),
     )
 }
@@ -314,7 +298,6 @@ fn replay_user(
     what: &str,
     model: &SrsModel,
     user: &Value,
-    slot: usize,
     limit: usize,
 ) -> Result<(Vec<QueryRow>, Vec<QueryOutput>, f32), String> {
     let mut states: [BTreeMap<i64, ModuleState>; 4] = Default::default();
@@ -366,7 +349,7 @@ fn replay_user(
         actual.extend(heads.button_probabilities);
         // Reference rows continue with the curve head (at `elapsed`, then the sweep), which
         // Mata does not run.
-        let expected = floats(&row[if slot == 0 { "fp32" } else { "int8" }]);
+        let expected = floats(&row["fp32"]);
         if expected.len() != actual.len() + 1 + sweep.len() {
             return Err(format!(
                 "{what}: row {index} has {} outputs, reference {}",
@@ -452,23 +435,20 @@ pub fn bundle_mutations() -> SuiteResult {
     let mut rng = DeterministicRng::from_seed(0xb0d1);
     let (mut accepted, mut rejected) = (0u64, 0u64);
     let mut cases = 0u64;
-    for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
-        let weights = match precision {
-            WeightPrecision::F32 => &syn.weights_f32,
-            WeightPrecision::Int8 => &syn.weights_int8,
-        };
-        let name = precision.file_name();
+    let weights = &syn.weights_f32;
+    {
+        let name = WEIGHT_FILE_NAME;
         if !exercise(
             "clean bundle",
             &syn.architecture_json,
             &syn.manifest_json,
             weights,
         )? {
-            return Err(format!("clean synthetic {precision:?} bundle was rejected"));
+            return Err("clean synthetic bundle was rejected".to_string());
         }
         for target in 0..3 {
             for m in 0..BUNDLE_MUTATIONS_PER_FILE {
-                let what = format!("{precision:?} file {target} mutation {m}");
+                let what = format!("file {target} mutation {m}");
                 let mut arch = syn.architecture_json.clone();
                 let mut manifest = syn.manifest_json.clone();
                 let mut w = weights.clone();
@@ -512,35 +492,24 @@ pub fn bundle_mutations() -> SuiteResult {
 /// synthetic architecture and a manifest that vouches for it.
 pub fn check_path(path: &Path) -> Result<String, String> {
     if path.is_dir() {
-        let mut out = Vec::new();
-        for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
-            let res = guard("load bundle", || ModelBundle::load_dir(path, precision))?;
-            out.push(match res {
-                Ok(b) => format!(
-                    "{precision:?} loaded ({} parameters)",
-                    b.summary().parameters
-                ),
-                Err(err) => format!("{precision:?} rejected ({:?})", err.kind),
-            });
-        }
-        return Ok(out.join(", "));
+        let res = guard("load bundle", || ModelBundle::load_dir(path))?;
+        return Ok(match res {
+            Ok(b) => format!("loaded ({} parameters)", b.summary().parameters),
+            Err(err) => format!("rejected ({:?})", err.kind),
+        });
     }
     let weights = std::fs::read(path).map_err(e("read weights"))?;
     let syn = synthetic_bundle(1);
-    let mut outcomes = Vec::new();
-    for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
-        let manifest = vouch(
-            &syn.manifest_json,
-            &syn.architecture_json,
-            (precision.file_name(), &weights),
-        );
-        let res = guard("load weights", || {
-            ModelBundle::from_parts(&syn.architecture_json, &manifest, &weights)
-        })?;
-        outcomes.push(match res {
-            Ok(_) => format!("as {precision:?}: loaded"),
-            Err(err) => format!("as {precision:?}: rejected ({:?})", err.kind),
-        });
-    }
-    Ok(outcomes.join(", "))
+    let manifest = vouch(
+        &syn.manifest_json,
+        &syn.architecture_json,
+        (WEIGHT_FILE_NAME, &weights),
+    );
+    let res = guard("load weights", || {
+        ModelBundle::from_parts(&syn.architecture_json, &manifest, &weights)
+    })?;
+    Ok(match res {
+        Ok(_) => "loaded".to_string(),
+        Err(err) => format!("rejected ({:?})", err.kind),
+    })
 }

@@ -1,5 +1,5 @@
 //! Native loader for `JSchoreels/anki-rwkv` export bundles: a directory holding
-//! `architecture.json`, `manifest.json`, `weights.f32.bin` and/or `weights.int8.bin`.
+//! `architecture.json`, `manifest.json` and `weights.f32.bin`.
 //!
 //! Mata runs exactly one model: upstream's Small Instant-Only release (SM98), so it accepts
 //! only that architecture (`format = "anki-rwkv small-model export"`, `spec_version = 1`,
@@ -14,7 +14,7 @@ use mata_core::MataError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::weights::{WeightMap, WeightPrecision};
+use crate::weights::{WEIGHT_FILE_NAME, WeightMap};
 
 pub const BUNDLE_FORMAT: &str = "anki-rwkv small-model export";
 pub const BUNDLE_SPEC_VERSION: u32 = 1;
@@ -287,7 +287,7 @@ impl ArchitectureSpec {
     }
 }
 
-/// A validated export bundle at one weight precision.
+/// A validated export bundle.
 #[derive(Debug, Clone)]
 pub struct ModelBundle {
     pub(crate) spec: ArchitectureSpec,
@@ -302,7 +302,6 @@ pub struct ModelBundle {
 pub struct BundleSummary {
     pub label: String,
     pub architecture: String,
-    pub precision: WeightPrecision,
     pub parameters: usize,
     pub module_layers: [usize; 5],
     /// SHA-256 of the weight file: identifies the model in persisted state.
@@ -310,8 +309,8 @@ pub struct BundleSummary {
 }
 
 impl ModelBundle {
-    /// Loads `dir/{architecture.json,manifest.json,weights.<precision>.bin}`.
-    pub fn load_dir(dir: &Path, precision: WeightPrecision) -> BundleResult<Self> {
+    /// Loads `dir/{architecture.json,manifest.json,weights.f32.bin}`.
+    pub fn load_dir(dir: &Path) -> BundleResult<Self> {
         let read = |name: &str| {
             std::fs::read(dir.join(name)).map_err(|e| {
                 BundleError::new(
@@ -323,12 +322,12 @@ impl ModelBundle {
         Self::from_parts(
             &read("architecture.json")?,
             &read("manifest.json")?,
-            &read(precision.file_name())?,
+            &read(WEIGHT_FILE_NAME)?,
         )
     }
 
-    /// Validates and decodes a bundle from file contents. The weight precision is detected
-    /// from the weight file's magic and checked against the manifest's entry for it.
+    /// Validates and decodes a bundle from file contents, checking the f32 weight file
+    /// against the manifest's entry for it.
     pub fn from_parts(
         architecture_json: &[u8],
         manifest_json: &[u8],
@@ -358,7 +357,7 @@ impl ModelBundle {
         let weights_sha256 = sha256_hex(weight_file);
         for (name, bytes) in [
             ("architecture.json", architecture_json),
-            (weights.precision.file_name(), weight_file),
+            (WEIGHT_FILE_NAME, weight_file),
         ] {
             let entry = manifest.files.get(name).ok_or_else(|| {
                 BundleError::new(
@@ -403,10 +402,6 @@ impl ModelBundle {
         &self.spec
     }
 
-    pub fn precision(&self) -> WeightPrecision {
-        self.weights.precision
-    }
-
     pub fn model_hash(&self) -> &str {
         &self.weights_sha256
     }
@@ -415,7 +410,6 @@ impl ModelBundle {
         BundleSummary {
             label: self.label.clone(),
             architecture: self.spec.architecture.clone(),
-            precision: self.weights.precision,
             parameters: self.parameters,
             module_layers: self.spec.module_layers(),
             model_hash: self.weights_sha256.clone(),

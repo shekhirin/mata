@@ -45,7 +45,7 @@ pub use model::{
 pub use schedule::{
     ReviewOutcome, SchedulerConfig, query_card, rank_instant, review_card,
 };
-pub use weights::{WEIGHT_FILE_BYTES_MAX, WeightPrecision};
+pub use weights::{WEIGHT_FILE_BYTES_MAX, WEIGHT_FILE_NAME};
 
 use serde::{Deserialize, Serialize};
 

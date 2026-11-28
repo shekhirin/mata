@@ -1,6 +1,5 @@
 #![cfg(target_vendor = "apple")]
-//! Metal vs CPU parity for the query forward pass, on synthetic SM98-shaped bundles at both
-//! precisions and (when a reference checkout is available) on the real SM98 model.
+//! Metal vs CPU parity for the query forward pass, on synthetic SM98-shaped bundles and (when a reference checkout is available) on the real SM98 model.
 
 use std::path::PathBuf;
 
@@ -9,18 +8,14 @@ use mata_metal::{METAL_CPU_TOLERANCE, MetalBackend, max_abs_diff};
 use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
     ComputeBackend, CpuBackend, ModelBundle, QueryRow, Rating, RwkvEngine, SchedTiming,
-    SchedulerConfig, WeightPrecision, query_card, review_card,
+    SchedulerConfig, query_card, review_card,
 };
 
 const T0: i64 = 1_700_000_000_000;
 const DAY: i64 = 86_400_000;
 
-fn from_files(b: &mata_scheduler::synthetic::SyntheticBundle, precision: WeightPrecision) -> ModelBundle {
-    let w = match precision {
-        WeightPrecision::F32 => &b.weights_f32,
-        WeightPrecision::Int8 => &b.weights_int8,
-    };
-    ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, w).unwrap_or_else(|e| panic!("{e}"))
+fn from_files(b: &mata_scheduler::synthetic::SyntheticBundle) -> ModelBundle {
+    ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, &b.weights_f32).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Query rows for `cards` cards across several moments, with real recurrent history.
@@ -85,21 +80,18 @@ fn parity(bundle: &ModelBundle, rows: &[QueryRow]) -> f32 {
 }
 
 #[test]
-fn synthetic_parity_both_precisions() {
-    for seed in [41, 42] {
-        let files = synthetic_bundle(seed);
-        for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
-            let bundle = from_files(&files, precision);
-            let rows = rows(&bundle, 24, 5);
-            let diff = parity(&bundle, &rows);
-            eprintln!("synthetic seed {seed} {precision:?}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
-        }
+fn synthetic_parity() {
+    for seed in 41..45 {
+        let bundle = from_files(&synthetic_bundle(seed));
+        let rows = rows(&bundle, 24, 5);
+        let diff = parity(&bundle, &rows);
+        eprintln!("synthetic seed {seed}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
     }
 }
 
 #[test]
 fn empty_batch_and_shape_errors() {
-    let bundle = from_files(&synthetic_bundle(3), WeightPrecision::F32);
+    let bundle = from_files(&synthetic_bundle(3));
     let metal = MetalBackend::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
     assert!(metal.score(&[]).unwrap_or_else(|e| panic!("{e}")).is_empty());
     let mut bad = rows(&bundle, 2, 1);
@@ -128,12 +120,10 @@ fn real_models_parity_when_reference_available() {
             dir
         }
     };
-    for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
-        let bundle = ModelBundle::load_dir(&dir.join("sm98"), precision).unwrap_or_else(|e| panic!("{e}"));
-        let rows = rows(&bundle, 16, 4);
-        let diff = parity(&bundle, &rows);
-        eprintln!("sm98 {precision:?}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
-    }
+    let bundle = ModelBundle::load_dir(&dir.join("sm98")).unwrap_or_else(|e| panic!("{e}"));
+    let rows = rows(&bundle, 16, 4);
+    let diff = parity(&bundle, &rows);
+    eprintln!("sm98: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
 }
 
 /// States stay resident on the GPU between batches and only new ones are written, so
@@ -142,7 +132,7 @@ fn real_models_parity_when_reference_available() {
 /// match the CPU, which has no residency.
 #[test]
 fn resident_states_follow_changing_batches() {
-    let bundle = from_files(&synthetic_bundle(77), WeightPrecision::F32);
+    let bundle = from_files(&synthetic_bundle(77));
     let cpu = CpuBackend::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
     let metal = MetalBackend::new(&bundle).unwrap_or_else(|e| panic!("Metal unavailable: {e}"));
     let clock = DeterministicClock::new(T0);

@@ -1,6 +1,6 @@
 //! Golden parity with `JSchoreels/anki-rwkv`: Mata's forward pass must reproduce the
 //! reference's published vectors (`rslib/src/rwkv/testdata/sm98-vectors.json.gz`) for the
-//! one model Mata runs, the Small Instant-Only release (SM98), at both weight precisions,
+//! one model Mata runs, the Small Instant-Only release (SM98), with its f32 weights,
 //! within the reference's own 1e-5 bound.
 //!
 //! Needs a checkout of the reference: `MATA_RWKV_REFERENCE_DIR`, else
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 
-use mata_scheduler::{ModelBundle, ModuleState, SrsModel, StreamStates, WeightPrecision};
+use mata_scheduler::{ModelBundle, ModuleState, SrsModel, StreamStates};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -20,7 +20,6 @@ struct Row {
     ids: [i64; 5],
     skip: bool,
     fp32: Vec<f32>,
-    int8: Vec<f32>,
 }
 
 #[derive(Deserialize)]
@@ -49,7 +48,7 @@ fn reference_dir() -> Option<PathBuf> {
     dir.join("qt/aqt/rwkv_inference").is_dir().then_some(dir)
 }
 
-fn check(package: &str) -> Option<[f32; 2]> {
+fn check(package: &str) -> Option<f32> {
     let Some(root) = reference_dir() else {
         eprintln!("SKIP {package}: set MATA_RWKV_REFERENCE_DIR to an anki-rwkv checkout");
         return None;
@@ -62,54 +61,49 @@ fn check(package: &str) -> Option<[f32; 2]> {
         .unwrap_or_else(|e| panic!("{e}"));
     let users: Vec<User> = serde_json::from_slice(&json).unwrap_or_else(|e| panic!("{e}"));
     let dir = root.join("qt/aqt/rwkv_inference").join(package);
-    let mut maxima = [0.0_f32; 2];
-    for (slot, precision) in [WeightPrecision::F32, WeightPrecision::Int8].into_iter().enumerate() {
-        let bundle = ModelBundle::load_dir(&dir, precision).unwrap_or_else(|e| panic!("{e}"));
-        let model = SrsModel::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
-        for user in &users {
-            // Stream states keyed by (stream, id); ids = [card, deck, note, preset, user].
-            let mut states: [BTreeMap<i64, ModuleState>; 4] = Default::default();
-            let mut global: Option<ModuleState> = None;
-            for (index, row) in user.rows.iter().enumerate() {
-                let refs: StreamStates<'_> = [
-                    states[0].get(&row.ids[0]),
-                    states[1].get(&row.ids[1]),
-                    states[2].get(&row.ids[2]),
-                    states[3].get(&row.ids[3]),
-                    global.as_ref(),
-                ];
-                let heads = model.review(&row.features, refs).unwrap_or_else(|e| panic!("{e}"));
-                let mut actual = vec![heads.retrievability.clamp(1e-5, 1.0 - 1e-5)];
-                actual.extend(heads.button_probabilities);
-                // Reference rows continue with the curve head (at `elapsed`, then the sweep),
-                // which Mata does not run.
-                let expected = if slot == 0 { &row.fp32 } else { &row.int8 };
-                assert_eq!(expected.len(), actual.len() + 1 + user.sweep.len(), "{package} output count");
-                for (head, (&a, &b)) in actual.iter().zip(expected).enumerate() {
-                    let err = (a - b).abs();
-                    maxima[slot] = maxima[slot].max(err);
-                    assert!(
-                        err <= TOLERANCE,
-                        "{package} {precision:?} {} row {index} head {head}: {a} != {b}",
-                        user.name
-                    );
-                }
-                if !row.skip {
-                    let [c, d, n, p, u] = heads.next_state;
-                    states[0].insert(row.ids[0], c);
-                    states[1].insert(row.ids[1], d);
-                    states[2].insert(row.ids[2], n);
-                    states[3].insert(row.ids[3], p);
-                    global = Some(u);
-                }
+    let mut max = 0.0_f32;
+    let bundle = ModelBundle::load_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let model = SrsModel::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
+    for user in &users {
+        // Stream states keyed by (stream, id); ids = [card, deck, note, preset, user].
+        let mut states: [BTreeMap<i64, ModuleState>; 4] = Default::default();
+        let mut global: Option<ModuleState> = None;
+        for (index, row) in user.rows.iter().enumerate() {
+            let refs: StreamStates<'_> = [
+                states[0].get(&row.ids[0]),
+                states[1].get(&row.ids[1]),
+                states[2].get(&row.ids[2]),
+                states[3].get(&row.ids[3]),
+                global.as_ref(),
+            ];
+            let heads = model.review(&row.features, refs).unwrap_or_else(|e| panic!("{e}"));
+            let mut actual = vec![heads.retrievability.clamp(1e-5, 1.0 - 1e-5)];
+            actual.extend(heads.button_probabilities);
+            // Reference rows continue with the curve head (at `elapsed`, then the sweep),
+            // which Mata does not run.
+            let expected = &row.fp32;
+            assert_eq!(expected.len(), actual.len() + 1 + user.sweep.len(), "{package} output count");
+            for (head, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                let err = (a - b).abs();
+                max = max.max(err);
+                assert!(
+                    err <= TOLERANCE,
+                    "{package} {} row {index} head {head}: {a} != {b}",
+                    user.name
+                );
+            }
+            if !row.skip {
+                let [c, d, n, p, u] = heads.next_state;
+                states[0].insert(row.ids[0], c);
+                states[1].insert(row.ids[1], d);
+                states[2].insert(row.ids[2], n);
+                states[3].insert(row.ids[3], p);
+                global = Some(u);
             }
         }
     }
-    eprintln!(
-        "{package}: max |Mata - reference| f32 {:.3e}, int8 {:.3e}",
-        maxima[0], maxima[1]
-    );
-    Some(maxima)
+    eprintln!("{package}: max |Mata - reference| {max:.3e}");
+    Some(max)
 }
 
 #[test]

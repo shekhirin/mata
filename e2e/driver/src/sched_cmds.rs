@@ -11,8 +11,7 @@ pub fn dispatch(cmd: &str) -> std::process::ExitCode {
 #[cfg(feature = "scheduler-api")]
 mod enabled {
     //! Scheduler subcommands. Models are `anki-rwkv` export bundles: `bundle_dir` holds
-    //! `architecture.json`, `manifest.json` and `weights.{f32,int8}.bin`; `precision` picks
-    //! the weight file (`"F32"` default, `"Int8"`).
+    //! `architecture.json`, `manifest.json` and `weights.f32.bin`.
 
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
@@ -22,7 +21,7 @@ mod enabled {
     use mata_scheduler::{
         ComputeBackend, CpuBackend, FeatureState, FsrsScheduler, ModelBundle, QueryRow, Rating,
         ReviewInput, RwkvEngine, SchedTiming, SchedulerConfig, SyncOutcome,
-        WeightPrecision, query_card, rank_instant, review_card,
+        query_card, rank_instant, review_card,
     };
     use serde::Deserialize;
 
@@ -54,27 +53,13 @@ mod enabled {
             .ok_or_else(|| emit_err("InvalidInput", format!("invalid rating {r}, expected 1..=4")))
     }
 
-    fn precision(raw: Option<&str>) -> Result<WeightPrecision, ExitCode> {
-        match raw.unwrap_or("F32") {
-            "F32" => Ok(WeightPrecision::F32),
-            "Int8" => Ok(WeightPrecision::Int8),
-            other => Err(emit_err(
-                "InvalidInput",
-                format!("unknown precision {other:?} (expected \"F32\" or \"Int8\")"),
-            )),
-        }
-    }
-
     #[derive(Deserialize)]
     pub(super) struct BundleRef {
         bundle_dir: String,
-        #[serde(default)]
-        precision: Option<String>,
     }
 
     pub(super) fn load_bundle(r: &BundleRef) -> Result<ModelBundle, ExitCode> {
-        let precision = precision(r.precision.as_deref())?;
-        ModelBundle::load_dir(Path::new(&r.bundle_dir), precision)
+        ModelBundle::load_dir(Path::new(&r.bundle_dir))
             .map_err(|e| emit_err(&format!("{:?}", e.kind), e.to_string()))
     }
 
@@ -324,8 +309,6 @@ mod enabled {
         sidecar_db_path: String,
         #[serde(default)]
         bundle_dir: Option<String>,
-        #[serde(default)]
-        precision: Option<String>,
         card_id: i64,
         rating: u8,
         now_epoch_ms: i64,
@@ -353,10 +336,7 @@ mod enabled {
         let Some(dir) = req.bundle_dir else {
             return emit_err("DriverInput", "reviewing needs `bundle_dir`");
         };
-        let bundle = match load_bundle(&BundleRef {
-            bundle_dir: dir,
-            precision: req.precision,
-        }) {
+        let bundle = match load_bundle(&BundleRef { bundle_dir: dir }) {
             Ok(b) => b,
             Err(code) => return code,
         };

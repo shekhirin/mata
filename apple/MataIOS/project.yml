@@ -104,17 +104,6 @@ targets:
             CFBundleTypeRole: Viewer
             LSHandlerRank: Owner
             LSItemContentTypes: [net.ankiweb.colpkg]
-    preBuildScripts:
-      - name: Bundle RWKV models
-        basedOnDependencyAnalysis: false
-        script: |
-          # RWKV-Instant runs on SM98 (instant-only). Mata has no scheduler without it,
-          # so a build without the anki-rwkv checkout fails.
-          dest="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/RWKVModels"
-          if ! "${SRCROOT}/../../scripts/bundle-rwkv-model.sh" sm98 "$dest"; then
-            echo "error: failed to bundle RWKV model sm98 (set MATA_RWKV_REFERENCE_DIR)"
-            exit 1
-          fi
     scheme:
       testTargets:
         - MataTests

@@ -33,7 +33,7 @@ Priority order: **Safety > Performance > Developer Experience**.
 ## Control Flow
 
 - Model every lifecycle as a single enum whose variants carry only the fields valid in that phase.
-- Push `if`s up and `for`s down: branch once at the top level (e.g. Metal vs. CPU, `f32` vs. `int8` weights), then execute straight-line loops over batches.
+- Push `if`s up and `for`s down: branch once at the top level (e.g. Metal vs. CPU), then execute straight-line loops over batches.
 - Handle every `Result`. Explicitly ignoring a `Result` requires a reason in the commit description.
 - One owner per mutable state; mutate via dedicated owning workers/channels or explicit transactions. Keep `Drop` strictly to releasing owned resources—no hidden I/O or network work in `Drop`.
 - Keep functions short enough to read in one screen (~70 lines); split longer functions when touching them.

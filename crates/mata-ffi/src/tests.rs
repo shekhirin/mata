@@ -13,7 +13,7 @@ use mata_sync::{SyncEndpoint, SyncHeader, SyncRequest};
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectSettings};
 use crate::collection::MataCollection;
 use crate::error::MataFfiError;
-use crate::scheduling::{ModelPrecision, QueueCounts, QueueKind, QueuedCard, Rating, StudyScope};
+use crate::scheduling::{QueueCounts, QueueKind, QueuedCard, Rating, StudyScope};
 use crate::sync::{
     CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
@@ -72,13 +72,6 @@ impl Drop for TempDir {
 
 fn open_at(path: PathBuf, clock: &TestClock) -> Result<MataCollection, MataFfiError> {
     MataCollection::open_with(path, Box::new(clock.clone()))
-}
-
-/// A collection with the synthetic model loaded: Mata schedules only with a model.
-async fn open_scheduled(dir: &TempDir) -> Result<(MataCollection, TestClock), MataFfiError> {
-    let (col, clock) = open(dir)?;
-    col.load_model(write_synthetic_bundle(dir)?, ModelPrecision::F32).await?;
-    Ok((col, clock))
 }
 
 fn open(dir: &TempDir) -> Result<(MataCollection, TestClock), MataFfiError> {
@@ -156,7 +149,7 @@ fn revlog_rows(dir: &TempDir) -> Result<Vec<(i64, i64, i64, i64)>, MataFfiError>
 #[tokio::test]
 async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
     let dir = TempDir::new("review");
-    let (col, clock) = open_scheduled(&dir).await?;
+    let (col, clock) = open(&dir)?;
     let deck = col.create_deck("Japanese::Vocab".to_string()).await?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let note = col
@@ -249,7 +242,7 @@ async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
 #[tokio::test]
 async fn collection_scope_skips_paused_decks_and_forecasts_tomorrow() -> Result<(), MataFfiError> {
     let dir = TempDir::new("collection-scope");
-    let (col, clock) = open_scheduled(&dir).await?;
+    let (col, clock) = open(&dir)?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let japanese = col.create_deck("Japanese".to_string()).await?;
     let kaishi = col.create_deck("Japanese::Kaishi".to_string()).await?;
@@ -346,7 +339,7 @@ async fn collection_scope_skips_paused_decks_and_forecasts_tomorrow() -> Result<
 #[tokio::test]
 async fn learn_ahead_cards_wait_behind_new_and_due_cards() -> Result<(), MataFfiError> {
     let dir = TempDir::new("learn-ahead");
-    let (col, clock) = open_scheduled(&dir).await?;
+    let (col, clock) = open(&dir)?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let first = col.add_note(basic(1, basic_id, "一", "one")).await?.card_ids[0];
     let second = col.add_note(basic(1, basic_id, "二", "two")).await?.card_ids[0];
@@ -381,7 +374,7 @@ async fn learn_ahead_cards_wait_behind_new_and_due_cards() -> Result<(), MataFfi
 #[tokio::test]
 async fn hidden_cards_leave_the_queue_and_buried_ones_return_next_day() -> Result<(), MataFfiError> {
     let dir = TempDir::new("card-states");
-    let (col, clock) = open_scheduled(&dir).await?;
+    let (col, clock) = open(&dir)?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let buried = col.add_note(basic(1, basic_id, "一", "one")).await?.card_ids[0];
     let suspended = col.add_note(basic(1, basic_id, "二", "two")).await?.card_ids[0];
@@ -409,7 +402,7 @@ async fn hidden_cards_leave_the_queue_and_buried_ones_return_next_day() -> Resul
 #[tokio::test]
 async fn daily_limits_follow_deck_options() -> Result<(), MataFfiError> {
     let dir = TempDir::new("limits");
-    let (col, clock) = open_scheduled(&dir).await?;
+    let (col, clock) = open(&dir)?;
     let basic_id = notetype_id(&col, "Basic").await?;
     for i in 0..25 {
         col.add_note(basic(1, basic_id, &format!("w{i}"), "x"))
@@ -441,7 +434,7 @@ async fn daily_limits_follow_deck_options() -> Result<(), MataFfiError> {
 #[tokio::test]
 async fn utc_offset_moves_the_day_boundary() -> Result<(), MataFfiError> {
     let dir = TempDir::new("offset");
-    let (col, clock) = open_scheduled(&dir).await?;
+    let (col, clock) = open(&dir)?;
     let basic_id = notetype_id(&col, "Basic").await?;
     // One more new card than the default 20 a day, so the day's allowance shows.
     let mut cards = Vec::new();
@@ -468,26 +461,11 @@ async fn utc_offset_moves_the_day_boundary() -> Result<(), MataFfiError> {
     Ok(())
 }
 
-fn write_synthetic_bundle(dir: &TempDir) -> Result<String, MataFfiError> {
-    let path = dir.path("bundle");
-    std::fs::create_dir_all(&path)?;
-    mata_scheduler::synthetic::synthetic_bundle(7).write_to(&path)?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
 #[tokio::test]
 async fn rwkv_instant_ranks_reviews_by_recall() -> Result<(), MataFfiError> {
     let dir = TempDir::new("rwkv");
     let (col, clock) = open(&dir)?;
-    // Mata has no scheduler without a model.
-    assert!(matches!(
-        col.review_session(1).await,
-        Err(MataFfiError::InvalidInput { .. })
-    ));
-    assert!(matches!(col.decks().await, Err(MataFfiError::InvalidInput { .. })));
-    let info = col
-        .load_model(write_synthetic_bundle(&dir)?, ModelPrecision::F32)
-        .await?;
+    let info = col.model().await?;
     assert_eq!(
         info.backend,
         if cfg!(target_vendor = "apple") {
@@ -496,10 +474,8 @@ async fn rwkv_instant_ranks_reviews_by_recall() -> Result<(), MataFfiError> {
             "cpu"
         }
     );
-    assert_eq!(
-        col.model().await?.map(|m| m.model_hash),
-        Some(info.model_hash)
-    );
+    assert_eq!(info.model_hash, crate::scheduling::SM98_MODEL_HASH);
+    assert_eq!(info.label, "sm98-inst-e35st-st-dec1ep32k");
 
     let basic_id = notetype_id(&col, "Basic").await?;
     let mut ids = Vec::new();
@@ -522,9 +498,9 @@ async fn rwkv_instant_ranks_reviews_by_recall() -> Result<(), MataFfiError> {
         assert_eq!(done.interval_secs, preview.easy_secs);
     }
 
-    // Random weights predict arbitrary recall: every review card whose prediction is below
-    // the 0.9 target is offered, weakest first, regardless of its calendar due date.
-    clock.advance_ms(MINUTE_MS);
+    // Years later every prediction has fallen below the 0.9 target: the cards are offered
+    // weakest first.
+    clock.advance_ms(3 * 365 * DAY_MS);
     let queue = instant.queue(10).await?;
     let scores: Vec<f32> = queue.iter().filter_map(|q| q.retrievability).collect();
     assert_eq!(scores.len(), queue.len());
@@ -548,8 +524,6 @@ async fn rwkv_instant_ranks_reviews_by_recall() -> Result<(), MataFfiError> {
 async fn deck_removal_with_review_history_keeps_rwkv_working() -> Result<(), MataFfiError> {
     let dir = TempDir::new("deck-removal-rwkv");
     let (col, clock) = open(&dir)?;
-    col.load_model(write_synthetic_bundle(&dir)?, ModelPrecision::F32)
-        .await?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let doomed = col.create_deck("Doomed::Child".into()).await?;
     let kept = col.create_deck("Kept".into()).await?;
@@ -590,38 +564,14 @@ async fn deck_removal_with_review_history_keeps_rwkv_working() -> Result<(), Mat
     Ok(())
 }
 
-/// Real release model, when the anki-rwkv checkout is present (as in parity tests).
+/// The built-in model is the trained SM98, not random weights: a card's predicted recall
+/// falls between a minute and three years after its answer. With a single answer and no
+/// other history the model is cold (0.81 then 0.79 at the pinned weights), so both
+/// predictions sit below the 0.9 target and the card is queued each time.
 #[tokio::test]
-async fn rwkv_release_model_loads_when_available() -> Result<(), MataFfiError> {
-    // An explicit MATA_RWKV_REFERENCE_DIR (always set by `scripts/check --full` and nightly)
-    // makes the model mandatory; only an unset variable with no default checkout skips.
-    let bundle = match std::env::var_os("MATA_RWKV_REFERENCE_DIR").map(PathBuf::from) {
-        Some(root) => {
-            let bundle = root.join("qt/aqt/rwkv_inference/sm98");
-            assert!(
-                bundle.join("manifest.json").exists(),
-                "MATA_RWKV_REFERENCE_DIR={} has no sm98 release model",
-                root.display()
-            );
-            bundle
-        }
-        None => {
-            let root = PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join("projects/oss/anki-rwkv");
-            let bundle = root.join("qt/aqt/rwkv_inference/sm98");
-            if !bundle.join("manifest.json").exists() {
-                eprintln!("SKIP: no anki-rwkv checkout at {}", root.display());
-                return Ok(());
-            }
-            bundle
-        }
-    };
-    let dir = TempDir::new("rwkv-real");
-    let (col, _) = open(&dir)?;
-    let info = col
-        .load_model(bundle.to_string_lossy().into_owned(), ModelPrecision::Int8)
-        .await?;
-    assert!(info.parameters > 0);
+async fn sm98_recall_falls_with_time() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("rwkv-sm98");
+    let (col, clock) = open(&dir)?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let id = col
         .add_note(basic(1, basic_id, "本", "book"))
@@ -630,6 +580,19 @@ async fn rwkv_release_model_loads_when_available() -> Result<(), MataFfiError> {
     let session = col.review_session(1).await?;
     let preview = session.preview(id).await?;
     assert!(preview.good_secs <= preview.easy_secs);
+    session.answer(id, Rating::Easy, 2_000).await?;
+    let recall = |queue: Vec<QueuedCard>| {
+        queue
+            .iter()
+            .find(|q| q.card_id == id)
+            .and_then(|q| q.retrievability)
+            .unwrap_or_else(|| panic!("card is queued with a prediction: {queue:?}"))
+    };
+    clock.advance_ms(MINUTE_MS);
+    let fresh = recall(session.queue(10).await?);
+    clock.advance_ms(3 * 365 * DAY_MS);
+    let forgotten = recall(session.queue(10).await?);
+    assert!(forgotten < fresh, "fresh {fresh}, years later {forgotten}");
     Ok(())
 }
 
@@ -1077,7 +1040,7 @@ async fn media_and_tags_roundtrip() -> Result<(), MataFfiError> {
 #[tokio::test]
 async fn typed_errors() -> Result<(), MataFfiError> {
     let dir = TempDir::new("errors");
-    let (col, _) = open_scheduled(&dir).await?;
+    let (col, _) = open(&dir)?;
     assert!(matches!(
         col.render_card(42).await,
         Err(MataFfiError::NotFound { .. })
@@ -1085,11 +1048,6 @@ async fn typed_errors() -> Result<(), MataFfiError> {
     assert!(matches!(
         col.review_session(999).await,
         Err(MataFfiError::NotFound { .. })
-    ));
-    assert!(matches!(
-        col.load_model("/nonexistent".to_string(), ModelPrecision::F32)
-            .await,
-        Err(MataFfiError::InvalidInput { .. })
     ));
     let basic_id = notetype_id(&col, "Basic").await?;
     col.add_note(basic(1, basic_id, "dup", "x")).await?;
@@ -1472,7 +1430,6 @@ async fn collection_stays_usable_while_media_syncs() -> Result<(), MataFfiError>
     let a = open_at(dir.path("a"), &clock)?;
     clock.advance_ms(1_000);
     let b = Arc::new(open_at(dir.path("b"), &clock)?);
-    b.load_model(write_synthetic_bundle(&dir)?, ModelPrecision::F32).await?;
     clock.advance_ms(1_000);
 
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -1545,8 +1502,6 @@ async fn instant_queue_falls_back_until_prepared_and_reranks_after_answers() -> 
         ids.push(col.add_note(basic(1, basic_id, &format!("c{i}"), "x")).await?.card_ids[0]);
     }
     // Enough history that the replay spans several slices (more than one deadline check).
-    let bundle = write_synthetic_bundle(&dir)?;
-    col.load_model(bundle.clone(), ModelPrecision::F32).await?;
     let session = col.review_session(1).await?;
     for round in 0..3 {
         for &id in &ids {
@@ -1563,7 +1518,6 @@ async fn instant_queue_falls_back_until_prepared_and_reranks_after_answers() -> 
     std::fs::remove_file(dir.path("mata_state.db"))?;
     let col = open_at(dir.0.clone(), &clock)?;
 
-    col.load_model(bundle, ModelPrecision::F32).await?;
     let instant = col.review_session(1).await?;
     let cold = instant.queue(100).await?;
     assert!(!cold.is_empty());
@@ -1614,7 +1568,6 @@ async fn instant_queue_falls_back_until_prepared_and_reranks_after_answers() -> 
     drop(col);
     std::fs::remove_file(dir.path("mata_state.db"))?;
     let col = open_at(dir.0.clone(), &clock)?;
-    col.load_model(write_synthetic_bundle(&dir)?, ModelPrecision::F32).await?;
     col.prepare_scheduler(None).await?;
     assert_eq!(rank_all(&col).await?, followed);
     Ok(())
@@ -1635,7 +1588,7 @@ async fn rank_all(col: &MataCollection) -> Result<BTreeMap<i64, f32>, MataFfiErr
 #[tokio::test]
 async fn next_card_matches_the_separate_calls() -> Result<(), MataFfiError> {
     let dir = TempDir::new("next-card");
-    let (col, clock) = open_scheduled(&dir).await?;
+    let (col, clock) = open(&dir)?;
     let basic_id = notetype_id(&col, "Basic").await?;
     for i in 0..3 {
         col.add_note(basic(1, basic_id, &format!("n{i}"), "x")).await?;
@@ -1666,7 +1619,7 @@ async fn next_card_matches_the_separate_calls() -> Result<(), MataFfiError> {
 #[tokio::test]
 async fn review_counts_follow_the_callers_day_starts() -> Result<(), MataFfiError> {
     let dir = TempDir::new("activity");
-    let (col, clock) = open_scheduled(&dir).await?;
+    let (col, clock) = open(&dir)?;
     assert_eq!(col.rollover_hour().await?, 4);
     let basic_id = notetype_id(&col, "Basic").await?;
     let mut cards = Vec::new();

@@ -111,7 +111,7 @@ def test_r5_2_fuzz_replay_ankiconnect_corpora(ctx: E2EContext) -> None:
     assert re.search(r"ankiconnect|yomitan|hoshi|replay", out, re.IGNORECASE)
 
 
-@e2e_case("T1-R5.2-03", 1, "R5.2", "mata-fuzz --replay RWKV F32/Int8/T24 differential replay")
+@e2e_case("T1-R5.2-03", 1, "R5.2", "mata-fuzz --replay RWKV differential replay")
 def test_r5_2_fuzz_replay_rwkv_differential(ctx: E2EContext) -> None:
     fuzz_bin = process.ensure_workspace_binary("mata-fuzz")
     rc, out, err, _ = process.run_cli([str(fuzz_bin), "--replay"], timeout=300.0)

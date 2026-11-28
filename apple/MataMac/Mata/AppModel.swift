@@ -70,7 +70,8 @@ final class AppModel {
     private(set) var syncAccount: SyncAccount?
     /// Why the shared sync account could not be read.
     private(set) var accountProblem: String?
-    private(set) var modelStatus: String = "No model loaded"
+    /// The built-in RWKV model and its backend, once the collection is open.
+    private(set) var modelStatus: String = ""
 
     // Navigation requested by AnkiConnect or menus.
     private(set) var windowRequest: WindowRequest?
@@ -121,7 +122,8 @@ final class AppModel {
                 }
                 await applyAnkiConnect()
             }
-            await loadModel()
+            let info = try await client.model()
+            modelStatus = "\(info.label) on \(info.backend)"
             log.notice("ready (model: \(self.modelStatus, privacy: .public))")
             launchState = .ready
             await refresh()
@@ -238,27 +240,6 @@ final class AppModel {
             deckId: deckID, notetypeId: notetypeID, fields: fields, tags: tags, allowDuplicate: false
         ))
         await refresh()
-    }
-
-    // MARK: Model
-
-    /// Mata schedules only with RWKV-Instant, so without the model decks cannot load and
-    /// the status says why.
-    private func loadModel() async {
-        guard let client else { return }
-        let name = ModelCatalog.instantModel
-        guard let bundle = environment?.modelsDirectory?.appending(path: name, directoryHint: .isDirectory),
-              FileManager.default.fileExists(atPath: bundle.path(percentEncoded: false))
-        else {
-            modelStatus = "Model \(name) is not bundled; nothing can be studied"
-            return
-        }
-        do {
-            let info = try await client.loadModel(bundle: bundle)
-            modelStatus = "\(info.label) on \(info.backend)"
-        } catch {
-            modelStatus = "Could not load \(name): \(Self.describe(error))"
-        }
     }
 
     // MARK: AnkiConnect

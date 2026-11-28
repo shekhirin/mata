@@ -385,12 +385,6 @@ def test_committed_offline_fixtures_valid(ctx: E2EContext) -> None:
     assert len(hoshi["notes"]) >= 2
     assert len(hoshi["duplicate_scope_checks"]) == 2
 
-    rwkv_spec = json.loads(
-        (ctx.e2e_root / "fixtures" / "rwkv" / "rwkv_spec_vectors.json").read_text("utf-8")
-    )
-    assert set(rwkv_spec["weight_formats"]) == {"F32", "Int8", "T24"}
-    assert rwkv_spec["tolerances"]["F32"] <= 1e-4
-
 
 @e2e_case(
     case_id="SELF-09",

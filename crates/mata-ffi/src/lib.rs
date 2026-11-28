@@ -21,7 +21,7 @@ pub use collection::{MataCollection, StudyOverview};
 pub use error::MataFfiError;
 pub use review::{IntervalPreview, NextCard, ReviewResult, ReviewSession, UndoInfo};
 pub use scheduling::{
-    ModelInfo, ModelPrecision, QueueCounts, QueueKind, QueuedCard, Rating,
+    ModelInfo, QueueCounts, QueueKind, QueuedCard, Rating,
     SchedulerPrepareListener, StudyScope,
 };
 pub use sync::{

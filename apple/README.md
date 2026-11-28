@@ -33,11 +33,9 @@ xcodebuild -project MataIOS.xcodeproj -scheme Mata \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
 ```
 
-A build phase copies the RWKV-Instant model (SM98) into the app with
-`scripts/bundle-rwkv-model.sh`, reading it from
-`${MATA_RWKV_REFERENCE_DIR:-~/projects/oss/anki-rwkv}`. Mata has no scheduler without
-it, so the build fails when the checkout is missing. Swift tests use a small synthetic
-model that `scripts/build-xcframework.sh` writes to `output/ffi/test-model`.
+The RWKV-Instant model (SM98) is compiled into `MataCoreFFI` from the anki-rwkv checkout
+that `scripts/fetch-oracles` installs in `output/oracles/` (or `MATA_RWKV_REFERENCE_DIR`),
+so run that once before `scripts/build-xcframework.sh`; the Rust build fails without it.
 
 `UITests/Fixtures/uitest-basic.apkg` is synthetic and exported by mata-core; regenerate
 it with `/Library/Developer/CommandLineTools/usr/bin/python3 apple/MataIOS/scripts/make-uitest-fixture.py`

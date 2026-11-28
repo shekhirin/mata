@@ -7,7 +7,6 @@
 #
 # Outputs (all ignored):
 #   output/ffi/MataCoreFFI.xcframework
-#   output/ffi/test-model/ (synthetic RWKV bundle the Swift tests schedule with)
 #   apple/MataCoreFFI/Sources/MataCore/Generated/mata_ffi.swift
 set -euo pipefail
 
@@ -100,10 +99,5 @@ DEVELOPER_DIR="$xcode_dev" /usr/bin/xcodebuild -create-xcframework "${args[@]}" 
 generated=apple/MataCoreFFI/Sources/MataCore/Generated
 mkdir -p "$generated"
 cp "$out/bindings/mata_ffi.swift" "$generated/"
-
-# Mata schedules only with a model; Swift tests load this small synthetic one (the same
-# seed the Rust FFI tests use) instead of committing weights.
-cargo run --locked --offline -q -p mata-scheduler --example write_synthetic_bundle --profile "$profile" -- \
-  "$out/test-model"
 
 echo "built $out/MataCoreFFI.xcframework"

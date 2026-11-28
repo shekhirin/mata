@@ -23,6 +23,7 @@ public actor MataCoreFFIClient: MataCoreClient {
         let collection = try MataCollection.open(directory: directory)
         let client = MataCoreFFIClient(collection: collection)
         try await client.setTimeZone(timeZone)
+        await client.prepareSchedulerInBackground()
         return client
     }
 
@@ -33,15 +34,9 @@ public actor MataCoreFFIClient: MataCoreClient {
         try await mapped { try await collection.setUtcOffset(secondsEast: Int32(timeZone.secondsFromGMT())) }
     }
 
-    /// Installs the anki-rwkv bundle Mata schedules with; decks and study fail until one is.
-    @discardableResult
-    public func loadModel(bundle: URL, precision: ModelPrecision = .int8) async throws -> ModelInfo {
-        let info = try await mapped {
-            try await collection.loadModel(bundleDir: bundle.path(percentEncoded: false), precision: precision)
-        }
-        session = nil
-        prepareSchedulerInBackground()
-        return info
+    /// The built-in RWKV model (SM98) and whether it runs on Metal or the CPU.
+    public func model() async throws -> ModelInfo {
+        try await mapped { try await collection.model() }
     }
 
     /// Replays the review history through the model in the background (seconds after a

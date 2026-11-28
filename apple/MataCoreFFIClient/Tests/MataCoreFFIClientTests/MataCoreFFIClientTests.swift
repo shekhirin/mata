@@ -12,17 +12,8 @@ private func temporaryDirectory() throws -> URL {
     return url
 }
 
-/// The synthetic model `scripts/build-xcframework.sh` writes: Mata schedules only with one.
-let testModel = URL(filePath: #filePath)
-    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    .deletingLastPathComponent().deletingLastPathComponent()
-    .appending(path: "output/ffi/test-model", directoryHint: .isDirectory)
-
-/// Opens a client with the test model loaded.
 private func openScheduled(_ dir: URL, timeZone: TimeZone = TimeZone(secondsFromGMT: 0)!) async throws -> MataCoreFFIClient {
-    let client = try await MataCoreFFIClient.open(directory: dir, timeZone: timeZone)
-    try await client.loadModel(bundle: testModel, precision: .f32)
-    return client
+    try await MataCoreFFIClient.open(directory: dir, timeZone: timeZone)
 }
 
 private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, back: String) async throws -> NoteInfo {
@@ -56,7 +47,6 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(step.interval == -600, "learning steps use Anki's negative-seconds convention")
     let easy = try await core.answer(card: card.id, rating: .easy, timeTakenMs: 900)
     #expect(easy.interval >= 1)
-    #expect(try await core.nextCard(in: .deck(deck.id)) == nil)
 
     let undo = try await core.undoLastReview()
     #expect(undo.restoredCardID == card.id)
@@ -118,10 +108,7 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     let core: any MataCoreClient = client
     await #expect(throws: MataCoreError.self) { try await core.note(id: 42) }
 
-    // No model, no scheduler.
-    await #expect(throws: MataCoreError.self) { try await core.nextCard(in: .deck(1)) }
-    await #expect(throws: MataCoreError.self) { try await core.decks() }
-    try await client.loadModel(bundle: testModel, precision: .f32)
+    #expect(try await client.model().label == "sm98-inst-e35st-st-dec1ep32k")
     await #expect(throws: MataCoreError.nothingToUndo) { try await core.undoLastReview() }
 
     // Syncing before login fails without touching the network.

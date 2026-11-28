@@ -15,17 +15,15 @@ pub struct SyntheticBundle {
     pub architecture_json: Vec<u8>,
     pub manifest_json: Vec<u8>,
     pub weights_f32: Vec<u8>,
-    pub weights_int8: Vec<u8>,
 }
 
 impl SyntheticBundle {
-    /// Writes the four bundle files into `dir`.
+    /// Writes the three bundle files into `dir`.
     pub fn write_to(&self, dir: &std::path::Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("architecture.json"), &self.architecture_json)?;
         std::fs::write(dir.join("manifest.json"), &self.manifest_json)?;
-        std::fs::write(dir.join("weights.f32.bin"), &self.weights_f32)?;
-        std::fs::write(dir.join("weights.int8.bin"), &self.weights_int8)
+        std::fs::write(dir.join("weights.f32.bin"), &self.weights_f32)
     }
 }
 
@@ -245,42 +243,6 @@ fn encode_f32(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
     out
 }
 
-/// Per-row symmetric int8 for rank-2 tensors whose rows are not all zero; raw `f32` otherwise.
-fn encode_int8(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
-    let mut out = b"ARWKVWEIGHTS8PC1".to_vec();
-    out.extend((tensors.len() as u32).to_le_bytes());
-    for (name, shape, values) in tensors {
-        header(&mut out, name);
-        let scales: Option<Vec<f32>> = (shape.len() == 2).then(|| {
-            values
-                .chunks(shape[1])
-                .map(|row| row.iter().fold(0.0_f32, |m, v| m.max(v.abs())) / 127.0)
-                .collect()
-        });
-        match scales.filter(|s| s.iter().all(|s| *s > 0.0)) {
-            Some(scales) => {
-                out.push(1);
-                shape_bytes(&mut out, shape);
-                for s in &scales {
-                    out.extend(s.to_le_bytes());
-                }
-                for (index, v) in values.iter().enumerate() {
-                    let code = (v / scales[index / shape[1]]).round().clamp(-127.0, 127.0) as i8;
-                    out.extend(code.to_le_bytes());
-                }
-            }
-            None => {
-                out.push(0);
-                shape_bytes(&mut out, shape);
-                for v in values {
-                    out.extend(v.to_le_bytes());
-                }
-            }
-        }
-    }
-    out
-}
-
 fn hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -293,11 +255,9 @@ pub fn synthetic_bundle(seed: u64) -> SyntheticBundle {
     let arch = architecture();
     let architecture_json = serde_json::to_vec_pretty(&arch).unwrap_or_default();
     let weights_f32 = encode_f32(&tensors);
-    let weights_int8 = encode_int8(&tensors);
     let files: BTreeMap<&str, serde_json::Value> = [
         ("architecture.json", &architecture_json),
         ("weights.f32.bin", &weights_f32),
-        ("weights.int8.bin", &weights_int8),
     ]
     .into_iter()
     .map(|(name, bytes)| (name, json!({"bytes": bytes.len(), "sha256": hex(bytes)})))
@@ -312,6 +272,5 @@ pub fn synthetic_bundle(seed: u64) -> SyntheticBundle {
         architecture_json,
         manifest_json: serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
         weights_f32,
-        weights_int8,
     }
 }

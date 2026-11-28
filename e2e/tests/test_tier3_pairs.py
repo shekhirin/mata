@@ -53,11 +53,8 @@ def _col_paths(ctx: E2EContext, name: str = "col") -> tuple[Path, Path, Path]:
     return anki_db, sidecar_db, media_dir
 
 
-def _resolve_rwkv_weights(ctx: E2EContext, fmt: str, **_legacy: object) -> dict:
-    """Synthetic SM98-shaped anki-rwkv export bundle at precision `fmt` ("F32" or "Int8")."""
-    if fmt not in ("F32", "Int8"):
-        raise ValueError(f"unsupported RWKV weight precision {fmt!r}")
-    precision = fmt
+def _resolve_rwkv_weights(ctx: E2EContext) -> dict:
+    """Synthetic SM98-shaped anki-rwkv export bundle."""
     out_dir = ctx.make_subdir("rwkv_bundle")
     if not (out_dir / "manifest.json").is_file():
         driver_client.call_json(
@@ -65,10 +62,10 @@ def _resolve_rwkv_weights(ctx: E2EContext, fmt: str, **_legacy: object) -> dict:
             {"dir": str(out_dir), "seed": 2026},
             features=("scheduler-api",),
         )
-    return {"bundle_dir": str(out_dir), "precision": precision}
+    return {"bundle_dir": str(out_dir)}
 
 
-def _reference_bundle(name: str, precision: str = "F32") -> "dict | None":
+def _reference_bundle(name: str) -> "dict | None":
     """A real anki-rwkv release bundle (MATA_RWKV_REFERENCE_DIR, else ~/projects/oss/anki-rwkv)."""
     import os
 
@@ -77,7 +74,7 @@ def _reference_bundle(name: str, precision: str = "F32") -> "dict | None":
     if not (d / "manifest.json").is_file():
         print(f"SKIP: reference model {name} not found (set MATA_RWKV_REFERENCE_DIR)")
         return None
-    return {"bundle_dir": str(d), "precision": precision}
+    return {"bundle_dir": str(d)}
 
 
 def _seed_lapis_server_via_sync(
@@ -819,7 +816,7 @@ def test_t3_07_anki21b_update_csum_export(ctx: E2EContext) -> None:
     desc="RWKV-Instant review -> shadow due/ivl -> undo_last_review",
 )
 def test_t3_08_rwkv_instant_shadow_undo(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    weights_path = _resolve_rwkv_weights(ctx)
     anki_db, sidecar_db, _ = _col_paths(ctx)
     _core("core-init-open", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
     nt = _core(
@@ -938,7 +935,7 @@ def test_t3_08_rwkv_instant_shadow_undo(ctx: E2EContext) -> None:
     desc="RWKV review -> undo_last_review -> re-review with Easy",
 )
 def test_t3_09_rwkv_undo_rereview(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    weights_path = _resolve_rwkv_weights(ctx)
     anki_db, sidecar_db, _ = _col_paths(ctx)
     _core("core-init-open", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
     nt = _core(
@@ -1085,7 +1082,7 @@ def test_t3_10_fsrs5_review_undo_sanity(ctx: E2EContext) -> None:
     desc="Load bundle -> extract features from Collection revlog -> CPU score deterministic",
 )
 def test_t3_11_revlog_cpu_deterministic(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    weights_path = _resolve_rwkv_weights(ctx)
     loaded = _sched("sched-load-weights", {**weights_path})
     assert loaded is not None
 
@@ -1174,33 +1171,22 @@ def test_t3_11_revlog_cpu_deterministic(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.7",
     features=("R2.1", "R2.7", "R2.8"),
-    desc="Load F32/Int8 bundles -> score cards on Metal GPU vs CPU within tolerance", requires=("metal",))
-def test_t3_12_metal_vs_cpu_parity_all_formats(ctx: E2EContext) -> None:
-    spec = json.loads(
-        (ctx.e2e_root / "fixtures" / "rwkv" / "rwkv_spec_vectors.json").read_text("utf-8")
-    )
+    desc="Load bundle -> score cards on Metal GPU vs CPU within tolerance", requires=("metal",))
+def test_t3_12_metal_vs_cpu_parity(ctx: E2EContext) -> None:
     card_ids = list(range(1001, 1257))
     elapsed_days = [float((i % 30) + 0.5) for i in range(len(card_ids))]
-
-    for fmt in ("F32", "Int8"):
-        wpath = _resolve_rwkv_weights(ctx, fmt)
-        tol = float(spec["tolerances"][fmt])
-        cpu_res = _sched(
-            "sched-cpu-score",
-            {**wpath, "card_ids": card_ids, "elapsed_days": elapsed_days},
-        )
-        parity_res = _metal(
-            "sched-metal-parity",
-            {
-                **wpath,
-                "card_ids": card_ids,
-                "elapsed_days": elapsed_days,
-                "tolerance": tol,
-            },
-        )
-        assert parity_res.get("within_tolerance") is True
-        assert float(parity_res.get("max_abs_diff", 999.0)) <= tol
-        assert len(cpu_res["scores"]) == len(card_ids)
+    wpath = _resolve_rwkv_weights(ctx)
+    cpu_res = _sched(
+        "sched-cpu-score",
+        {**wpath, "card_ids": card_ids, "elapsed_days": elapsed_days},
+    )
+    parity_res = _metal(
+        "sched-metal-parity",
+        {**wpath, "card_ids": card_ids, "elapsed_days": elapsed_days},
+    )
+    assert parity_res.get("within_tolerance") is True
+    assert float(parity_res["max_abs_diff"]) <= float(parity_res["tolerance"])
+    assert len(cpu_res["scores"]) == len(card_ids)
 
 
 @e2e_case(
@@ -1211,7 +1197,7 @@ def test_t3_12_metal_vs_cpu_parity_all_formats(ctx: E2EContext) -> None:
     desc="RWKV-Instant shadow due/ivl updates -> extract_changes_since_usn",
 )
 def test_t3_13_rwkv_instant_shadow_sync_delta(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    weights_path = _resolve_rwkv_weights(ctx)
     anki_db, sidecar_db, _ = _col_paths(ctx)
     _core("core-init-open", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
     nt = _core(
@@ -2272,7 +2258,7 @@ def test_t3_29_fs_media_store_msync_roundtrip(ctx: E2EContext) -> None:
     desc="Device A reviews under RWKV-Instant (shadow due/ivl) -> syncs to Device B",
 )
 def test_t3_30_rwkv_instant_shadow_sync_to_peer(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    weights_path = _resolve_rwkv_weights(ctx)
     data_dir = ctx.make_subdir("server_data")
     log_dir = ctx.make_subdir("server_logs")
     with process.MataServerHandle(data_dir, log_dir, enable_ankiconnect=False) as srv:
@@ -2374,7 +2360,7 @@ def test_t3_30_rwkv_instant_shadow_sync_to_peer(ctx: E2EContext) -> None:
     desc="Device A reviews -> syncs -> Device B rebuilds RWKV state & matches R",
 )
 def test_t3_31_rwkv_sync_rebuild(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    weights_path = _resolve_rwkv_weights(ctx)
     data_dir = ctx.make_subdir("server_data")
     log_dir = ctx.make_subdir("server_logs")
     with process.MataServerHandle(data_dir, log_dir, enable_ankiconnect=False) as srv:
@@ -2469,7 +2455,7 @@ def test_t3_31_rwkv_sync_rebuild(ctx: E2EContext) -> None:
     desc="Synced revlog from external Anki client -> Device A scores deterministically via RWKV",
 )
 def test_t3_32_external_revlog_sync_rwkv_ingest(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "Int8")
+    weights_path = _resolve_rwkv_weights(ctx)
     anki_db, sidecar_db, _ = _col_paths(ctx)
     _core("core-init-open", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
     nt = _core(

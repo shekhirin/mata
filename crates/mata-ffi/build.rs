@@ -1,0 +1,31 @@
+//! Points `include_bytes!` at the SM98 release model, the only model Mata runs. Its
+//! weights are never committed: they come from the anki-rwkv checkout pinned in
+//! `oracles/pins.json`, which `scripts/fetch-oracles` installs under `output/oracles/`
+//! (`MATA_RWKV_REFERENCE_DIR` overrides that location).
+
+use std::path::PathBuf;
+
+const FILES: [&str; 3] = ["architecture.json", "manifest.json", "weights.f32.bin"];
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=MATA_RWKV_REFERENCE_DIR");
+    let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let root = std::env::var_os("MATA_RWKV_REFERENCE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../output/oracles/anki-rwkv"));
+    let model = root.join("qt/aqt/rwkv_inference/sm98");
+    for file in FILES {
+        let path = model.join(file);
+        if !path.is_file() {
+            panic!(
+                "mata-ffi embeds the SM98 RWKV model, but {} is missing: run scripts/fetch-oracles \
+                 (or set MATA_RWKV_REFERENCE_DIR to an anki-rwkv checkout at the commit pinned in \
+                 oracles/pins.json)",
+                path.display()
+            );
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let model = model.canonicalize().unwrap_or(model);
+    println!("cargo:rustc-env=MATA_SM98_DIR={}", model.display());
+}

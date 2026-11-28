@@ -16,13 +16,6 @@ final class AppModel {
         case failed(String)
     }
 
-    enum ModelStatus: Equatable {
-        case loading
-        case loaded(label: String, backend: String)
-        /// The bundled model is absent or failed to load; nothing can be studied.
-        case unavailable(String)
-    }
-
     struct ImportResult: Equatable {
         var filename: String
         var message: String
@@ -30,7 +23,8 @@ final class AppModel {
     }
 
     private(set) var state: State = .launching
-    private(set) var modelStatus: ModelStatus = .loading
+    /// The built-in RWKV model, once the collection is open.
+    private(set) var model: ModelInfo?
     /// The shared sync account, also when its host key has not reached this device yet.
     private(set) var syncAccount: SyncAccount?
     private(set) var isLoggedIn = false
@@ -47,7 +41,6 @@ final class AppModel {
     /// Settings that follow the user to their other devices.
     let shared: SharedSettings
     private let keychain: KeychainStore
-    private let models: ModelLocator
 
     /// AnkiWeb's sync entry point, upstream Anki's default. AnkiWeb then redirects each
     /// account to its own sync host, which `adoptMovedSyncEndpoint` persists.
@@ -55,13 +48,11 @@ final class AppModel {
 
     init(
         configuration: LaunchConfiguration,
-        keychain: KeychainStore? = nil,
-        models: ModelLocator = .bundled
+        keychain: KeychainStore? = nil
     ) {
         self.configuration = configuration
         self.shared = SharedSettings(store: configuration.sharedStore, scope: configuration.sharing)
         self.keychain = keychain ?? KeychainStore(scope: configuration.sharing)
-        self.models = models
     }
 
     var syncEndpoint: URL? { syncAccount?.endpoint }
@@ -77,8 +68,7 @@ final class AppModel {
         guard case .launching = state else { return }
         do {
             let client = try await MataCoreFFIClient.open(directory: configuration.collectionDirectory)
-            // Before the screens see the client: decks cannot load without the model.
-            await loadModel(client: client)
+            model = try await client.model()
             state = .ready(client)
             dropLegacyCredentials()
             shared.mirrorPreferences(into: configuration.defaults)
@@ -138,24 +128,6 @@ final class AppModel {
             WidgetCenter.shared.reloadAllTimelines()
         } catch {
             // The widgets keep showing the previous snapshot; the next change retries.
-        }
-    }
-
-    // MARK: Model
-
-    /// Mata schedules only with RWKV-Instant, so without the model decks cannot load.
-    private func loadModel(client: MataCoreFFIClient) async {
-        let name = ModelLocator.instantModel
-        guard let bundle = models.bundle(named: name) else {
-            modelStatus = .unavailable("The \(name.uppercased()) model is not bundled in this build, so nothing can be studied.")
-            return
-        }
-        modelStatus = .loading
-        do {
-            let info = try await client.loadModel(bundle: bundle)
-            modelStatus = .loaded(label: info.label, backend: info.backend)
-        } catch {
-            modelStatus = .unavailable("Could not load \(name.uppercased()): \(SyncCoordinator.describe(error))")
         }
     }
 

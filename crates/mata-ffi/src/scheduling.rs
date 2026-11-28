@@ -8,7 +8,6 @@
 //! official Anki clients see a coherent calendar while Mata orders reviews by live recall.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use mata_core::schema_proto::{
     DeckConfigProto, NormalDeck, deck_kind, decode_deck_config, decode_deck_kind,
@@ -17,7 +16,7 @@ use mata_core::{CardRecord, ChangeToken, Collection, MataError, ReviewCommit, Re
 use mata_scheduler::{
     ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, FsrsMemoryState,
     FsrsScheduler, ModelBundle, Rating as CoreRating, RwkvEngine, SchedTiming, SchedulerConfig,
-    SyncStart, WeightPrecision, card_history, rank_instant,
+    SyncStart, card_history, rank_instant,
 };
 
 use crate::error::{FfiResult, MataFfiError};
@@ -69,22 +68,7 @@ impl Rating {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum ModelPrecision {
-    F32,
-    Int8,
-}
-
-impl From<ModelPrecision> for WeightPrecision {
-    fn from(p: ModelPrecision) -> Self {
-        match p {
-            ModelPrecision::F32 => WeightPrecision::F32,
-            ModelPrecision::Int8 => WeightPrecision::Int8,
-        }
-    }
-}
-
-/// The installed anki-rwkv model.
+/// The built-in anki-rwkv model.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ModelInfo {
     pub label: String,
@@ -102,9 +86,25 @@ pub(crate) struct LoadedModel {
     pub summary: BundleSummary,
 }
 
+/// SM98, compiled in from the pinned anki-rwkv checkout (see build.rs).
+const SM98_ARCHITECTURE: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/architecture.json"));
+const SM98_MANIFEST: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/manifest.json"));
+const SM98_WEIGHTS: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/weights.f32.bin"));
+/// SHA-256 of SM98's `weights.f32.bin` at the pinned commit. The manifest check alone would
+/// accept any self-consistent bundle a `MATA_RWKV_REFERENCE_DIR` override points at.
+pub(crate) const SM98_MODEL_HASH: &str =
+    "a006dcc039d19142dc95d257d9c238fb93c7efa12b78e18ec6ae881ac9009a24";
+
 impl LoadedModel {
-    pub(crate) fn load(dir: &Path, precision: ModelPrecision) -> FfiResult<Self> {
-        let bundle = ModelBundle::load_dir(dir, precision.into()).map_err(MataError::from)?;
+    pub(crate) fn sm98() -> FfiResult<Self> {
+        let bundle = ModelBundle::from_parts(SM98_ARCHITECTURE, SM98_MANIFEST, SM98_WEIGHTS)
+            .map_err(MataError::from)?;
+        if bundle.model_hash() != SM98_MODEL_HASH {
+            return Err(MataFfiError::invalid(format!(
+                "built-in RWKV model has weights {}, not SM98's {SM98_MODEL_HASH}",
+                bundle.model_hash()
+            )));
+        }
         Ok(Self {
             engine: RwkvEngine::new(&bundle)?,
             backend: new_backend(&bundle)?,
@@ -377,10 +377,6 @@ fn review_intervals(
     Ok(out)
 }
 
-pub(crate) fn no_model() -> MataFfiError {
-    MataFfiError::invalid("no RWKV model is loaded: call load_model first")
-}
-
 // ---- answering -------------------------------------------------------------------------
 
 /// What answering a card with one rating does to it.
@@ -582,8 +578,7 @@ pub(crate) fn answer(
     // undo removes the revlog row and the next engine sync rebuilds. Committing through
     // the engine lets it take the answer as one appended row instead of re-reading the
     // whole history at the next ranking.
-    let model = state.model.as_mut().ok_or_else(no_model)?;
-    let revlog = model.engine.commit_review(&mut state.col, review, &timing)?.revlog;
+    let revlog = state.model.engine.commit_review(&mut state.col, review, &timing)?.revlog;
     // The answer moved the deck, note, preset and user states that every prediction reads,
     // so other cards' recall changed too: the next queue ranks again instead of reusing.
     state.instant_ranking = None;
@@ -901,9 +896,6 @@ pub(crate) fn advance_rwkv_rebuild(
     now_ms: i64,
     slice: std::time::Duration,
 ) -> FfiResult<Option<(u64, u64)>> {
-    if state.model.is_none() {
-        return Ok(None);
-    }
     let timing = timing(state, now_ms)?;
     advance_rwkv_rebuild_with(state, &timing, slice)
 }
@@ -915,10 +907,7 @@ fn advance_rwkv_rebuild_with(
 ) -> FfiResult<Option<(u64, u64)>> {
     let deadline = std::time::Instant::now() + slice;
     let col = &state.col;
-    let model = state
-        .model
-        .as_mut()
-        .ok_or_else(|| MataFfiError::invalid("RWKV-Instant needs a loaded RWKV model"))?;
+    let model = &mut state.model;
     let mut rebuild = match state.rwkv_rebuild.take() {
         Some(rebuild) => rebuild,
         None => match model.engine.start_sync(col, timing)? {
@@ -1114,9 +1103,7 @@ fn queue_at(
                 };
                 let ids = review_card_ids(&state.col)?;
                 let col = &state.col;
-                let model = state.model.as_mut().ok_or_else(|| {
-                    MataFfiError::invalid("RWKV-Instant needs a loaded RWKV model")
-                })?;
+                let model = &mut state.model;
                 let scores = rank_instant(
                     col,
                     &mut model.engine,
@@ -1182,20 +1169,6 @@ fn queue_at(
     Ok(out)
 }
 
-/// Loads (or replaces) the model; returns its description.
-pub(crate) fn install_model(
-    state: &mut State,
-    dir: &Path,
-    precision: ModelPrecision,
-) -> FfiResult<ModelInfo> {
-    let model = LoadedModel::load(dir, precision)?;
-    let info = model.info();
-    state.model = Some(model);
-    state.rwkv_rebuild = None;
-    state.instant_ranking = None;
-    Ok(info)
-}
-
-pub(crate) fn model_info(state: &mut State) -> Option<ModelInfo> {
-    state.model.as_ref().map(|m| m.info())
+pub(crate) fn model_info(state: &State) -> ModelInfo {
+    state.model.info()
 }

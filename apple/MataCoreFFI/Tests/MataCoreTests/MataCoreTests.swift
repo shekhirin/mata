@@ -10,12 +10,6 @@ private func temporaryDirectory() throws -> URL {
     return url
 }
 
-/// The synthetic model `scripts/build-xcframework.sh` writes: Mata schedules only with one.
-let testModel = URL(filePath: #filePath)
-    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    .deletingLastPathComponent().deletingLastPathComponent()
-    .appending(path: "output/ffi/test-model", directoryHint: .isDirectory)
-
 private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64 {
     let basic = try await collection.notetypes().first { $0.name == "Basic" }
     return try #require(basic).id
@@ -32,7 +26,6 @@ private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
     let collection = try MataCollection.open(directory: dir)
-    _ = try await collection.loadModel(bundleDir: testModel.path(percentEncoded: false), precision: .f32)
 
     let deck = try await collection.createDeck(name: "Japanese::Vocab")
     let note = try await collection.addNote(input: NewNoteInput(
@@ -74,13 +67,7 @@ private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
     let collection = try MataCollection.open(directory: dir)
-    await #expect {
-        _ = try await collection.reviewSession(deckId: 1)
-    } throws: { error in
-        if case MataFfiError.InvalidInput = error { return true }
-        return false
-    }
-    #expect(try await collection.model() == nil)
+    #expect(try await collection.model().label == "sm98-inst-e35st-st-dec1ep32k")
     // Without an app transport, HTTPS is refused instead of attempted.
     await #expect {
         _ = try await syncLogin(

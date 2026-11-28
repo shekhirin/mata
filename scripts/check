@@ -197,7 +197,7 @@ rwkv_reference_present() {
   local dir="$MATA_RWKV_REFERENCE_DIR" want got path
   want=$(jq -r '."anki-rwkv".commit' oracles/pins.json)
   for path in $(jq -r '."anki-rwkv".paths[]' oracles/pins.json); do
-    if [ ! -d "$dir/$path" ]; then
+    if [ ! -e "$dir/$path" ]; then
       echo "MATA_RWKV_REFERENCE_DIR=$dir is not an anki-rwkv checkout (no $path)"
       echo "run scripts/fetch-oracles, or point MATA_RWKV_REFERENCE_DIR at a checkout of $want"
       return 1

@@ -116,10 +116,6 @@ import MataUI
         #expect(!AppModel.describe(MataCoreError.storage("disk full")).contains("storage("))
         #expect(AppModel.ankiWebSyncEndpoint == "https://sync.ankiweb.net/")
     }
-
-    @Test func instantRunsOnSM98() {
-        #expect(ModelCatalog.instantModel == "sm98")
-    }
 }
 
 @MainActor

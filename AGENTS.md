@@ -6,7 +6,7 @@ An Anki replacement built on a shared Rust core, a standalone Rust sync server, 
 
 - Keep domain, storage, protocol, and scheduling crates platform-agnostic:
   - `crates/mata-core` — Anki Schema v18 SQLite engine, `mata_state.db` sidecar, template renderer, search parser, `.apkg`/`.colpkg` codec.
-  - `crates/mata-scheduler` — `anki-rwkv` `RWKV-Instant` (`f32`/`int8`/`T24` weights) with pluggable `ComputeBackend` (Metal GPU on Apple targets, pure-Rust CPU fallback on server/CI). It is the only scheduler; FSRS-5 survives only to write the shadow `due`/`ivl` that Anki clients read after sync.
+  - `crates/mata-scheduler` — `anki-rwkv` `RWKV-Instant` on upstream's Small Instant-Only model (SM98, `f32` weights; `mata-ffi` compiles it in from the pinned oracle checkout) with pluggable `ComputeBackend` (Metal GPU on Apple targets, pure-Rust CPU fallback on server/CI). It is the only scheduler; FSRS-5 survives only to write the shadow `due`/`ivl` that Anki clients read after sync.
   - `crates/mata-sync` — Anki Sync v11 (`/sync/*`) and Media Sync (`/msync/*`) client and server protocol codecs and state machines.
   - `crates/mata-ankiconnect` — AnkiConnect v5/v6 HTTP JSON-RPC server (`127.0.0.1:8765`, CORS-ready for Yomitan and browser extensions).
   - `crates/mata-server` — Standalone multi-user Rust sync server (+ optional headless AnkiConnect daemon).
@@ -37,7 +37,7 @@ Correctness is verified primarily through seeded simulation and differential tes
 - **Differential Fuzzing (`crates/mata-fuzz`)**:
   - **Anki Core & Sync**: Fuzz SQLite Schema v18 mutations, `sanityCheck2`, `.apkg`/`.colpkg` import/export, template rendering (`{{cloze:...}}`, `{{furigana:...}}`, conditionals), and Sync v11 + Media Sync chunks directly against upstream Anki (`ankitects/anki` / `anki-sync-server`).
   - **AnkiConnect**: Fuzz HTTP JSON-RPC requests (`version`, `deckNames`, `modelNames`, `modelFieldNames`, `canAddNotes`, `addNote`, `notesInfo`, `storeMediaFile`, `multi`, etc.) and Yomitan payloads against reference AnkiConnect behavior, asserting identical JSON shapes, duplicate-detection semantics, and error responses.
-  - **RWKV Inference**: Differential-test Metal GPU compute shaders against the pure-Rust CPU backend and reference `JSchoreels/anki-rwkv` outputs across `f32`, `int8`, and `T24` weights for `RWKV-Instant` within strict floating-point tolerances.
+  - **RWKV Inference**: Differential-test Metal GPU compute shaders against the pure-Rust CPU backend and reference `JSchoreels/anki-rwkv` SM98 outputs for `RWKV-Instant` within strict floating-point tolerances.
 
 ## Environment, Nix & Checks
 

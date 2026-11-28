@@ -505,7 +505,7 @@ def test_t4_03_kaishi_lapis_import_search_render(ctx: E2EContext) -> None:
     features=("R1.6", "R1.10", "R1.11", "R2.1", "R2.2", "R2.4", "R2.7", "R2.8"),
     desc="RWKV-Instant Daily Review Session (500 cards, Metal parity, 20 reviews, 3-step LIFO undo)", requires=("metal",))
 def test_t4_04_rwkv_instant_daily_review_and_lifo_undo(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    weights_path = _resolve_rwkv_weights(ctx)
     anki_db, sidecar_db, _ = _col_paths(ctx)
 
     notetype = fixtures.default_basic_notetype()
@@ -610,7 +610,7 @@ def test_t4_04_rwkv_instant_daily_review_and_lifo_undo(ctx: E2EContext) -> None:
                 "rwkv_state": {
                     "scope_kind": 1,
                     "scope_id": cid,
-                    "model_hash": "t24-daily",
+                    "model_hash": "sm98-daily",
                     "last_revlog_id": now_ms,
                     "state_blob_hex": f"{idx:02x}" * 32,
                 },
@@ -944,7 +944,7 @@ def test_t4_06_server_crash_mid_sync_abort_restart_recovery(ctx: E2EContext) -> 
     desc="RWKV-Instant ranking, RWKV answers and externally committed FSRS answers (as from Anki) + .colpkg Export",
 )
 def test_t4_07_scheduler_mode_switching_and_colpkg_export(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "F32")
+    weights_path = _resolve_rwkv_weights(ctx)
     anki_db, sidecar_db, media_dir = _col_paths(ctx, "study")
     notetype = fixtures.default_basic_notetype()
     notes_spec = [
@@ -1147,11 +1147,8 @@ def test_t4_08_offline_fuzz_and_dst_64_seeds(ctx: E2EContext) -> None:
     tier=4,
     feature="R2.8",
     features=("R1.5", "R1.9", "R1.12", "R2.3", "R2.7", "R2.8"),
-    desc="10,000-Card Scale & Metal GPU Latency/Parity Workload (F32/Int8 + search + sanity)", requires=("metal",))
+    desc="10,000-Card Scale & Metal GPU Latency/Parity Workload (search + sanity)", requires=("metal",))
 def test_t4_09_10k_card_scale_and_metal_parity(ctx: E2EContext) -> None:
-    spec = json.loads(
-        (ctx.e2e_root / "fixtures" / "rwkv" / "rwkv_spec_vectors.json").read_text("utf-8")
-    )
     anki_db, sidecar_db, _ = _col_paths(ctx, "scale10k")
     notetype = fixtures.default_basic_notetype()
     notes_spec = [
@@ -1191,25 +1188,18 @@ def test_t4_09_10k_card_scale_and_metal_parity(ctx: E2EContext) -> None:
     assert len(card_ids) == 10_000
 
     elapsed_days = [float((i % 30) + 1) for i in range(10_000)]
-    for fmt in ("F32", "Int8"):
-        wpath = _resolve_rwkv_weights(ctx, fmt)
-        tol = float(spec["tolerances"][fmt])
-        cpu_res = _sched(
-            "sched-cpu-score",
-            {**wpath, "card_ids": card_ids, "elapsed_days": elapsed_days},
-        )
-        assert len(cpu_res["scores"]) == 10_000
-        parity = _metal(
-            "sched-metal-parity",
-            {
-                **wpath,
-                "card_ids": card_ids,
-                "elapsed_days": elapsed_days,
-                "tolerance": tol,
-            },
-        )
-        assert parity.get("within_tolerance") is True
-        assert float(parity.get("max_abs_diff", 999.0)) <= tol
+    wpath = _resolve_rwkv_weights(ctx)
+    cpu_res = _sched(
+        "sched-cpu-score",
+        {**wpath, "card_ids": card_ids, "elapsed_days": elapsed_days},
+    )
+    assert len(cpu_res["scores"]) == 10_000
+    parity = _metal(
+        "sched-metal-parity",
+        {**wpath, "card_ids": card_ids, "elapsed_days": elapsed_days},
+    )
+    assert parity.get("within_tolerance") is True
+    assert float(parity["max_abs_diff"]) <= float(parity["tolerance"])
 
 
 @e2e_case(

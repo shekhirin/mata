@@ -12,7 +12,7 @@ use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnect
 use crate::clock::{SystemClock, entropy_seed};
 use crate::error::{FfiResult, MataFfiError};
 use crate::review::ReviewSession;
-use crate::scheduling::{self, ModelInfo, ModelPrecision, QueueCounts, StudyScope};
+use crate::scheduling::{self, ModelInfo, QueueCounts, StudyScope};
 use crate::sync::{
     self, FullSyncDirection, SyncCancellation, SyncHttpTransport, SyncProgressListener, SyncReport,
     SyncSettings,
@@ -82,7 +82,7 @@ impl MataCollection {
                 clock,
                 rng,
                 notetype_styles: None,
-                model: None,
+                model: scheduling::LoadedModel::sm98()?,
                 utc_offset_secs: 0,
                 instant_ranking: None,
                 rwkv_rebuild: None,
@@ -117,13 +117,10 @@ impl MataCollection {
     /// All decks with today's counts (each including its subdecks, after deck-options daily
     /// limits), sorted by name, as a review session would queue them: the review count is
     /// the cards below their target recall now (one collection-wide ranking serves every
-    /// deck). Needs a model installed with [`Self::load_model`].
+    /// deck).
     pub async fn decks(&self) -> FfiResult<Vec<DeckInfo>> {
         self.worker
             .call(move |state| {
-                if state.model.is_none() {
-                    return Err(scheduling::no_model());
-                }
                 let now = state.clock.now_epoch_ms();
                 let mut decks = state.col.list_decks()?;
                 if state.col.default_deck_hidden()? {
@@ -171,13 +168,10 @@ impl MataCollection {
 
     /// Today's counts for `scope` (what a session over it would queue) and roughly how long
     /// they take at this collection's mean answer time; the estimate is `None` before the
-    /// first answer. Needs a model installed with [`Self::load_model`].
+    /// first answer.
     pub async fn study_overview(&self, scope: StudyScope) -> FfiResult<StudyOverview> {
         self.worker
             .call(move |state| {
-                if state.model.is_none() {
-                    return Err(scheduling::no_model());
-                }
                 let now = state.clock.now_epoch_ms();
                 let counts = QueueCounts::of(&scheduling::build_queue(state, scope, now)?)?;
                 let mean_answer_ms: Option<f64> = state
@@ -201,13 +195,10 @@ impl MataCollection {
     }
 
     /// What `scope` will hold when the next study day starts if nothing more is studied
-    /// today. Needs a model installed with [`Self::load_model`].
+    /// today.
     pub async fn next_day_counts(&self, scope: StudyScope) -> FfiResult<QueueCounts> {
         self.worker
             .call(move |state| {
-                if state.model.is_none() {
-                    return Err(scheduling::no_model());
-                }
                 let now = state.clock.now_epoch_ms();
                 scheduling::forecast_next_day(state, scope, now)
             })
@@ -513,14 +504,12 @@ impl MataCollection {
 
     // ---- reviews -----------------------------------------------------------------------
 
-    /// Starts a study session over `deck_id` and its subdecks. Needs a model installed with
-    /// [`Self::load_model`].
+    /// Starts a study session over `deck_id` and its subdecks.
     pub async fn review_session(&self, deck_id: i64) -> FfiResult<Arc<ReviewSession>> {
         self.study_session(StudyScope::Deck { deck_id }).await
     }
 
-    /// Starts a study session over `scope`. Needs a model installed with
-    /// [`Self::load_model`].
+    /// Starts a study session over `scope`.
     pub async fn study_session(&self, scope: StudyScope) -> FfiResult<Arc<ReviewSession>> {
         self.worker
             .call(move |state| {
@@ -528,9 +517,6 @@ impl MataCollection {
                     && state.col.get_deck(deck_id)?.is_none()
                 {
                     return Err(MataFfiError::not_found(format!("deck {deck_id}")));
-                }
-                if state.model.is_none() {
-                    return Err(scheduling::no_model());
                 }
                 Ok(())
             })
@@ -540,27 +526,12 @@ impl MataCollection {
 
     // ---- RWKV model --------------------------------------------------------------------
 
-    /// Installs the anki-rwkv export bundle in `bundle_dir` (`manifest.json`,
-    /// `architecture.json`, `weights.<precision>.bin`), replacing any previous model. Runs
-    /// on Metal when the device has it, the CPU reference otherwise.
-    pub async fn load_model(
-        &self,
-        bundle_dir: String,
-        precision: ModelPrecision,
-    ) -> FfiResult<ModelInfo> {
-        self.worker
-            .call(move |state| {
-                scheduling::install_model(state, std::path::Path::new(&bundle_dir), precision)
-            })
-            .await
-    }
-
-    /// Brings the loaded RWKV model in sync with the collection's review history ahead of
+    /// Brings the built-in RWKV model in sync with the collection's review history ahead of
     /// study. After a full download or a model change that means replaying every review —
     /// seconds on a large collection — so it runs in short slices on the collection worker,
     /// letting other calls (opening decks and cards) through in between. Call it after
-    /// `load_model` and after syncs; RWKV-Instant queues use calendar order until it is
-    /// done. Returns at once when the model is already in sync or none is loaded.
+    /// opening and after syncs; RWKV-Instant queues use calendar order until it is done.
+    /// Returns at once when the model is already in sync.
     pub async fn prepare_scheduler(
         &self,
         listener: Option<Arc<dyn scheduling::SchedulerPrepareListener>>,
@@ -612,7 +583,9 @@ impl MataCollection {
             .await
     }
 
-    pub async fn model(&self) -> FfiResult<Option<ModelInfo>> {
+    /// The built-in model (SM98) and the backend it runs on: Metal when the device has it,
+    /// the CPU reference otherwise.
+    pub async fn model(&self) -> FfiResult<ModelInfo> {
         self.worker
             .call(|state| Ok(scheduling::model_info(state)))
             .await

@@ -122,7 +122,7 @@ def _add_basic_note(
     return resp["result"]["note"], resp["result"]["cards"]
 
 
-def _bundle(ctx: E2EContext, *, seed: int = 2026, precision: str = "F32") -> Dict[str, Any]:
+def _bundle(ctx: E2EContext, *, seed: int = 2026) -> Dict[str, Any]:
     """Synthetic (random-weight) SM98-shaped anki-rwkv export bundle written by the driver."""
     out_dir = ctx.make_subdir(f"bundle_s{seed}")
     if not (out_dir / "manifest.json").is_file():
@@ -131,7 +131,7 @@ def _bundle(ctx: E2EContext, *, seed: int = 2026, precision: str = "F32") -> Dic
             {"dir": str(out_dir), "seed": seed},
             features=SCHED_FEATURES,
         )
-    return {"bundle_dir": str(out_dir), "precision": precision}
+    return {"bundle_dir": str(out_dir)}
 
 
 def _bundle_copy(ctx: E2EContext, name: str) -> Path:
@@ -2105,7 +2105,7 @@ def test_t2_r2_1_02(ctx: E2EContext) -> None:
     for name, old, new, kind in (
         ("bad_format", '"anki-rwkv small-model export"', '"anki-rwkv small-model export v9"', "UnsupportedFormat"),
         ("bad_version", '"spec_version": 1', '"spec_version": 2', "UnsupportedSpecVersion"),
-        ("bad_head", '"power_mixture"', '"softmax_mixture"', "UnsupportedArchitecture"),
+        ("bad_width", '"d_model": 64', '"d_model": 128', "UnsupportedArchitecture"),
     ):
         d = _bundle_copy(ctx, name)
         arch = d / "architecture.json"
@@ -2443,10 +2443,10 @@ def test_t2_r2_8_02(ctx: E2EContext) -> None:
         assert 1e-5 <= s["retrievability"] <= 1.0 - 1e-5
 
 
-@e2e_case(case_id="T2-R2.8-03", tier=2, feature="R2.8", desc="Metal vs CPU parity across F32, Int8 and a second seed on short and long elapsed", requires=("metal",))
+@e2e_case(case_id="T2-R2.8-03", tier=2, feature="R2.8", desc="Metal vs CPU parity across three weight seeds on short and long elapsed", requires=("metal",))
 def test_t2_r2_8_03(ctx: E2EContext) -> None:
     elapsed = [0.0, 0.5, 1.0, 30.0, 3650.0, 36_500.0]
-    for model in (_bundle(ctx), _bundle(ctx, precision="Int8"), _bundle(ctx, seed=2027)):
+    for model in (_bundle(ctx), _bundle(ctx, seed=2027), _bundle(ctx, seed=2028)):
         assert _sched("sched-metal-parity", _cold(model, elapsed), metal=True)["within_tolerance"] is True
 
 

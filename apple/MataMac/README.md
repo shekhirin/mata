@@ -17,10 +17,8 @@ xcodebuild -scheme Mata -destination 'platform=macOS' build
 xcodebuild -scheme Mata -destination 'platform=macOS' test
 ```
 
-A build phase copies the RWKV-Instant model (SM98) into the app with
-`scripts/bundle-rwkv-model.sh`, from `MATA_RWKV_REFERENCE_DIR` (default
-`~/projects/oss/anki-rwkv`). Mata has no scheduler without it, so the build fails when
-the checkout is missing.
+The RWKV-Instant model (SM98) is compiled into `MataCoreFFI`; see
+[../README.md](../README.md) for the one-time `scripts/fetch-oracles` it needs.
 
 Debug builds are signed ad hoc; Release (archive) builds sign for the Mac App Store and
 ship through TestFlight with the iOS app (same bundle ID `com.shekhirin.mata`) — see

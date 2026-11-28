@@ -23,9 +23,9 @@ pub(crate) struct State {
     /// Notetype styling keyed by notetype id; rebuilt lazily after anything that can add or
     /// restyle notetypes (imports, AnkiConnect `createModel`, sync).
     pub notetype_styles: Option<BTreeMap<i64, NotetypeStyle>>,
-    /// The installed RWKV model. Built on this thread and never moved: the Metal backend
+    /// The built-in RWKV model. Built on this thread and never moved: the Metal backend
     /// holds GPU objects that are not `Send`.
-    pub model: Option<LoadedModel>,
+    pub model: LoadedModel,
     /// Device time zone, seconds east of UTC; with the collection's rollover hour it sets
     /// Anki's day boundary. Swift reports it because Rust has no time zone database here.
     pub utc_offset_secs: i32,
