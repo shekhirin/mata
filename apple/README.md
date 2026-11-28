@@ -66,7 +66,7 @@ App Store Connect app "Mata SRS" (`6839800448`, `com.shekhirin.mata`, team `V3LZ
 ships both apps: the iOS and macOS targets share the bundle ID (a universal purchase).
 Internal group "Internal" gets every build of both. App Store Connect calls go through the
 [`asc`](https://github.com/rorkai/App-Store-Connect-CLI) CLI (`asc auth doctor` to check
-its key). Release builds require the RWKV models (`MATA_REQUIRE_RWKV_MODELS=1`). Bump
+its key). The RWKV model is compiled into the core, so builds need `scripts/fetch-oracles` once. Bump
 `CURRENT_PROJECT_VERSION` (and `MARKETING_VERSION` when appropriate) in that app's
 `project.yml` for every upload — App Store Connect rejects duplicate build numbers
 within a platform (iOS and macOS count separately).

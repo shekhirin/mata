@@ -64,10 +64,7 @@ targets:
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "6"
       configs:
-        # Shipped builds must carry the RWKV models; a silent FSRS fallback would
-        # change scheduling for testers without them noticing.
         Release:
-          MATA_REQUIRE_RWKV_MODELS: "1"
           PROVISIONING_PROFILE_SPECIFIER: "Mata macOS App Store"
           CODE_SIGN_ENTITLEMENTS: Mata/MataICloud.entitlements
           MATA_ICLOUD: "YES"
