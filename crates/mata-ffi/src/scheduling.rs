@@ -13,10 +13,9 @@ use std::path::Path;
 use mata_core::schema_proto::{DeckConfigProto, deck_kind, decode_deck_config, decode_deck_kind};
 use mata_core::{CardRecord, ChangeToken, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval};
 use mata_scheduler::{
-    ANKI_IVL_MAX_DAYS, BundleSummary, CARD_TYPE_LEARNING_START, CardScore, ComputeBackend, CpuBackend,
-    FsrsMemoryState, FsrsScheduler, ModelBundle, Rating as CoreRating, RwkvEngine, SchedTiming,
-    SchedulerConfig, SyncStart, WeightPrecision, answer_intervals, card_history, query_card,
-    rank_instant, round_interval,
+    ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, FsrsMemoryState,
+    FsrsScheduler, ModelBundle, Rating as CoreRating, RwkvEngine, SchedTiming, SchedulerConfig,
+    SyncStart, WeightPrecision, card_history, rank_instant,
 };
 
 use crate::error::{FfiResult, MataFfiError};
@@ -34,7 +33,6 @@ const QUEUE_REVIEW: i64 = 2;
 const QUEUE_DAY_LEARNING: i64 = 3;
 const REVLOG_LEARN: i64 = 0;
 const REVLOG_REVIEW: i64 = 1;
-const REVLOG_RELEARN: i64 = 2;
 
 /// Upstream's defaults when the collection config lacks `rollover` / `collapseTime`.
 const DEFAULT_ROLLOVER_HOUR: i64 = 4;
@@ -43,17 +41,6 @@ const DEFAULT_LEARN_AHEAD_SECS: i64 = 1200;
 const LEFT_REMAINING_MODULUS: i64 = 1000;
 /// Upstream caps a single-step Hard delay at one day more than the step.
 const HARD_SINGLE_STEP_EXTRA_SECS: i64 = SECS_PER_DAY;
-
-/// Scheduler selection for a review session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum SchedulerKind {
-    /// Default: reviews ordered by lowest live recall probability (needs a loaded model).
-    RwkvInstant,
-    /// Calendar intervals from the model's forgetting curve (needs a loaded model).
-    RwkvCurve,
-    /// FSRS-5 with default weights; works without a model.
-    Fsrs,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum Rating {
@@ -353,8 +340,10 @@ fn current_step(steps: &[f32], left: i64) -> usize {
 
 // ---- intervals -------------------------------------------------------------------------
 
-/// FSRS-5 intervals (days) for the four answers, replaying the card's canonical history.
-fn fsrs_intervals(
+/// Review intervals (days) the four answers write. RWKV-Instant picks reviews by live
+/// recall, not by these: they are FSRS-5 shadow intervals, so Anki clients that sync the
+/// collection still see a sensible calendar.
+fn review_intervals(
     col: &Collection,
     card_id: i64,
     desired_retention: f32,
@@ -386,69 +375,8 @@ fn fsrs_intervals(
     Ok(out)
 }
 
-/// The RWKV `card_type` input for answering `card` now (0 = learning start, else
-/// `revlog.type + 1`).
-fn rwkv_card_type(card: &CardRecord) -> i64 {
-    match card.card_type {
-        CARD_TYPE_NEW => CARD_TYPE_LEARNING_START,
-        CARD_TYPE_LEARNING => REVLOG_LEARN + 1,
-        CARD_TYPE_RELEARNING => REVLOG_RELEARN + 1,
-        _ => REVLOG_REVIEW + 1,
-    }
-}
-
-fn model_mut(state: &mut State) -> FfiResult<&mut LoadedModel> {
-    state.model.as_mut().ok_or_else(|| {
-        MataFfiError::invalid("no RWKV model is loaded; call load_model or use SchedulerKind.fsrs")
-    })
-}
-
-/// Review intervals (days) the four answers would get under `kind`.
-fn review_intervals(
-    state: &mut State,
-    kind: SchedulerKind,
-    card: &CardRecord,
-    config: &DeckConfigProto,
-    now_ms: i64,
-    answer_ms: i64,
-    timing: &SchedTiming,
-) -> FfiResult<[i64; 4]> {
-    let max_days = max_interval(config);
-    let target = retention(config)?;
-    match kind {
-        SchedulerKind::Fsrs | SchedulerKind::RwkvInstant => {
-            fsrs_intervals(&state.col, card.id, target, max_days, now_ms, timing)
-        }
-        SchedulerKind::RwkvCurve => {
-            // Every Curve interval needs the model, so finish a pending replay now.
-            complete_rwkv_rebuild(state)?;
-            let col = &state.col;
-            let model = state
-                .model
-                .as_mut()
-                .ok_or_else(|| MataFfiError::invalid("RWKV-Curve needs a loaded RWKV model"))?;
-            model.engine.sync(col, timing)?;
-            let (_, query) = query_card(col, card.id)?;
-            let heads = model.engine.answer_previews(
-                col,
-                &query,
-                now_ms,
-                answer_ms,
-                rwkv_card_type(card),
-                timing,
-            )?;
-            let curves = [
-                &heads[0].curve,
-                &heads[1].curve,
-                &heads[2].curve,
-                &heads[3].curve,
-            ];
-            let days = answer_intervals(curves, target, max_days).ok_or_else(|| {
-                MataFfiError::invalid("the model's curves give no interval at this retention")
-            })?;
-            Ok(days.map(|d| i64::from(round_interval(d, max_days)).max(1)))
-        }
-    }
+pub(crate) fn no_model() -> MataFfiError {
+    MataFfiError::invalid("no RWKV model is loaded: call load_model first")
 }
 
 // ---- answering -------------------------------------------------------------------------
@@ -522,14 +450,19 @@ fn planned_review(ivl: i64, kind: ReviewKind, lapse: bool, timing: &SchedTiming)
 /// Outcomes of all four answers to `card` at `now_ms`; nothing is written.
 pub(crate) fn plan_answers(
     state: &mut State,
-    kind: SchedulerKind,
     card: &CardRecord,
     now_ms: i64,
-    answer_ms: i64,
 ) -> FfiResult<[Planned; 4]> {
     let timing = timing(state, now_ms)?;
     let config = DeckConfigs::default().for_card(&state.col, card)?;
-    let intervals = review_intervals(state, kind, card, &config, now_ms, answer_ms, &timing)?;
+    let intervals = review_intervals(
+        &state.col,
+        card.id,
+        retention(&config)?,
+        max_interval(&config),
+        now_ms,
+        &timing,
+    )?;
     let plan = |rating: Rating| -> Planned {
         let ivl = intervals[rating.index()];
         match card.card_type {
@@ -606,7 +539,6 @@ pub(crate) fn plan_answers(
 /// Commits `rating` for `card_id` at `now_ms`; returns the plan applied and the revlog id.
 pub(crate) fn answer(
     state: &mut State,
-    kind: SchedulerKind,
     card_id: i64,
     rating: Rating,
     now_ms: i64,
@@ -621,7 +553,7 @@ pub(crate) fn answer(
             "card {card_id} is suspended or buried"
         )));
     }
-    let planned = plan_answers(state, kind, &card, now_ms, answer_ms)?[rating.index()];
+    let planned = plan_answers(state, &card, now_ms)?[rating.index()];
     let timing = timing(state, now_ms)?;
     let last_ivl = state
         .col
@@ -648,10 +580,8 @@ pub(crate) fn answer(
     // undo removes the revlog row and the next engine sync rebuilds. Committing through
     // the engine lets it take the answer as one appended row instead of re-reading the
     // whole history at the next ranking.
-    let revlog = match state.model.as_mut() {
-        Some(model) => model.engine.commit_review(&mut state.col, review, &timing)?.revlog,
-        None => state.col.commit_review(review, None)?,
-    };
+    let model = state.model.as_mut().ok_or_else(no_model)?;
+    let revlog = model.engine.commit_review(&mut state.col, review, &timing)?.revlog;
     // The answer moved the deck, note, preset and user states that every prediction reads,
     // so other cards' recall changed too: the next queue ranks again instead of reusing.
     state.instant_ranking = None;
@@ -921,16 +851,6 @@ fn advance_rwkv_rebuild_with(
     }
 }
 
-/// Runs a pending replay to the end (for callers that cannot do without the model).
-fn complete_rwkv_rebuild(state: &mut State) -> FfiResult<()> {
-    let col = &state.col;
-    if let (Some(model), Some(mut rebuild)) = (state.model.as_mut(), state.rwkv_rebuild.take()) {
-        while !model.engine.continue_rebuild(&mut rebuild, usize::MAX)? {}
-        model.engine.finish_rebuild(col, rebuild)?;
-    }
-    Ok(())
-}
-
 /// An RWKV-Instant ranking of every review card in the collection, reused across queue
 /// builds and deck counts.
 ///
@@ -992,14 +912,13 @@ fn review_card_ids(col: &Collection) -> FfiResult<Vec<i64>> {
     Ok(ids)
 }
 
-/// Today's study queue for the deck tree under `root`, in study order. With
-/// `rank_by_model` (RWKV-Instant), reviews are every review card whose predicted recall is
-/// below its deck's desired retention, weakest first; otherwise reviews are calendar-due.
+/// Today's study queue for the deck tree under `root`, in study order. Reviews are every
+/// review card whose predicted recall is below its deck's desired retention, weakest first.
+/// Until the model has replayed the history (`prepare_scheduler`) they are calendar-due,
+/// so a large collection opens at once instead of after the replay.
 pub(crate) fn build_queue(
     state: &mut State,
     root: i64,
-    kind: SchedulerKind,
-    rank_by_model: bool,
     now_ms: i64,
 ) -> FfiResult<Vec<QueuedCard>> {
     let timing = timing(state, now_ms)?;
@@ -1063,9 +982,7 @@ pub(crate) fn build_queue(
         .instant_ranking
         .as_ref()
         .is_some_and(|c| c.valid_for(token, timing, now_ms, window_ms));
-    let model_ready = kind == SchedulerKind::RwkvInstant
-        && rank_by_model
-        && (cache_valid || rwkv_ready(state, &timing, std::time::Duration::ZERO)?);
+    let model_ready = cache_valid || rwkv_ready(state, &timing, std::time::Duration::ZERO)?;
     if model_ready {
         let by_id: BTreeMap<i64, &CardRow> = reviews.iter().map(|c| (c.id, *c)).collect();
         let cached = state.instant_ranking.take().filter(|_| cache_valid);
@@ -1165,5 +1082,5 @@ pub(crate) fn install_model(
 }
 
 pub(crate) fn model_info(state: &mut State) -> Option<ModelInfo> {
-    model_mut(state).ok().map(|m| m.info())
+    state.model.as_ref().map(|m| m.info())
 }

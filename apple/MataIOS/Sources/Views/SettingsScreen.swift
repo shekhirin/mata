@@ -10,16 +10,6 @@ struct SettingsScreen: View {
     var body: some View {
         Form {
             Section {
-                Picker("Scheduler", selection: Binding(
-                    get: { app.schedulerChoice },
-                    set: { choice in Task { await app.selectScheduler(choice) } }
-                )) {
-                    ForEach(SchedulerChoice.allCases) { Text($0.title).tag($0) }
-                }
-                .accessibilityIdentifier("settings.scheduler")
-                Text(app.schedulerChoice.summary)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
                 modelStatus
                 Picker("Answer buttons", selection: $answerButtons) {
                     ForEach(AnswerButtons.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -28,7 +18,7 @@ struct SettingsScreen: View {
             } header: {
                 Text("Scheduling")
             } footer: {
-                Text("Two buttons grade each review as pass or fail, which RWKV and FSRS learn from cleanly.")
+                Text("Mata always shows the card you are most likely to forget now (RWKV-Instant). Two buttons grade each review as pass or fail, which the model learns from cleanly.")
             }
 
             Section("Sync") {
@@ -60,8 +50,6 @@ struct SettingsScreen: View {
 
     @ViewBuilder private var modelStatus: some View {
         switch app.modelStatus {
-        case .notNeeded:
-            EmptyView()
         case .loading:
             HStack { ProgressView(); Text("Loading model…") }
         case .loaded(let label, let backend):

@@ -1,4 +1,4 @@
-"""Tier 1 E2E tests for R2.1-R2.8 (RWKV-Instant, Curve, FSRS-5 & Metal GPU, 40 tests)."""
+"""Tier 1 E2E tests for R2.1-R2.8 (RWKV-Instant, FSRS-5 shadow intervals & Metal GPU)."""
 
 from __future__ import annotations
 
@@ -132,8 +132,8 @@ def _db(anki_db: Path, sidecar_db: Path) -> Dict[str, str]:
     return {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)}
 
 
-def _review(anki_db: Path, sidecar_db: Path, model: Dict[str, Any], card_id: int, rating: int, now_ms: int, *, mode: str = "RwkvCurve", **policy: Any) -> Dict[str, Any]:
-    payload = {**_db(anki_db, sidecar_db), **model, "card_id": card_id, "rating": rating, "now_epoch_ms": now_ms, "mode": mode, "duration_ms": 3000}
+def _review(anki_db: Path, sidecar_db: Path, model: Dict[str, Any], card_id: int, rating: int, now_ms: int, **policy: Any) -> Dict[str, Any]:
+    payload = {**_db(anki_db, sidecar_db), **model, "card_id": card_id, "rating": rating, "now_epoch_ms": now_ms, "duration_ms": 3000}
     payload.update(policy)
     return _call_sched("sched-review", payload)
 
@@ -318,7 +318,7 @@ def test_r2_3_trained_recall_decays(ctx: E2EContext) -> None:
     if model is None:
         return
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    _review(anki_db, sidecar_db, model, cids[0], 3, DEFAULT_CLOCK_MS + 86_400_000, mode="RwkvInstant")
+    _review(anki_db, sidecar_db, model, cids[0], 3, DEFAULT_CLOCK_MS + 86_400_000)
     rs = [
         _rank(anki_db, sidecar_db, model, cids, DEFAULT_CLOCK_MS + (1 + d) * 86_400_000)["ranked"][0]["retrievability"]
         for d in (1, 7, 30)
@@ -341,7 +341,6 @@ def test_r2_3_cpu_deterministic(ctx: E2EContext) -> None:
 def test_r2_4_instant_is_default(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 3)
     res = _rank(anki_db, sidecar_db, _bundle(ctx), cids, DEFAULT_CLOCK_MS + 10 * 86_400_000)
-    assert res["mode"] == "RwkvInstant" and res["default_mode"] == "RwkvInstant"
 
 
 @e2e_case("T1-R2.4-02", 1, "R2.4", "Lowest-R dynamic queue ranking across mixed cards")
@@ -357,7 +356,7 @@ def test_r2_4_lowest_r_ranking(ctx: E2EContext) -> None:
 def test_r2_4_shadow_fsrs(ctx: E2EContext) -> None:
     model = _bundle(ctx)
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    res = _review(anki_db, sidecar_db, model, cids[0], 3, DEFAULT_CLOCK_MS + 86_400_000, mode="RwkvInstant")
+    res = _review(anki_db, sidecar_db, model, cids[0], 3, DEFAULT_CLOCK_MS + 86_400_000)
     fsrs = _call_sched("sched-fsrs-schedule", {"steps": [{"rating": 3, "elapsed_days": 0.0}]})
     expected_ivl = int(round(fsrs["trace"][0]["interval_days"]))
     assert res["outcome"]["ivl"] == expected_ivl
@@ -396,16 +395,8 @@ def test_r2_4_reranking_clock(ctx: E2EContext) -> None:
 
 
 # ---------------------------------------------------------------------------
-# R2.5 RWKV-Curve scheduler
+# R2.5 Answers: FSRS shadow due/ivl written under RWKV-Instant
 # ---------------------------------------------------------------------------
-
-
-@e2e_case("T1-R2.5-01", 1, "R2.5", "RWKV-Curve answer schedules from the power-mixture curve head")
-def test_r2_5_curve_mode(ctx: E2EContext) -> None:
-    anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    res = _call_sched("sched-curve-schedule", {**_db(anki_db, sidecar_db), **_bundle(ctx), "card_id": cids[0], "rating": 3, "target_retention": 0.9, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000})
-    assert res["mode"] == "RwkvCurve"
-    assert res["outcome"]["ivl"] >= 1 and len(res["outcome"]["button_intervals"]) == 4
 
 
 @e2e_case("T1-R2.5-02", 1, "R2.5", "Lower target retention never shortens the interval")
@@ -421,7 +412,7 @@ def test_r2_5_target_retention(ctx: E2EContext) -> None:
     assert r90["outcome"]["ivl"] <= r80["outcome"]["ivl"]
 
 
-@e2e_case("T1-R2.5-03", 1, "R2.5", "cards.due and cards.ivl written from the curve interval")
+@e2e_case("T1-R2.5-03", 1, "R2.5", "cards.due and cards.ivl written from the shadow interval")
 def test_r2_5_due_and_ivl(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
     res = _review(anki_db, sidecar_db, _bundle(ctx), cids[0], 3, DEFAULT_CLOCK_MS + 2 * 86_400_000)
@@ -445,11 +436,10 @@ def test_r2_5_rating_ordering(ctx: E2EContext) -> None:
         c_sc.write_bytes(base_sc.read_bytes())
         out = _review(c_db, c_sc, model, cids[0], rating, DEFAULT_CLOCK_MS + 86_400_000)
         ivls.append(out["outcome"]["ivl"])
-        assert out["outcome"]["button_intervals"][rating - 1] == out["outcome"]["ivl"]
     assert ivls == sorted(ivls)
 
 
-@e2e_case("T1-R2.5-05", 1, "R2.5", "RWKV-Curve persists every stream's state to SidecarStore")
+@e2e_case("T1-R2.5-05", 1, "R2.5", "Answering persists every stream's state to SidecarStore")
 def test_r2_5_persists_state(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
     _review(anki_db, sidecar_db, _bundle(ctx), cids[0], 3, DEFAULT_CLOCK_MS + 86_400_000)
@@ -459,7 +449,7 @@ def test_r2_5_persists_state(ctx: E2EContext) -> None:
 
 
 # ---------------------------------------------------------------------------
-# R2.6 FSRS-5 fallback scheduler
+# R2.6 FSRS-5 (shadow due/ivl for Anki clients)
 # ---------------------------------------------------------------------------
 
 
@@ -503,7 +493,7 @@ def test_r2_6_fsrs5_sequence(ctx: E2EContext) -> None:
         assert abs(actual["interval_days"] - expected["expected_interval_days"]) <= tol
 
 
-@e2e_case("T1-R2.6-05", 1, "R2.6", "FSRS-5 same-day review (t = 0) equation and FSRS-mode answer")
+@e2e_case("T1-R2.6-05", 1, "R2.6", "FSRS-5 same-day review (t = 0) equation; answering needs a model")
 def test_r2_6_fsrs5_same_day(ctx: E2EContext) -> None:
     vectors = _load_fsrs_vectors(ctx)
     tol = vectors["tolerance"]
@@ -513,8 +503,9 @@ def test_r2_6_fsrs5_same_day(ctx: E2EContext) -> None:
     assert abs(last["memory_state"]["stability"] - expected["expected_stability"]) <= tol
     assert abs(last["interval_days"] - expected["expected_interval_days"]) <= tol
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
-    res = _call_sched("sched-review", {**_db(anki_db, sidecar_db), "mode": "Fsrs", "card_id": cids[0], "rating": 3, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000})
-    assert res["mode"] == "Fsrs" and res["outcome"]["ivl"] >= 1
+    # No model, no scheduler: answering without a bundle is refused.
+    res = _call_sched_err("sched-review", {**_db(anki_db, sidecar_db), "card_id": cids[0], "rating": 3, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000})
+    assert res["error_kind"] == "DriverInput", res
 
 
 # ---------------------------------------------------------------------------

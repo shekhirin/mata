@@ -5,7 +5,7 @@ import MataUI
 import Observation
 import WidgetKit
 
-/// App-wide state: the open collection, scheduler/model status, sync account and
+/// App-wide state: the open collection, model status, sync account and
 /// imports. Screens observe it; all core work goes through `MataCoreFFIClient`.
 @MainActor
 @Observable
@@ -17,11 +17,9 @@ final class AppModel {
     }
 
     enum ModelStatus: Equatable {
-        /// FSRS needs no model.
-        case notNeeded
         case loading
         case loaded(label: String, backend: String)
-        /// The mode's bundled model is absent or failed to load; scheduling uses FSRS.
+        /// The bundled model is absent or failed to load; nothing can be studied.
         case unavailable(String)
     }
 
@@ -32,8 +30,7 @@ final class AppModel {
     }
 
     private(set) var state: State = .launching
-    private(set) var schedulerChoice: SchedulerChoice
-    private(set) var modelStatus: ModelStatus = .notNeeded
+    private(set) var modelStatus: ModelStatus = .loading
     /// The shared sync account, also when its host key has not reached this device yet.
     private(set) var syncAccount: SyncAccount?
     private(set) var isLoggedIn = false
@@ -65,7 +62,6 @@ final class AppModel {
         self.shared = SharedSettings(store: configuration.sharedStore, scope: configuration.sharing)
         self.keychain = keychain ?? KeychainStore(scope: configuration.sharing)
         self.models = models
-        self.schedulerChoice = SchedulerChoice.stored(in: configuration.defaults)
     }
 
     var syncEndpoint: URL? { syncAccount?.endpoint }
@@ -81,10 +77,11 @@ final class AppModel {
         guard case .launching = state else { return }
         do {
             let client = try await MataCoreFFIClient.open(directory: configuration.collectionDirectory)
+            // Before the screens see the client: decks cannot load without the model.
+            await loadModel(client: client)
             state = .ready(client)
             dropLegacyCredentials()
             shared.mirrorPreferences(into: configuration.defaults)
-            schedulerChoice = SchedulerChoice.stored(in: configuration.defaults)
             let rendering = RenderingSettings(client: client, shared: shared)
             self.rendering = rendering
             await rendering.load()
@@ -98,7 +95,6 @@ final class AppModel {
                 await self?.rendering?.load()
                 self?.collectionChanged()
             }
-            await applyScheduler(schedulerChoice, client: client)
             await restoreSyncAccount()
             await refreshWidgets()
             if let fixture = configuration.fixturePackage {
@@ -145,35 +141,21 @@ final class AppModel {
         }
     }
 
-    // MARK: Scheduler
+    // MARK: Model
 
-    func selectScheduler(_ choice: SchedulerChoice) async {
-        guard let client else { return }
-        choice.store(in: configuration.defaults)
-        schedulerChoice = choice
-        await applyScheduler(choice, client: client)
-        collectionChanged()
-    }
-
-    private func applyScheduler(_ choice: SchedulerChoice, client: MataCoreFFIClient) async {
-        guard let modelName = choice.modelName else {
-            await client.setScheduler(.fsrs)
-            modelStatus = .notNeeded
-            return
-        }
-        guard let bundle = models.bundle(named: modelName) else {
-            await client.setScheduler(.fsrs)
-            modelStatus = .unavailable("The \(modelName.uppercased()) model is not bundled in this build. Using FSRS.")
+    /// Mata schedules only with RWKV-Instant, so without the model decks cannot load.
+    private func loadModel(client: MataCoreFFIClient) async {
+        let name = ModelLocator.instantModel
+        guard let bundle = models.bundle(named: name) else {
+            modelStatus = .unavailable("The \(name.uppercased()) model is not bundled in this build, so nothing can be studied.")
             return
         }
         modelStatus = .loading
         do {
             let info = try await client.loadModel(bundle: bundle)
-            await client.setScheduler(choice.kind)
             modelStatus = .loaded(label: info.label, backend: info.backend)
         } catch {
-            await client.setScheduler(.fsrs)
-            modelStatus = .unavailable("Could not load \(modelName.uppercased()): \(SyncCoordinator.describe(error)). Using FSRS.")
+            modelStatus = .unavailable("Could not load \(name.uppercased()): \(SyncCoordinator.describe(error))")
         }
     }
 
@@ -234,15 +216,6 @@ final class AppModel {
     /// Applies what another device changed. Theme and answer buttons need nothing here:
     /// the mirror writes them to `UserDefaults`, which `@AppStorage` observes.
     private func sharedSettingsChanged(_ changed: Set<SharedSetting>) async {
-        guard let client else { return }
-        if changed.contains(.scheduler) {
-            let choice = SchedulerChoice.stored(in: configuration.defaults)
-            if choice != schedulerChoice {
-                schedulerChoice = choice
-                await applyScheduler(choice, client: client)
-                collectionChanged()
-            }
-        }
         if changed.contains(.syncAccount) {
             await restoreSyncAccount()
         }

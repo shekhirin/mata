@@ -103,6 +103,6 @@ binary `zstd-compress`/`zstd-decompress` errors (e.g., decompression bomb exceed
 1. `sched-load-weights`: `{"weights_path": str?, "weights_hex": str?}`
 2. `sched-cpu-score`: `{"weights_path": str?, "weights_hex": str?, "card_ids": [int], "elapsed_days": [float]}`
 3. `sched-instant-rank`: `{"anki_db_path": str, "sidecar_db_path": str, "weights_path"?: str, "weights_hex"?: str, "candidate_card_ids": [int], "now_epoch_ms": int, "daily_cap"?: int}`
-4. `sched-curve-schedule`: `{"anki_db_path": str, "sidecar_db_path": str, "weights_path"?: str, "weights_hex"?: str, "card_id": int, "rating": 1..4, "target_retention": float, "now_epoch_ms": int, "max_ivl"?: int}`
+4. `sched-review`: `{"anki_db_path": str, "sidecar_db_path": str, "bundle_dir": str, "precision"?: str, "card_id": int, "rating": 1..4, "target_retention"?: float, "now_epoch_ms": int, "max_ivl"?: int}` — answers under RWKV-Instant, writing FSRS-5 shadow `due`/`ivl`
 5. `sched-fsrs-schedule`: `{"weights"?: [float; 19], "steps": [{"rating": 1..4, "elapsed_days": float}], "desired_retention"?: float}`
 6. `sched-metal-score` / `sched-metal-parity`: Metal GPU scoring & CPU parity (available once `metal-api` / `crates/mata-metal` lands in M2).

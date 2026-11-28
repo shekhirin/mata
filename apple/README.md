@@ -33,11 +33,11 @@ xcodebuild -project MataIOS.xcodeproj -scheme Mata \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
 ```
 
-A build phase copies the RWKV models (SM98 for RWKV-Instant, SM92 for RWKV-Curve) into
-the app with `scripts/bundle-rwkv-model.sh`, reading them from
-`${MATA_RWKV_REFERENCE_DIR:-~/projects/oss/anki-rwkv}`. Without that checkout the build
-still succeeds and the app schedules with FSRS; set `MATA_REQUIRE_RWKV_MODELS=1` to make
-a missing model a build error.
+A build phase copies the RWKV-Instant model (SM98) into the app with
+`scripts/bundle-rwkv-model.sh`, reading it from
+`${MATA_RWKV_REFERENCE_DIR:-~/projects/oss/anki-rwkv}`. Mata has no scheduler without
+it, so the build fails when the checkout is missing. Swift tests use a small synthetic
+model that `scripts/build-xcframework.sh` writes to `output/ffi/test-model`.
 
 `UITests/Fixtures/uitest-basic.apkg` is synthetic and exported by mata-core; regenerate
 it with `/Library/Developer/CommandLineTools/usr/bin/python3 apple/MataIOS/scripts/make-uitest-fixture.py`

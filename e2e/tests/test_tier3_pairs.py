@@ -935,9 +935,9 @@ def test_t3_08_rwkv_instant_shadow_undo(ctx: E2EContext) -> None:
     tier=3,
     feature="R1.11",
     features=("R1.11", "R2.5"),
-    desc="RWKV-Curve review -> undo_last_review -> re-review with Easy",
+    desc="RWKV review -> undo_last_review -> re-review with Easy",
 )
-def test_t3_09_rwkv_curve_undo_rereview(ctx: E2EContext) -> None:
+def test_t3_09_rwkv_undo_rereview(ctx: E2EContext) -> None:
     weights_path = _resolve_rwkv_weights(ctx, "F32")
     anki_db, sidecar_db, _ = _col_paths(ctx)
     _core("core-init-open", {"anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)})
@@ -968,7 +968,7 @@ def test_t3_09_rwkv_curve_undo_rereview(ctx: E2EContext) -> None:
 
     # Clean Easy reference on copy DB vs undo->re-review on primary DB.
     out_hard = _sched(
-        "sched-curve-schedule",
+        "sched-review",
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
@@ -979,14 +979,13 @@ def test_t3_09_rwkv_curve_undo_rereview(ctx: E2EContext) -> None:
             "now_epoch_ms": BASE_CLOCK_MS + 1000,
         },
     )
-    assert out_hard["mode"] == "RwkvCurve"
 
     _core(
         "core-review-undo",
         {"op": "undo_last_review", "anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db)},
     )
     out_easy = _sched(
-        "sched-curve-schedule",
+        "sched-review",
         {
             "anki_db_path": str(anki_db),
             "sidecar_db_path": str(sidecar_db),
@@ -1339,9 +1338,9 @@ def test_t3_14_rwkv_missing_weights_fsrs_fallback(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.5",
     features=("R2.5", "R1.12"),
-    desc="RWKV-Curve schedules card >=10 days ahead -> search prop:ivl>=10",
+    desc="Repeated Easy answers schedule a card >=10 days ahead -> search prop:ivl>=10",
 )
-def test_t3_15_rwkv_curve_search_prop_ivl(ctx: E2EContext) -> None:
+def test_t3_15_rwkv_search_prop_ivl(ctx: E2EContext) -> None:
     # Interval growth under repeated Easy is learned behaviour: random synthetic weights carry
     # none, so this runs on the released two-head Small model (SM92).
     weights_path = _reference_bundle("sm92")
@@ -1377,7 +1376,7 @@ def test_t3_15_rwkv_curve_search_prop_ivl(ctx: E2EContext) -> None:
     # Schedule repeated Easy with low target retention (0.75) to push interval >= 10 days.
     for step in range(4):
         _sched(
-            "sched-curve-schedule",
+            "sched-review",
             {
                 "anki_db_path": str(anki_db),
                 "sidecar_db_path": str(sidecar_db),
@@ -1393,7 +1392,7 @@ def test_t3_15_rwkv_curve_search_prop_ivl(ctx: E2EContext) -> None:
         "core-crud-note",
         {"op": "get_card", "anki_db_path": str(anki_db), "sidecar_db_path": str(sidecar_db), "card_id": cid},
     )
-    assert card["ivl"] >= 10, f"expected curve interval >= 10, got {card['ivl']}"
+    assert card["ivl"] >= 10, f"expected interval >= 10, got {card['ivl']}"
     found = _core(
         "core-search",
         {
@@ -2372,9 +2371,9 @@ def test_t3_30_rwkv_instant_shadow_sync_to_peer(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.5",
     features=("R2.5", "R4.5"),
-    desc="Device A reviews under RWKV-Curve -> syncs -> Device B rebuilds RWKV state & matches R",
+    desc="Device A reviews -> syncs -> Device B rebuilds RWKV state & matches R",
 )
-def test_t3_31_rwkv_curve_sync_rebuild(ctx: E2EContext) -> None:
+def test_t3_31_rwkv_sync_rebuild(ctx: E2EContext) -> None:
     weights_path = _resolve_rwkv_weights(ctx, "F32")
     data_dir = ctx.make_subdir("server_data")
     log_dir = ctx.make_subdir("server_logs")
@@ -2408,7 +2407,7 @@ def test_t3_31_rwkv_curve_sync_rebuild(ctx: E2EContext) -> None:
         )["cards"][0]["id"]
 
         _sched(
-            "sched-curve-schedule",
+            "sched-review",
             {
                 "anki_db_path": str(a_anki),
                 "sidecar_db_path": str(a_side),

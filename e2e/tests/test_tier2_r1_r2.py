@@ -2310,13 +2310,13 @@ def test_t2_r2_4_05(ctx: E2EContext) -> None:
 
 def _curve(ctx: E2EContext, prefix: str, **policy: Any) -> Dict[str, Any]:
     setup = _setup_basic_collection(ctx, prefix)
-    _, cards = _add_basic_note(setup, "曲", "curve")
+    _, cards = _add_basic_note(setup, "曲", "answer")
     payload = {**_db(setup), **_bundle(ctx), "card_id": int(cards[0]["id"]), "rating": 3, "now_epoch_ms": DEFAULT_CLOCK_MS + 86_400_000}
     payload.update(policy)
-    return _sched("sched-curve-schedule", payload, check=False)
+    return _sched("sched-review", payload, check=False)
 
 
-@e2e_case(case_id="T2-R2.5-01", tier=2, feature="R2.5", desc="RWKV-Curve rejects invalid target_retention (<= 0, >= 1)")
+@e2e_case(case_id="T2-R2.5-01", tier=2, feature="R2.5", desc="Answering rejects invalid target_retention (<= 0, >= 1)")
 def test_t2_r2_5_01(ctx: E2EContext) -> None:
     for i, bad in enumerate((0.0, 1.0, -0.5, 1.5)):
         _assert_driver_error(_curve(ctx, f"r2_5_01_{i}", target_retention=bad), ("InvalidInput",), "target_retention")
@@ -2334,12 +2334,11 @@ def test_t2_r2_5_03(ctx: E2EContext) -> None:
     assert res["ok"] and 1 <= res["result"]["outcome"]["ivl"] <= 1000
 
 
-@e2e_case(case_id="T2-R2.5-04", tier=2, feature="R2.5", desc="RWKV-Curve enforces the max_interval_days=365 ceiling")
+@e2e_case(case_id="T2-R2.5-04", tier=2, feature="R2.5", desc="Answering enforces the max_interval_days=365 ceiling")
 def test_t2_r2_5_04(ctx: E2EContext) -> None:
     res = _curve(ctx, "r2_5_04", target_retention=0.01, max_interval_days=365)
     assert res["ok"]
     assert res["result"]["outcome"]["ivl"] <= 365
-    assert max(res["result"]["outcome"]["button_intervals"]) <= 365
     _assert_driver_error(_curve(ctx, "r2_5_04b", max_interval_days=0), ("InvalidInput",))
 
 
@@ -2350,7 +2349,7 @@ def test_t2_r2_5_05(ctx: E2EContext) -> None:
     _, cards = _add_basic_note(setup, "lapse", "x")
     cid = int(cards[0]["id"])
     for i in range(10):
-        res = _sched("sched-curve-schedule", {**_db(setup), **model, "card_id": cid, "rating": 1, "now_epoch_ms": DEFAULT_CLOCK_MS + (i + 1) * 86_400_000})
+        res = _sched("sched-review", {**_db(setup), **model, "card_id": cid, "rating": 1, "now_epoch_ms": DEFAULT_CLOCK_MS + (i + 1) * 86_400_000})
         assert res["outcome"]["ivl"] >= 1
     ranked = _sched("sched-instant-rank", {**_db(setup), **model, "candidate_card_ids": [cid], "now_epoch_ms": DEFAULT_CLOCK_MS + 12 * 86_400_000})["ranked"]
     assert math.isfinite(ranked[0]["retrievability"])

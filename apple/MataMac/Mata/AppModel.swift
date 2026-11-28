@@ -121,9 +121,8 @@ final class AppModel {
                 }
                 await applyAnkiConnect()
             }
-            // UI tests pin FSRS for this run only; the saved preference is left alone.
-            await applyScheduler(environment.isUITest ? .fsrs : preferences.scheduler)
-            log.notice("ready (scheduler: \(self.modelStatus, privacy: .public))")
+            await loadModel()
+            log.notice("ready (model: \(self.modelStatus, privacy: .public))")
             launchState = .ready
             await refresh()
         } catch {
@@ -241,36 +240,24 @@ final class AppModel {
         await refresh()
     }
 
-    // MARK: Scheduler
+    // MARK: Model
 
-    func setScheduler(_ mode: SchedulingMode) async {
-        preferences.scheduler = mode
-        await applyScheduler(mode)
-        await refresh()
-    }
-
-    private func applyScheduler(_ mode: SchedulingMode) async {
+    /// Mata schedules only with RWKV-Instant, so without the model decks cannot load and
+    /// the status says why.
+    private func loadModel() async {
         guard let client else { return }
-        guard let name = ModelCatalog.modelName(for: mode) else {
-            await client.setScheduler(.fsrs)
-            modelStatus = "FSRS-5"
-            return
-        }
+        let name = ModelCatalog.instantModel
         guard let bundle = environment?.modelsDirectory?.appending(path: name, directoryHint: .isDirectory),
               FileManager.default.fileExists(atPath: bundle.path(percentEncoded: false))
         else {
-            // Never fall back silently: the user chose RWKV, so say why FSRS is running.
-            await client.setScheduler(.fsrs)
-            modelStatus = "Model \(name) is not bundled; using FSRS-5"
+            modelStatus = "Model \(name) is not bundled; nothing can be studied"
             return
         }
         do {
             let info = try await client.loadModel(bundle: bundle)
-            await client.setScheduler(mode == .rwkvCurve ? .rwkvCurve : .rwkvInstant)
             modelStatus = "\(info.label) on \(info.backend)"
         } catch {
-            await client.setScheduler(.fsrs)
-            modelStatus = "Could not load \(name) (\(error)); using FSRS-5"
+            modelStatus = "Could not load \(name): \(Self.describe(error))"
         }
     }
 
@@ -306,14 +293,9 @@ final class AppModel {
     // MARK: Shared settings
 
     /// Applies what another device changed. Theme and answer buttons only need the
-    /// preferences re-read; a scheduler change also loads that mode's model.
+    /// preferences re-read.
     private func sharedSettingsChanged(_ changed: Set<SharedSetting>) async {
-        let scheduler = preferences.scheduler
         preferences.reloadShared()
-        if preferences.scheduler != scheduler {
-            await applyScheduler(preferences.scheduler)
-            await refresh()
-        }
         if changed.contains(.syncAccount) {
             await restoreSyncLogin()
         }

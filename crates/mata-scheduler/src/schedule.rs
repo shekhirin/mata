@@ -1,5 +1,5 @@
-//! Collection-level scheduling: RWKV-Instant ranking, answering under RWKV-Instant /
-//! RWKV-Curve / FSRS-5, and writing `cards` + `revlog` through `mata-core`.
+//! Collection-level scheduling: RWKV-Instant ranking, answering, and writing `cards` +
+//! `revlog` through `mata-core`.
 
 use std::collections::BTreeMap;
 
@@ -10,23 +10,15 @@ use mata_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{QueryCard, RwkvEngine};
-use crate::features::CARD_TYPE_LEARNING_START;
 use crate::fsrs::{FsrsMemoryState, FsrsScheduler};
 use crate::history::{SchedTiming, canonical_history};
-use crate::intervals::{answer_intervals, round_interval};
-use crate::{
-    ANKI_IVL_MAX_DAYS, CardScore, ComputeBackend, PROB_CLAMP, Rating, SCORE_BATCH_MAX,
-    SchedulingMode,
-};
+use crate::{ANKI_IVL_MAX_DAYS, CardScore, ComputeBackend, PROB_CLAMP, Rating, SCORE_BATCH_MAX};
 
 const CARD_TYPE_NEW: i64 = 0;
 const CARD_TYPE_LEARNING: i64 = 1;
 const CARD_TYPE_REVIEW: i64 = 2;
 const CARD_TYPE_RELEARNING: i64 = 3;
 const QUEUE_REVIEW: i64 = 2;
-const REVLOG_LEARN: i64 = 0;
-const REVLOG_REVIEW: i64 = 1;
-const REVLOG_RELEARN: i64 = 2;
 
 /// Deck-options policy and the collection's day boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -74,12 +66,9 @@ impl SchedulerConfig {
 pub struct ReviewOutcome {
     pub card_id: i64,
     pub rating: Rating,
-    pub mode: SchedulingMode,
     pub ivl: i64,
     pub due: i64,
     pub revlog_id: i64,
-    /// RWKV-Curve intervals the four buttons offered (Again..Easy), if scheduled by the curve.
-    pub button_intervals: Option<[u32; 4]>,
 }
 
 /// [`query_card`] for many cards at once: one pass over `cards` and `decks` instead of two
@@ -220,12 +209,11 @@ pub fn rank_instant(
 
 /// The RWKV review state (`card_type` input) and `revlog.type` of answering `card` now.
 /// Normal decks never record `Filtered`: upstream clamps an early review's due to today.
-fn answer_kind(card: &CardRecord) -> (i64, ReviewKind) {
+fn answer_kind(card: &CardRecord) -> ReviewKind {
     match card.card_type {
-        CARD_TYPE_NEW => (CARD_TYPE_LEARNING_START, ReviewKind::Learning),
-        CARD_TYPE_LEARNING => (REVLOG_LEARN + 1, ReviewKind::Learning),
-        CARD_TYPE_RELEARNING => (REVLOG_RELEARN + 1, ReviewKind::Relearning),
-        _ => (REVLOG_REVIEW + 1, ReviewKind::Review),
+        CARD_TYPE_NEW | CARD_TYPE_LEARNING => ReviewKind::Learning,
+        CARD_TYPE_RELEARNING => ReviewKind::Relearning,
+        _ => ReviewKind::Review,
     }
 }
 
@@ -297,13 +285,11 @@ fn review_commit(
     Ok((review, due))
 }
 
-/// Answers `card_id` under RWKV-Instant (FSRS shadow `due`/`ivl`) or RWKV-Curve (curve
-/// interval at the target retention), commits it, and advances the engine.
-#[allow(clippy::too_many_arguments)]
+/// Answers `card_id`, commits it with the FSRS shadow `due`/`ivl`, and advances the
+/// engine.
 pub fn review_card(
     col: &mut Collection,
     engine: &mut RwkvEngine,
-    mode: SchedulingMode,
     card_id: i64,
     rating: Rating,
     now_ms: i64,
@@ -316,7 +302,7 @@ pub fn review_card(
     }
     let timing = config.timing(col, now_ms)?;
     engine.sync(col, &timing)?;
-    let (card, query) = query_card(col, card_id)?;
+    let (card, _) = query_card(col, card_id)?;
     if let Some(last) = engine.card_memory_last(card_id)
         && now_ms < last
     {
@@ -324,34 +310,10 @@ pub fn review_card(
             "now_epoch_ms {now_ms} precedes card {card_id}'s last review {last}"
         )));
     }
-    let (card_type, kind) = answer_kind(&card);
-    let (ivl, button_intervals) = match mode {
-        SchedulingMode::RwkvCurve => {
-            let heads = engine.answer_previews(
-                col,
-                &query,
-                now_ms,
-                duration_ms,
-                card_type,
-                &timing,
-            )?;
-            let curves = [&heads[0].curve, &heads[1].curve, &heads[2].curve, &heads[3].curve];
-            let days = answer_intervals(curves, config.target_retention, config.max_interval_days)
-                .ok_or_else(|| MataError::InvalidInput("invalid curve policy".to_string()))?;
-            let buttons = days.map(|d| round_interval(d, config.max_interval_days));
-            (i64::from(buttons[rating as usize - 1]), Some(buttons))
-        }
-        SchedulingMode::RwkvInstant => {
-            let fsrs = FsrsScheduler::default_with_retention(config.target_retention);
-            let ivl = fsrs_interval(col, &fsrs, card_id, rating, now_ms, &timing)?;
-            (ivl.clamp(1, i64::from(config.max_interval_days)), None)
-        }
-        SchedulingMode::Fsrs => {
-            return Err(MataError::InvalidInput(
-                "FSRS mode does not use the RWKV engine; call review_card_fsrs".to_string(),
-            ));
-        }
-    };
+    let kind = answer_kind(&card);
+    let fsrs = FsrsScheduler::default_with_retention(config.target_retention);
+    let ivl = fsrs_interval(col, &fsrs, card_id, rating, now_ms, &timing)?
+        .clamp(1, i64::from(config.max_interval_days));
     let (review, due) = review_commit(col, &card, rating, kind, now_ms, duration_ms, ivl, &timing)?;
     let committed = engine.commit_review(col, review, &timing)?;
     if !committed.followed {
@@ -361,41 +323,8 @@ pub fn review_card(
     Ok(ReviewOutcome {
         card_id,
         rating,
-        mode,
         ivl,
         due,
         revlog_id,
-        button_intervals,
-    })
-}
-
-/// Answers `card_id` under plain FSRS-5 (no model needed).
-pub fn review_card_fsrs(
-    col: &mut Collection,
-    fsrs: &FsrsScheduler,
-    card_id: i64,
-    rating: Rating,
-    now_ms: i64,
-    duration_ms: i64,
-    config: &SchedulerConfig,
-) -> MataResult<ReviewOutcome> {
-    config.validate()?;
-    let timing = config.timing(col, now_ms)?;
-    let (card, _) = query_card(col, card_id)?;
-    let (_, kind) = answer_kind(&card);
-    let ivl = fsrs_interval(col, fsrs, card_id, rating, now_ms, &timing)?
-        .clamp(1, i64::from(config.max_interval_days));
-    let (review, due) = review_commit(col, &card, rating, kind, now_ms, duration_ms, ivl, &timing)?;
-    // States are validated against the history fingerprint, not undo snapshots: an undo
-    // removes the revlog row and the next sync rebuilds.
-    let revlog_id = col.commit_review(review, None)?.id;
-    Ok(ReviewOutcome {
-        card_id,
-        rating,
-        mode: SchedulingMode::Fsrs,
-        ivl,
-        due,
-        revlog_id,
-        button_intervals: None,
     })
 }

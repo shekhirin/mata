@@ -8,7 +8,7 @@ use mata_core::{
 use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
     BundleErrorKind, ComputeBackend, CpuBackend, ModelBundle, Rating, RwkvEngine, SchedTiming,
-    SchedulerConfig, SchedulingMode, SyncOutcome, SyncStart, WeightPrecision, canonical_history,
+    SchedulerConfig, SyncOutcome, SyncStart, WeightPrecision, canonical_history,
     card_history, query_card, rank_instant, review_card,
 };
 
@@ -68,12 +68,12 @@ fn config() -> SchedulerConfig {
 }
 
 /// Answers every card on a few days with varied buttons.
-fn study(col: &mut Collection, engine: &mut RwkvEngine, cards: &[i64], mode: SchedulingMode) {
+fn study(col: &mut Collection, engine: &mut RwkvEngine, cards: &[i64]) {
     for day in 0..4 {
         for (i, &card) in cards.iter().enumerate() {
             let rating = Rating::ALL[(i + day) % 4];
             let now = T0 + DAY + day as i64 * 3 * DAY + i as i64 * 60_000;
-            review_card(col, engine, mode, card, rating, now, 3_000 + i as i64 * 10, &config())
+            review_card(col, engine, card, rating, now, 3_000 + i as i64 * 10, &config())
                 .unwrap_or_else(|e| panic!("{e}"));
         }
     }
@@ -120,7 +120,7 @@ fn cached_state_equals_full_replay_and_survives_reopen() {
     let b = bundle(21, 2, WeightPrecision::F32);
     let (mut col, cards) = collection(6);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvCurve);
+    study(&mut col, &mut engine, &cards);
     let now = T0 + 20 * DAY;
     let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
 
@@ -146,7 +146,7 @@ fn undo_and_model_change_trigger_rebuild() {
     let b = bundle(5, 1, WeightPrecision::F32);
     let (mut col, cards) = collection(3);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    study(&mut col, &mut engine, &cards);
     let timing = SchedTiming::for_collection(&col, T0 + 30 * DAY, 4, 0).unwrap_or_else(|e| panic!("{e}"));
     col.undo_last_review().unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::Rebuilt(11));
@@ -158,12 +158,12 @@ fn undo_and_model_change_trigger_rebuild() {
 }
 
 #[test]
-fn instant_ranks_lowest_recall_first_and_curve_orders_buttons() {
+fn instant_ranks_lowest_recall_first_and_answers_write_shadow_intervals() {
     let b = bundle(9, 2, WeightPrecision::F32);
     let backend = CpuBackend::new(&b).unwrap_or_else(|e| panic!("{e}"));
     let (mut col, cards) = collection(8);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards[..5], SchedulingMode::RwkvCurve);
+    study(&mut col, &mut engine, &cards[..5]);
     let ranked = rank_instant(&col, &mut engine, &backend, &cards, T0 + 25 * DAY, &config())
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(ranked.len(), cards.len());
@@ -171,12 +171,11 @@ fn instant_ranks_lowest_recall_first_and_curve_orders_buttons() {
     assert!(ranked.iter().all(|s| (1e-5..=1.0 - 1e-5).contains(&s.retrievability)));
     assert_eq!(backend.name(), "cpu");
 
-    let outcome = review_card(&mut col, &mut engine, SchedulingMode::RwkvCurve, cards[6], Rating::Good, T0 + 26 * DAY, 4_000, &config())
+    let outcome = review_card(&mut col, &mut engine, cards[6], Rating::Good, T0 + 26 * DAY, 4_000, &config())
         .unwrap_or_else(|e| panic!("{e}"));
-    let buttons = outcome.button_intervals.unwrap_or([0; 4]);
-    assert!(buttons.windows(2).all(|w| w[0] <= w[1]), "{buttons:?}");
-    assert_eq!(i64::from(buttons[2]), outcome.ivl);
     assert!(outcome.ivl >= 1);
+    let card = col.get_card(cards[6]).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("card"));
+    assert_eq!((card.ivl, card.due), (outcome.ivl, outcome.due));
 }
 
 #[test]
@@ -186,7 +185,7 @@ fn int8_tracks_f32_closely() {
     let b = bundle(13, 2, WeightPrecision::F32);
     let (mut col, cards) = collection(4);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    study(&mut col, &mut engine, &cards);
     let timing = SchedTiming::for_collection(&col, T0 + 15 * DAY, 4, 0).unwrap_or_else(|e| panic!("{e}"));
     let rows: Vec<_> = cards
         .iter()
@@ -209,7 +208,7 @@ fn corrupt_cache_records_heal_by_rebuilding() {
     let backend = CpuBackend::new(&b).unwrap_or_else(|e| panic!("{e}"));
     let (mut col, cards) = collection(3);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    study(&mut col, &mut engine, &cards);
     let now = T0 + 20 * DAY;
     let expected = rank_instant(&col, &mut engine, &backend, &cards, now, &config()).unwrap_or_else(|e| panic!("{e}"));
 
@@ -232,7 +231,7 @@ fn card_history_matches_the_full_history_per_card() {
     let b = bundle(31, 1, WeightPrecision::F32);
     let (mut col, cards) = collection(5);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    study(&mut col, &mut engine, &cards);
     col.undo_last_review().unwrap_or_else(|e| panic!("{e}"));
     // A manual "forget" reset row: earlier answers of that card leave its history.
     col.anki_connection()
@@ -255,7 +254,7 @@ fn sliced_rebuild_equals_one_shot_sync() {
     let b = bundle(41, 2, WeightPrecision::F32);
     let (mut col, cards) = collection(5);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    study(&mut col, &mut engine, &cards);
     let now = T0 + 20 * DAY;
     let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
 
@@ -293,12 +292,12 @@ fn sync_fast_path_still_sees_new_reviews() {
     let b = bundle(51, 1, WeightPrecision::F32);
     let (mut col, cards) = collection(3);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    study(&mut col, &mut engine, &cards);
     let now = T0 + 30 * DAY;
     let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
     engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}")), SyncOutcome::UpToDate);
-    review_card(&mut col, &mut engine, SchedulingMode::RwkvInstant, cards[0], Rating::Good, now, 2_000, &config())
+    review_card(&mut col, &mut engine, cards[0], Rating::Good, now, 2_000, &config())
         .unwrap_or_else(|e| panic!("{e}"));
     let later = SchedTiming::for_collection(&col, now + 60_000, 4, 0).unwrap_or_else(|e| panic!("{e}"));
     let outcome = engine.sync(&col, &later).unwrap_or_else(|e| panic!("{e}"));
@@ -348,7 +347,7 @@ fn following_own_answers_equals_full_replay() {
     let b = bundle(61, 2, WeightPrecision::F32);
     let (mut col, cards) = collection(4);
     let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
-    study(&mut col, &mut engine, &cards, SchedulingMode::RwkvInstant);
+    study(&mut col, &mut engine, &cards);
     let now = T0 + 30 * DAY;
     let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
     let sync = |col: &Collection, engine: &mut RwkvEngine| engine.sync(col, &timing).unwrap_or_else(|e| panic!("{e}"));

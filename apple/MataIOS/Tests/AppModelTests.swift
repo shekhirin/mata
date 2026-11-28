@@ -21,7 +21,7 @@ import Testing
     }
 
     static func makeModel(
-        models: ModelLocator,
+        models: ModelLocator = .bundled,
         defaults: UserDefaults? = nil,
         sharedStore: UserDefaults? = nil,
         keychain: KeychainStore? = nil
@@ -39,49 +39,34 @@ import Testing
         return (model, dir)
     }
 
-    @Test func missingModelFallsBackToFSRSWithNotice() async throws {
+    @Test func missingModelIsReportedAndNothingCanBeStudied() async throws {
         let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil))
         defer { try? FileManager.default.removeItem(at: dir) }
         await app.launch()
-        #expect(app.client != nil)
-        #expect(app.schedulerChoice == .rwkvInstant)
+        let client = try #require(app.client)
         guard case .unavailable(let message) = app.modelStatus else {
             Issue.record("expected unavailable, got \(app.modelStatus)")
             return
         }
         #expect(message.contains("SM98"))
-        #expect(await app.client?.scheduler == .fsrs)
-
-        await app.selectScheduler(.fsrs)
-        #expect(app.modelStatus == .notNeeded)
-        #expect(SchedulerChoice.stored(in: app.configuration.defaults) == .fsrs)
+        await #expect(throws: MataCoreError.self) { try await client.decks() }
     }
 
-    @Test func bundledModelLoadsWhenPresent() async throws {
-        // The app target bundles the models at build time when the anki-rwkv checkout
-        // exists; without it this test documents the fallback instead.
-        let locator = ModelLocator.bundled
-        let (app, dir) = try Self.makeModel(models: locator)
+    @Test func bundledModelLoads() async throws {
+        // The build phase fails without the model, so the app always carries it.
+        let (app, dir) = try Self.makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }
         await app.launch()
-        if locator.bundle(named: "sm98") == nil {
-            guard case .unavailable = app.modelStatus else { Issue.record("expected fallback"); return }
-            return
-        }
         guard case .loaded(let label, _) = app.modelStatus else {
             Issue.record("expected loaded model, got \(app.modelStatus)")
             return
         }
         #expect(!label.isEmpty)
-        #expect(await app.client?.scheduler == .rwkvInstant)
-
-        await app.selectScheduler(.rwkvCurve)
-        guard case .loaded = app.modelStatus else { Issue.record("expected SM92 loaded, got \(app.modelStatus)"); return }
-        #expect(await app.client?.scheduler == .rwkvCurve)
+        #expect(try await app.client?.decks() != nil)
     }
 
     @Test func importsPackageAndAddsNotes() async throws {
-        let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil))
+        let (app, dir) = try Self.makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }
         await app.launch()
         let client = try #require(app.client)
@@ -163,13 +148,13 @@ import Testing
         #expect(try keychain.read(account: account.username) == nil)
     }
 
-    @Test func signOutAndSchedulerFromAnotherDeviceApply() async throws {
+    @Test func signOutFromAnotherDeviceApplies() async throws {
         let store = Self.suite(), keychain = Self.testKeychain()
         defer { try? keychain.deleteAll() }
         let account = SyncAccount(endpoint: try #require(URL(string: "https://sync.ankiweb.net/")), username: "me")
         try SharedSettings(store: store, scope: .thisDevice).setSyncAccount(.signedIn(account))
         try keychain.write("hkey", account: account.username)
-        let (app, dir) = try Self.makeModel(models: ModelLocator(root: nil), sharedStore: store, keychain: keychain)
+        let (app, dir) = try Self.makeModel(sharedStore: store, keychain: keychain)
         defer { try? FileManager.default.removeItem(at: dir) }
         await app.launch()
         #expect(app.isLoggedIn)
@@ -178,14 +163,11 @@ import Testing
         encoder.outputFormatting = .sortedKeys
         Self.remoteWrite(store, [
             SharedSetting.syncAccount.key: try encoder.encode(SyncAccountState.signedOut),
-            SharedSetting.scheduler.key: SchedulerChoice.fsrs.rawValue,
         ])
-        await Self.eventually { !app.isLoggedIn && app.schedulerChoice == .fsrs }
+        await Self.eventually { !app.isLoggedIn }
 
         #expect(!app.isLoggedIn)
         #expect(app.syncAccount == nil)
-        #expect(app.schedulerChoice == .fsrs)
-        #expect(app.modelStatus == .notNeeded)
     }
 }
 
@@ -201,18 +183,6 @@ import Testing
             lease.end(succeeded)
             lease.end(succeeded)
         }
-    }
-
-    @Test func schedulerChoiceDefaultsToInstantAndPersists() {
-        let defaults = UserDefaults(suiteName: "mata-tests-\(UUID().uuidString)")!
-        #expect(SchedulerChoice.stored(in: defaults) == .rwkvInstant)
-        SchedulerChoice.rwkvCurve.store(in: defaults)
-        #expect(SchedulerChoice.stored(in: defaults) == .rwkvCurve)
-        defaults.set("bogus", forKey: SchedulerChoice.defaultsKey)
-        #expect(SchedulerChoice.stored(in: defaults) == .rwkvInstant)
-        #expect(SchedulerChoice.rwkvInstant.modelName == "sm98")
-        #expect(SchedulerChoice.rwkvCurve.modelName == "sm92")
-        #expect(SchedulerChoice.fsrs.modelName == nil)
     }
 
     @Test(arguments: [SharingScope.thisDevice, .iCloud])
@@ -240,8 +210,8 @@ import Testing
         let locator = ModelLocator(root: root)
         #expect(locator.bundle(named: "sm98") == nil)
         try Data("{}".utf8).write(to: root.appending(path: "sm98/manifest.json"))
-        #expect(locator.bundle(named: "sm98") != nil)
-        #expect(locator.bundle(named: "sm92") == nil)
+        #expect(locator.bundle(named: ModelLocator.instantModel) != nil)
+        #expect(locator.bundle(named: "other") == nil)
     }
 }
 

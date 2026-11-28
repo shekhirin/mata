@@ -12,6 +12,19 @@ private func temporaryDirectory() throws -> URL {
     return url
 }
 
+/// The synthetic model `scripts/build-xcframework.sh` writes: Mata schedules only with one.
+let testModel = URL(filePath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent()
+    .appending(path: "output/ffi/test-model", directoryHint: .isDirectory)
+
+/// Opens a client with the test model loaded.
+private func openScheduled(_ dir: URL, timeZone: TimeZone = TimeZone(secondsFromGMT: 0)!) async throws -> MataCoreFFIClient {
+    let client = try await MataCoreFFIClient.open(directory: dir, timeZone: timeZone)
+    try await client.loadModel(bundle: testModel, precision: .f32)
+    return client
+}
+
 private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, back: String) async throws -> NoteInfo {
     let basic = try #require(try await client.notetypes().first { $0.name == "Basic" })
     return try await client.collection.addNote(input: NewNoteInput(
@@ -22,8 +35,7 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
 @Test func studyThroughTheClientProtocol() async throws {
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
-    let client = try await MataCoreFFIClient.open(directory: dir, timeZone: TimeZone(secondsFromGMT: 0)!)
-    #expect(await client.scheduler == .fsrs, "FSRS until a model is installed")
+    let client = try await openScheduled(dir)
 
     let deck = try await client.createDeck(named: "Japanese::Vocab")
     let note = try await addBasic(client, deck: deck.id, front: "<b>水</b>", back: "water")
@@ -66,7 +78,7 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
 @Test func deckEditsThroughTheClientProtocol() async throws {
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
-    let client = try await MataCoreFFIClient.open(directory: dir, timeZone: TimeZone(secondsFromGMT: 0)!)
+    let client = try await openScheduled(dir)
     let core: any MataCoreClient = client
 
     let vocab = try await core.createDeck(named: "Japanese::Vocab")
@@ -95,7 +107,7 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     await #expect(throws: MataCoreError.nothingToUndo) { try await core.undoLastReview() }
 
     // The deletion is on disk, not only in the open collection.
-    let reopened = try await MataCoreFFIClient.open(directory: dir, timeZone: TimeZone(secondsFromGMT: 0)!)
+    let reopened = try await openScheduled(dir)
     #expect(try await reopened.decks().map(\.name) == ["Other"])
 }
 
@@ -104,11 +116,13 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     defer { try? FileManager.default.removeItem(at: dir) }
     let client = try await MataCoreFFIClient.open(directory: dir)
     let core: any MataCoreClient = client
-    await #expect(throws: MataCoreError.nothingToUndo) { try await core.undoLastReview() }
     await #expect(throws: MataCoreError.self) { try await core.note(id: 42) }
 
-    await client.setScheduler(.rwkvInstant)
+    // No model, no scheduler.
     await #expect(throws: MataCoreError.self) { try await core.nextCard(in: 1) }
+    await #expect(throws: MataCoreError.self) { try await core.decks() }
+    try await client.loadModel(bundle: testModel, precision: .f32)
+    await #expect(throws: MataCoreError.nothingToUndo) { try await core.undoLastReview() }
 
     // Syncing before login fails without touching the network.
     var failed = false
@@ -123,7 +137,7 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
 @Test func reviewActivityWalksHistoryPastTheWindowForTheStreak() async throws {
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
-    let client = try await MataCoreFFIClient.open(directory: dir)
+    let client = try await openScheduled(dir, timeZone: .current)
     let deck = try await client.createDeck(named: "Streak")
     let note = try await addBasic(client, deck: deck.id, front: "日", back: "day")
     let cardID = try #require(note.cardIds.first)

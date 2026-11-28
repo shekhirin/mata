@@ -22,7 +22,7 @@ use mata_core::{
 use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
     ComputeBackend, CpuBackend, ModelBundle, Rating, RwkvEngine, SchedTiming, SchedulerConfig,
-    SchedulingMode, canonical_history, query_card, rank_instant, review_card,
+    canonical_history, query_card, rank_instant, review_card,
 };
 use mata_sync::client::{ClientError, ClientMediaState, SyncClient, SyncTransport, TransportError};
 use mata_sync::collection::{CLOCK_SKEW_SECS_MAX, read_markers};
@@ -434,7 +434,6 @@ impl World {
         review_card(
             &mut dev.col,
             &mut dev.engine,
-            SchedulingMode::RwkvInstant,
             card_id,
             rating,
             now,

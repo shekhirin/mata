@@ -44,9 +44,8 @@ import MataUI
         return defaults
     }
 
-    @Test func defaultsFavourRwkvInstantAndAnkiConnect() {
+    @Test func defaultsFavourAnkiConnect() {
         let preferences = Preferences(defaults: freshDefaults())
-        #expect(preferences.scheduler == .rwkvInstant)
         #expect(preferences.ankiConnectEnabled)
         #expect(preferences.ankiConnectPort == 8765)
         #expect(preferences.syncMedia)
@@ -55,12 +54,10 @@ import MataUI
     @Test func persistsChanges() {
         let defaults = freshDefaults()
         let first = Preferences(defaults: defaults)
-        first.scheduler = .fsrs
         first.ankiConnectPort = 9000
         first.ankiConnectAllowedOrigins = ["chrome-extension://abc"]
         first.theme = .dark
         let second = Preferences(defaults: defaults)
-        #expect(second.scheduler == .fsrs)
         #expect(second.ankiConnect == AnkiConnectConfiguration(enabled: true, port: 9000, allowedOrigins: ["chrome-extension://abc"]))
         #expect(second.theme == .dark)
     }
@@ -69,7 +66,8 @@ import MataUI
         let defaults = freshDefaults()
         let store = freshDefaults()
         store.set("dark", forKey: SharedSetting.theme.key)
-        store.set("fsrs", forKey: SharedSetting.scheduler.key)
+        // Older builds shared a scheduler choice; it is no longer read or adopted.
+        store.set("fsrs", forKey: "scheduler")
         let preferences = Preferences(defaults: defaults)
         let shared = SharedSettings(store: store, scope: .thisDevice)
 
@@ -77,7 +75,7 @@ import MataUI
         preferences.reloadShared()
 
         #expect(preferences.theme == .dark)
-        #expect(preferences.scheduler == .fsrs)
+        #expect(preferences.defaults.object(forKey: "scheduler") == nil)
         #expect(preferences.answerButtons == .two)
         // Choosing here publishes it for the other devices.
         preferences.answerButtons = .four
@@ -119,10 +117,8 @@ import MataUI
         #expect(AppModel.ankiWebSyncEndpoint == "https://sync.ankiweb.net/")
     }
 
-    @Test func modelsMatchSchedulingModes() {
-        #expect(ModelCatalog.modelName(for: .rwkvInstant) == "sm98")
-        #expect(ModelCatalog.modelName(for: .rwkvCurve) == "sm92")
-        #expect(ModelCatalog.modelName(for: .fsrs) == nil)
+    @Test func instantRunsOnSM98() {
+        #expect(ModelCatalog.instantModel == "sm98")
     }
 }
 

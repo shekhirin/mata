@@ -108,20 +108,13 @@ targets:
       - name: Bundle RWKV models
         basedOnDependencyAnalysis: false
         script: |
-          # RWKV-Instant uses SM98 (instant-only); RWKV-Curve uses SM92 (two-head).
-          # A machine without the anki-rwkv checkout still builds; the app then shows a
-          # "model missing" notice and schedules with FSRS. Set
-          # MATA_REQUIRE_RWKV_MODELS=1 (release builds) to make that an error.
+          # RWKV-Instant runs on SM98 (instant-only). Mata has no scheduler without it,
+          # so a build without the anki-rwkv checkout fails.
           dest="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/RWKVModels"
-          for model in sm98 sm92; do
-            if ! "${SRCROOT}/../../scripts/bundle-rwkv-model.sh" "$model" "$dest"; then
-              if [ "${MATA_REQUIRE_RWKV_MODELS:-0}" = "1" ]; then
-                echo "error: failed to bundle RWKV model $model"
-                exit 1
-              fi
-              echo "warning: RWKV model $model not bundled; the app will fall back to FSRS"
-            fi
-          done
+          if ! "${SRCROOT}/../../scripts/bundle-rwkv-model.sh" sm98 "$dest"; then
+            echo "error: failed to bundle RWKV model sm98 (set MATA_RWKV_REFERENCE_DIR)"
+            exit 1
+          fi
     scheme:
       testTargets:
         - MataTests

@@ -46,7 +46,7 @@ import Testing
         #expect(local.string(forKey: "theme") == "dark")
         #expect(store.string(forKey: "answerButtons") == "four")
         // Never chosen here, so nothing is published that could override another device.
-        #expect(store.object(forKey: "scheduler") == nil)
+        #expect(store.object(forKey: "vocabDisplay") == nil)
     }
 
     @Test func localChangesArePublished() {
@@ -54,10 +54,10 @@ import Testing
         let shared = SharedSettings(store: store, scope: .thisDevice)
         shared.mirrorPreferences(into: local)
 
-        local.set("fsrs", forKey: "scheduler")
+        local.set("two", forKey: "answerButtons")
         NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: local)
 
-        #expect(store.string(forKey: "scheduler") == "fsrs")
+        #expect(store.string(forKey: "answerButtons") == "two")
     }
 
     @Test func remoteChangesAreAdoptedAndReported() {
@@ -67,15 +67,17 @@ import Testing
         var reported: [Set<SharedSetting>] = []
         shared.start { reported.append($0) }
 
-        Self.remoteWrite(store, ["scheduler": "rwkvCurve", "notetype.7.html": true])
-        // A value this build does not know (a newer build's theme) is not adopted.
-        Self.remoteWrite(store, ["theme": "sepia"])
+        Self.remoteWrite(store, ["answerButtons": "two", "notetype.7.html": true])
+        // A value this build does not know (a newer build's theme) is not adopted, nor is
+        // a setting that no longer exists (older builds' scheduler choice).
+        Self.remoteWrite(store, ["theme": "sepia", "scheduler": "fsrs"])
         // Echo of what this device already has: nothing to report.
-        Self.remoteWrite(store, ["scheduler": "rwkvCurve"])
+        Self.remoteWrite(store, ["answerButtons": "two"])
 
-        #expect(local.string(forKey: "scheduler") == "rwkvCurve")
+        #expect(local.string(forKey: "answerButtons") == "two")
         #expect(local.object(forKey: "theme") == nil)
-        #expect(reported == [[.scheduler, .notetypeHTML(7)]])
+        #expect(local.object(forKey: "scheduler") == nil)
+        #expect(reported == [[.answerButtons, .notetypeHTML(7)]])
     }
 
     @Test func vocabTogglesFollowTheUser() {

@@ -115,19 +115,14 @@ targets:
       - name: Bundle RWKV models
         basedOnDependencyAnalysis: false
         script: |
-          # Weights ship in the app (permission granted) but are never committed. Without
-          # a reference checkout a Debug build still runs FSRS, and says so; Release sets
-          # MATA_REQUIRE_RWKV_MODELS=1 to make that an error.
+          # Weights ship in the app (permission granted) but are never committed. RWKV-Instant
+          # runs on SM98 and Mata has no scheduler without it, so a build without the
+          # anki-rwkv checkout fails.
           dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Models"
-          for model in sm98 sm92; do
-            if ! "$SRCROOT/../../scripts/bundle-rwkv-model.sh" "$model" "$dest"; then
-              if [ "${MATA_REQUIRE_RWKV_MODELS:-0}" = "1" ]; then
-                echo "error: failed to bundle RWKV model $model"
-                exit 1
-              fi
-              echo "warning: RWKV model $model was not bundled; the app will fall back to FSRS-5"
-            fi
-          done
+          if ! "$SRCROOT/../../scripts/bundle-rwkv-model.sh" sm98 "$dest"; then
+            echo "error: failed to bundle RWKV model sm98 (set MATA_RWKV_REFERENCE_DIR)"
+            exit 1
+          fi
 
   MataTests:
     type: bundle.unit-test

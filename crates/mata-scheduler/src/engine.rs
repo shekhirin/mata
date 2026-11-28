@@ -519,31 +519,6 @@ impl RwkvEngine {
         })
     }
 
-    /// Heads of the four hypothetical answers (Again..Easy) to `card` at `now_ms`; no state
-    /// changes. `card_type` is the RWKV review state of the answer (0 = learning start,
-    /// otherwise `revlog.type + 1`).
-    pub fn answer_previews(
-        &mut self,
-        col: &Collection,
-        card: &QueryCard,
-        now_ms: i64,
-        duration_ms: i64,
-        card_type: i64,
-        timing: &SchedTiming,
-    ) -> MataResult<[ReviewHeads; 4]> {
-        let mut heads = Vec::with_capacity(4);
-        for ease in 1..=4u8 {
-            let input =
-                self.input_for(col, card, now_ms, timing, Some((ease, duration_ms, card_type)))?;
-            let features = self.features.features_for(&input);
-            heads.push(self.model.review(&features, self.states_for(&input))?);
-        }
-        match heads.try_into() {
-            Ok(heads) => Ok(heads),
-            Err(_) => unreachable!("exactly four answer previews"),
-        }
-    }
-
     // ---- persistence -------------------------------------------------------------------
 
     fn record(&self, scope_kind: i64, scope_id: i64, last_revlog_id: i64, blob: Vec<u8>) -> RwkvStateRecord {

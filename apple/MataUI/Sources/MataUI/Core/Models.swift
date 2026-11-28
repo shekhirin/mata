@@ -26,13 +26,6 @@ public enum Rating: Int, Sendable, CaseIterable, Hashable, Codable {
     }
 }
 
-/// Mirrors `mata_scheduler::SchedulingMode`.
-public enum SchedulingMode: String, Sendable, Hashable, Codable {
-    case rwkvInstant
-    case rwkvCurve
-    case fsrs
-}
-
 /// Mirrors `mata_core::TemplateSpec`.
 public struct TemplateSpec: Sendable, Hashable, Codable {
     public var name: String

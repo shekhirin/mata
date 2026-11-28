@@ -5,15 +5,12 @@ import MataUI
 /// `MataCoreClient` backed by the Rust core.
 ///
 /// The Rust side owns the collection on its own worker thread, so this actor only keeps
-/// UI-level state: the scheduler choice, sync settings and the open study session.
+/// UI-level state: sync settings and the open study session.
 public actor MataCoreFFIClient: MataCoreClient {
     public let collection: MataCollection
     private let transport: any SyncHttpTransport
-    /// RWKV-Instant is Mata's default once a model is installed; FSRS before that, since
-    /// RWKV schedulers cannot run without one.
-    public private(set) var scheduler: SchedulerKind = .fsrs
     private var syncSettings: SyncSettings?
-    private var session: (deck: DeckID, kind: SchedulerKind, session: ReviewSession)?
+    private var session: (deck: DeckID, session: ReviewSession)?
     private var notetypeCache: [NotetypeID: NotetypeInfo] = [:]
 
     public init(collection: MataCollection, transport: any SyncHttpTransport = URLSessionSyncTransport()) {
@@ -36,13 +33,12 @@ public actor MataCoreFFIClient: MataCoreClient {
         try await mapped { try await collection.setUtcOffset(secondsEast: Int32(timeZone.secondsFromGMT())) }
     }
 
-    /// Installs an anki-rwkv bundle and switches to RWKV-Instant.
+    /// Installs the anki-rwkv bundle Mata schedules with; decks and study fail until one is.
     @discardableResult
     public func loadModel(bundle: URL, precision: ModelPrecision = .int8) async throws -> ModelInfo {
         let info = try await mapped {
             try await collection.loadModel(bundleDir: bundle.path(percentEncoded: false), precision: precision)
         }
-        scheduler = .rwkvInstant
         session = nil
         prepareSchedulerInBackground()
         return info
@@ -50,16 +46,11 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     /// Replays the review history through the model in the background (seconds after a
     /// full download or model change). The core slices the work so study calls interleave;
-    /// until it finishes RWKV-Instant queues use calendar order instead of blocking.
+    /// until it finishes, review queues use calendar order instead of blocking.
     private func prepareSchedulerInBackground() {
         Task.detached(priority: .utility) { [collection] in
             try? await collection.prepareScheduler(listener: nil)
         }
-    }
-
-    public func setScheduler(_ kind: SchedulerKind) {
-        scheduler = kind
-        session = nil
     }
 
     /// Logs in and remembers the host key (persist it, e.g. in the Keychain, via `hostKey`).
@@ -132,8 +123,7 @@ public actor MataCoreFFIClient: MataCoreClient {
     // MARK: Decks & notetypes
 
     public func decks() async throws -> [DeckSummary] {
-        let kind = scheduler
-        return try await mapped { try await collection.decks(scheduler: kind) }.map(DeckSummary.init)
+        try await mapped { try await collection.decks() }.map(DeckSummary.init)
     }
 
     public func createDeck(named name: String) async throws -> DeckSummary {
@@ -202,12 +192,11 @@ public actor MataCoreFFIClient: MataCoreClient {
     // MARK: Study
 
     private func studySession(for deck: DeckID) async throws -> ReviewSession {
-        if let current = session, current.deck == deck, current.kind == scheduler {
+        if let current = session, current.deck == deck {
             return current.session
         }
-        let kind = scheduler
-        let new = try await mapped { try await collection.reviewSession(deckId: deck, scheduler: kind) }
-        session = (deck, kind, new)
+        let new = try await mapped { try await collection.reviewSession(deckId: deck) }
+        session = (deck, new)
         return new
     }
 

@@ -21,8 +21,8 @@ mod enabled {
     use mata_scheduler::synthetic::synthetic_bundle;
     use mata_scheduler::{
         ComputeBackend, CpuBackend, FeatureState, FsrsScheduler, ModelBundle, QueryRow, Rating,
-        ReviewInput, RwkvEngine, SchedTiming, SchedulerConfig, SchedulingMode, SyncOutcome,
-        WeightPrecision, query_card, rank_instant, review_card, review_card_fsrs,
+        ReviewInput, RwkvEngine, SchedTiming, SchedulerConfig, SyncOutcome,
+        WeightPrecision, query_card, rank_instant, review_card,
     };
     use serde::Deserialize;
 
@@ -324,8 +324,6 @@ mod enabled {
                     ranked.truncate(cap);
                 }
                 emit_ok(serde_json::json!({
-                    "mode": SchedulingMode::RwkvInstant,
-                    "default_mode": SchedulingMode::default(),
                     "backend": backend.name(),
                     "model_hash": bundle.model_hash(),
                     "ranked": ranked,
@@ -343,8 +341,6 @@ mod enabled {
         bundle_dir: Option<String>,
         #[serde(default)]
         precision: Option<String>,
-        #[serde(default)]
-        mode: Option<SchedulingMode>,
         card_id: i64,
         rating: u8,
         now_epoch_ms: i64,
@@ -354,7 +350,7 @@ mod enabled {
         policy: Policy,
     }
 
-    fn review(default_mode: SchedulingMode) -> ExitCode {
+    fn review() -> ExitCode {
         let req: ReviewReq = match read_stdin_json() {
             Ok(v) => v,
             Err(e) => return emit_err("DriverInput", e),
@@ -363,36 +359,29 @@ mod enabled {
             Ok(r) => r,
             Err(code) => return code,
         };
-        let mode = req.mode.unwrap_or(default_mode);
         let mut col = match open(&req.anki_db_path, &req.sidecar_db_path, req.now_epoch_ms) {
             Ok(c) => c,
             Err(code) => return code,
         };
         let config = req.policy.config();
         let duration = req.duration_ms.unwrap_or(0);
-        let outcome = if mode == SchedulingMode::Fsrs {
-            let fsrs = FsrsScheduler::default_with_retention(config.target_retention);
-            review_card_fsrs(&mut col, &fsrs, req.card_id, rating, req.now_epoch_ms, duration, &config)
-        } else {
-            let Some(dir) = req.bundle_dir else {
-                return emit_err("DriverInput", "RWKV modes need `bundle_dir`");
-            };
-            let bundle = match load_bundle(&BundleRef {
-                bundle_dir: dir,
-                precision: req.precision,
-            }) {
-                Ok(b) => b,
-                Err(code) => return code,
-            };
-            RwkvEngine::new(&bundle).and_then(|mut engine| {
-                review_card(&mut col, &mut engine, mode, req.card_id, rating, req.now_epoch_ms, duration, &config)
-            })
+        let Some(dir) = req.bundle_dir else {
+            return emit_err("DriverInput", "reviewing needs `bundle_dir`");
         };
+        let bundle = match load_bundle(&BundleRef {
+            bundle_dir: dir,
+            precision: req.precision,
+        }) {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let outcome = RwkvEngine::new(&bundle).and_then(|mut engine| {
+            review_card(&mut col, &mut engine, req.card_id, rating, req.now_epoch_ms, duration, &config)
+        });
         let today = SchedTiming::for_collection(&col, req.now_epoch_ms, config.rollover_hour, config.utc_offset_secs)
             .map(|t| t.days_elapsed);
         match (outcome, today) {
             (Ok(outcome), Ok(today)) => emit_ok(serde_json::json!({
-                "mode": mode,
                 "today": today,
                 "outcome": outcome,
             })),
@@ -633,8 +622,7 @@ mod enabled {
             "sched-load-weights" => cmd_load_weights(),
             "sched-cpu-score" => cmd_cpu_score(),
             "sched-instant-rank" => cmd_instant_rank(),
-            "sched-curve-schedule" => review(SchedulingMode::RwkvCurve),
-            "sched-review" => review(SchedulingMode::RwkvInstant),
+            "sched-review" => review(),
             "sched-sync" => cmd_sync(),
             "sched-fsrs-schedule" => cmd_fsrs_schedule(),
             #[cfg(feature = "metal-api")]

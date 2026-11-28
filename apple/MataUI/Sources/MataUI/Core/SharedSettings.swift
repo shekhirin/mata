@@ -40,7 +40,6 @@ extension UserDefaults: SettingsStore {
 public enum SharedSetting: Hashable, Sendable {
     case theme
     case answerButtons
-    case scheduler
     /// The native vocab card toggles (`VocabDisplayOptions`, one JSON string).
     case vocabDisplay
     case syncAccount
@@ -49,7 +48,7 @@ public enum SharedSetting: Hashable, Sendable {
     case notetypeHTML(NotetypeID)
 
     /// Settings the apps keep under the same `UserDefaults` key and raw values.
-    public static let preferences: [SharedSetting] = [.theme, .answerButtons, .scheduler, .vocabDisplay]
+    public static let preferences: [SharedSetting] = [.theme, .answerButtons, .vocabDisplay]
 
     private static let notetypePrefix = "notetype."
     private static let htmlSuffix = ".html"
@@ -58,7 +57,6 @@ public enum SharedSetting: Hashable, Sendable {
         switch self {
         case .theme: "theme"
         case .answerButtons: "answerButtons"
-        case .scheduler: "scheduler"
         case .vocabDisplay: "vocabDisplay"
         case .syncAccount: "syncAccount"
         case .notetypeHTML(let id): "\(Self.notetypePrefix)\(id)\(Self.htmlSuffix)"
@@ -82,7 +80,6 @@ public enum SharedSetting: Hashable, Sendable {
         switch self {
         case .theme: Appearance(rawValue: raw) != nil
         case .answerButtons: AnswerButtons(rawValue: raw) != nil
-        case .scheduler: SchedulingMode(rawValue: raw) != nil
         case .vocabDisplay: VocabDisplayOptions(rawValue: raw) != nil
         case .syncAccount, .notetypeHTML: false
         }

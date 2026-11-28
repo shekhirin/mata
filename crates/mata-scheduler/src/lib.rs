@@ -3,9 +3,9 @@
 //! Mata runs `JSchoreels/anki-rwkv` models natively: it loads the reference's export
 //! bundles ([`ModelBundle`]), reproduces its feature encoding and forward pass
 //! ([`SrsModel`]), replays the collection's canonical review history ([`RwkvEngine`]) and
-//! schedules with `RWKV-Instant` (default: lowest predicted recall first) or `RWKV-Curve`
-//! (calendar intervals from the forgetting curve). FSRS-5 is the fallback when no model is
-//! installed and the source of shadow `due`/`ivl` under RWKV-Instant.
+//! schedules with `RWKV-Instant`: the cards whose predicted recall is lowest come first.
+//! FSRS-5 is not a scheduler here: it only writes the shadow `due`/`ivl` each answer leaves
+//! in `cards`, so Anki clients that sync the collection see a sensible calendar.
 //!
 //! [`ComputeBackend`] implementations only batch the query read-out; recurrent state is
 //! always advanced by the CPU path so persisted state is identical on every device.
@@ -16,7 +16,6 @@ mod features;
 mod fsrs;
 mod history;
 mod id_rng_table;
-mod intervals;
 mod math;
 mod model;
 mod schedule;
@@ -38,16 +37,13 @@ pub use fsrs::{
     FsrsMemoryState, FsrsScheduler, FsrsStep,
 };
 pub use history::{HistoryRow, SchedTiming, canonical_history, card_history, review_inputs};
-pub use intervals::{
-    S90_TARGET_RETENTION, answer_intervals, interval_days, round_interval, unrounded_interval,
-};
 pub use mata_core::{MataError, MataResult};
 pub use model::{
     FlatModel, LayerState, ModuleState, ReviewCurve, ReviewHeads, STREAM_CARD, STREAM_DECK,
     STREAM_NOTE, STREAM_PRESET, STREAM_USER, SrsModel, StreamStates, TimeState,
 };
 pub use schedule::{
-    ReviewOutcome, SchedulerConfig, query_card, rank_instant, review_card, review_card_fsrs,
+    ReviewOutcome, SchedulerConfig, query_card, rank_instant, review_card,
 };
 pub use weights::{WEIGHT_FILE_BYTES_MAX, WeightPrecision};
 
@@ -62,15 +58,6 @@ pub const ANKI_IVL_MAX_DAYS: u32 = 36_500;
 
 /// Probability clamp the reference applies to the instant head (`prob_clamp`).
 pub const PROB_CLAMP: f32 = 1e-5;
-
-/// Scheduling mode; RWKV-Instant is Mata's default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum SchedulingMode {
-    #[default]
-    RwkvInstant,
-    RwkvCurve,
-    Fsrs,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]

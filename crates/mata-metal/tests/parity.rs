@@ -9,7 +9,7 @@ use mata_metal::{METAL_CPU_TOLERANCE, MetalBackend, max_abs_diff};
 use mata_scheduler::synthetic::synthetic_bundle;
 use mata_scheduler::{
     ComputeBackend, CpuBackend, ModelBundle, QueryRow, Rating, RwkvEngine, SchedTiming,
-    SchedulerConfig, SchedulingMode, WeightPrecision, query_card, review_card,
+    SchedulerConfig, WeightPrecision, query_card, review_card,
 };
 
 const T0: i64 = 1_700_000_000_000;
@@ -56,7 +56,7 @@ fn rows(bundle: &ModelBundle, cards: usize, moments: usize) -> Vec<QueryRow> {
     for round in 0..3 {
         for (i, &card) in ids.iter().enumerate().take(cards * 3 / 4) {
             let now = T0 + DAY + round as i64 * 2 * DAY + i as i64 * 1000;
-            review_card(&mut col, &mut engine, SchedulingMode::RwkvInstant, card, Rating::ALL[(i + round) % 4], now, 2500, &config)
+            review_card(&mut col, &mut engine, card, Rating::ALL[(i + round) % 4], now, 2500, &config)
                 .unwrap_or_else(|e| panic!("{e}"));
         }
     }
@@ -194,7 +194,7 @@ fn resident_states_follow_changing_batches() {
         // Answer a few cards: their card/note states and the shared deck, preset and user
         // states are replaced by new allocations.
         for (i, &card) in ids.iter().enumerate().filter(|(i, _)| (i + round) % 3 == 0) {
-            review_card(&mut col, &mut engine, SchedulingMode::RwkvInstant, card, Rating::ALL[(i + round) % 4], now, 2500, &config)
+            review_card(&mut col, &mut engine, card, Rating::ALL[(i + round) % 4], now, 2500, &config)
                 .unwrap_or_else(|e| panic!("{e}"));
             now += 60_000;
         }

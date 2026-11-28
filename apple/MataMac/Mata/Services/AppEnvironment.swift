@@ -9,8 +9,8 @@ struct AppEnvironment: Sendable {
     var modelsDirectory: URL?
     /// Synthetic deck to import at launch (UI tests only).
     var seedPackage: Data?
-    /// UI tests pin FSRS so they do not depend on bundled weights, and run without
-    /// AnkiConnect/sync so they never touch port 8765 or the user's Keychain.
+    /// UI tests run without AnkiConnect/sync so they never touch port 8765 or the user's
+    /// Keychain.
     var isUITest: Bool
     /// Whether settings and the sync host key follow the user through iCloud.
     var sharing: SharingScope
@@ -73,14 +73,7 @@ enum UITestLaunch {
     static let seedPackage = "MATA_UI_TEST_SEED_APKG"
 }
 
-/// The anki-rwkv bundle each RWKV mode loads. SM98 is anki-rwkv's instant-only default;
-/// SM92 carries the forgetting-curve head Curve mode needs.
+/// The anki-rwkv bundle RWKV-Instant runs on: SM98, anki-rwkv's instant-only export.
 enum ModelCatalog {
-    static func modelName(for mode: SchedulingMode) -> String? {
-        switch mode {
-        case .rwkvInstant: "sm98"
-        case .rwkvCurve: "sm92"
-        case .fsrs: nil
-        }
-    }
+    static let instantModel = "sm98"
 }

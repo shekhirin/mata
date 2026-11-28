@@ -1,7 +1,7 @@
 //! Review session: study queue, interval preview, answering and LIFO undo.
 
 use crate::error::{FfiResult, MataFfiError};
-use crate::scheduling::{self, QueueCounts, QueuedCard, Rating, SchedulerKind};
+use crate::scheduling::{self, QueueCounts, QueuedCard, Rating};
 use crate::types::{CardInfo, CardQueue, RenderedCard};
 use crate::worker::Worker;
 
@@ -60,39 +60,30 @@ fn queue_of(raw: i64) -> FfiResult<CardQueue> {
     })
 }
 
-/// Study session over one deck tree with a fixed scheduler.
+/// Study session over one deck tree.
 #[derive(uniffi::Object)]
 pub struct ReviewSession {
     worker: Worker,
     deck_id: i64,
-    kind: SchedulerKind,
 }
 
 impl ReviewSession {
-    pub(crate) fn new(worker: Worker, deck_id: i64, kind: SchedulerKind) -> Self {
-        Self {
-            worker,
-            deck_id,
-            kind,
-        }
+    pub(crate) fn new(worker: Worker, deck_id: i64) -> Self {
+        Self { worker, deck_id }
     }
 }
 
 #[uniffi::export]
 impl ReviewSession {
-    pub fn scheduler(&self) -> SchedulerKind {
-        self.kind
-    }
-
     /// Today's queue in study order, after deck-options daily limits: due learning cards,
-    /// then reviews (weakest predicted recall first under RWKV-Instant, calendar-due
-    /// otherwise), then new cards. At most `limit` entries.
+    /// then reviews (weakest predicted recall first; calendar-due until
+    /// `prepare_scheduler` finishes), then new cards. At most `limit` entries.
     pub async fn queue(&self, limit: u32) -> FfiResult<Vec<QueuedCard>> {
-        let (deck_id, kind) = (self.deck_id, self.kind);
+        let deck_id = self.deck_id;
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                let mut queue = scheduling::build_queue(state, deck_id, kind, true, now)?;
+                let mut queue = scheduling::build_queue(state, deck_id, now)?;
                 queue.truncate(limit as usize);
                 Ok(queue)
             })
@@ -100,13 +91,13 @@ impl ReviewSession {
     }
 
     /// What is left of today's queue, by kind: the whole of [`Self::queue`], counted.
-    /// Under RWKV-Instant every answer re-ranks, so reviews can change by more than one.
+    /// Every answer re-ranks, so reviews can change by more than one.
     pub async fn counts(&self) -> FfiResult<QueueCounts> {
-        let (deck_id, kind) = (self.deck_id, self.kind);
+        let deck_id = self.deck_id;
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                QueueCounts::of(&scheduling::build_queue(state, deck_id, kind, true, now)?)
+                QueueCounts::of(&scheduling::build_queue(state, deck_id, now)?)
             })
             .await
     }
@@ -114,11 +105,11 @@ impl ReviewSession {
     /// The first card of [`Self::queue`] with its render, interval preview and the counts
     /// of the whole queue; `None` when the session is done.
     pub async fn next_card(&self) -> FfiResult<Option<NextCard>> {
-        let (deck_id, kind) = (self.deck_id, self.kind);
+        let deck_id = self.deck_id;
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                let queue = scheduling::build_queue(state, deck_id, kind, true, now)?;
+                let queue = scheduling::build_queue(state, deck_id, now)?;
                 let counts = QueueCounts::of(&queue)?;
                 let Some(queued) = queue.into_iter().next() else {
                     return Ok(None);
@@ -127,8 +118,7 @@ impl ReviewSession {
                     .col
                     .get_card(queued.card_id)?
                     .ok_or_else(|| MataFfiError::not_found(format!("card {}", queued.card_id)))?;
-                // As `preview`: the answer time is unknown before answering.
-                let plans = scheduling::plan_answers(state, kind, &record, now, 0)?;
+                let plans = scheduling::plan_answers(state, &record, now)?;
                 let rendered = crate::collection::render_card(state, queued.card_id)?;
                 Ok(Some(NextCard {
                     queued,
@@ -147,7 +137,6 @@ impl ReviewSession {
     }
 
     pub async fn preview(&self, card_id: i64) -> FfiResult<IntervalPreview> {
-        let kind = self.kind;
         self.worker
             .call(move |state| {
                 let card = state
@@ -155,9 +144,7 @@ impl ReviewSession {
                     .get_card(card_id)?
                     .ok_or_else(|| MataFfiError::not_found(format!("card {card_id}")))?;
                 let now = state.clock.now_epoch_ms();
-                // The answer time is unknown before answering; 0 matches how the reference
-                // previews intervals before the user responds.
-                let plans = scheduling::plan_answers(state, kind, &card, now, 0)?;
+                let plans = scheduling::plan_answers(state, &card, now)?;
                 Ok(IntervalPreview {
                     again_secs: plans[0].interval_secs,
                     hard_secs: plans[1].interval_secs,
@@ -175,13 +162,11 @@ impl ReviewSession {
         rating: Rating,
         answer_time_ms: u32,
     ) -> FfiResult<ReviewResult> {
-        let kind = self.kind;
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
                 let (planned, revlog_id) = scheduling::answer(
                     state,
-                    kind,
                     card_id,
                     rating,
                     now,

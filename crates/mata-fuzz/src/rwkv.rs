@@ -11,7 +11,7 @@ use mata_metal::{METAL_CPU_TOLERANCE, MetalBackend, max_abs_diff};
 use mata_scheduler::synthetic::{SyntheticBundle, synthetic_bundle};
 use mata_scheduler::{
     ComputeBackend, CpuBackend, ModelBundle, ModuleState, PROB_CLAMP, QueryOutput, QueryRow,
-    Rating, RwkvEngine, SchedTiming, SchedulerConfig, SchedulingMode, SrsModel, StreamStates,
+    Rating, RwkvEngine, SchedTiming, SchedulerConfig, SrsModel, StreamStates,
     WeightPrecision, canonical_history, query_card, rank_instant, review_card,
 };
 use serde_json::Value;
@@ -94,7 +94,6 @@ fn studied_collection(
         review_card(
             &mut col,
             &mut engine,
-            SchedulingMode::RwkvInstant,
             card,
             rating,
             now,

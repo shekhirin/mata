@@ -1,17 +1,16 @@
 import Foundation
 import MataUI
 
-/// User preferences persisted in `UserDefaults`. Theme, scheduler and answer buttons are
+/// User preferences persisted in `UserDefaults`. Theme and answer buttons are
 /// mirrored to the user's other devices by `SharedSettings`; the sync account and its host
 /// key live there and in `KeychainStore`.
 @MainActor
 @Observable
 final class Preferences {
-    /// Also where `SharedSettings` mirrors theme, scheduler and answer buttons.
+    /// Also where `SharedSettings` mirrors theme and answer buttons.
     let defaults: UserDefaults
 
     var theme: Appearance { didSet { defaults.set(theme.rawValue, forKey: Key.theme) } }
-    var scheduler: SchedulingMode { didSet { defaults.set(scheduler.rawValue, forKey: Key.scheduler) } }
     var answerButtons: AnswerButtons { didSet { defaults.set(answerButtons.rawValue, forKey: Key.answerButtons) } }
     var syncMedia: Bool { didSet { defaults.set(syncMedia, forKey: Key.syncMedia) } }
     var ankiConnectEnabled: Bool { didSet { defaults.set(ankiConnectEnabled, forKey: Key.ankiConnectEnabled) } }
@@ -23,7 +22,6 @@ final class Preferences {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         theme = defaults.string(forKey: Key.theme).flatMap(Appearance.init(rawValue:)) ?? .system
-        scheduler = defaults.string(forKey: Key.scheduler).flatMap(SchedulingMode.init(rawValue:)) ?? .rwkvInstant
         answerButtons = defaults.string(forKey: Key.answerButtons).flatMap(AnswerButtons.init(rawValue:)) ?? .two
         syncMedia = defaults.object(forKey: Key.syncMedia) as? Bool ?? true
         ankiConnectEnabled = defaults.object(forKey: Key.ankiConnectEnabled) as? Bool ?? true
@@ -34,11 +32,9 @@ final class Preferences {
     /// Re-reads what `SharedSettings` adopted from another device into `defaults`.
     func reloadShared() {
         let theme = defaults.string(forKey: Key.theme).flatMap(Appearance.init(rawValue:)) ?? .system
-        let scheduler = defaults.string(forKey: Key.scheduler).flatMap(SchedulingMode.init(rawValue:)) ?? .rwkvInstant
         let answerButtons = defaults.string(forKey: Key.answerButtons).flatMap(AnswerButtons.init(rawValue:)) ?? .two
         // Assign only changes: each write re-publishes through the mirror.
         if theme != self.theme { self.theme = theme }
-        if scheduler != self.scheduler { self.scheduler = scheduler }
         if answerButtons != self.answerButtons { self.answerButtons = answerButtons }
     }
 
@@ -58,7 +54,6 @@ final class Preferences {
 
     private enum Key {
         static let theme = "theme"
-        static let scheduler = "scheduler"
         static let answerButtons = "answerButtons"
         static let syncMedia = "sync.media"
         static let ankiConnectEnabled = "ankiConnect.enabled"

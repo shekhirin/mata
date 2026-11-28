@@ -17,10 +17,10 @@ xcodebuild -scheme Mata -destination 'platform=macOS' build
 xcodebuild -scheme Mata -destination 'platform=macOS' test
 ```
 
-A build phase copies the RWKV models (SM98 for RWKV-Instant, SM92 for RWKV-Curve) into
-the app with `scripts/bundle-rwkv-model.sh`, from `MATA_RWKV_REFERENCE_DIR` (default
-`~/projects/oss/anki-rwkv`). Without them a Debug build runs FSRS-5, and Settings
-says so; Release builds fail (`MATA_REQUIRE_RWKV_MODELS=1`).
+A build phase copies the RWKV-Instant model (SM98) into the app with
+`scripts/bundle-rwkv-model.sh`, from `MATA_RWKV_REFERENCE_DIR` (default
+`~/projects/oss/anki-rwkv`). Mata has no scheduler without it, so the build fails when
+the checkout is missing.
 
 Debug builds are signed ad hoc; Release (archive) builds sign for the Mac App Store and
 ship through TestFlight with the iOS app (same bundle ID `com.shekhirin.mata`) — see

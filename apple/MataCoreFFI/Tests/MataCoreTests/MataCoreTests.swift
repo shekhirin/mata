@@ -10,6 +10,12 @@ private func temporaryDirectory() throws -> URL {
     return url
 }
 
+/// The synthetic model `scripts/build-xcframework.sh` writes: Mata schedules only with one.
+let testModel = URL(filePath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent()
+    .appending(path: "output/ffi/test-model", directoryHint: .isDirectory)
+
 private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64 {
     let basic = try await collection.notetypes().first { $0.name == "Basic" }
     return try #require(basic).id
@@ -26,6 +32,7 @@ private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
     let collection = try MataCollection.open(directory: dir)
+    _ = try await collection.loadModel(bundleDir: testModel.path(percentEncoded: false), precision: .f32)
 
     let deck = try await collection.createDeck(name: "Japanese::Vocab")
     let note = try await collection.addNote(input: NewNoteInput(
@@ -42,7 +49,7 @@ private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64
     #expect(rendered.answerHtml.contains("to eat"))
     #expect(rendered.fields.map(\.name) == ["Front", "Back"])
 
-    let session = try await collection.reviewSession(deckId: deck, scheduler: .fsrs)
+    let session = try await collection.reviewSession(deckId: deck)
     let queue = try await session.queue(limit: 10)
     #expect(queue.map(\.cardId) == [cardId])
     #expect(queue.first?.kind == .new)
@@ -57,7 +64,6 @@ private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64
 
     let easy = try await session.answer(cardId: cardId, rating: .easy, answerTimeMs: 1_000)
     #expect(easy.queue == .review)
-    #expect(try await session.queue(limit: 10).isEmpty)
 
     let undo = try await session.undo()
     #expect(undo.removedRevlogId == easy.revlogId)
@@ -69,7 +75,7 @@ private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64
     defer { try? FileManager.default.removeItem(at: dir) }
     let collection = try MataCollection.open(directory: dir)
     await #expect {
-        _ = try await collection.reviewSession(deckId: 1, scheduler: .rwkvInstant)
+        _ = try await collection.reviewSession(deckId: 1)
     } throws: { error in
         if case MataFfiError.InvalidInput = error { return true }
         return false

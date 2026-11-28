@@ -941,7 +941,7 @@ def test_t4_06_server_crash_mid_sync_abort_restart_recovery(ctx: E2EContext) -> 
     tier=4,
     feature="R2.5",
     features=("R1.2", "R1.5", "R1.10", "R2.4", "R2.5", "R2.6"),
-    desc="Scheduler Mode Switching (RWKV-Instant <-> RWKV-Curve <-> FSRS-5) + .colpkg Export",
+    desc="RWKV-Instant ranking, RWKV answers and externally committed FSRS answers (as from Anki) + .colpkg Export",
 )
 def test_t4_07_scheduler_mode_switching_and_colpkg_export(ctx: E2EContext) -> None:
     weights_path = _resolve_rwkv_weights(ctx, "F32")
@@ -1014,10 +1014,10 @@ def test_t4_07_scheduler_mode_switching_and_colpkg_export(ctx: E2EContext) -> No
                 },
             )
 
-    # Days 5..9: RWKV-Curve (target_retention=0.90)
+    # Days 5..9: RWKV-Instant answers (target_retention=0.90)
     for idx, cid in enumerate(card_ids[:20]):
         _sched(
-            "sched-curve-schedule",
+            "sched-review",
             {
                 "anki_db_path": str(anki_db),
                 "sidecar_db_path": str(sidecar_db),

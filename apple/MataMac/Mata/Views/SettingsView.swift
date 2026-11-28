@@ -23,24 +23,13 @@ struct GeneralSettings: View {
             Picker("Theme", selection: $preferences.theme) {
                 ForEach(Appearance.allCases) { Text($0.rawValue.capitalized).tag($0) }
             }
-            Picker("Scheduler", selection: schedulerBinding) {
-                Text("RWKV-Instant (recommended)").tag(SchedulingMode.rwkvInstant)
-                Text("RWKV-Curve (calendar)").tag(SchedulingMode.rwkvCurve)
-                Text("FSRS-5").tag(SchedulingMode.fsrs)
-            }
+            LabeledContent("Scheduler", value: "RWKV-Instant")
             LabeledContent("Model", value: model.modelStatus)
             Picker("Answer buttons", selection: $preferences.answerButtons) {
                 ForEach(AnswerButtons.allCases, id: \.self) { Text($0.label).tag($0) }
             }
         }
         .formStyle(.grouped)
-    }
-
-    private var schedulerBinding: Binding<SchedulingMode> {
-        Binding(
-            get: { model.preferences.scheduler },
-            set: { mode in Task { await model.setScheduler(mode) } }
-        )
     }
 }
 
