@@ -105,8 +105,6 @@ fn bundle_validation_errors_are_typed() {
     assert_eq!(load(reformat.as_bytes(), &b.manifest_json, &b.weights_f32), Some(BundleErrorKind::UnsupportedFormat));
     let version = String::from_utf8_lossy(&b.architecture_json).replace("\"spec_version\": 1", "\"spec_version\": 2");
     assert_eq!(load(version.as_bytes(), &b.manifest_json, &b.weights_f32), Some(BundleErrorKind::UnsupportedSpecVersion));
-    let curve = String::from_utf8_lossy(&b.architecture_json).replace("power_mixture", "softmax_mixture");
-    assert_eq!(load(curve.as_bytes(), &b.manifest_json, &b.weights_f32), Some(BundleErrorKind::UnsupportedArchitecture));
     assert_eq!(load(b"{", &b.manifest_json, &b.weights_f32), Some(BundleErrorKind::Malformed));
     assert_eq!(load(&b.architecture_json, &b.manifest_json, b"T24!"), Some(BundleErrorKind::WeightLayout));
     // Only SM98's layout is accepted: a Tiny-style single card layer is an architecture

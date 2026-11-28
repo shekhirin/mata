@@ -29,8 +29,6 @@ const REFERENCE_PACKAGES: [&str; 1] = ["sm98"];
 /// complete vector files run in `cargo test` (mata-scheduler `reference_parity`); the
 /// replay keeps a fixed prefix so the gate stays fast at opt-level 0.
 const REFERENCE_ROWS_PER_MODEL: usize = 250;
-/// Curve probe points for parity: a minute, a day, a month.
-const PROBE_SECONDS: [f32; 3] = [60.0, 86_400.0, 2_592_000.0];
 const SYNTH_NOTES: usize = 16;
 const SYNTH_REVIEWS: usize = 48;
 const BUNDLE_MUTATIONS_PER_FILE: u64 = 32;
@@ -165,7 +163,7 @@ fn metal_vs_cpu(
         return Ok(None);
     };
     let gpu = guard("metal score", || metal.score(rows))?.map_err(e("metal score"))?;
-    let diff = max_abs_diff(cpu, &gpu, &PROBE_SECONDS);
+    let diff = max_abs_diff(cpu, &gpu);
     if diff.is_nan() || diff > METAL_CPU_TOLERANCE {
         return Err(format!(
             "Metal vs CPU max |diff| {diff:e} > {METAL_CPU_TOLERANCE:e}"
@@ -355,7 +353,6 @@ fn replay_user(
             card_id: index as i64,
             features: features.clone(),
             states: refs.map(|s| s.cloned().map(std::sync::Arc::new)),
-            curve: None,
             elapsed_days: None,
             elapsed_seconds: None,
         });
@@ -364,15 +361,13 @@ fn replay_user(
             card_id: index as i64,
             retrievability: heads.retrievability.clamp(PROB_CLAMP, 1.0 - PROB_CLAMP),
             button_probabilities: heads.button_probabilities,
-            curve: heads.curve.clone(),
         });
-        let elapsed = row["elapsed"].as_f64().unwrap_or(0.0) as f32;
         let mut actual = vec![heads.retrievability.clamp(1e-5, 1.0 - 1e-5)];
         actual.extend(heads.button_probabilities);
-        actual.push(heads.curve.predict(elapsed));
-        actual.extend(sweep.iter().map(|&t| heads.curve.predict(t)));
+        // Reference rows continue with the curve head (at `elapsed`, then the sweep), which
+        // Mata does not run.
         let expected = floats(&row[if slot == 0 { "fp32" } else { "int8" }]);
-        if actual.len() != expected.len() {
+        if expected.len() != actual.len() + 1 + sweep.len() {
             return Err(format!(
                 "{what}: row {index} has {} outputs, reference {}",
                 actual.len(),

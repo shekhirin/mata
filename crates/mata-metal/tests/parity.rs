@@ -14,7 +14,6 @@ use mata_scheduler::{
 
 const T0: i64 = 1_700_000_000_000;
 const DAY: i64 = 86_400_000;
-const PROBES: [f32; 6] = [60.0, 3600.0, 86_400.0, 604_800.0, 2_592_000.0, 31_536_000.0];
 
 fn from_files(b: &mata_scheduler::synthetic::SyntheticBundle, precision: WeightPrecision) -> ModelBundle {
     let w = match precision {
@@ -77,7 +76,7 @@ fn parity(bundle: &ModelBundle, rows: &[QueryRow]) -> f32 {
     let metal = MetalBackend::new(bundle).unwrap_or_else(|e| panic!("Metal unavailable: {e}"));
     let a = cpu.score(rows).unwrap_or_else(|e| panic!("{e}"));
     let b = metal.score(rows).unwrap_or_else(|e| panic!("{e}"));
-    let diff = max_abs_diff(&a, &b, &PROBES);
+    let diff = max_abs_diff(&a, &b);
     assert!(diff <= METAL_CPU_TOLERANCE, "Metal vs CPU {diff}");
     // Repeated dispatches are bit-identical.
     let again = metal.score(rows).unwrap_or_else(|e| panic!("{e}"));
@@ -184,7 +183,7 @@ fn resident_states_follow_changing_batches() {
             .collect();
         let a = cpu.score(&rows).unwrap_or_else(|e| panic!("{e}"));
         let b = metal.score(&rows).unwrap_or_else(|e| panic!("{e}"));
-        let diff = max_abs_diff(&a, &b, &PROBES);
+        let diff = max_abs_diff(&a, &b);
         assert!(diff <= METAL_CPU_TOLERANCE, "Metal vs CPU {diff} at {now}");
     };
     let mut now = T0 + DAY;

@@ -19,7 +19,6 @@ struct Row {
     features: Vec<f32>,
     ids: [i64; 5],
     skip: bool,
-    elapsed: f32,
     fp32: Vec<f32>,
     int8: Vec<f32>,
 }
@@ -82,10 +81,10 @@ fn check(package: &str) -> Option<[f32; 2]> {
                 let heads = model.review(&row.features, refs).unwrap_or_else(|e| panic!("{e}"));
                 let mut actual = vec![heads.retrievability.clamp(1e-5, 1.0 - 1e-5)];
                 actual.extend(heads.button_probabilities);
-                actual.push(heads.curve.predict(row.elapsed));
-                actual.extend(user.sweep.iter().map(|&t| heads.curve.predict(t)));
+                // Reference rows continue with the curve head (at `elapsed`, then the sweep),
+                // which Mata does not run.
                 let expected = if slot == 0 { &row.fp32 } else { &row.int8 };
-                assert_eq!(actual.len(), expected.len(), "{package} output count");
+                assert_eq!(expected.len(), actual.len() + 1 + user.sweep.len(), "{package} output count");
                 for (head, (&a, &b)) in actual.iter().zip(expected).enumerate() {
                     let err = (a - b).abs();
                     maxima[slot] = maxima[slot].max(err);

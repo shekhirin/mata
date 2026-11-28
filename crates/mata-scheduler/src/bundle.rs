@@ -3,7 +3,7 @@
 //!
 //! Mata runs exactly one model: upstream's Small Instant-Only release (SM98), so it accepts
 //! only that architecture (`format = "anki-rwkv small-model export"`, `spec_version = 1`,
-//! `d_model = 64`, power-mixture curve head, [`MODULE_LAYERS`] layers per stream). Other
+//! `d_model = 64`, [`MODULE_LAYERS`] layers per stream). Other
 //! layouts (the Tiny family's single card layer, the big "fork" models) are rejected as
 //! unsupported rather than carried as untested paths.
 
@@ -27,7 +27,6 @@ pub(crate) const HEADS: usize = 4;
 pub(crate) const HEAD_SIZE: usize = 16;
 pub(crate) const HEAD_DIM: usize = 128;
 pub(crate) const CARD_FEATURES: usize = 92;
-pub(crate) const NUM_CURVES: usize = 3;
 pub(crate) const STREAMS: [&str; 5] = ["card_id", "deck_id", "note_id", "preset_id", "user_id"];
 /// Layers per stream (in [`STREAMS`] order) of the Small release model, SM98.
 pub const MODULE_LAYERS: [usize; 5] = [2, 4, 1, 3, 3];
@@ -127,8 +126,6 @@ pub struct ArchitectureSpec {
     pub card_features: usize,
     pub features_fc_dim: usize,
     pub head_fc_dim: usize,
-    pub curve_head: String,
-    pub num_curves: usize,
     pub zero_features: Vec<usize>,
     pub layer_schedule: String,
     pub layer_steps: Vec<(usize, usize)>,
@@ -212,12 +209,6 @@ impl ArchitectureSpec {
                 detail,
             ))
         };
-        if self.curve_head != "power_mixture" || self.num_curves != NUM_CURVES {
-            return unsupported(format!(
-                "curve head {:?} with {} curves (Mata implements power_mixture with {NUM_CURVES})",
-                self.curve_head, self.num_curves
-            ));
-        }
         if self.d_model != D_MODEL
             || self.card_features != CARD_FEATURES
             || self.features_fc_dim != HEAD_DIM

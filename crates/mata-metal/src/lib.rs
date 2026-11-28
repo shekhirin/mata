@@ -24,13 +24,9 @@ pub use stub::MetalBackend;
 /// last bits; measured differences on the release models are below 5e-7.
 pub const METAL_CPU_TOLERANCE: f32 = 1e-5;
 
-/// Largest absolute difference between two output sets over R, button probabilities and the
-/// curve evaluated at `probe_seconds` (parity check helper).
-pub fn max_abs_diff(
-    a: &[mata_scheduler::QueryOutput],
-    b: &[mata_scheduler::QueryOutput],
-    probe_seconds: &[f32],
-) -> f32 {
+/// Largest absolute difference between two output sets over R and the button probabilities
+/// (parity check helper).
+pub fn max_abs_diff(a: &[mata_scheduler::QueryOutput], b: &[mata_scheduler::QueryOutput]) -> f32 {
     assert_eq!(a.len(), b.len());
     let mut max = 0.0_f32;
     for (x, y) in a.iter().zip(b) {
@@ -38,9 +34,6 @@ pub fn max_abs_diff(
         max = max.max((x.retrievability - y.retrievability).abs());
         for (p, q) in x.button_probabilities.iter().zip(&y.button_probabilities) {
             max = max.max((p - q).abs());
-        }
-        for &t in probe_seconds {
-            max = max.max((x.curve.predict(t) - y.curve.predict(t)).abs());
         }
     }
     max

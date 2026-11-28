@@ -1,7 +1,7 @@
 // Query forward pass of the anki-rwkv small model, one thread per card.
 //
 // Mirrors mata-scheduler's CPU path (model.rs): feature MLP, the interleaved RWKV-7 layer
-// schedule over five streams, prehead norm, power-mixture curve head and 4-button head.
+// schedule over five streams, prehead norm and the 4-button head.
 // Queries never persist state, so each recurrence row of S' is formed and dotted with r on
 // the fly. Compiled with fast math off; transcendental functions use metal::precise.
 #include <metal_stdlib>
@@ -12,10 +12,9 @@ constant uint HEADS = 4;
 constant uint HS = 16;
 constant uint HD = 128;
 constant uint NF = 92;
-constant uint CURVES = 3;
 constant uint ABSENT = 0xffffffffu;
 constant uint LAYER_STATE = 64 + 1024 + 64;
-constant uint OUT_STRIDE = 16;
+constant uint OUT_STRIDE = 5;
 
 struct Params {
     uint cards;
@@ -31,8 +30,6 @@ struct Params {
 // Global offsets (FlatModel::GLOBAL_TENSORS order).
 enum {
     G_F0_W, G_F0_B, G_FN_W, G_FN_B, G_F3_W, G_F3_B, G_PRE_W, G_PRE_B,
-    G_HW0_W, G_HW0_B, G_HWN_W, G_HWN_B, G_HW4_W, G_HW4_B,
-    G_PW_W, G_PW_B, G_PS_W, G_PS_B, G_PD_W, G_PD_B,
     G_HP0_W, G_HP0_B, G_PL_W, G_PL_B
 };
 
@@ -255,22 +252,6 @@ kernel void rwkv_query(
 
     // Heads.
     norm(w, g[G_PRE_W], g[G_PRE_B], x, xn, D, 1, 1e-5f);
-    linear(w, g[G_HW0_W], g[G_HW0_B], xn, D, tmp, D);
-    for (uint c = 0; c < D; c++) tmp[c] = max(tmp[c], 0.0f);
-    norm(w, g[G_HWN_W], g[G_HWN_B], tmp, y, D, 1, 1e-5f);
-    linear(w, g[G_HW4_W], g[G_HW4_B], y, D, h1, HD);
-    float cw[CURVES], cs[CURVES], cd[CURVES];
-    linear(w, g[G_PW_W], g[G_PW_B], h1, HD, cw, CURVES);
-    linear(w, g[G_PS_W], g[G_PS_B], h1, HD, cs, CURVES);
-    linear(w, g[G_PD_W], g[G_PD_B], h1, HD, cd, CURVES);
-    float m = max(cw[0], max(cw[1], cw[2]));
-    float sum = 0.0f;
-    for (uint i = 0; i < CURVES; i++) {
-        cw[i] = precise::exp(cw[i] - m);
-        sum += cw[i];
-    }
-    for (uint i = 0; i < CURVES; i++) cw[i] /= sum;
-
     linear(w, g[G_HP0_W], g[G_HP0_B], xn, D, h2, HD);
     for (uint i = 0; i < HD; i++) h2[i] = max(h2[i], 0.0f);
     float pl[4];
@@ -284,9 +265,4 @@ kernel void rwkv_query(
     device float *o = out + card * OUT_STRIDE;
     o[0] = 1.0f - pl[0] / ps;
     for (uint i = 0; i < 4; i++) o[1 + i] = pl[i] / ps;
-    for (uint i = 0; i < CURVES; i++) {
-        o[5 + i] = cw[i];
-        o[8 + i] = cs[i];
-        o[11 + i] = cd[i];
-    }
 }

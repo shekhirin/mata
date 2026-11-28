@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use mata_scheduler::{
     ComputeBackend, MataError, MataResult, ModelBundle, ModuleState, PROB_CLAMP,
-    QueryOutput, QueryRow, ReviewCurve, SrsModel, validate_rows,
+    QueryOutput, QueryRow, SrsModel, validate_rows,
 };
 
 use crate::ffi::{Context, ERR_BUFFER_TOO_LARGE, ERR_NO_DEVICE, Params};
@@ -12,8 +12,8 @@ use crate::ffi::{Context, ERR_BUFFER_TOO_LARGE, ERR_NO_DEVICE, Params};
 const SHADER_SOURCE: &str = include_str!("rwkv.metal");
 const FEATURES: usize = 92;
 const D_MODEL: usize = 64;
-/// Floats written per card: R, four button probabilities, 3 weights, 3 scales, 3 decays.
-pub(crate) const OUT_STRIDE: usize = 16;
+/// Floats written per card: R and the four button probabilities.
+pub(crate) const OUT_STRIDE: usize = 5;
 const ABSENT: u32 = u32::MAX;
 
 pub struct MetalBackend {
@@ -250,11 +250,6 @@ impl ComputeBackend for MetalBackend {
                 card_id: row.card_id,
                 retrievability: o[0].clamp(PROB_CLAMP, 1.0 - PROB_CLAMP),
                 button_probabilities: [o[1], o[2], o[3], o[4]],
-                curve: ReviewCurve {
-                    weights: [o[5], o[6], o[7]],
-                    scales: [o[8], o[9], o[10]],
-                    decays: [o[11], o[12], o[13]],
-                },
             })
             .collect())
     }

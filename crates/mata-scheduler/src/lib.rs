@@ -39,7 +39,7 @@ pub use fsrs::{
 pub use history::{HistoryRow, SchedTiming, canonical_history, card_history, review_inputs};
 pub use mata_core::{MataError, MataResult};
 pub use model::{
-    FlatModel, LayerState, ModuleState, ReviewCurve, ReviewHeads, STREAM_CARD, STREAM_DECK,
+    FlatModel, LayerState, ModuleState, ReviewHeads, STREAM_CARD, STREAM_DECK,
     STREAM_NOTE, STREAM_PRESET, STREAM_USER, SrsModel, StreamStates, TimeState,
 };
 pub use schedule::{
@@ -101,7 +101,6 @@ pub struct QueryOutput {
     /// `1 - P(Again)`, clamped like the reference (`prob_clamp`).
     pub retrievability: f32,
     pub button_probabilities: [f32; 4],
-    pub curve: ReviewCurve,
 }
 
 /// Batched query scoring (Metal GPU on Apple targets, the CPU reference elsewhere).
@@ -194,7 +193,6 @@ impl ComputeBackend for CpuBackend {
                     card_id: row.card_id,
                     retrievability: heads.retrievability.clamp(PROB_CLAMP, 1.0 - PROB_CLAMP),
                     button_probabilities: heads.button_probabilities,
-                    curve: heads.curve,
                 })
             })
             .collect()

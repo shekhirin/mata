@@ -2166,7 +2166,6 @@ def test_t2_r2_2_02(ctx: E2EContext) -> None:
     res = _sched("sched-cpu-score", _cold(_bundle(ctx), [100_000.0, 0.0]))
     for s in res["scores"]:
         assert math.isfinite(s["retrievability"]) and 0.0 <= s["retrievability"] <= 1.0
-        assert math.isfinite(s["curve_retrievability"]) and 0.0 <= s["curve_retrievability"] <= 1.0
 
 
 @e2e_case(case_id="T2-R2.2-03", tier=2, feature="R2.2", desc="Corrupt state_blob in mata_state.db is discarded and rebuilt from revlog")

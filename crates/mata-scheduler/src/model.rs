@@ -1,12 +1,13 @@
 //! The `anki-rwkv` small-model forward pass: a feature MLP, five recurrent RWKV-7 streams
 //! (card, deck, note, preset, user) run in the bundle's interleaved layer schedule, and the
-//! power-mixture curve head plus the 4-button (instant) head.
+//! 4-button (instant) head. SM98's manifest marks its curve head untrained ("never use
+//! p_curve, intervals or S90 from this model"), so Mata neither loads nor runs it.
 
 use mata_core::{MataError, MataResult};
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{
-    ArchitectureSpec, CARD_FEATURES, D_MODEL, HEAD_DIM, HEAD_SIZE, HEADS, ModelBundle, NUM_CURVES,
+    ArchitectureSpec, CARD_FEATURES, D_MODEL, HEAD_DIM, HEAD_SIZE, HEADS, ModelBundle,
 };
 use crate::math::{
     Linear, Norm, dot, lerp, normalize_heads_in_place, relu_in_place, sigmoid_in_place,
@@ -121,41 +122,12 @@ fn take_flag(rest: &mut &[u8]) -> Option<bool> {
     }
 }
 
-/// The power-mixture forgetting curve produced by one review.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReviewCurve {
-    pub weights: [f32; NUM_CURVES],
-    pub scales: [f32; NUM_CURVES],
-    pub decays: [f32; NUM_CURVES],
-}
-
-impl ReviewCurve {
-    /// Recall probability `elapsed_seconds` after the review.
-    pub fn predict(&self, elapsed_seconds: f32) -> f32 {
-        let elapsed_seconds = elapsed_seconds.max(1.0);
-        let raw: f32 = self
-            .weights
-            .iter()
-            .zip(&self.scales)
-            .zip(&self.decays)
-            .map(|((&w, &s), &d)| {
-                w * (-d.clamp(-25.0, 25.0).exp()
-                    * (elapsed_seconds / (1e-7 + s.clamp(-25.0, 25.0).exp())).ln_1p())
-                .exp()
-            })
-            .sum();
-        let raw = 1e-5 + (1.0 - 2e-5) * raw;
-        crate::math::sigmoid((raw / (1.0 - raw)).ln() + 1e-5)
-    }
-}
-
 /// Outputs of one forward step.
 #[derive(Debug, Clone)]
 pub struct ReviewHeads {
     /// `1 - P(Again)` from the 4-button head (RWKV-Instant), unclamped.
     pub retrievability: f32,
     pub button_probabilities: [f32; 4],
-    pub curve: ReviewCurve,
     /// Next state of each stream, indexed by `STREAM_*`.
     pub next_state: [ModuleState; 5],
 }
@@ -209,18 +181,6 @@ fn linear(
         None
     };
     Ok(Linear::from_row_major(input, output, weight, bias))
-}
-
-fn named_linear(
-    weights: &WeightMap,
-    weight: &str,
-    bias: &str,
-    input: usize,
-    output: usize,
-) -> MataResult<Linear> {
-    let w = &weights.tensor(weight, &[output, input])?.values;
-    let b = weights.tensor(bias, &[output])?.values.clone();
-    Ok(Linear::from_row_major(input, output, w, Some(b)))
 }
 
 fn norm(weights: &WeightMap, name: &str, dim: usize, groups: usize, eps: f32) -> MataResult<Norm> {
@@ -482,10 +442,6 @@ pub struct SrsModel {
     features_3: Linear,
     modules: [Vec<Layer>; 5],
     prehead_norm: Norm,
-    head_w_0: Linear,
-    head_w_norm: Norm,
-    head_w_4: Linear,
-    power_heads: [Linear; 3],
     head_p_0: Linear,
     p_linear: Linear,
 }
@@ -524,14 +480,6 @@ impl SrsModel {
             features_3: linear(w, "features2card.3", HEAD_DIM, D_MODEL, true)?,
             modules,
             prehead_norm: norm(w, "prehead_norm", D_MODEL, 1, 1e-5)?,
-            head_w_0: linear(w, "head_w.0", D_MODEL, D_MODEL, true)?,
-            head_w_norm: norm(w, "head_w.2", D_MODEL, 1, 1e-5)?,
-            head_w_4: linear(w, "head_w.4", D_MODEL, HEAD_DIM, true)?,
-            power_heads: [
-                named_linear(w, "gru_w_weight", "gru_w_bias", HEAD_DIM, NUM_CURVES)?,
-                named_linear(w, "gru_s_weight", "gru_s_bias", HEAD_DIM, NUM_CURVES)?,
-                named_linear(w, "gru_d_weight", "gru_d_bias", HEAD_DIM, NUM_CURVES)?,
-            ],
             head_p_0: linear(w, "head_p.0", D_MODEL, HEAD_DIM, true)?,
             p_linear: linear(w, "p_linear", HEAD_DIM, 4, true)?,
             spec,
@@ -615,28 +563,12 @@ impl SrsModel {
         }
 
         let x = self.prehead_norm.apply(&x);
-        let curve = self.curve_head(&x);
         let button_probabilities = self.button_head(&x);
         Ok(ReviewHeads {
             retrievability: 1.0 - button_probabilities[0],
             button_probabilities,
-            curve,
             next_state: next.map(|layers| ModuleState { layers }),
         })
-    }
-
-    fn curve_head(&self, x: &[f32]) -> ReviewCurve {
-        let mut h = self.head_w_0.apply(x);
-        relu_in_place(&mut h);
-        let h = self.head_w_norm.apply(&h);
-        let h = self.head_w_4.apply(&h);
-        let [w, s, d] = &self.power_heads;
-        let to3 = |v: Vec<f32>| -> [f32; NUM_CURVES] { std::array::from_fn(|i| v[i]) };
-        ReviewCurve {
-            weights: to3(softmax(&w.apply(&h))),
-            scales: to3(s.apply(&h)),
-            decays: to3(d.apply(&h)),
-        }
     }
 
     fn button_head(&self, x: &[f32]) -> [f32; 4] {
@@ -670,7 +602,7 @@ pub struct FlatModel {
 impl FlatModel {
     pub const ABSENT: u32 = u32::MAX;
 
-    pub const GLOBAL_TENSORS: [&'static str; 24] = [
+    pub const GLOBAL_TENSORS: [&'static str; 12] = [
         "features_0.w",
         "features_0.b",
         "features_norm.w",
@@ -679,18 +611,6 @@ impl FlatModel {
         "features_3.b",
         "prehead_norm.w",
         "prehead_norm.b",
-        "head_w_0.w",
-        "head_w_0.b",
-        "head_w_norm.w",
-        "head_w_norm.b",
-        "head_w_4.w",
-        "head_w_4.b",
-        "power_w.w",
-        "power_w.b",
-        "power_s.w",
-        "power_s.b",
-        "power_d.w",
-        "power_d.b",
         "head_p_0.w",
         "head_p_0.b",
         "p_linear.w",
@@ -737,12 +657,6 @@ impl FlatModel {
         flat.norm(&model.features_norm, &mut global);
         flat.linear(&model.features_3, &mut global);
         flat.norm(&model.prehead_norm, &mut global);
-        flat.linear(&model.head_w_0, &mut global);
-        flat.norm(&model.head_w_norm, &mut global);
-        flat.linear(&model.head_w_4, &mut global);
-        for head in &model.power_heads {
-            flat.linear(head, &mut global);
-        }
         flat.linear(&model.head_p_0, &mut global);
         flat.linear(&model.p_linear, &mut global);
         assert_eq!(global.len(), Self::GLOBAL_TENSORS.len());

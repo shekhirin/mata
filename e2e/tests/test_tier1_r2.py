@@ -278,13 +278,12 @@ def _cold(model: Dict[str, Any], n: int = 10) -> Dict[str, Any]:
     return {**model, "card_ids": list(range(1, n + 1)), "elapsed_days": [float(i) for i in range(1, n + 1)]}
 
 
-@e2e_case("T1-R2.3-01", 1, "R2.3", "CPU forward pass with F32 weights (instant + curve heads)")
+@e2e_case("T1-R2.3-01", 1, "R2.3", "CPU forward pass with F32 weights")
 def test_r2_3_cpu_f32(ctx: E2EContext) -> None:
     res = _call_sched("sched-cpu-score", _cold(_bundle(ctx)))
     assert res["backend"] == "cpu" and len(res["scores"]) == 10
     for s in res["scores"]:
         _assert_prob(s["retrievability"])
-        _assert_prob(s["curve_retrievability"])
         assert abs(sum(s["button_probabilities"]) - 1.0) < 1e-5
 
 
@@ -563,7 +562,7 @@ def test_r2_8_parity_int8(ctx: E2EContext) -> None:
     _parity(_cold(_bundle(ctx, precision="Int8"), 1000))
 
 
-@e2e_case("T1-R2.8-04", 1, "R2.8", "Metal vs CPU parity with recurrent state (instant + curve heads)", requires=("metal",))
+@e2e_case("T1-R2.8-04", 1, "R2.8", "Metal vs CPU parity with recurrent state", requires=("metal",))
 def test_r2_8_parity_with_state(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 60)
     for precision in ("F32", "Int8"):

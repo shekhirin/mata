@@ -23,7 +23,7 @@ use crate::history::{
     HistoryRow, SchedTiming, canonical_history, card_history, empty_history_hash, history_hash_after,
     review_inputs,
 };
-use crate::model::{ModuleState, ReviewCurve, ReviewHeads, STREAM_USER, SrsModel, StreamStates};
+use crate::model::{ModuleState, ReviewHeads, STREAM_USER, SrsModel, StreamStates};
 
 /// `rwkv_states.scope_kind` values written by the engine. Kinds below 16 belong to earlier
 /// Mata state formats and are ignored.
@@ -61,11 +61,10 @@ impl Default for HistoryCursor {
     }
 }
 
-/// Curve predicted by a card's latest answer.
+/// A card's latest answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardMemory {
     pub last_review_id: i64,
-    pub curve: ReviewCurve,
 }
 
 /// What a sync did.
@@ -95,8 +94,6 @@ pub struct QueryRow {
     /// every card that reads them, so a batch costs no copies and backends can dedupe by
     /// identity.
     pub states: [Option<Arc<ModuleState>>; 5],
-    /// Latest answer curve, if the card has history.
-    pub curve: Option<ReviewCurve>,
     pub elapsed_days: Option<i64>,
     pub elapsed_seconds: Option<i64>,
 }
@@ -242,7 +239,6 @@ impl RwkvEngine {
             input.card_id,
             CardMemory {
                 last_review_id: review_id,
-                curve: heads.curve.clone(),
             },
         );
         self.cursor = HistoryCursor {
@@ -513,7 +509,6 @@ impl RwkvEngine {
             card_id: card.card_id,
             features: self.features.features_for(&input),
             states: self.state_handles(&input),
-            curve: self.cards.get(&card.card_id).map(|m| m.curve.clone()),
             elapsed_days: input.elapsed_days,
             elapsed_seconds: input.elapsed_seconds,
         })
@@ -545,7 +540,6 @@ impl RwkvEngine {
                         .map_or(&[][..], Vec::as_slice),
                 );
                 if slot == SLOT_CARD {
-                    let memory = &self.cards[&id];
                     let card = &self.features.cards[&id];
                     blob.i64s(&[
                         card.last_new_cards,
@@ -554,9 +548,6 @@ impl RwkvEngine {
                         card.elapsed_days_cumulative,
                         card.elapsed_seconds_cumulative,
                     ]);
-                    for values in [&memory.curve.weights, &memory.curve.scales, &memory.curve.decays] {
-                        blob.floats(values);
-                    }
                 }
                 let last = self.last_touch[slot][&id];
                 batch.put(&self.record(*kind, id, last, blob.0))?;
@@ -669,14 +660,8 @@ impl RwkvEngine {
                 return Ok(false);
             };
             let (state, encoding, card) = decoded;
-            if let Some((features, curve)) = card {
-                self.cards.insert(
-                    id,
-                    CardMemory {
-                        last_review_id: expected,
-                        curve,
-                    },
-                );
+            if let Some(features) = card {
+                self.cards.insert(id, CardMemory { last_review_id: expected });
                 self.features.cards.insert(id, features);
             }
             self.streams[slot].insert(id, Arc::new(state));
@@ -689,7 +674,7 @@ impl RwkvEngine {
     }
 }
 
-type DecodedEntity = (ModuleState, Vec<f32>, Option<(CardFeatures, ReviewCurve)>);
+type DecodedEntity = (ModuleState, Vec<f32>, Option<CardFeatures>);
 
 impl RwkvEngine {
     /// Decodes an entity record; `None` if it is malformed (treated like a stale record).
@@ -700,21 +685,13 @@ impl RwkvEngine {
             let encoding = r.floats()?;
             let card = if slot == SLOT_CARD {
                 let v = r.i64s(5)?;
-                let curve = ReviewCurve {
-                    weights: r.floats3()?,
-                    scales: r.floats3()?,
-                    decays: r.floats3()?,
-                };
-                Some((
-                    CardFeatures {
-                        last_new_cards: v[0],
-                        last_index: v[1],
-                        first_day_offset: v[2],
-                        elapsed_days_cumulative: v[3],
-                        elapsed_seconds_cumulative: v[4],
-                    },
-                    curve,
-                ))
+                Some(CardFeatures {
+                    last_new_cards: v[0],
+                    last_index: v[1],
+                    first_day_offset: v[2],
+                    elapsed_days_cumulative: v[3],
+                    elapsed_seconds_cumulative: v[4],
+                })
             } else {
                 None
             };
@@ -729,7 +706,8 @@ fn corrupt(what: &str) -> MataError {
     MataError::InvalidInput(format!("RWKV state record: invalid {what}"))
 }
 
-const BLOB_MAGIC: &[u8; 8] = b"MRWKVEN2";
+// EN3 dropped the per-card curve: older records fail the magic check and are replayed.
+const BLOB_MAGIC: &[u8; 8] = b"MRWKVEN3";
 
 struct Blob(Vec<u8>);
 
@@ -798,10 +776,6 @@ impl<'a> BlobReader<'a> {
             return Err(corrupt("float"));
         }
         Ok(values)
-    }
-    fn floats3(&mut self) -> MataResult<[f32; 3]> {
-        let v = self.floats()?;
-        <[f32; 3]>::try_from(v.as_slice()).map_err(|_| corrupt("curve"))
     }
     fn i64s(&mut self, n: usize) -> MataResult<Vec<i64>> {
         let raw = self.raw(n * 8)?;

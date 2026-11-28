@@ -204,7 +204,6 @@ mod enabled {
                     card_id,
                     features: features.features_for(&input),
                     states: Default::default(),
-                    curve: None,
                     elapsed_days: input.elapsed_days,
                     elapsed_seconds: input.elapsed_seconds,
                 })
@@ -219,16 +218,11 @@ mod enabled {
         let out = backend.score(rows)?;
         let scores: Vec<_> = out
             .iter()
-            .zip(rows)
-            .map(|(o, row)| {
-                let curve_r = row
-                    .elapsed_seconds
-                    .map(|s| o.curve.predict(s.max(0) as f32));
+            .map(|o| {
                 serde_json::json!({
                     "card_id": o.card_id,
                     "retrievability": o.retrievability,
                     "button_probabilities": o.button_probabilities,
-                    "curve_retrievability": curve_r,
                 })
             })
             .collect();
@@ -573,8 +567,6 @@ mod enabled {
             }
         }
 
-        const PROBES: [f32; 6] = [60.0, 3600.0, 86_400.0, 604_800.0, 2_592_000.0, 31_536_000.0];
-
         pub fn parity() -> ExitCode {
             let (bundle, rows) = match prepare() {
                 Ok(v) => v,
@@ -584,7 +576,7 @@ mod enabled {
                 let cpu = CpuBackend::new(&bundle)?.score(&rows)?;
                 let gpu_backend = MetalBackend::new(&bundle)?;
                 let gpu = gpu_backend.score(&rows)?;
-                Ok::<_, MataError>((max_abs_diff(&cpu, &gpu, &PROBES), gpu_backend.name()))
+                Ok::<_, MataError>((max_abs_diff(&cpu, &gpu), gpu_backend.name()))
             })();
             match result {
                 Ok((diff, name)) => emit_ok(serde_json::json!({
