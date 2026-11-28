@@ -27,23 +27,8 @@ jobs:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
       SCCACHE_DIR: /cache/sccache
-      # The scheduler's golden parity and rwkv/reference-vectors read anki-rwkv's
-      # published vectors; with this set, a missing checkout fails the gate.
-      MATA_RWKV_REFERENCE_DIR: ${{ github.workspace }}/output/anki-rwkv
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check out the anki-rwkv reference vectors
-        uses: actions/checkout@v4
-        with:
-          repository: JSchoreels/anki
-          ref: afa298cbe077b61fc42d214b2bf5898e300d3c98
-          path: output/anki-rwkv
-          # Release model bundles + their published reference vectors.
-          sparse-checkout: |
-            qt/aqt/rwkv_inference
-            rslib/src/rwkv/testdata
-          persist-credentials: false
 
       # The gate's jj-status step and the E2E clean-working-copy cases need a jj workspace.
       # Uploads the dev shell to the box's Attic cache (a no-op once it is there), so the
@@ -54,7 +39,8 @@ jobs:
       - name: Colocate a jj repo with the checkout
         run: nix develop --command jj git init --colocate
 
-      # The install embeds absolute paths, which stay valid because the runner always checks
+      # This includes the anki-rwkv reference vectors that `scripts/check --full` requires
+      # at the commit oracles/pins.json pins. The install embeds absolute paths, which stay valid because the runner always checks
       # out to the same workspace path; a stamp that does not match the pins refetches.
       - name: Upstream oracles
         run: |

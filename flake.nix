@@ -91,6 +91,8 @@
               # Differential oracles: scripts/fetch-oracles installs pinned upstream Anki with uv.
               pkgs.uv
               pkgs.jq
+              # scripts/fetch-oracles sparse-fetches the pinned anki-rwkv reference vectors.
+              pkgs.git
               # scripts/fuzz-issues files and updates fuzz failure issues.
               pkgs.gh
             ] ++ appleTools;

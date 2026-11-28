@@ -500,8 +500,7 @@ pub fn record() -> Result<String, String> {
         let response = send(upstream.addr, &step, &mut u)?;
         steps.push(json!({"label": step.label, "response": response}));
     }
-    let pins: Value =
-        serde_json::from_str(crate::oracle::PINS).map_err(|e| format!("pins: {e}"))?;
+    let pins = capture_pins()?;
     let doc = json!({
         "about": "Real AnkiConnect's normalized answers to diff/ankiconnect's script (ids as `id#N` in order of first appearance, `mod` dropped). Regenerate with `mata-fuzz --record` after changing the script or the pins.",
         "pins": pins,
@@ -518,13 +517,20 @@ pub fn record() -> Result<String, String> {
 
 const CAPTURES: &str = include_str!("../../corpus/ankiconnect_upstream.json");
 
+/// The pins AnkiConnect's answers depend on: upstream Anki and the add-on. Other entries
+/// (the anki-rwkv reference vectors) are dropped so bumping them does not force a re-record.
+fn capture_pins() -> Result<Value, String> {
+    let pins: Value =
+        serde_json::from_str(crate::oracle::PINS).map_err(|e| format!("pins: {e}"))?;
+    Ok(json!({"anki": pins["anki"], "ankiconnect": pins["ankiconnect"]}))
+}
+
 /// Offline: Mata's dispatcher (as `mata-server` provisions it) against captured upstream
 /// answers. Preflights need the HTTP layer and run only in `diff/ankiconnect`.
 pub fn upstream_captures() -> SuiteResult {
     let suite = "ankiconnect/upstream-captures";
     let doc: Value = serde_json::from_str(CAPTURES).map_err(|e| format!("captures: {e}"))?;
-    let pins: Value =
-        serde_json::from_str(crate::oracle::PINS).map_err(|e| format!("pins: {e}"))?;
+    let pins = capture_pins()?;
     if doc["pins"] != pins {
         return Err(
             "ankiconnect_upstream.json was captured with other pins; run mata-fuzz --record"

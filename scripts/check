@@ -9,7 +9,8 @@
 #                          Metal parity, Swift tests (when Apple/FFI changed), nix flake check,
 #                          stray-artifact jj status. RWKV parity against anki-rwkv's published
 #                          vectors is mandatory: MATA_RWKV_REFERENCE_DIR (default
-#                          ~/projects/oss/anki-rwkv) must be a checkout, or the gate fails
+#                          output/oracles/anki-rwkv, from scripts/fetch-oracles) must be a
+#                          checkout of the commit pinned in oracles/pins.json, or the gate fails
 # Options: --seeds N, --no-sim, --plan, --full. Logs: output/check/<step>.log
 # Touched files = jj changes not yet on trunk() (`trunk()..@`); without jj, everything.
 set -uo pipefail
@@ -57,7 +58,7 @@ is_darwin=0
 # Exporting the reference dir turns every anki-rwkv parity check (scheduler golden vectors,
 # Metal, FFI, mata-fuzz rwkv/reference-vectors) from skip-when-absent into must-run.
 if [ "$full" -eq 1 ]; then
-  export MATA_RWKV_REFERENCE_DIR="${MATA_RWKV_REFERENCE_DIR:-$HOME/projects/oss/anki-rwkv}"
+  export MATA_RWKV_REFERENCE_DIR="${MATA_RWKV_REFERENCE_DIR:-$root/output/oracles/anki-rwkv}"
 fi
 
 # --- What changed --------------------------------------------------------------------
@@ -114,7 +115,7 @@ fi
 if [ "$plan" -eq 1 ]; then
   echo "PLAN  cargo-check  (${check_scope[*]} --all-targets --profile fast)"
   if [ "$full" -eq 1 ]; then
-    echo "PLAN  rwkv-ref     (anki-rwkv release models + vectors in $MATA_RWKV_REFERENCE_DIR)"
+    echo "PLAN  rwkv-ref     (anki-rwkv @ pinned commit in $MATA_RWKV_REFERENCE_DIR)"
     echo "PLAN  clippy       (workspace --all-targets -D warnings)"
     echo "PLAN  test         (cargo test --workspace)"
   fi
@@ -190,15 +191,27 @@ jj_status_clean() {
 }
 
 # Fails up front with the fix, rather than as assertion failures deep in test/fuzz-replay.
+# The commit check keeps local and nightly gates comparing against the same upstream vectors:
+# an override checkout on another commit could pass or fail against different references.
 rwkv_reference_present() {
-  local dir="$MATA_RWKV_REFERENCE_DIR"
-  if [ -d "$dir/qt/aqt/rwkv_inference" ] && [ -d "$dir/rslib/src/rwkv/testdata" ]; then
-    echo "anki-rwkv reference: $dir"
-    return 0
+  local dir="$MATA_RWKV_REFERENCE_DIR" want got path
+  want=$(jq -r '."anki-rwkv".commit' oracles/pins.json)
+  for path in $(jq -r '."anki-rwkv".paths[]' oracles/pins.json); do
+    if [ ! -d "$dir/$path" ]; then
+      echo "MATA_RWKV_REFERENCE_DIR=$dir is not an anki-rwkv checkout (no $path)"
+      echo "run scripts/fetch-oracles, or point MATA_RWKV_REFERENCE_DIR at a checkout of $want"
+      return 1
+    fi
+  done
+  if ! got=$(git -C "$dir" rev-parse HEAD 2>/dev/null); then
+    echo "MATA_RWKV_REFERENCE_DIR=$dir is not a git checkout, so its commit is unknown"
+    return 1
   fi
-  echo "MATA_RWKV_REFERENCE_DIR=$dir is not an anki-rwkv checkout"
-  echo "(needs qt/aqt/rwkv_inference and rslib/src/rwkv/testdata; nightly.yml pins the commit)"
-  return 1
+  if [ "$got" != "$want" ]; then
+    echo "MATA_RWKV_REFERENCE_DIR=$dir is at $got; oracles/pins.json pins $want"
+    return 1
+  fi
+  echo "anki-rwkv reference: $dir @ $got"
 }
 
 [ "$full" -eq 1 ] && run_step rwkv-ref rwkv_reference_present
