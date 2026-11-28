@@ -54,15 +54,15 @@ def _col_paths(ctx: E2EContext, name: str = "col") -> tuple[Path, Path, Path]:
 
 
 def _resolve_rwkv_weights(ctx: E2EContext, fmt: str, **_legacy: object) -> dict:
-    """Synthetic anki-rwkv export bundle for `fmt` ("F32"/"Int8"; the retired "T24" maps to
-    the Tiny family's F32 weights)."""
-    precision = "Int8" if fmt == "Int8" else "F32"
-    card_layers = 1 if fmt == "T24" else 2
-    out_dir = ctx.make_subdir(f"rwkv_bundle_c{card_layers}")
+    """Synthetic SM98-shaped anki-rwkv export bundle at precision `fmt` ("F32" or "Int8")."""
+    if fmt not in ("F32", "Int8"):
+        raise ValueError(f"unsupported RWKV weight precision {fmt!r}")
+    precision = fmt
+    out_dir = ctx.make_subdir("rwkv_bundle")
     if not (out_dir / "manifest.json").is_file():
         driver_client.call_json(
             "sched-synth-bundle",
-            {"dir": str(out_dir), "seed": 2026, "card_layers": card_layers},
+            {"dir": str(out_dir), "seed": 2026},
             features=("scheduler-api",),
         )
     return {"bundle_dir": str(out_dir), "precision": precision}
@@ -1082,10 +1082,10 @@ def test_t3_10_fsrs5_review_undo_sanity(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.1",
     features=("R2.1", "R2.2", "R2.3"),
-    desc="Load Tiny bundle -> extract features from Collection revlog -> CPU score deterministic",
+    desc="Load bundle -> extract features from Collection revlog -> CPU score deterministic",
 )
-def test_t3_11_t24_revlog_cpu_deterministic(ctx: E2EContext) -> None:
-    weights_path = _resolve_rwkv_weights(ctx, "T24")
+def test_t3_11_revlog_cpu_deterministic(ctx: E2EContext) -> None:
+    weights_path = _resolve_rwkv_weights(ctx, "F32")
     loaded = _sched("sched-load-weights", {**weights_path})
     assert loaded is not None
 
@@ -1174,7 +1174,7 @@ def test_t3_11_t24_revlog_cpu_deterministic(ctx: E2EContext) -> None:
     tier=3,
     feature="R2.7",
     features=("R2.1", "R2.7", "R2.8"),
-    desc="Load F32/Int8/Tiny bundles -> score cards on Metal GPU vs CPU within tolerance", requires=("metal",))
+    desc="Load F32/Int8 bundles -> score cards on Metal GPU vs CPU within tolerance", requires=("metal",))
 def test_t3_12_metal_vs_cpu_parity_all_formats(ctx: E2EContext) -> None:
     spec = json.loads(
         (ctx.e2e_root / "fixtures" / "rwkv" / "rwkv_spec_vectors.json").read_text("utf-8")
@@ -1182,7 +1182,7 @@ def test_t3_12_metal_vs_cpu_parity_all_formats(ctx: E2EContext) -> None:
     card_ids = list(range(1001, 1257))
     elapsed_days = [float((i % 30) + 0.5) for i in range(len(card_ids))]
 
-    for fmt in ("F32", "Int8", "T24"):
+    for fmt in ("F32", "Int8"):
         wpath = _resolve_rwkv_weights(ctx, fmt)
         tol = float(spec["tolerances"][fmt])
         cpu_res = _sched(
@@ -1342,8 +1342,8 @@ def test_t3_14_rwkv_missing_weights_fsrs_fallback(ctx: E2EContext) -> None:
 )
 def test_t3_15_rwkv_search_prop_ivl(ctx: E2EContext) -> None:
     # Interval growth under repeated Easy is learned behaviour: random synthetic weights carry
-    # none, so this runs on the released two-head Small model (SM92).
-    weights_path = _reference_bundle("sm92")
+    # none, so this runs on the released Small model (SM98).
+    weights_path = _reference_bundle("sm98")
     if weights_path is None:
         return
     anki_db, sidecar_db, _ = _col_paths(ctx)

@@ -1,6 +1,6 @@
 #![cfg(target_vendor = "apple")]
-//! Metal vs CPU parity for the query forward pass, on synthetic Small/Tiny bundles at both
-//! precisions and (when a reference checkout is available) on the real SM98/SM92 models.
+//! Metal vs CPU parity for the query forward pass, on synthetic SM98-shaped bundles at both
+//! precisions and (when a reference checkout is available) on the real SM98 model.
 
 use std::path::PathBuf;
 
@@ -86,21 +86,21 @@ fn parity(bundle: &ModelBundle, rows: &[QueryRow]) -> f32 {
 }
 
 #[test]
-fn synthetic_small_and_tiny_parity_both_precisions() {
-    for layers in [2, 1] {
-        let files = synthetic_bundle(40 + layers as u64, layers);
+fn synthetic_parity_both_precisions() {
+    for seed in [41, 42] {
+        let files = synthetic_bundle(seed);
         for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
             let bundle = from_files(&files, precision);
             let rows = rows(&bundle, 24, 5);
             let diff = parity(&bundle, &rows);
-            eprintln!("synthetic card_layers={layers} {precision:?}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
+            eprintln!("synthetic seed {seed} {precision:?}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
         }
     }
 }
 
 #[test]
 fn empty_batch_and_shape_errors() {
-    let bundle = from_files(&synthetic_bundle(3, 2), WeightPrecision::F32);
+    let bundle = from_files(&synthetic_bundle(3), WeightPrecision::F32);
     let metal = MetalBackend::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
     assert!(metal.score(&[]).unwrap_or_else(|e| panic!("{e}")).is_empty());
     let mut bad = rows(&bundle, 2, 1);
@@ -129,13 +129,11 @@ fn real_models_parity_when_reference_available() {
             dir
         }
     };
-    for model in ["sm98", "sm92"] {
-        for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
-            let bundle = ModelBundle::load_dir(&dir.join(model), precision).unwrap_or_else(|e| panic!("{e}"));
-            let rows = rows(&bundle, 16, 4);
-            let diff = parity(&bundle, &rows);
-            eprintln!("{model} {precision:?}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
-        }
+    for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
+        let bundle = ModelBundle::load_dir(&dir.join("sm98"), precision).unwrap_or_else(|e| panic!("{e}"));
+        let rows = rows(&bundle, 16, 4);
+        let diff = parity(&bundle, &rows);
+        eprintln!("sm98 {precision:?}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
     }
 }
 
@@ -145,7 +143,7 @@ fn real_models_parity_when_reference_available() {
 /// match the CPU, which has no residency.
 #[test]
 fn resident_states_follow_changing_batches() {
-    let bundle = from_files(&synthetic_bundle(77, 2), WeightPrecision::F32);
+    let bundle = from_files(&synthetic_bundle(77), WeightPrecision::F32);
     let cpu = CpuBackend::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
     let metal = MetalBackend::new(&bundle).unwrap_or_else(|e| panic!("Metal unavailable: {e}"));
     let clock = DeterministicClock::new(T0);

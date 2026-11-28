@@ -122,13 +122,13 @@ def _add_basic_note(
     return resp["result"]["note"], resp["result"]["cards"]
 
 
-def _bundle(ctx: E2EContext, *, seed: int = 2026, card_layers: int = 2, precision: str = "F32") -> Dict[str, Any]:
-    """Synthetic (random-weight) anki-rwkv export bundle written by the driver."""
-    out_dir = ctx.make_subdir(f"bundle_s{seed}_c{card_layers}")
+def _bundle(ctx: E2EContext, *, seed: int = 2026, precision: str = "F32") -> Dict[str, Any]:
+    """Synthetic (random-weight) SM98-shaped anki-rwkv export bundle written by the driver."""
+    out_dir = ctx.make_subdir(f"bundle_s{seed}")
     if not (out_dir / "manifest.json").is_file():
         driver_client.call_json(
             "sched-synth-bundle",
-            {"dir": str(out_dir), "seed": seed, "card_layers": card_layers},
+            {"dir": str(out_dir), "seed": seed},
             features=SCHED_FEATURES,
         )
     return {"bundle_dir": str(out_dir), "precision": precision}
@@ -2240,9 +2240,9 @@ def test_t2_r2_3_03(ctx: E2EContext) -> None:
             _assert_driver_error(resp, ("InvalidInput", "DriverInput"))
 
 
-@e2e_case(case_id="T2-R2.3-04", tier=2, feature="R2.3", desc="Tiny-family model scores non-aligned batch sizes consistently")
+@e2e_case(case_id="T2-R2.3-04", tier=2, feature="R2.3", desc="Non-aligned batch sizes score consistently with a second weight seed")
 def test_t2_r2_3_04(ctx: E2EContext) -> None:
-    model = _bundle(ctx, card_layers=1)
+    model = _bundle(ctx, seed=2027)
     full = _sched("sched-cpu-score", _cold(model, [float(i % 17) for i in range(97)]))["scores"]
     for n in (1, 31, 97):
         part = _sched("sched-cpu-score", _cold(model, [float(i % 17) for i in range(n)]))["scores"]
@@ -2444,10 +2444,10 @@ def test_t2_r2_8_02(ctx: E2EContext) -> None:
         assert 1e-5 <= s["retrievability"] <= 1.0 - 1e-5
 
 
-@e2e_case(case_id="T2-R2.8-03", tier=2, feature="R2.8", desc="Metal vs CPU parity across F32, Int8 and Tiny on short and long elapsed", requires=("metal",))
+@e2e_case(case_id="T2-R2.8-03", tier=2, feature="R2.8", desc="Metal vs CPU parity across F32, Int8 and a second seed on short and long elapsed", requires=("metal",))
 def test_t2_r2_8_03(ctx: E2EContext) -> None:
     elapsed = [0.0, 0.5, 1.0, 30.0, 3650.0, 36_500.0]
-    for model in (_bundle(ctx), _bundle(ctx, precision="Int8"), _bundle(ctx, card_layers=1)):
+    for model in (_bundle(ctx), _bundle(ctx, precision="Int8"), _bundle(ctx, seed=2027)):
         assert _sched("sched-metal-parity", _cold(model, elapsed), metal=True)["within_tolerance"] is True
 
 
@@ -2465,7 +2465,7 @@ def test_t2_r2_8_04(ctx: E2EContext) -> None:
 
 @e2e_case(case_id="T2-R2.8-05", tier=2, feature="R2.8", desc="Metal vs CPU parity with shared deck/preset states across unaligned lengths", requires=("metal",))
 def test_t2_r2_8_05(ctx: E2EContext) -> None:
-    model = _bundle(ctx, card_layers=1)
+    model = _bundle(ctx, seed=2027)
     setup = _setup_basic_collection(ctx, "r2_8_05")
     cids = []
     for i in range(37):

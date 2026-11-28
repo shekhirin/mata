@@ -372,7 +372,7 @@ async fn utc_offset_moves_the_day_boundary() -> Result<(), MataFfiError> {
 fn write_synthetic_bundle(dir: &TempDir) -> Result<String, MataFfiError> {
     let path = dir.path("bundle");
     std::fs::create_dir_all(&path)?;
-    mata_scheduler::synthetic::synthetic_bundle(7, 2).write_to(&path)?;
+    mata_scheduler::synthetic::synthetic_bundle(7).write_to(&path)?;
     Ok(path.to_string_lossy().into_owned())
 }
 

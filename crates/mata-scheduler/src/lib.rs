@@ -25,7 +25,7 @@ mod weights;
 
 pub use bundle::{
     ArchitectureSpec, BUNDLE_FORMAT, BUNDLE_SPEC_VERSION, BundleError, BundleErrorKind,
-    BundleSummary, ModelBundle, StreamSpec,
+    BundleSummary, MODULE_LAYERS, ModelBundle, StreamSpec,
 };
 pub use engine::{
     CardMemory, CommittedReview, HistoryCursor, QueryCard, QueryRow, RWKV_SCOPE_CARD, RWKV_SCOPE_DECK,

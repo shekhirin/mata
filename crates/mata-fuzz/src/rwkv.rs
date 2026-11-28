@@ -23,8 +23,8 @@ const BASE_MS: i64 = 1_700_000_000_000;
 const HOUR_MS: i64 = 3_600_000;
 /// anki-rwkv's own test bound for its published vectors (`|a - b| <= 1e-5`).
 const REFERENCE_TOLERANCE: f32 = 1e-5;
-/// Release models whose architecture Mata implements (Small and Tiny families).
-const REFERENCE_PACKAGES: [&str; 4] = ["sm98", "sm92", "sm101", "sm106"];
+/// The one release model Mata runs: upstream's Small Instant-Only model.
+const REFERENCE_PACKAGES: [&str; 1] = ["sm98"];
 /// Rows replayed per model and precision: a prefix of the users in file order. The
 /// complete vector files run in `cargo test` (mata-scheduler `reference_parity`); the
 /// replay keeps a fixed prefix so the gate stays fast at opt-level 0.
@@ -174,23 +174,24 @@ fn metal_vs_cpu(
     Ok(Some(diff))
 }
 
-/// Synthetic Small/Tiny bundles at both precisions: a studied collection's queries score
+/// Synthetic SM98-shaped bundles at both precisions: a studied collection's queries score
 /// identically after a from-scratch replay (state is a pure function of revlog), and the
 /// Metal backend matches the CPU reference.
 pub fn synthetic_parity() -> SuiteResult {
     let mut cases = 0u64;
     let mut metal_checked = 0;
-    for (layers, precision) in [
-        (1, WeightPrecision::F32),
-        (1, WeightPrecision::Int8),
-        (2, WeightPrecision::F32),
-        (2, WeightPrecision::Int8),
+    // Two weight seeds per precision, each studied with its own history.
+    for (seed, precision) in [
+        (2027, WeightPrecision::F32),
+        (2027, WeightPrecision::Int8),
+        (2028, WeightPrecision::F32),
+        (2028, WeightPrecision::Int8),
     ] {
-        let what = format!("synthetic {layers}-layer {precision:?}");
-        let syn = synthetic_bundle(2026 + layers as u64, layers);
+        let what = format!("synthetic seed {seed} {precision:?}");
+        let syn = synthetic_bundle(seed);
         let bundle = bundle_from(&syn, precision)?;
         let (col, mut engine, now) =
-            guard(&what, || studied_collection(&bundle, layers as u64))?.map_err(e(&what))?;
+            guard(&what, || studied_collection(&bundle, seed - 2026))?.map_err(e(&what))?;
         let cpu = CpuBackend::new(&bundle).map_err(e(&what))?;
         let rows = query_rows(&col, &mut engine, now)?;
         let live = cpu.score(&rows).map_err(e(&what))?;
@@ -253,8 +254,7 @@ fn floats(v: &Value) -> Vec<f32> {
         .collect()
 }
 
-/// CPU forward pass vs anki-rwkv's published vectors for every supported release model
-/// at both precisions; the same rows then go through Metal and must match the CPU.
+/// CPU forward pass vs anki-rwkv's published vectors for SM98 at both precisions; the same rows then go through Metal and must match the CPU.
 pub fn reference_vectors() -> SuiteResult {
     let Some(root) = reference_dir()? else {
         return Ok(Verdict::Skip(
@@ -302,8 +302,8 @@ pub fn reference_vectors() -> SuiteResult {
     pass(
         cases,
         format!(
-            "rows (prefix of each user set) on {} release models within {REFERENCE_TOLERANCE:e} (f32 max {:.1e}, int8 max {:.1e}){metal}",
-            REFERENCE_PACKAGES.len(),
+            "rows (prefix of each user set) of {} within {REFERENCE_TOLERANCE:e} (f32 max {:.1e}, int8 max {:.1e}){metal}",
+            REFERENCE_PACKAGES.join(", "),
             worst[0],
             worst[1]
         ),
@@ -453,7 +453,7 @@ fn exercise(what: &str, arch: &[u8], manifest: &[u8], weights: &[u8]) -> Result<
 /// Mutations of each bundle file, raw (must fail the checksum gate) and re-vouched by
 /// the manifest (must be rejected by the parsers or load into a working model).
 pub fn bundle_mutations() -> SuiteResult {
-    let syn = synthetic_bundle(77, 1);
+    let syn = synthetic_bundle(77);
     let mut rng = DeterministicRng::from_seed(0xb0d1);
     let (mut accepted, mut rejected) = (0u64, 0u64);
     let mut cases = 0u64;
@@ -531,7 +531,7 @@ pub fn check_path(path: &Path) -> Result<String, String> {
         return Ok(out.join(", "));
     }
     let weights = std::fs::read(path).map_err(e("read weights"))?;
-    let syn = synthetic_bundle(1, 1);
+    let syn = synthetic_bundle(1);
     let mut outcomes = Vec::new();
     for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
         let manifest = vouch(

@@ -1,10 +1,11 @@
 //! Native loader for `JSchoreels/anki-rwkv` export bundles: a directory holding
 //! `architecture.json`, `manifest.json`, `weights.f32.bin` and/or `weights.int8.bin`.
 //!
-//! Mata implements the small-model family (`format = "anki-rwkv small-model export"`,
-//! `spec_version = 1`, `d_model = 64`, power-mixture curve head) — the Small and Tiny
-//! release models (two-head SM92/SM106, instant-only SM98/SM101) and their predecessors.
-//! The big "fork" architecture (Legacy/SM91s2, SM99) is rejected as unsupported.
+//! Mata runs exactly one model: upstream's Small Instant-Only release (SM98), so it accepts
+//! only that architecture (`format = "anki-rwkv small-model export"`, `spec_version = 1`,
+//! `d_model = 64`, power-mixture curve head, [`MODULE_LAYERS`] layers per stream). Other
+//! layouts (the Tiny family's single card layer, the big "fork" models) are rejected as
+//! unsupported rather than carried as untested paths.
 
 use std::fmt;
 use std::path::Path;
@@ -28,6 +29,8 @@ pub(crate) const HEAD_DIM: usize = 128;
 pub(crate) const CARD_FEATURES: usize = 92;
 pub(crate) const NUM_CURVES: usize = 3;
 pub(crate) const STREAMS: [&str; 5] = ["card_id", "deck_id", "note_id", "preset_id", "user_id"];
+/// Layers per stream (in [`STREAMS`] order) of the Small release model, SM98.
+pub const MODULE_LAYERS: [usize; 5] = [2, 4, 1, 3, 3];
 
 /// Why a bundle was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +231,12 @@ impl ArchitectureSpec {
         let names: Vec<&str> = self.streams.iter().map(|s| s.name.as_str()).collect();
         if names != STREAMS {
             return unsupported(format!("streams {names:?}, expected {STREAMS:?}"));
+        }
+        let layers: Vec<usize> = self.streams.iter().map(|s| s.n_layers).collect();
+        if layers != MODULE_LAYERS {
+            return unsupported(format!(
+                "layers per stream {layers:?}, Mata runs only the Small model's {MODULE_LAYERS:?}"
+            ));
         }
         for stream in &self.streams {
             if stream.n_heads != HEADS

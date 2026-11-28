@@ -753,13 +753,13 @@ const SIM_RWKV_SEED: u64 = 2026;
 /// Candidates ranked per RWKV-Instant review in the DST.
 const RANK_SAMPLE: usize = 4;
 
-/// A Tiny synthetic bundle in the exact anki-rwkv export format (random weights: the DST
+/// A synthetic SM98-shaped bundle in the exact anki-rwkv export format (random weights: the DST
 /// checks state plumbing and determinism, not learned behaviour).
 fn sim_bundle() -> Result<&'static ModelBundle, String> {
     static BUNDLE: OnceLock<Result<ModelBundle, String>> = OnceLock::new();
     BUNDLE
         .get_or_init(|| {
-            let syn = synthetic_bundle(SIM_RWKV_SEED, 1);
+            let syn = synthetic_bundle(SIM_RWKV_SEED);
             ModelBundle::from_parts(&syn.architecture_json, &syn.manifest_json, &syn.weights_f32)
                 .map_err(|e| format!("sim RWKV bundle: {e}"))
         })

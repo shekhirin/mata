@@ -22,11 +22,11 @@ def _load_fsrs_vectors(ctx: E2EContext) -> Dict[str, Any]:
     return json.loads((ctx.e2e_root / "fixtures" / "rwkv" / "fsrs5_vectors.json").read_text("utf-8"))
 
 
-def _bundle(ctx: E2EContext, *, seed: int = 2026, card_layers: int = 2, precision: str = "F32") -> Dict[str, Any]:
-    """Synthetic (random-weight) anki-rwkv export bundle written by the driver."""
-    out_dir = ctx.make_subdir(f"bundle_s{seed}_c{card_layers}")
+def _bundle(ctx: E2EContext, *, seed: int = 2026, precision: str = "F32") -> Dict[str, Any]:
+    """Synthetic (random-weight) SM98-shaped anki-rwkv export bundle written by the driver."""
+    out_dir = ctx.make_subdir(f"bundle_s{seed}")
     if not (out_dir / "manifest.json").is_file():
-        _call_sched("sched-synth-bundle", {"dir": str(out_dir), "seed": seed, "card_layers": card_layers})
+        _call_sched("sched-synth-bundle", {"dir": str(out_dir), "seed": seed})
     return {"bundle_dir": str(out_dir), "precision": precision}
 
 
@@ -172,13 +172,6 @@ def test_r2_1_load_int8_bundle(ctx: E2EContext) -> None:
     assert int8["model_hash"] != f32["model_hash"]
 
 
-@e2e_case("T1-R2.1-03", 1, "R2.1", "Load a Tiny-family bundle (one card layer)")
-def test_r2_1_load_tiny_bundle(ctx: E2EContext) -> None:
-    res = _call_sched("sched-load-weights", _bundle(ctx, card_layers=1))
-    assert res["architecture"] == "w64-c1"
-    assert res["module_layers"] == [1, 4, 1, 3, 3]
-
-
 @e2e_case("T1-R2.1-04", 1, "R2.1", "Model hash is the weight file SHA-256 and deterministic")
 def test_r2_1_model_hash_determinism(ctx: E2EContext) -> None:
     model = _bundle(ctx, seed=99)
@@ -191,22 +184,21 @@ def test_r2_1_model_hash_determinism(ctx: E2EContext) -> None:
     assert other["model_hash"] != r1["model_hash"]
 
 
-@e2e_case("T1-R2.1-05", 1, "R2.1", "Real Small/Tiny release bundles load; the Big model is rejected")
+@e2e_case("T1-R2.1-05", 1, "R2.1", "The SM98 release bundle loads; Tiny (SM101) and Big (SM99) layouts are rejected")
 def test_r2_1_release_bundles(ctx: E2EContext) -> None:
-    sm98 = _reference_model("sm98")
-    if sm98 is None:
+    if _reference_model("sm98") is None:
         return
-    for name, layers in (("sm98", [2, 4, 1, 3, 3]), ("sm92", [2, 4, 1, 3, 3]), ("sm101", [1, 4, 1, 3, 3]), ("sm106", [1, 4, 1, 3, 3])):
-        for precision in ("F32", "Int8"):
-            model = _reference_model(name, precision)
-            assert model is not None
-            res = _call_sched("sched-load-weights", model)
-            assert res["module_layers"] == layers
-            manifest = json.loads((Path(model["bundle_dir"]) / "manifest.json").read_text("utf-8"))
-            assert res["parameters"] == manifest["parameters"]
-    big = _reference_model("sm99")
-    if big is not None:
-        err = _call_sched_err("sched-load-weights", big)
+    for precision in ("F32", "Int8"):
+        model = _reference_model("sm98", precision)
+        assert model is not None
+        res = _call_sched("sched-load-weights", model)
+        assert res["module_layers"] == [2, 4, 1, 3, 3]
+        manifest = json.loads((Path(model["bundle_dir"]) / "manifest.json").read_text("utf-8"))
+        assert res["parameters"] == manifest["parameters"]
+    for other in ("sm101", "sm99"):
+        model = _reference_model(other)
+        assert model is not None
+        err = _call_sched_err("sched-load-weights", model)
         assert err["error_kind"] == "UnsupportedArchitecture"
 
 
@@ -299,14 +291,6 @@ def test_r2_3_cpu_f32(ctx: E2EContext) -> None:
 @e2e_case("T1-R2.3-02", 1, "R2.3", "CPU forward pass with Int8 weights")
 def test_r2_3_cpu_int8(ctx: E2EContext) -> None:
     res = _call_sched("sched-cpu-score", _cold(_bundle(ctx, precision="Int8")))
-    assert len(res["scores"]) == 10
-    for s in res["scores"]:
-        _assert_prob(s["retrievability"])
-
-
-@e2e_case("T1-R2.3-03", 1, "R2.3", "CPU forward pass with a Tiny-family model")
-def test_r2_3_cpu_tiny(ctx: E2EContext) -> None:
-    res = _call_sched("sched-cpu-score", _cold(_bundle(ctx, card_layers=1)))
     assert len(res["scores"]) == 10
     for s in res["scores"]:
         _assert_prob(s["retrievability"])
@@ -579,17 +563,12 @@ def test_r2_8_parity_int8(ctx: E2EContext) -> None:
     _parity(_cold(_bundle(ctx, precision="Int8"), 1000))
 
 
-@e2e_case("T1-R2.8-03", 1, "R2.8", "Metal vs CPU parity - Tiny family", requires=("metal",))
-def test_r2_8_parity_tiny(ctx: E2EContext) -> None:
-    _parity(_cold(_bundle(ctx, card_layers=1), 500))
-
-
 @e2e_case("T1-R2.8-04", 1, "R2.8", "Metal vs CPU parity with recurrent state (instant + curve heads)", requires=("metal",))
 def test_r2_8_parity_with_state(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 60)
     for precision in ("F32", "Int8"):
         _parity({**_db(anki_db, sidecar_db), **_bundle(ctx, precision=precision), "card_ids": cids, "now_epoch_ms": DEFAULT_CLOCK_MS + 70 * 86_400_000})
-    trained = _reference_model("sm92")
+    trained = _reference_model("sm98")
     if trained is not None:
         _parity({**_db(anki_db, sidecar_db), **trained, "card_ids": cids, "now_epoch_ms": DEFAULT_CLOCK_MS + 70 * 86_400_000})
 

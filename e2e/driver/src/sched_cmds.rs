@@ -123,12 +123,6 @@ mod enabled {
         dir: String,
         #[serde(default)]
         seed: u64,
-        #[serde(default = "two")]
-        card_layers: usize,
-    }
-
-    fn two() -> usize {
-        2
     }
 
     /// Writes a synthetic (random-weight) bundle in the exact export format.
@@ -137,10 +131,7 @@ mod enabled {
             Ok(v) => v,
             Err(e) => return emit_err("DriverInput", e),
         };
-        if !matches!(req.card_layers, 1 | 2) {
-            return emit_err("InvalidInput", "card_layers must be 1 (Tiny) or 2 (Small)");
-        }
-        let bundle = synthetic_bundle(req.seed, req.card_layers);
+        let bundle = synthetic_bundle(req.seed);
         if let Err(e) = bundle.write_to(Path::new(&req.dir)) {
             return emit_err("Io", e.to_string());
         }

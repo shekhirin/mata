@@ -1,6 +1,7 @@
 //! Golden parity with `JSchoreels/anki-rwkv`: Mata's forward pass must reproduce the
-//! reference's published vectors (`rslib/src/rwkv/testdata/<model>-vectors.json.gz`) for the
-//! real release models, at both weight precisions, within the reference's own 1e-5 bound.
+//! reference's published vectors (`rslib/src/rwkv/testdata/sm98-vectors.json.gz`) for the
+//! one model Mata runs, the Small Instant-Only release (SM98), at both weight precisions,
+//! within the reference's own 1e-5 bound.
 //!
 //! Needs a checkout of the reference: `MATA_RWKV_REFERENCE_DIR`, else
 //! `$HOME/projects/oss/anki-rwkv`. Skipped (with a message) only when the variable is unset
@@ -117,30 +118,3 @@ fn sm98_small_instant_only_matches_reference() {
     check("sm98");
 }
 
-#[test]
-fn sm92_small_two_head_matches_reference() {
-    check("sm92");
-}
-
-#[test]
-fn sm101_tiny_instant_only_matches_reference() {
-    check("sm101");
-}
-
-#[test]
-fn sm106_tiny_two_head_matches_reference() {
-    check("sm106");
-}
-
-#[test]
-fn big_model_is_rejected_as_unsupported() {
-    let Some(root) = reference_dir() else {
-        eprintln!("SKIP: no reference checkout");
-        return;
-    };
-    let dir = root.join("qt/aqt/rwkv_inference/sm99");
-    let err = ModelBundle::load_dir(&dir, WeightPrecision::F32)
-        .err()
-        .unwrap_or_else(|| panic!("sm99 must be rejected"));
-    assert_eq!(err.kind, mata_scheduler::BundleErrorKind::UnsupportedArchitecture, "{err}");
-}

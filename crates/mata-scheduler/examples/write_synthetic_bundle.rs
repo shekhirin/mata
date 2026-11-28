@@ -6,9 +6,8 @@ use std::process::ExitCode;
 
 use mata_scheduler::synthetic::synthetic_bundle;
 
-/// The seed and layer count the Rust FFI tests use, so both sides test the same model.
+/// The seed the Rust FFI tests use, so both sides test the same model.
 const SEED: u64 = 7;
-const CARD_LAYERS: usize = 2;
 
 fn main() -> ExitCode {
     let Some(dir) = std::env::args().nth(1) else {
@@ -16,7 +15,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| {
-        synthetic_bundle(SEED, CARD_LAYERS)
+        synthetic_bundle(SEED)
             .write_to(std::path::Path::new(&dir))
             .map_err(std::io::Error::other)
     }) {

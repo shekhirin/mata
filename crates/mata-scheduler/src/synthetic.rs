@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::bundle::{BUNDLE_FORMAT, BUNDLE_SPEC_VERSION, STREAMS};
+use crate::bundle::{BUNDLE_FORMAT, BUNDLE_SPEC_VERSION, MODULE_LAYERS, STREAMS};
 
 /// Files of one synthetic bundle.
 #[derive(Debug, Clone)]
@@ -45,11 +45,6 @@ impl SplitMix {
     }
 }
 
-/// Per-stream layer counts: the Small family has two card layers, the Tiny family one.
-fn module_layers(card_layers: usize) -> [usize; 5] {
-    [card_layers, 4, 1, 3, 3]
-}
-
 fn stripped_channel_mixers(module: usize, layers: usize) -> Vec<usize> {
     // Channel mixers survive only at (card 0), (deck 0), (deck 3), (note 0).
     (0..layers)
@@ -57,17 +52,13 @@ fn stripped_channel_mixers(module: usize, layers: usize) -> Vec<usize> {
         .collect()
 }
 
-fn layer_steps(card_layers: usize) -> Vec<(usize, usize)> {
-    let mut steps = vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)];
-    if card_layers == 2 {
-        steps.push((0, 1));
-    }
-    steps.extend([(1, 1), (3, 1), (4, 1), (1, 2), (3, 2), (4, 2), (1, 3)]);
-    steps
-}
+/// SM98's interleaved layer schedule.
+const LAYER_STEPS: [(usize, usize); 13] = [
+    (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (0, 1), (1, 1), (3, 1), (4, 1), (1, 2), (3, 2), (4, 2), (1, 3),
+];
 
-fn architecture(card_layers: usize) -> serde_json::Value {
-    let layers = module_layers(card_layers);
+fn architecture() -> serde_json::Value {
+    let layers = MODULE_LAYERS;
     let streams: Vec<_> = STREAMS
         .iter()
         .enumerate()
@@ -90,7 +81,7 @@ fn architecture(card_layers: usize) -> serde_json::Value {
     json!({
         "format": BUNDLE_FORMAT,
         "spec_version": BUNDLE_SPEC_VERSION,
-        "architecture": if card_layers == 2 { "w64" } else { "w64-c1" },
+        "architecture": "w64",
         "d_model": 64,
         "card_features": 92,
         "features_fc_dim": 128,
@@ -101,7 +92,7 @@ fn architecture(card_layers: usize) -> serde_json::Value {
         "ahead_residual": false,
         "zero_features": [22],
         "layer_schedule": "interleaved",
-        "layer_steps": layer_steps(card_layers),
+        "layer_steps": LAYER_STEPS,
         "streams": streams,
         "constants": {
             "layer_norm_eps": 1e-5,
@@ -135,7 +126,7 @@ enum Init {
     Zero,
 }
 
-fn tensors(card_layers: usize, rng: &mut SplitMix) -> Vec<(String, Vec<usize>, Vec<f32>)> {
+fn tensors(rng: &mut SplitMix) -> Vec<(String, Vec<usize>, Vec<f32>)> {
     let mut out = Vec::new();
     let mut add = |name: String, shape: Vec<usize>, init: Init, rng: &mut SplitMix| {
         let len: usize = shape.iter().product();
@@ -160,7 +151,7 @@ fn tensors(card_layers: usize, rng: &mut SplitMix) -> Vec<(String, Vec<usize>, V
     add("features2card.2.bias".into(), vec![128], Init::Uniform(0.05), rng);
     add("features2card.3.weight".into(), vec![64, 128], lin(128), rng);
     add("features2card.3.bias".into(), vec![64], Init::Uniform(0.05), rng);
-    for (module, &layers) in module_layers(card_layers).iter().enumerate() {
+    for (module, &layers) in MODULE_LAYERS.iter().enumerate() {
         let stripped = stripped_channel_mixers(module, layers);
         for layer in 0..layers {
             let t = format!("rwkv_modules.{module}.blocks.{layer}.time_mixer");
@@ -294,13 +285,12 @@ fn hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A Small (`card_layers = 2`) or Tiny (`card_layers = 1`) bundle with seeded random weights.
-pub fn synthetic_bundle(seed: u64, card_layers: usize) -> SyntheticBundle {
-    assert!(matches!(card_layers, 1 | 2), "card_layers must be 1 or 2");
+/// A bundle with SM98's architecture and seeded random weights.
+pub fn synthetic_bundle(seed: u64) -> SyntheticBundle {
     let mut rng = SplitMix(seed);
-    let tensors = tensors(card_layers, &mut rng);
+    let tensors = tensors(&mut rng);
     let parameters: usize = tensors.iter().map(|t| t.2.len()).sum();
-    let arch = architecture(card_layers);
+    let arch = architecture();
     let architecture_json = serde_json::to_vec_pretty(&arch).unwrap_or_default();
     let weights_f32 = encode_f32(&tensors);
     let weights_int8 = encode_int8(&tensors);
@@ -313,7 +303,7 @@ pub fn synthetic_bundle(seed: u64, card_layers: usize) -> SyntheticBundle {
     .map(|(name, bytes)| (name, json!({"bytes": bytes.len(), "sha256": hex(bytes)})))
     .collect();
     let manifest = json!({
-        "label": format!("mata-synthetic-{}-seed{seed}", if card_layers == 2 { "small" } else { "tiny" }),
+        "label": format!("mata-synthetic-small-seed{seed}"),
         "parameters": parameters,
         "architecture": arch,
         "files": files,
