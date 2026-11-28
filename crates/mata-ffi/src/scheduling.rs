@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use mata_core::schema_proto::{DeckConfigProto, deck_kind, decode_deck_config, decode_deck_kind};
+use mata_core::schema_proto::{
+    DeckConfigProto, NormalDeck, deck_kind, decode_deck_config, decode_deck_kind,
+};
 use mata_core::{CardRecord, ChangeToken, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval};
 use mata_scheduler::{
     ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, FsrsMemoryState,
@@ -642,24 +644,53 @@ fn tree_cards(col: &Collection, decks: &BTreeSet<i64>) -> FfiResult<Vec<CardRow>
     Ok(out)
 }
 
-/// Deck tree under `root`: every deck id with its chain of ancestors up to `root`.
+/// What a study session covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum StudyScope {
+    /// Every deck not paused (with its subdecks) in Mata's sidecar. Anki has no such
+    /// session, so no deck's limits apply above the top-level decks.
+    Collection,
+    /// One deck and its subdecks, as upstream studies the deck it opens; paused decks
+    /// are studied here too, since the user picked them.
+    Deck { deck_id: i64 },
+}
+
+/// The decks a session covers: every deck id with its chain of ancestors, up to the
+/// studied deck or, for the collection, the top level. Only decks in the chain cap a
+/// card, matching upstream v3, which ignores the limits of decks above the one studied.
 struct DeckTree {
     chains: BTreeMap<i64, Vec<i64>>,
+    /// Decks whose cards stay out: paused, or under a paused deck. They keep their chains
+    /// so what was studied in them today still counts against their parents' limits.
+    excluded: BTreeSet<i64>,
 }
 
 impl DeckTree {
-    fn new(col: &Collection, root: i64) -> FfiResult<Self> {
+    fn new(col: &Collection, scope: StudyScope) -> FfiResult<Self> {
         let decks = col.list_decks()?;
-        let root_name = decks
-            .iter()
-            .find(|d| d.id == root)
-            .map(|d| d.name.clone())
-            .ok_or_else(|| MataFfiError::not_found(format!("deck {root}")))?;
+        let root_name = match scope {
+            StudyScope::Collection => None,
+            StudyScope::Deck { deck_id } => Some(
+                decks
+                    .iter()
+                    .find(|d| d.id == deck_id)
+                    .map(|d| d.name.clone())
+                    .ok_or_else(|| MataFfiError::not_found(format!("deck {deck_id}")))?,
+            ),
+        };
+        let paused: BTreeSet<i64> = match scope {
+            StudyScope::Collection => col.sidecar().paused_decks()?.into_iter().collect(),
+            StudyScope::Deck { .. } => BTreeSet::new(),
+        };
         let by_name: BTreeMap<&str, i64> = decks.iter().map(|d| (d.name.as_str(), d.id)).collect();
-        let prefix = format!("{root_name}::");
+        let prefix = root_name.as_ref().map(|root| format!("{root}::"));
         let mut chains = BTreeMap::new();
+        let mut excluded = BTreeSet::new();
         for deck in &decks {
-            if deck.id != root && !deck.name.starts_with(&prefix) {
+            if let (Some(root), Some(prefix)) = (&root_name, &prefix)
+                && deck.name != *root
+                && !deck.name.starts_with(prefix.as_str())
+            {
                 continue;
             }
             let mut chain = Vec::new();
@@ -668,7 +699,7 @@ impl DeckTree {
                 if let Some(&id) = by_name.get(name) {
                     chain.push(id);
                 }
-                if name == root_name {
+                if root_name.as_deref() == Some(name) {
                     break;
                 }
                 match name.rfind("::") {
@@ -676,14 +707,71 @@ impl DeckTree {
                     None => break,
                 }
             }
+            if chain.iter().any(|id| paused.contains(id)) {
+                excluded.insert(deck.id);
+            }
             chains.insert(deck.id, chain);
         }
-        Ok(Self { chains })
+        Ok(Self { chains, excluded })
     }
 
+    /// Decks whose cards are studied.
     fn ids(&self) -> BTreeSet<i64> {
-        self.chains.keys().copied().collect()
+        self.chains
+            .keys()
+            .copied()
+            .filter(|id| !self.excluded.contains(id))
+            .collect()
     }
+}
+
+/// A normal deck's daily limits before anything is studied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DailyLimits {
+    pub(crate) new: u32,
+    pub(crate) review: u32,
+}
+
+/// Upstream `NormalDeck::current_{new,review}_limit`: today's override, else the deck's
+/// own limit, else its preset's. `None` for filtered decks.
+pub(crate) fn daily_limits(
+    col: &Collection,
+    configs: &mut DeckConfigs,
+    deck_id: i64,
+    timing: &SchedTiming,
+) -> FfiResult<Option<DailyLimits>> {
+    let Some(normal) = normal_deck(col, deck_id)? else {
+        return Ok(None);
+    };
+    let Some(cfg) = configs.for_deck(col, deck_id)? else {
+        return Ok(None);
+    };
+    let today = |limit: Option<mata_core::schema_proto::DayLimit>| {
+        limit
+            .filter(|l| i64::from(l.today) == timing.days_elapsed)
+            .map(|l| l.limit)
+    };
+    Ok(Some(DailyLimits {
+        new: today(normal.new_limit_today)
+            .or(normal.new_limit)
+            .unwrap_or(cfg.new_per_day),
+        review: today(normal.review_limit_today)
+            .or(normal.review_limit)
+            .unwrap_or(cfg.reviews_per_day),
+    }))
+}
+
+fn normal_deck(col: &Collection, deck_id: i64) -> FfiResult<Option<NormalDeck>> {
+    let blob: Vec<u8> = col
+        .anki_connection()
+        .query_row("SELECT kind FROM decks WHERE id = ?1", [deck_id], |row| {
+            row.get(0)
+        })
+        .map_err(|_| MataFfiError::not_found(format!("deck {deck_id}")))?;
+    Ok(match decode_deck_kind(&blob)?.kind {
+        Some(deck_kind::Kind::Normal(normal)) => Some(normal),
+        _ => None,
+    })
 }
 
 /// Remaining daily allowance per deck, consumed along a card's deck chain.
@@ -746,8 +834,8 @@ impl Limits {
                     .map(|id| done.get(id).copied().unwrap_or(0))
                     .sum()
             };
-            let (new_limit, review_limit) = match configs.for_deck(col, deck)? {
-                Some(cfg) => (i64::from(cfg.new_per_day), i64::from(cfg.reviews_per_day)),
+            let (new_limit, review_limit) = match daily_limits(col, configs, deck, timing)? {
+                Some(limits) => (i64::from(limits.new), i64::from(limits.review)),
                 // Filtered decks are bounded by their search, not daily limits.
                 None => (i64::MAX, i64::MAX),
             };
@@ -912,13 +1000,13 @@ fn review_card_ids(col: &Collection) -> FfiResult<Vec<i64>> {
     Ok(ids)
 }
 
-/// Today's study queue for the deck tree under `root`, in study order. Reviews are every
-/// review card whose predicted recall is below its deck's desired retention, weakest first.
-/// Until the model has replayed the history (`prepare_scheduler`) they are calendar-due,
-/// so a large collection opens at once instead of after the replay.
+/// Today's study queue for `scope`, in study order. Reviews are every review card whose
+/// predicted recall is below its deck's desired retention, weakest first. Until the model
+/// has replayed the history (`prepare_scheduler`) they are calendar-due, so a large
+/// collection opens at once instead of after the replay.
 pub(crate) fn build_queue(
     state: &mut State,
-    root: i64,
+    scope: StudyScope,
     now_ms: i64,
 ) -> FfiResult<Vec<QueuedCard>> {
     let timing = timing(state, now_ms)?;
@@ -930,8 +1018,35 @@ pub(crate) fn build_queue(
         ))
     })?;
     state.col.unbury_if_day_rolled_over(today, state.clock.as_ref())?;
+    queue_at(state, scope, now_ms, timing)
+}
+
+/// What `scope` will hold when the next study day starts, if nothing is studied before
+/// then: today's leftovers plus what falls due, with the limits renewed. Cards buried today
+/// are left out though upstream unburies them at the rollover; a forecast changes nothing.
+pub(crate) fn forecast_next_day(
+    state: &mut State,
+    scope: StudyScope,
+    now_ms: i64,
+) -> FfiResult<QueueCounts> {
+    let today = timing(state, now_ms)?;
+    let at_ms = today.next_day_at_secs.saturating_mul(1000);
+    let next = timing(state, at_ms)?;
+    // A forecast must not replace today's cached ranking.
+    let cached = state.instant_ranking.take();
+    let queue = queue_at(state, scope, at_ms, next);
+    state.instant_ranking = cached;
+    QueueCounts::of(&queue?)
+}
+
+fn queue_at(
+    state: &mut State,
+    scope: StudyScope,
+    now_ms: i64,
+    timing: SchedTiming,
+) -> FfiResult<Vec<QueuedCard>> {
     let learn_ahead = config_i64(&state.col, "collapseTime", DEFAULT_LEARN_AHEAD_SECS)?;
-    let tree = DeckTree::new(&state.col, root)?;
+    let tree = DeckTree::new(&state.col, scope)?;
     let mut configs = DeckConfigs::default();
     let mut limits = Limits::new(&state.col, &tree, &mut configs, &timing)?;
     let cards = tree_cards(&state.col, &tree.ids())?;

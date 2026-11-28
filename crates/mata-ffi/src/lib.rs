@@ -17,20 +17,21 @@ mod types;
 mod worker;
 
 pub use ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
-pub use collection::MataCollection;
+pub use collection::{MataCollection, StudyOverview};
 pub use error::MataFfiError;
 pub use review::{IntervalPreview, NextCard, ReviewResult, ReviewSession, UndoInfo};
 pub use scheduling::{
-    ModelInfo, ModelPrecision, QueueCounts, QueueKind, QueuedCard, Rating, SchedulerPrepareListener,
+    ModelInfo, ModelPrecision, QueueCounts, QueueKind, QueuedCard, Rating,
+    SchedulerPrepareListener, StudyScope,
 };
 pub use sync::{
     CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncReport, SyncSettings, SyncStage,
 };
 pub use types::{
-    CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, RemoveDecksSummary, FieldValue,
-    ImportSummary, MataVersions, NewNoteInput, NoteInfo, NotetypeInfo, PackageKind, RenderedCard,
-    VocabRefreshInfo,
+    CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, FieldValue,
+    ImportSummary, MataVersions, NewNoteInput, NoteInfo, NotetypeInfo, PackageKind,
+    RemoveDecksSummary, RenderedCard, VocabRefreshInfo,
 };
 
 uniffi::setup_scaffolding!();

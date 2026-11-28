@@ -37,7 +37,11 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
     func notetypes() async throws -> [Notetype] { [] }
     func htmlNotetypes() async throws -> Set<NotetypeID> { [] }
     func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws {}
-    func nextCard(in deckID: DeckID) async throws -> StudyCard? { nil }
+    func setDeckPaused(_ deckID: DeckID, _ paused: Bool) async throws {}
+    func setDeckNewLimit(_ deckID: DeckID, _ limit: Int) async throws {}
+    func nextCard(in scope: StudyScope) async throws -> StudyCard? { nil }
+    func studyOverview(_ scope: StudyScope) async throws -> StudyOverview { StudyOverview(counts: StudyCounts(), estimatedSeconds: nil) }
+    func nextDayCounts(_ scope: StudyScope) async throws -> StudyCounts { StudyCounts() }
     func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome { throw MataCoreError.invalidInput("unused") }
     func undoLastReview() async throws -> UndoOutcome { throw MataCoreError.nothingToUndo }
     func suspendCards(_ cardIDs: [CardID]) async throws -> Int { 0 }

@@ -12,7 +12,7 @@ use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnect
 use crate::clock::{SystemClock, entropy_seed};
 use crate::error::{FfiResult, MataFfiError};
 use crate::review::ReviewSession;
-use crate::scheduling::{self, ModelInfo, ModelPrecision, QueueCounts};
+use crate::scheduling::{self, ModelInfo, ModelPrecision, QueueCounts, StudyScope};
 use crate::sync::{
     self, FullSyncDirection, SyncCancellation, SyncHttpTransport, SyncProgressListener, SyncReport,
     SyncSettings,
@@ -26,6 +26,30 @@ use crate::worker::{NotetypeStyle, State, Worker};
 const ANKI_DB_FILE: &str = "collection.anki2";
 const SIDECAR_DB_FILE: &str = "mata_state.db";
 const MEDIA_DIR: &str = "collection.media";
+/// Today's counts for a study scope with a rough time estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct StudyOverview {
+    pub counts: QueueCounts,
+    pub estimated_secs: Option<u64>,
+}
+
+/// Cards homed in each deck itself (cards in a filtered deck count there).
+fn cards_per_deck(col: &Collection) -> FfiResult<BTreeMap<i64, i64>> {
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT did, COUNT(*) FROM cards GROUP BY did")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(MataError::from)?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (deck, n) = row.map_err(MataError::from)?;
+        out.insert(deck, n);
+    }
+    Ok(out)
+}
+
 /// Anki `notetype.config.kind` for cloze notetypes.
 const NOTETYPE_KIND_CLOZE: i32 = 1;
 
@@ -105,20 +129,106 @@ impl MataCollection {
                 if state.col.default_deck_hidden()? {
                     decks.retain(|d| d.id != 1);
                 }
+                let paused: std::collections::BTreeSet<i64> =
+                    state.col.sidecar().paused_decks()?.into_iter().collect();
+                let own_cards = cards_per_deck(&state.col)?;
+                let timing = scheduling::timing(state, now)?;
+                let mut configs = scheduling::DeckConfigs::default();
                 let mut out = Vec::with_capacity(decks.len());
                 for deck in &decks {
-                    let queue = scheduling::build_queue(state, deck.id, now)?;
+                    let queue = scheduling::build_queue(
+                        state,
+                        scheduling::StudyScope::Deck { deck_id: deck.id },
+                        now,
+                    )?;
                     let counts = QueueCounts::of(&queue)?;
+                    let prefix = format!("{}::", deck.name);
+                    let cards: i64 = decks
+                        .iter()
+                        .filter(|d| d.id == deck.id || d.name.starts_with(&prefix))
+                        .map(|d| own_cards.get(&d.id).copied().unwrap_or(0))
+                        .sum();
+                    let limits =
+                        scheduling::daily_limits(&state.col, &mut configs, deck.id, &timing)?;
                     out.push(DeckInfo {
                         id: deck.id,
                         name: deck.name.clone(),
                         new_count: counts.new_count,
                         learn_count: counts.learn_count,
                         review_count: counts.review_count,
+                        card_count: u32::try_from(cards).map_err(|_| {
+                            MataFfiError::invalid(format!("{cards} cards exceed u32"))
+                        })?,
+                        paused: paused.contains(&deck.id),
+                        new_per_day: limits.map(|l| l.new),
                     });
                 }
                 out.sort_by(|a, b| a.name.cmp(&b.name));
                 Ok(out)
+            })
+            .await
+    }
+
+    /// Today's counts for `scope` (what a session over it would queue) and roughly how long
+    /// they take at this collection's mean answer time; the estimate is `None` before the
+    /// first answer. Needs a model installed with [`Self::load_model`].
+    pub async fn study_overview(&self, scope: StudyScope) -> FfiResult<StudyOverview> {
+        self.worker
+            .call(move |state| {
+                if state.model.is_none() {
+                    return Err(scheduling::no_model());
+                }
+                let now = state.clock.now_epoch_ms();
+                let counts = QueueCounts::of(&scheduling::build_queue(state, scope, now)?)?;
+                let mean_answer_ms: Option<f64> = state
+                    .col
+                    .anki_connection()
+                    .query_row("SELECT AVG(time) FROM revlog WHERE time > 0", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(MataError::from)?;
+                let answers = u64::from(counts.new_count)
+                    + u64::from(counts.learn_count)
+                    + u64::from(counts.review_count);
+                Ok(StudyOverview {
+                    counts,
+                    // Rounded to whole seconds; the mean is at most Anki's 60 s answer cap.
+                    estimated_secs: mean_answer_ms
+                        .map(|ms| (ms * answers as f64 / 1000.0).round() as u64),
+                })
+            })
+            .await
+    }
+
+    /// What `scope` will hold when the next study day starts if nothing more is studied
+    /// today. Needs a model installed with [`Self::load_model`].
+    pub async fn next_day_counts(&self, scope: StudyScope) -> FfiResult<QueueCounts> {
+        self.worker
+            .call(move |state| {
+                if state.model.is_none() {
+                    return Err(scheduling::no_model());
+                }
+                let now = state.clock.now_epoch_ms();
+                scheduling::forecast_next_day(state, scope, now)
+            })
+            .await
+    }
+
+    /// Leaves a deck (with its subdecks) out of the collection-wide daily study, or brings
+    /// it back. Local to this device; studying the deck itself still works.
+    pub async fn set_deck_paused(&self, deck_id: i64, paused: bool) -> FfiResult<()> {
+        self.worker
+            .call(move |state| Ok(state.col.set_deck_paused(deck_id, paused)?))
+            .await
+    }
+
+    /// Sets a normal deck's own new cards per day (it also caps its subdecks), or with
+    /// `None` returns it to its preset's limit. Syncs to Anki like upstream's deck option.
+    pub async fn set_deck_new_limit(&self, deck_id: i64, limit: Option<u32>) -> FfiResult<()> {
+        self.worker
+            .call(move |state| {
+                let State { col, clock, .. } = state;
+                Ok(col.set_deck_new_limit(deck_id, limit, clock.as_ref())?)
             })
             .await
     }
@@ -406,9 +516,17 @@ impl MataCollection {
     /// Starts a study session over `deck_id` and its subdecks. Needs a model installed with
     /// [`Self::load_model`].
     pub async fn review_session(&self, deck_id: i64) -> FfiResult<Arc<ReviewSession>> {
+        self.study_session(StudyScope::Deck { deck_id }).await
+    }
+
+    /// Starts a study session over `scope`. Needs a model installed with
+    /// [`Self::load_model`].
+    pub async fn study_session(&self, scope: StudyScope) -> FfiResult<Arc<ReviewSession>> {
         self.worker
             .call(move |state| {
-                if state.col.get_deck(deck_id)?.is_none() {
+                if let StudyScope::Deck { deck_id } = scope
+                    && state.col.get_deck(deck_id)?.is_none()
+                {
                     return Err(MataFfiError::not_found(format!("deck {deck_id}")));
                 }
                 if state.model.is_none() {
@@ -417,7 +535,7 @@ impl MataCollection {
                 Ok(())
             })
             .await?;
-        Ok(Arc::new(ReviewSession::new(self.worker.clone(), deck_id)))
+        Ok(Arc::new(ReviewSession::new(self.worker.clone(), scope)))
     }
 
     // ---- RWKV model --------------------------------------------------------------------

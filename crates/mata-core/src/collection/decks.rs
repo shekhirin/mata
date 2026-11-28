@@ -10,7 +10,8 @@ use super::{Collection, DeckRecord};
 use crate::error::{MataError, MataResult};
 use crate::platform::{Clock, IdGenerator, MonotonicIdGenerator};
 use crate::schema_proto::{
-    deck_kind, decode_deck_kind, default_deck_common_bytes, default_deck_kind_bytes,
+    DeckKind, deck_kind, decode_deck_kind, default_deck_common_bytes, default_deck_kind_bytes,
+    encode_deck_kind,
 };
 use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 
@@ -438,6 +439,48 @@ impl Collection {
         Ok(moved)
     }
 
+    /// Sets the deck's own new-cards-per-day limit (upstream deck options, "This deck"), or
+    /// clears it with `None` so the preset's limit applies. Any today-only override is
+    /// cleared too, since it would otherwise win until the day ends. Like every daily
+    /// limit, it also caps new cards from the deck's subdecks.
+    pub fn set_deck_new_limit(
+        &mut self,
+        deck_id: i64,
+        limit: Option<u32>,
+        clock: &dyn Clock,
+    ) -> MataResult<()> {
+        let tx = self.anki_conn.unchecked_transaction()?;
+        let blob: Vec<u8> = tx
+            .query_row("SELECT kind FROM decks WHERE id = ?1", [deck_id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| MataError::NotFound(format!("deck {deck_id}")))?;
+        let Some(deck_kind::Kind::Normal(mut normal)) = decode_deck_kind(&blob)?.kind else {
+            return Err(MataError::InvalidInput(format!(
+                "deck {deck_id} is filtered; its search bounds it, not daily limits"
+            )));
+        };
+        if normal.new_limit == limit && normal.new_limit_today.is_none() {
+            return Ok(());
+        }
+        normal.new_limit = limit;
+        normal.new_limit_today = None;
+        let kind = encode_deck_kind(&DeckKind {
+            kind: Some(deck_kind::Kind::Normal(normal)),
+        });
+        tx.execute(
+            "UPDATE decks SET kind = ?2, mtime_secs = ?3, usn = -1 WHERE id = ?1",
+            (deck_id, kind, clock.now_epoch_secs()),
+        )?;
+        tx.execute(
+            "UPDATE col SET mod = ?1 WHERE id = 1",
+            [clock.now_epoch_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Upstream `remove_decks_and_child_decks`: each deck and its subdecks go, deleting
     /// the cards homed in them (and notes left without cards); filtered decks return
     /// their cards home. The Default deck cannot be deleted: it is emptied and renamed
@@ -551,6 +594,50 @@ mod tests {
 
     fn count(col: &Collection, sql: &str) -> MataResult<i64> {
         Ok(col.anki_connection().query_row(sql, [], |r| r.get(0))?)
+    }
+
+    #[test]
+    fn deck_new_limit_is_stored_in_the_deck_kind_and_marked_for_sync() -> MataResult<()> {
+        let (mut col, mut clock, _, _) = setup()?;
+        let deck = col.create_deck("Japanese", &clock)?.id;
+        let normal = |col: &Collection| -> MataResult<crate::schema_proto::NormalDeck> {
+            let blob: Vec<u8> = col.anki_connection().query_row(
+                "SELECT kind FROM decks WHERE id = ?1",
+                [deck],
+                |r| r.get(0),
+            )?;
+            match decode_deck_kind(&blob)?.kind {
+                Some(deck_kind::Kind::Normal(n)) => Ok(n),
+                other => Err(MataError::InvalidInput(format!("not normal: {other:?}"))),
+            }
+        };
+        let mut today = normal(&col)?;
+        today.new_limit_today = Some(crate::schema_proto::DayLimit { limit: 3, today: 0 });
+        col.anki_connection().execute(
+            "UPDATE decks SET kind = ?2, usn = 5 WHERE id = ?1",
+            (
+                deck,
+                encode_deck_kind(&DeckKind {
+                    kind: Some(deck_kind::Kind::Normal(today)),
+                }),
+            ),
+        )?;
+        clock.advance_ms(5_000);
+        col.set_deck_new_limit(deck, Some(15), &clock)?;
+        let stored = normal(&col)?;
+        assert_eq!(stored.new_limit, Some(15));
+        assert_eq!(stored.new_limit_today, None);
+        assert_eq!(
+            count(&col, &format!("SELECT usn FROM decks WHERE id = {deck}"))?,
+            -1
+        );
+        col.set_deck_new_limit(deck, None, &clock)?;
+        assert_eq!(normal(&col)?.new_limit, None);
+        assert!(matches!(
+            col.set_deck_new_limit(-deck, Some(1), &clock),
+            Err(MataError::NotFound(_))
+        ));
+        Ok(())
     }
 
     #[test]

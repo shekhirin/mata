@@ -126,6 +126,10 @@ pub const CANARIES: &[Canary] = &[
         run: canary_html_notetype_rejects_unknown_notetypes,
     },
     Canary {
+        name: "paused_deck_rejects_unknown_decks",
+        run: canary_paused_deck_rejects_unknown_decks,
+    },
+    Canary {
         name: "vocab_forged_model_detected",
         run: crate::vocab_dst::canary_vocab_forged_model_detected,
     },
@@ -329,7 +333,76 @@ fn run_sidecar_isolation(seed: u64) -> Result<(), String> {
 
     // Anki Schema v18 must remain completely untouched by sidecar writes.
     verify_schema_v18(col.anki_connection()).map_err(|e| e.to_string())?;
-    run_html_notetype_isolation(seed)
+    run_html_notetype_isolation(seed)?;
+    run_paused_deck_isolation(seed)
+}
+
+/// Which decks are paused in the collection-wide study lives only in the sidecar: the
+/// marks round-trip, survive a full-sync download replacing the Anki DB, and never change
+/// Anki's bytes (official clients keep studying those decks).
+fn run_paused_deck_isolation(seed: u64) -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x7E3A_11C0_5EED_0002);
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let mut decks = Vec::new();
+    for name in ["Japanese", "Japanese::Kaishi", "Spanish"] {
+        decks.push(col.create_deck(name, &clock).map_err(|e| e.to_string())?.id);
+    }
+    let anki_before = export_sqlite_bytes(&col).map_err(|e| e.to_string())?;
+
+    let mut expected = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        let id = decks[rng.next_range_u64(decks.len() as u64) as usize];
+        let paused = rng.next_range_u64(2) == 0;
+        col.set_deck_paused(id, paused).map_err(|e| e.to_string())?;
+        if paused {
+            expected.insert(id);
+        } else {
+            expected.remove(&id);
+        }
+    }
+    let stored = |col: &Collection| -> Result<Vec<i64>, String> {
+        col.sidecar().paused_decks().map_err(|e| e.to_string())
+    };
+    let expected: Vec<i64> = expected.into_iter().collect();
+    if stored(&col)? != expected {
+        return Err(format!("seed {seed}: paused deck marks did not round-trip"));
+    }
+    if export_sqlite_bytes(&col).map_err(|e| e.to_string())? != anki_before {
+        return Err(format!(
+            "seed {seed}: paused deck marks changed the Anki DB"
+        ));
+    }
+    replace_from_sqlite_bytes(&mut col, &anki_before).map_err(|e| e.to_string())?;
+    if stored(&col)? != expected {
+        return Err(format!("seed {seed}: full sync dropped paused deck marks"));
+    }
+    verify_schema_v18(col.anki_connection()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Pausing a deck that does not exist must be refused rather than stored.
+fn canary_paused_deck_rejects_unknown_decks() -> Result<(), String> {
+    let clock = DeterministicClock::new(1_700_000_000_000);
+    let mut col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+    let deck = col
+        .create_deck("Japanese", &clock)
+        .map_err(|e| e.to_string())?;
+    match col.set_deck_paused(-deck.id, true) {
+        Err(MataError::NotFound(_)) => {}
+        other => {
+            return Err(format!(
+                "canary_paused_deck_rejects_unknown_decks: unknown deck gave {other:?}"
+            ));
+        }
+    }
+    let stored = col.sidecar().paused_decks().map_err(|e| e.to_string())?;
+    if !stored.is_empty() {
+        return Err(format!(
+            "canary_paused_deck_rejects_unknown_decks: stored {stored:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Which notetypes show their own HTML lives only in the sidecar: the marks round-trip,

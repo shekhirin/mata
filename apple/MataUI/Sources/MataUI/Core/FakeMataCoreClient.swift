@@ -92,8 +92,42 @@ public actor FakeMataCoreClient: MataCoreClient {
         if html { htmlNotetypeIDs.insert(notetypeID) } else { htmlNotetypeIDs.remove(notetypeID) }
     }
 
-    public func nextCard(in deckID: DeckID) async throws -> StudyCard? {
-        guard let queue = queues[deckID], var card = queue.first else { return nil }
+    public func setDeckPaused(_ deckID: DeckID, _ paused: Bool) async throws {
+        guard let index = deckList.firstIndex(where: { $0.id == deckID }) else { throw MataCoreError.notFound("deck \(deckID)") }
+        deckList[index].isPaused = paused
+    }
+
+    public func setDeckNewLimit(_ deckID: DeckID, _ limit: Int) async throws {
+        guard let index = deckList.firstIndex(where: { $0.id == deckID }) else { throw MataCoreError.notFound("deck \(deckID)") }
+        guard limit >= 0 else { throw MataCoreError.invalidInput("new cards per day must not be negative") }
+        deckList[index].newPerDay = limit
+    }
+
+    /// Decks a scope studies: the deck itself (queues are per exact deck here), or every
+    /// deck not paused.
+    private func studied(_ scope: StudyScope) -> [DeckID] {
+        switch scope {
+        case .deck(let id): [id]
+        case .collection: deckList.filter { !$0.isPaused(in: deckList) }.map(\.id).sorted()
+        }
+    }
+
+    /// Counts come from the deck list, which the fake keeps as given.
+    public func studyOverview(_ scope: StudyScope) async throws -> StudyOverview {
+        let ids = Set(studied(scope))
+        let counts = deckList.filter { ids.contains($0.id) }.reduce(into: StudyCounts()) { sum, deck in
+            sum.newCount += deck.newCount
+            sum.learnCount += deck.learnCount
+            sum.reviewCount += deck.reviewCount
+        }
+        return StudyOverview(counts: counts, estimatedSeconds: nil)
+    }
+
+    public func nextDayCounts(_ scope: StudyScope) async throws -> StudyCounts { StudyCounts() }
+
+    public func nextCard(in scope: StudyScope) async throws -> StudyCard? {
+        guard let queue = studied(scope).lazy.compactMap({ self.queues[$0] }).first(where: { !$0.isEmpty }),
+              var card = queue.first else { return nil }
         card.remaining = StudyCounts(reviewCount: queue.count)
         card.flag = flags[card.id] ?? .none
         return card

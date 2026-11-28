@@ -23,12 +23,19 @@ final class StudyFlowUITests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 30), "import did not complete")
         XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS '3 notes'")).firstMatch.exists)
         alert.buttons["OK"].tap()
+        // Today counts the whole collection: the fixture's three new cards.
+        XCTAssertTrue(app.staticTexts["study.dueCount"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["study.dueCount"].label, "3")
         snapshot("01-decks")
 
-        // Open the imported deck.
+        // Open the imported deck's page, then study it.
         let deck = app.buttons["deck.iOS UI Test"]
         XCTAssertTrue(deck.waitForExistence(timeout: 10))
         deck.tap()
+        XCTAssertTrue(app.navigationBars["iOS UI Test"].waitForExistence(timeout: 10))
+        let study = app.buttons["study.start"]
+        XCTAssertTrue(study.waitForExistence(timeout: 10))
+        study.tap()
 
         // Question → answer.
         let show = app.buttons["Show Answer"]
@@ -129,6 +136,32 @@ final class StudyFlowUITests: XCTestCase {
         XCTAssertTrue(defaultDeck.waitForNonExistence(timeout: 10), "Default still listed after deleting it")
         XCTAssertFalse(app.buttons["deck.Default::Sub"].exists)
         XCTAssertTrue(app.buttons["deck.iOS UI Test"].exists)
+    }
+
+    /// Pausing the only deck in its options sheet leaves Today with nothing due, while the
+    /// deck's own page still offers it.
+    func testPausedDeckLeavesToday() throws {
+        let alert = app.alerts["Import complete"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 30), "import did not complete")
+        alert.buttons["OK"].tap()
+
+        app.buttons["deck.iOS UI Test"].tap()
+        let options = app.buttons["deck.options"]
+        XCTAssertTrue(options.waitForExistence(timeout: 10))
+        options.tap()
+        let include = app.switches["deckOptions.include"]
+        XCTAssertTrue(include.waitForExistence(timeout: 5))
+        snapshot("06-deck-options")
+        // The switch's hit area is its trailing knob; tapping the label row may miss it.
+        include.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        let off = expectation(for: NSPredicate(format: "value == '0'"), evaluatedWith: include)
+        wait(for: [off], timeout: 5)
+        app.buttons["deckOptions.done"].tap()
+        XCTAssertTrue(app.buttons["study.start"].waitForExistence(timeout: 10), "the deck itself stays studyable")
+
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.staticTexts["study.caughtUp"].waitForExistence(timeout: 10), "Today still counts the paused deck")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH 'Paused'")).firstMatch.exists)
     }
 
     /// The question side of the fixture is one CJK character from the Front field.

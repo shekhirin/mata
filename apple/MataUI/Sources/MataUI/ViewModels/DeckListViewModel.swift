@@ -19,7 +19,12 @@ public struct DeckRow: Sendable, Hashable, Identifiable {
 @MainActor
 @Observable
 public final class DeckListViewModel {
+    public private(set) var decks: [DeckSummary] = []
     public private(set) var rows: [DeckRow] = []
+    /// Today's counts per scope, loaded by `loadOverview` for the pages on screen.
+    public private(set) var overviews: [StudyScope: StudyOverview] = [:]
+    /// Next study day's counts, loaded only for scopes with nothing left today.
+    public private(set) var tomorrow: [StudyScope: StudyCounts] = [:]
     public private(set) var syncState: SyncState = .idle
     public var lastError: String?
 
@@ -31,10 +36,45 @@ public final class DeckListViewModel {
 
     public func load() async {
         do {
-            rows = Self.tree(try await client.decks())
+            decks = try await client.decks()
+            rows = Self.tree(decks)
+            // Counts change with any deck edit; scopes reload as their pages ask again.
+            for scope in Array(overviews.keys) where !scopeExists(scope) {
+                overviews[scope] = nil
+                tomorrow[scope] = nil
+            }
         } catch {
             lastError = String(describing: error)
         }
+    }
+
+    public func deck(_ id: DeckID) -> DeckSummary? {
+        decks.first { $0.id == id }
+    }
+
+    private func scopeExists(_ scope: StudyScope) -> Bool {
+        switch scope {
+        case .collection: true
+        case .deck(let id): deck(id) != nil
+        }
+    }
+
+    public func loadOverview(_ scope: StudyScope) async {
+        do {
+            let overview = try await client.studyOverview(scope)
+            overviews[scope] = overview
+            tomorrow[scope] = overview.counts.total == 0 ? try await client.nextDayCounts(scope) : nil
+        } catch {
+            lastError = String(describing: error)
+        }
+    }
+
+    public func setPaused(_ deck: DeckSummary, _ paused: Bool) async {
+        await edit { try await client.setDeckPaused(deck.id, paused) }
+    }
+
+    public func setNewLimit(_ deck: DeckSummary, _ limit: Int) async {
+        await edit { try await client.setDeckNewLimit(deck.id, limit) }
     }
 
     public func createDeck(named name: String) async {

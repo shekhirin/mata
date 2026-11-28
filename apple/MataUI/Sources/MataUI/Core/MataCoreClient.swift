@@ -15,6 +15,12 @@ public protocol MataCoreClient: Sendable {
     func moveDecks(_ deckIDs: [DeckID], under parentID: DeckID?) async throws -> Int
     /// Deletes the decks, their subdecks and all their cards. Default is emptied, not deleted.
     func deleteDecks(_ deckIDs: [DeckID]) async throws -> DeckDeletion
+    /// Leaves a deck and its subdecks out of the collection study (`mata_state.db`, local
+    /// to this device), or brings it back.
+    func setDeckPaused(_ deckID: DeckID, _ paused: Bool) async throws
+    /// The deck's own new cards per day, also capping its subdecks; synced like Anki's
+    /// deck option.
+    func setDeckNewLimit(_ deckID: DeckID, _ limit: Int) async throws
 
     // Notetypes (`Collection::list_notetypes`).
     func notetypes() async throws -> [Notetype]
@@ -25,8 +31,12 @@ public protocol MataCoreClient: Sendable {
     func setNotetypeHTML(_ notetypeID: NotetypeID, _ html: Bool) async throws
 
     // Study (`mata-scheduler` queue + `Collection::commit_review` / `undo_last_review`).
-    /// Next card to show in `deckID` (including child decks), or `nil` when done.
-    func nextCard(in deckID: DeckID) async throws -> StudyCard?
+    /// Next card to show in `scope`, or `nil` when done.
+    func nextCard(in scope: StudyScope) async throws -> StudyCard?
+    /// Today's counts for `scope` with a time estimate.
+    func studyOverview(_ scope: StudyScope) async throws -> StudyOverview
+    /// What `scope` holds when the next study day starts, if nothing more is studied today.
+    func nextDayCounts(_ scope: StudyScope) async throws -> StudyCounts
     func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome
     func undoLastReview() async throws -> UndoOutcome
 

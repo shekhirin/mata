@@ -792,6 +792,16 @@ impl Collection {
         self.sidecar.set_notetype_html(notetype_id, html)
     }
 
+    /// Pauses or resumes a deck in Mata's collection-wide daily study; kept in the sidecar.
+    /// The deck must exist now; marks of decks later removed stay behind unused, since
+    /// ids are never reused.
+    pub fn set_deck_paused(&self, deck_id: i64, paused: bool) -> MataResult<()> {
+        if self.get_deck(deck_id)?.is_none() {
+            return Err(MataError::NotFound(format!("deck {deck_id}")));
+        }
+        self.sidecar.set_deck_paused(deck_id, paused)
+    }
+
     pub fn get_notetype(&self, notetype_id: i64) -> MataResult<Option<NotetypeRecord>> {
         let row: Option<(i64, String)> = self
             .anki_conn

@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS html_notetypes (
     notetype_id     INTEGER NOT NULL PRIMARY KEY
 ) STRICT;
 
+-- Decks left out of the collection-wide daily study. Mata-only: Anki has no root session,
+-- so official clients keep studying these decks as usual.
+CREATE TABLE IF NOT EXISTS paused_decks (
+    deck_id         INTEGER NOT NULL PRIMARY KEY
+) STRICT;
+
 -- Parsed vocab notes (crate::vocab), valid while parser_version and fields_hash match the
 -- note as it is now.
 CREATE TABLE IF NOT EXISTS vocab_models (
@@ -235,6 +241,34 @@ impl SidecarStore {
                 .execute("DELETE FROM html_notetypes WHERE notetype_id = ?1", [notetype_id])?;
         }
         Ok(())
+    }
+
+    /// Pauses (`true`) or resumes a deck in the collection-wide daily study. Local to this
+    /// device: Anki sync never sees it.
+    pub fn set_deck_paused(&self, deck_id: i64, paused: bool) -> MataResult<()> {
+        if paused {
+            self.conn.execute(
+                "INSERT INTO paused_decks (deck_id) VALUES (?1) ON CONFLICT DO NOTHING",
+                [deck_id],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM paused_decks WHERE deck_id = ?1", [deck_id])?;
+        }
+        Ok(())
+    }
+
+    /// Paused decks, ascending.
+    pub fn paused_decks(&self) -> MataResult<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT deck_id FROM paused_decks ORDER BY deck_id")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Notetypes shown with their own HTML, ascending.

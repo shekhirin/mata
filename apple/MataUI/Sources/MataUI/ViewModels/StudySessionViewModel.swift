@@ -79,15 +79,19 @@ public final class StudySessionViewModel {
     public var editingNoteID: NoteID?
     public var lastError: String?
 
-    public let deckID: DeckID
+    public let scope: StudyScope
     private let client: any MataCoreClient
     private let now: @Sendable () -> Date
     public weak var feedback: (any StudyFeedback)?
 
-    public init(deckID: DeckID, client: any MataCoreClient, now: @escaping @Sendable () -> Date = { Date() }) {
-        self.deckID = deckID
+    public init(scope: StudyScope, client: any MataCoreClient, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.scope = scope
         self.client = client
         self.now = now
+    }
+
+    public convenience init(deckID: DeckID, client: any MataCoreClient, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.init(scope: .deck(deckID), client: client, now: now)
     }
 
     public var canUndo: Bool { reviewedCount > 0 }
@@ -197,7 +201,7 @@ public final class StudySessionViewModel {
     /// Replaces the held card (or spinner) with the next card; callers set `phase.held`.
     private func loadNext() async {
         do {
-            if let card = try await client.nextCard(in: deckID) {
+            if let card = try await client.nextCard(in: scope) {
                 remaining = card.remaining
                 phase = .question(card, shownAt: now())
             } else {

@@ -3,15 +3,19 @@ import MataUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct DecksScreen: View {
+/// Where the Study tab can navigate.
+enum StudyRoute: Hashable {
+    case deck(DeckID)
+    case study(StudyScope, title: String)
+}
+
+/// The Study tab: Today (the whole collection) at the root, each deck one level deeper.
+/// One `DeckListViewModel` serves every page so counts agree across the stack.
+struct StudyTab: View {
     let client: MataCoreFFIClient
     @Environment(AppModel.self) private var app
-    @Environment(\.mataTheme) private var theme
     @State private var decks: DeckListViewModel
-    @State private var showingImporter = false
-    @State private var addingNote = false
-    @State private var newDeckName: String?
-    @State private var pendingEdit: PendingDeckEdit?
+    @State private var path: [StudyRoute] = []
 
     init(client: MataCoreFFIClient) {
         self.client = client
@@ -19,8 +23,62 @@ struct DecksScreen: View {
     }
 
     var body: some View {
+        NavigationStack(path: $path) {
+            DeckPage(client: client, decks: decks, deckID: nil, path: $path)
+                .navigationDestination(for: StudyRoute.self) { route in
+                    switch route {
+                    case .deck(let id):
+                        DeckPage(client: client, decks: decks, deckID: id, path: $path)
+                    case .study(let scope, let title):
+                        StudyScreen(client: client, scope: scope, title: title)
+                    }
+                }
+        }
+        .task(id: app.collectionVersion) { await decks.load() }
+    }
+}
+
+/// Today (`deckID == nil`) or one deck: what is due with a Study button, then the subdecks.
+struct DeckPage: View {
+    let client: MataCoreFFIClient
+    let decks: DeckListViewModel
+    /// `nil` is the collection root.
+    let deckID: DeckID?
+    @Binding var path: [StudyRoute]
+    @Environment(AppModel.self) private var app
+    @Environment(\.mataTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingImporter = false
+    @State private var addingNote = false
+    @State private var newDeckName: String?
+    @State private var pendingEdit: PendingDeckEdit?
+    @State private var showingOptions = false
+
+    private var deck: DeckSummary? { deckID.flatMap(decks.deck) }
+    private var scope: StudyScope { deckID.map(StudyScope.deck) ?? .collection }
+    private var isRoot: Bool { deckID == nil }
+    private var children: [DeckSummary] {
+        deck.map { $0.children(in: decks.decks) } ?? DeckSummary.topLevel(in: decks.decks)
+    }
+    private var title: String { deck?.title ?? "Today" }
+
+    var body: some View {
+        prompts(sheets(list))
+            .refreshable {
+                if app.isLoggedIn { await app.sync?.sync() }
+                await decks.load()
+                await decks.loadOverview(scope)
+            }
+            .task(id: app.collectionVersion) { await decks.loadOverview(scope) }
+            // A deck deleted (here or by sync) takes its page with it.
+            .onChange(of: decks.decks) {
+                if deckID != nil && deck == nil { dismiss() }
+            }
+    }
+
+    private var list: some View {
         List {
-            if let status = app.sync?.statusText {
+            if isRoot, let status = app.sync?.statusText {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(status)
                         .font(TypeScale.caption)
@@ -33,30 +91,74 @@ struct DecksScreen: View {
                     }
                 }
             }
-            ForEach(decks.rows) { row in
-                NavigationLink(value: row.deck) {
-                    HStack {
-                        Text(row.title)
-                            .font(TypeScale.body)
-                            .padding(.leading, CGFloat(row.depth) * Spacing.m)
-                        Spacer()
-                        CountBadge(count: row.deck.newCount, color: theme.palette.accent)
-                        CountBadge(count: row.deck.learnCount, color: theme.palette.pitchHigh)
-                        CountBadge(count: row.deck.reviewCount, color: .green)
+            if !(isRoot && decks.decks.isEmpty) {
+                Section {
+                    StudyHeader(
+                        overview: decks.overviews[scope],
+                        tomorrow: decks.tomorrow[scope],
+                        studyTitle: isRoot ? "Study" : "Study \(title)"
+                    ) {
+                        path.append(.study(scope, title: title))
                     }
                 }
-                .accessibilityIdentifier("deck.\(row.deck.name)")
-                .contextMenu {
-                    DeckEditMenu(deck: row.deck, decks: decks.rows.map(\.deck), begin: { pendingEdit = $0 }) { parent in
-                        edit { await decks.moveDeck(row.deck, under: parent) }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+            }
+            if !children.isEmpty {
+                Section(isRoot ? "Decks" : "Subdecks") {
+                    ForEach(children) { child in
+                        row(child)
                     }
                 }
-                .swipeActions {
-                    Button("Delete", systemImage: "trash") { pendingEdit = .delete(row.deck) }
-                        .tint(.red)
+            }
+            if let deck, children.isEmpty {
+                Section {
+                    LabeledContent("Cards", value: deck.cardCount.formatted())
                 }
             }
         }
+        .overlay {
+            if isRoot && decks.decks.isEmpty {
+                ContentUnavailableView {
+                    Label("No decks yet", systemImage: "rectangle.stack")
+                } description: {
+                    Text("Import an .apkg deck or sync with your server.")
+                } actions: {
+                    Button("Import Deck…") { showingImporter = true }
+                }
+            }
+        }
+        .navigationTitle(title)
+        .toolbar { toolbar }
+    }
+
+    private func sheets(_ content: some View) -> some View {
+        content
+        .fileImporter(isPresented: $showingImporter, allowedContentTypes: Self.packageTypes) { result in
+            if case .success(let url) = result {
+                Task { await app.importPackage(at: url) }
+            }
+        }
+        .sheet(isPresented: $addingNote) {
+            NavigationStack {
+                NoteEditorView(
+                    model: NoteEditorViewModel(target: .new(notetypeID: nil, deckID: deckID), client: client, adder: app.noteAdder())
+                ) { added in
+                    // Keep the sheet open after adding, like Anki's Add window; Cancel closes.
+                    if added == nil { addingNote = false }
+                }
+            }
+        }
+        .sheet(isPresented: $showingOptions) {
+            if let deck {
+                DeckOptionsSheet(deck: deck, decks: decks) { edit($0) }
+                    .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
+    private func prompts(_ content: some View) -> some View {
+        content
         .deckEditPrompts(
             $pendingEdit,
             rename: { deck, name in edit { await decks.renameDeck(deck, to: name) } },
@@ -70,75 +172,19 @@ struct DecksScreen: View {
         } message: {
             Text(decks.lastError ?? "")
         }
-        .overlay {
-            if decks.rows.isEmpty {
-                ContentUnavailableView {
-                    Label("No decks yet", systemImage: "rectangle.stack")
-                } description: {
-                    Text("Import an .apkg deck or sync with your server.")
-                } actions: {
-                    Button("Import Deck…") { showingImporter = true }
-                }
-            }
-        }
-        .navigationTitle("Decks")
-        .navigationDestination(for: DeckSummary.self) { deck in
-            StudyScreen(client: client, deck: deck)
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                if app.isLoggedIn, let sync = app.sync {
-                    Button {
-                        Task { await sync.sync() }
-                    } label: {
-                        Label("Sync", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .disabled(sync.isRunning)
-                    .accessibilityIdentifier("decks.sync")
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button("Add Note", systemImage: "square.and.pencil") { addingNote = true }
-                    Button("New Deck", systemImage: "folder.badge.plus") { newDeckName = "" }
-                    Button("Import Deck…", systemImage: "square.and.arrow.down") { showingImporter = true }
-                } label: {
-                    Label("Add", systemImage: "plus")
-                }
-                .accessibilityIdentifier("decks.add")
-            }
-        }
-        .fileImporter(isPresented: $showingImporter, allowedContentTypes: Self.packageTypes) { result in
-            if case .success(let url) = result {
-                Task { await app.importPackage(at: url) }
-            }
-        }
-        .sheet(isPresented: $addingNote) {
-            NavigationStack {
-                NoteEditorView(
-                    model: NoteEditorViewModel(target: .new(notetypeID: nil, deckID: nil), client: client, adder: app.noteAdder())
-                ) { added in
-                    // Keep the sheet open after adding, like Anki's Add window; Cancel closes.
-                    if added == nil { addingNote = false }
-                }
-            }
-        }
-        .alert("New Deck", isPresented: Binding(get: { newDeckName != nil }, set: { if !$0 { newDeckName = nil } })) {
-            TextField("Parent::Child", text: Binding(get: { newDeckName ?? "" }, set: { newDeckName = $0 }))
+        .alert(isRoot ? "New Deck" : "New Subdeck", isPresented: Binding(get: { newDeckName != nil }, set: { if !$0 { newDeckName = nil } })) {
+            TextField(isRoot ? "Parent::Child" : "Name", text: Binding(get: { newDeckName ?? "" }, set: { newDeckName = $0 }))
             Button("Create") {
                 let name = newDeckName ?? ""
                 newDeckName = nil
-                Task {
-                    await decks.createDeck(named: name)
-                    app.collectionChanged()
-                }
+                edit { await decks.createDeck(named: deck.map { "\($0.name)::\(name)" } ?? name) }
             }
             Button("Cancel", role: .cancel) { newDeckName = nil }
         }
         .confirmationDialog(
             "Full sync required",
             isPresented: Binding(
-                get: { app.sync?.phase == .needsFullSyncChoice },
+                get: { isRoot && app.sync?.phase == .needsFullSyncChoice },
                 set: { if !$0 { app.sync?.dismissFullSyncChoice() } }
             ),
             titleVisibility: .visible
@@ -153,11 +199,93 @@ struct DecksScreen: View {
         } message: {
             Text("This collection and the server can no longer be merged. Choose which side to keep; the other side's changes since the last sync will be lost.")
         }
-        .refreshable {
-            if app.isLoggedIn { await app.sync?.sync() }
-            await decks.load()
+    }
+
+    private func row(_ child: DeckSummary) -> some View {
+        let paused = child.isPaused(in: decks.decks)
+        let subdecks = child.children(in: decks.decks).count
+        return NavigationLink(value: StudyRoute.deck(child.id)) {
+            HStack(spacing: Spacing.m) {
+                Image(systemName: paused ? "pause.circle" : subdecks > 0 ? "folder.fill" : "rectangle.stack.fill")
+                    .font(.title3)
+                    .foregroundStyle(paused ? theme.palette.secondaryText : theme.palette.accent)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(child.title)
+                        .font(TypeScale.body)
+                        .foregroundStyle(paused ? theme.palette.secondaryText : theme.palette.text)
+                    Text(subtitle(child, subdecks: subdecks, paused: paused))
+                        .font(TypeScale.caption)
+                        .foregroundStyle(theme.palette.secondaryText)
+                }
+                Spacer()
+                if !paused && child.dueCount > 0 {
+                    Text(verbatim: String(child.dueCount))
+                        .monospacedDigit()
+                        .foregroundStyle(theme.palette.secondaryText)
+                        .accessibilityLabel("\(child.dueCount) due")
+                }
+            }
         }
-        .task(id: app.collectionVersion) { await decks.load() }
+        .accessibilityIdentifier("deck.\(child.name)")
+        .contextMenu {
+            Button("Study", systemImage: "play.fill") { path.append(.study(.deck(child.id), title: child.title)) }
+            Divider()
+            DeckEditMenu(deck: child, decks: decks.decks, begin: { pendingEdit = $0 }) { parent in
+                edit { await decks.moveDeck(child, under: parent) }
+            }
+        }
+        .swipeActions(edge: .leading) {
+            Button("Study", systemImage: "play.fill") { path.append(.study(.deck(child.id), title: child.title)) }
+                .tint(theme.palette.accent)
+        }
+        .swipeActions {
+            Button("Delete", systemImage: "trash") { pendingEdit = .delete(child) }
+                .tint(.red)
+        }
+    }
+
+    private func subtitle(_ deck: DeckSummary, subdecks: Int, paused: Bool) -> String {
+        var parts: [String] = []
+        if paused { parts.append(String(localized: "Paused")) }
+        if subdecks > 0 { parts.append(String(localized: "\(subdecks) subdecks")) }
+        parts.append(String(localized: "\(deck.cardCount) cards"))
+        return parts.joined(separator: " · ")
+    }
+
+    @ToolbarContentBuilder
+    private var toolbar: some ToolbarContent {
+        if isRoot {
+            ToolbarItem(placement: .topBarLeading) {
+                if app.isLoggedIn, let sync = app.sync {
+                    Button {
+                        Task { await sync.sync() }
+                    } label: {
+                        Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(sync.isRunning)
+                    .accessibilityIdentifier("decks.sync")
+                }
+            }
+        } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Deck Options", systemImage: "slider.horizontal.3") { showingOptions = true }
+                    .accessibilityIdentifier("deck.options")
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Button("Add Note", systemImage: "square.and.pencil") { addingNote = true }
+                Button(isRoot ? "New Deck" : "New Subdeck", systemImage: "folder.badge.plus") { newDeckName = "" }
+                if isRoot {
+                    Button("Import Deck…", systemImage: "square.and.arrow.down") { showingImporter = true }
+                }
+            } label: {
+                Label("Add", systemImage: "plus")
+            }
+            .accessibilityIdentifier("decks.add")
+        }
     }
 
     /// Deck edits change counts the rest of the app shows (badge, widgets, sync state).
@@ -172,4 +300,94 @@ struct DecksScreen: View {
         UTType(importedAs: "net.ankiweb.apkg"),
         UTType(importedAs: "net.ankiweb.colpkg"),
     ]
+}
+
+/// What is due with the Study button, or "All caught up" with tomorrow's count.
+struct StudyHeader: View {
+    let overview: StudyOverview?
+    let tomorrow: StudyCounts?
+    let studyTitle: String
+    let study: () -> Void
+    @Environment(\.mataTheme) private var theme
+
+    var body: some View {
+        VStack(spacing: Spacing.s) {
+            if let overview {
+                if overview.counts.total == 0 {
+                    caughtUp
+                } else {
+                    due(overview)
+                }
+            } else {
+                ProgressView().frame(height: 120)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Spacing.m)
+    }
+
+    private var caughtUp: some View {
+        Group {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 64))
+                .foregroundStyle(.green)
+                .padding(.bottom, Spacing.xs)
+                .accessibilityHidden(true)
+            Text("All caught up")
+                .font(.title2.weight(.semibold))
+                .accessibilityIdentifier("study.caughtUp")
+            if let tomorrow {
+                Text(tomorrow.total == 0 ? "Nothing due tomorrow" : "\(tomorrow.total) due tomorrow")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.palette.secondaryText)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func due(_ overview: StudyOverview) -> some View {
+        Text(verbatim: String(overview.counts.total))
+            .font(.system(size: 64, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+            .accessibilityIdentifier("study.dueCount")
+        Text(dueCaption(overview))
+            .font(.subheadline)
+            .foregroundStyle(theme.palette.secondaryText)
+        HStack(spacing: Spacing.l) {
+            count(overview.counts.newCount, "New", theme.palette.accent)
+            count(overview.counts.learnCount, "Learning", theme.palette.pitchHigh)
+            count(overview.counts.reviewCount, "Review", .green)
+        }
+        .padding(.top, Spacing.xs)
+        Button(action: study) {
+            Text(studyTitle)
+                .font(.headline)
+                // The accent is light in dark mode; the background color keeps the label legible on it.
+                .foregroundStyle(Color(uiColor: .systemBackground))
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .padding(.top, Spacing.m)
+        .padding(.horizontal, Spacing.m)
+        .accessibilityIdentifier("study.start")
+    }
+
+    private func dueCaption(_ overview: StudyOverview) -> String {
+        guard let seconds = overview.estimatedSeconds else { return String(localized: "due") }
+        let minutes = (seconds + 30) / 60
+        return minutes == 0 ? String(localized: "due · under a minute") : String(localized: "due · about \(minutes) min")
+    }
+
+    private func count(_ value: Int, _ label: LocalizedStringKey, _ color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(verbatim: String(value))
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .foregroundStyle(value == 0 ? theme.palette.secondaryText.opacity(0.5) : color)
+            Text(label)
+                .font(TypeScale.caption)
+                .foregroundStyle(theme.palette.secondaryText)
+        }
+    }
 }

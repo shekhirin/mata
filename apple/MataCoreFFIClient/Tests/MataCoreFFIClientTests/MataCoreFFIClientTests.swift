@@ -43,7 +43,7 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(decks.first { $0.name == "Japanese" }?.newCount == 1)
 
     let core: any MataCoreClient = client
-    let card = try #require(try await core.nextCard(in: deck.id))
+    let card = try #require(try await core.nextCard(in: .deck(deck.id)))
     #expect(card.id == note.cardIds.first)
     #expect(card.notetype.name == "Basic")
     #expect(card.field(named: "Back") == "water")
@@ -56,12 +56,12 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(step.interval == -600, "learning steps use Anki's negative-seconds convention")
     let easy = try await core.answer(card: card.id, rating: .easy, timeTakenMs: 900)
     #expect(easy.interval >= 1)
-    #expect(try await core.nextCard(in: deck.id) == nil)
+    #expect(try await core.nextCard(in: .deck(deck.id)) == nil)
 
     let undo = try await core.undoLastReview()
     #expect(undo.restoredCardID == card.id)
     #expect(undo.removedRevlogID == easy.revlogID)
-    #expect(try await core.nextCard(in: deck.id)?.id == card.id)
+    #expect(try await core.nextCard(in: .deck(deck.id))?.id == card.id)
 
     try await core.updateNoteFields(noteID: note.id, fields: ["Back": "水 (water)"])
     #expect(try await core.note(id: note.id).fields == ["<b>水</b>", "水 (water)"])
@@ -95,7 +95,7 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(try await core.moveDecks([other.id], under: nil) == 1)
 
     // Study first: the review session holds state about the cards the deletion removes.
-    let card = try #require(try await core.nextCard(in: vocab.id))
+    let card = try #require(try await core.nextCard(in: .deck(vocab.id)))
     _ = try await core.answer(card: card.id, rating: .good, timeTakenMs: 1_000)
 
     let deletion = try await core.deleteDecks([japanese.id])
@@ -119,7 +119,7 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     await #expect(throws: MataCoreError.self) { try await core.note(id: 42) }
 
     // No model, no scheduler.
-    await #expect(throws: MataCoreError.self) { try await core.nextCard(in: 1) }
+    await #expect(throws: MataCoreError.self) { try await core.nextCard(in: .deck(1)) }
     await #expect(throws: MataCoreError.self) { try await core.decks() }
     try await client.loadModel(bundle: testModel, precision: .f32)
     await #expect(throws: MataCoreError.nothingToUndo) { try await core.undoLastReview() }
@@ -181,4 +181,28 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(try await reopened.htmlNotetypes() == [basicID])
     try await reopened.setNotetypeHTML(basicID, false)
     #expect(try await reopened.htmlNotetypes().isEmpty)
+}
+
+@Test func collectionStudyLeavesPausedDecksOut() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir)
+    let kaishi = try await client.createDeck(named: "Japanese::Kaishi")
+    let spanish = try await client.createDeck(named: "Spanish")
+    _ = try await addBasic(client, deck: kaishi.id, front: "水", back: "water")
+    _ = try await addBasic(client, deck: spanish.id, front: "agua", back: "water")
+
+    #expect(try await client.studyOverview(.collection).counts.total == 2)
+    try await client.setDeckPaused(spanish.id, true)
+    #expect(try await client.studyOverview(.collection).counts.total == 1)
+    #expect(try await client.decks().first { $0.id == spanish.id }?.isPaused == true)
+    let card = try #require(try await client.nextCard(in: .collection))
+    #expect(card.deckID == kaishi.id)
+
+    let japanese = try #require(try await client.decks().first { $0.name == "Japanese" })
+    try await client.setDeckNewLimit(japanese.id, 0)
+    #expect(try await client.decks().first { $0.id == japanese.id }?.newPerDay == 0)
+    #expect(try await client.studyOverview(.collection).counts.total == 0)
+    #expect(try await client.nextDayCounts(.collection).total == 0)
+    await #expect(throws: MataCoreError.self) { try await client.setDeckNewLimit(japanese.id, -1) }
 }

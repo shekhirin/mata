@@ -13,8 +13,8 @@ struct RootView: View {
             ContentUnavailableView("Mata cannot open your collection", systemImage: "exclamationmark.triangle", description: Text(message))
         case .ready(let client):
             TabView {
-                NavigationStack { DecksScreen(client: client) }
-                    .tabItem { Label("Decks", systemImage: "rectangle.stack") }
+                StudyTab(client: client)
+                    .tabItem { Label("Study", systemImage: "rectangle.stack") }
                 NavigationStack { BrowseScreen(client: client) }
                     .tabItem { Label("Browse", systemImage: "magnifyingglass") }
                 NavigationStack { SettingsScreen() }

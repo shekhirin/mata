@@ -1,7 +1,7 @@
 //! Review session: study queue, interval preview, answering and LIFO undo.
 
 use crate::error::{FfiResult, MataFfiError};
-use crate::scheduling::{self, QueueCounts, QueuedCard, Rating};
+use crate::scheduling::{self, QueueCounts, QueuedCard, Rating, StudyScope};
 use crate::types::{CardInfo, CardQueue, RenderedCard};
 use crate::worker::Worker;
 
@@ -60,16 +60,16 @@ fn queue_of(raw: i64) -> FfiResult<CardQueue> {
     })
 }
 
-/// Study session over one deck tree.
+/// Study session over one deck tree or the whole collection.
 #[derive(uniffi::Object)]
 pub struct ReviewSession {
     worker: Worker,
-    deck_id: i64,
+    scope: StudyScope,
 }
 
 impl ReviewSession {
-    pub(crate) fn new(worker: Worker, deck_id: i64) -> Self {
-        Self { worker, deck_id }
+    pub(crate) fn new(worker: Worker, scope: StudyScope) -> Self {
+        Self { worker, scope }
     }
 }
 
@@ -79,11 +79,11 @@ impl ReviewSession {
     /// then reviews (weakest predicted recall first; calendar-due until
     /// `prepare_scheduler` finishes), then new cards. At most `limit` entries.
     pub async fn queue(&self, limit: u32) -> FfiResult<Vec<QueuedCard>> {
-        let deck_id = self.deck_id;
+        let scope = self.scope;
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                let mut queue = scheduling::build_queue(state, deck_id, now)?;
+                let mut queue = scheduling::build_queue(state, scope, now)?;
                 queue.truncate(limit as usize);
                 Ok(queue)
             })
@@ -93,11 +93,11 @@ impl ReviewSession {
     /// What is left of today's queue, by kind: the whole of [`Self::queue`], counted.
     /// Every answer re-ranks, so reviews can change by more than one.
     pub async fn counts(&self) -> FfiResult<QueueCounts> {
-        let deck_id = self.deck_id;
+        let scope = self.scope;
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                QueueCounts::of(&scheduling::build_queue(state, deck_id, now)?)
+                QueueCounts::of(&scheduling::build_queue(state, scope, now)?)
             })
             .await
     }
@@ -105,11 +105,11 @@ impl ReviewSession {
     /// The first card of [`Self::queue`] with its render, interval preview and the counts
     /// of the whole queue; `None` when the session is done.
     pub async fn next_card(&self) -> FfiResult<Option<NextCard>> {
-        let deck_id = self.deck_id;
+        let scope = self.scope;
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                let queue = scheduling::build_queue(state, deck_id, now)?;
+                let queue = scheduling::build_queue(state, scope, now)?;
                 let counts = QueueCounts::of(&queue)?;
                 let Some(queued) = queue.into_iter().next() else {
                     return Ok(None);

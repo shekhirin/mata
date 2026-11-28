@@ -13,7 +13,7 @@ use mata_sync::{SyncEndpoint, SyncHeader, SyncRequest};
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectSettings};
 use crate::collection::MataCollection;
 use crate::error::MataFfiError;
-use crate::scheduling::{ModelPrecision, QueueCounts, QueueKind, QueuedCard, Rating};
+use crate::scheduling::{ModelPrecision, QueueCounts, QueueKind, QueuedCard, Rating, StudyScope};
 use crate::sync::{
     CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
@@ -241,6 +241,105 @@ async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
     assert_eq!(undo.removed_revlog_id, lapse.revlog_id);
     assert_eq!(undo.card.kind, CardKind::Review);
     assert_eq!(card(&col, card_id).await?.lapses, 0);
+    Ok(())
+}
+
+/// The collection session studies every deck not paused; deck limits cap their subtrees,
+/// and the next-day forecast renews them without touching today.
+#[tokio::test]
+async fn collection_scope_skips_paused_decks_and_forecasts_tomorrow() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("collection-scope");
+    let (col, clock) = open_scheduled(&dir).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let japanese = col.create_deck("Japanese".to_string()).await?;
+    let kaishi = col.create_deck("Japanese::Kaishi".to_string()).await?;
+    let lapis = col.create_deck("Japanese::Lapis".to_string()).await?;
+    let spanish = col.create_deck("Spanish".to_string()).await?;
+    for (deck, n) in [(kaishi, 3), (lapis, 3), (spanish, 2)] {
+        for i in 0..n {
+            col.add_note(basic(deck, basic_id, &format!("{deck}-{i}"), "back"))
+                .await?;
+        }
+    }
+    let new = |c: QueueCounts| (c.new_count, c.learn_count, c.review_count);
+    let overview = col.study_overview(StudyScope::Collection).await?;
+    assert_eq!(new(overview.counts), (8, 0, 0));
+    assert_eq!(overview.estimated_secs, None, "no answers to time yet");
+
+    col.set_deck_new_limit(japanese, Some(4)).await?;
+    let overview = col.study_overview(StudyScope::Collection).await?;
+    assert_eq!(
+        new(overview.counts),
+        (6, 0, 0),
+        "Japanese caps Kaishi + Lapis at 4"
+    );
+    let kaishi_alone = col
+        .study_overview(StudyScope::Deck { deck_id: kaishi })
+        .await?;
+    assert_eq!(
+        new(kaishi_alone.counts),
+        (3, 0, 0),
+        "upstream v3 ignores limits above the studied deck"
+    );
+
+    col.set_deck_paused(spanish, true).await?;
+    assert_eq!(
+        new(col.study_overview(StudyScope::Collection).await?.counts),
+        (4, 0, 0)
+    );
+    let decks = col.decks().await?;
+    let info = |id: i64| decks.iter().find(|d| d.id == id).cloned();
+    let spanish_info = info(spanish).ok_or_else(|| MataFfiError::not_found("Spanish"))?;
+    assert!(spanish_info.paused);
+    assert_eq!(
+        (spanish_info.new_count, spanish_info.card_count),
+        (2, 2),
+        "paused decks still study on their own"
+    );
+    let japanese_info = info(japanese).ok_or_else(|| MataFfiError::not_found("Japanese"))?;
+    assert_eq!(
+        (
+            japanese_info.card_count,
+            japanese_info.new_per_day,
+            japanese_info.paused
+        ),
+        (6, Some(4), false)
+    );
+    assert_eq!(
+        info(kaishi).and_then(|d| d.new_per_day),
+        Some(20),
+        "preset limit"
+    );
+
+    let session = col.study_session(StudyScope::Collection).await?;
+    let first = session.queue(1).await?[0].card_id;
+    session.answer(first, Rating::Good, 4_000).await?;
+    let today = col.study_overview(StudyScope::Collection).await?;
+    assert_eq!(new(today.counts), (3, 1, 0));
+    assert_eq!(today.estimated_secs, Some(16), "4 answers at the 4 s mean");
+
+    clock.advance_ms(MINUTE_MS);
+    let tomorrow = col.next_day_counts(StudyScope::Collection).await?;
+    assert_eq!(
+        new(tomorrow),
+        (4, 1, 0),
+        "renewed limit over the 5 new cards left, plus the learning card"
+    );
+    assert_eq!(
+        new(col.study_overview(StudyScope::Collection).await?.counts),
+        (3, 1, 0),
+        "a forecast leaves today alone"
+    );
+
+    col.set_deck_paused(spanish, false).await?;
+    assert_eq!(
+        new(col.study_overview(StudyScope::Collection).await?.counts),
+        (5, 1, 0)
+    );
+    assert!(matches!(
+        col.set_deck_paused(999, true).await,
+        Err(MataFfiError::NotFound { .. })
+    ));
     Ok(())
 }
 

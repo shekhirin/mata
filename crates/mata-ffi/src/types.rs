@@ -18,6 +18,14 @@ pub struct DeckInfo {
     pub new_count: u32,
     pub learn_count: u32,
     pub review_count: u32,
+    /// Cards in the deck and its subdecks.
+    pub card_count: u32,
+    /// Left out of the collection-wide daily study (this deck's own mark; its subdecks
+    /// follow it).
+    pub paused: bool,
+    /// New cards per day in force today: the deck's own limit or its preset's. `None` for
+    /// filtered decks, which have no daily limits.
+    pub new_per_day: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

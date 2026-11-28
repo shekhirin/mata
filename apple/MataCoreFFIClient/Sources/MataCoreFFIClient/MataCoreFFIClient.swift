@@ -10,7 +10,7 @@ public actor MataCoreFFIClient: MataCoreClient {
     public let collection: MataCollection
     private let transport: any SyncHttpTransport
     private var syncSettings: SyncSettings?
-    private var session: (deck: DeckID, session: ReviewSession)?
+    private var session: (scope: MataUI.StudyScope, session: ReviewSession)?
     private var notetypeCache: [NotetypeID: NotetypeInfo] = [:]
 
     public init(collection: MataCollection, transport: any SyncHttpTransport = URLSessionSyncTransport()) {
@@ -147,6 +147,17 @@ public actor MataCoreFFIClient: MataCoreClient {
         return DeckDeletion(removedDecks: Int(summary.removedDecks), removedCards: Int(summary.removedCards))
     }
 
+    public func setDeckPaused(_ deckID: DeckID, _ paused: Bool) async throws {
+        try await mapped { try await collection.setDeckPaused(deckId: deckID, paused: paused) }
+    }
+
+    public func setDeckNewLimit(_ deckID: DeckID, _ limit: Int) async throws {
+        guard let limit = UInt32(exactly: limit) else {
+            throw MataCoreError.invalidInput("new cards per day must be 0…\(UInt32.max), got \(limit)")
+        }
+        try await mapped { try await collection.setDeckNewLimit(deckId: deckID, limit: limit) }
+    }
+
     public func notetypes() async throws -> [Notetype] {
         try await loadNotetypes().values.sorted { $0.name < $1.name }.map { Notetype(info: $0, css: "") }
     }
@@ -191,17 +202,45 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     // MARK: Study
 
-    private func studySession(for deck: DeckID) async throws -> ReviewSession {
-        if let current = session, current.deck == deck {
+    private func studySession(for scope: MataUI.StudyScope) async throws -> ReviewSession {
+        if let current = session, current.scope == scope {
             return current.session
         }
-        let new = try await mapped { try await collection.reviewSession(deckId: deck) }
-        session = (deck, new)
+        let new = try await mapped { try await collection.studySession(scope: Self.ffiScope(scope)) }
+        session = (scope, new)
         return new
     }
 
-    public func nextCard(in deckID: DeckID) async throws -> StudyCard? {
-        let study = try await studySession(for: deckID)
+    private static func ffiScope(_ scope: MataUI.StudyScope) -> MataCore.StudyScope {
+        switch scope {
+        case .collection: .collection
+        case .deck(let id): .deck(deckId: id)
+        }
+    }
+
+    private static func counts(_ counts: QueueCounts) -> StudyCounts {
+        StudyCounts(newCount: Int(counts.newCount), learnCount: Int(counts.learnCount), reviewCount: Int(counts.reviewCount))
+    }
+
+    public func studyOverview(_ scope: MataUI.StudyScope) async throws -> MataUI.StudyOverview {
+        let overview = try await mapped { try await collection.studyOverview(scope: Self.ffiScope(scope)) }
+        return MataUI.StudyOverview(
+            counts: Self.counts(overview.counts),
+            estimatedSeconds: try overview.estimatedSecs.map { secs in
+                guard let seconds = Int(exactly: secs) else {
+                    throw MataCoreError.invalidInput("estimate \(secs)s exceeds Int")
+                }
+                return seconds
+            }
+        )
+    }
+
+    public func nextDayCounts(_ scope: MataUI.StudyScope) async throws -> StudyCounts {
+        Self.counts(try await mapped { try await collection.nextDayCounts(scope: Self.ffiScope(scope)) })
+    }
+
+    public func nextCard(in scope: MataUI.StudyScope) async throws -> StudyCard? {
+        let study = try await studySession(for: scope)
         // One worker round trip for the card, its render, previews and counts.
         guard let next = try await mapped({ try await study.nextCard() }) else { return nil }
         let (rendered, card, preview, counts) = (next.rendered, next.card, next.preview, next.counts)
@@ -222,11 +261,7 @@ public actor MataCoreFFIClient: MataCoreClient {
                 .good: IntervalLabel.format(seconds: preview.goodSecs),
                 .easy: IntervalLabel.format(seconds: preview.easySecs),
             ],
-            remaining: StudyCounts(
-                newCount: Int(counts.newCount),
-                learnCount: Int(counts.learnCount),
-                reviewCount: Int(counts.reviewCount)
-            ),
+            remaining: Self.counts(counts),
             vocab: try rendered.vocabJson.map(Self.decodeVocab),
             templateError: rendered.templateError,
             flag: Self.flag(of: card)
@@ -241,7 +276,7 @@ public actor MataCoreFFIClient: MataCoreClient {
             guard let card = try await mapped({ try await collection.card(cardId: cardID) }) else {
                 throw MataCoreError.notFound("card \(cardID)")
             }
-            study = try await studySession(for: card.deckId)
+            study = try await studySession(for: .deck(card.deckId))
         }
         let ms = UInt32(clamping: max(0, timeTakenMs))
         let result = try await mapped {
@@ -258,7 +293,7 @@ public actor MataCoreFFIClient: MataCoreClient {
         if let current = session {
             study = current.session
         } else {
-            study = try await studySession(for: 1)
+            study = try await studySession(for: .collection)
         }
         do {
             let undo = try await study.undo()
@@ -473,7 +508,10 @@ extension DeckSummary {
             name: deck.name,
             newCount: Int(deck.newCount),
             learnCount: Int(deck.learnCount),
-            reviewCount: Int(deck.reviewCount)
+            reviewCount: Int(deck.reviewCount),
+            cardCount: Int(deck.cardCount),
+            isPaused: deck.paused,
+            newPerDay: deck.newPerDay.map(Int.init)
         )
     }
 }

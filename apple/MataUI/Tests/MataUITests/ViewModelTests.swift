@@ -249,6 +249,47 @@ import Testing
         #expect(model.lastError == nil)
     }
 
+    @Test func deckHierarchyHelpers() {
+        func deck(_ id: DeckID, _ name: String, paused: Bool = false) -> DeckSummary {
+            DeckSummary(id: id, name: name, newCount: 0, learnCount: 0, reviewCount: 0, isPaused: paused)
+        }
+        let decks = [deck(4, "B"), deck(3, "A::Y"), deck(1, "A", paused: true), deck(2, "A::X"), deck(5, "A::X::Deep")]
+        #expect(DeckSummary.topLevel(in: decks).map(\.id) == [1, 4])
+        #expect(decks[2].children(in: decks).map(\.title) == ["X", "Y"])
+        #expect(decks[4].isPaused(in: decks), "subdecks follow a paused parent")
+        #expect(!decks[0].isPaused(in: decks))
+    }
+
+    @Test func pausingLeavesTheDeckOutOfTheCollectionOverview() async throws {
+        let client = FakeMataCoreClient(
+            decks: [
+                DeckSummary(id: 1, name: "A", newCount: 2, learnCount: 0, reviewCount: 3),
+                DeckSummary(id: 2, name: "A::B", newCount: 1, learnCount: 0, reviewCount: 0),
+                DeckSummary(id: 3, name: "C", newCount: 0, learnCount: 1, reviewCount: 0),
+            ],
+            notetypes: [],
+            cards: []
+        )
+        let model = DeckListViewModel(client: client)
+        await model.load()
+        await model.loadOverview(.collection)
+        #expect(model.overviews[.collection]?.counts.total == 7)
+        #expect(model.tomorrow[.collection] == nil, "forecast only once caught up")
+
+        await model.setPaused(try #require(model.deck(1)), true)
+        #expect(model.deck(1)?.isPaused == true)
+        await model.loadOverview(.collection)
+        #expect(model.overviews[.collection]?.counts.total == 1)
+
+        await model.setNewLimit(try #require(model.deck(3)), 7)
+        #expect(model.deck(3)?.newPerDay == 7)
+        await model.setPaused(try #require(model.deck(3)), true)
+        await model.loadOverview(.collection)
+        #expect(model.overviews[.collection]?.counts.total == 0)
+        #expect(model.tomorrow[.collection] == StudyCounts())
+        #expect(model.lastError == nil)
+    }
+
     @Test func syncReportsOutcome() async {
         let model = DeckListViewModel(client: FakeMataCoreClient.preview())
         await model.sync()
@@ -282,10 +323,14 @@ private actor PhaseProbeClient: MataCoreClient {
         self.probe = probe
     }
 
-    func nextCard(in deckID: DeckID) async throws -> StudyCard? {
+    func nextCard(in scope: StudyScope) async throws -> StudyCard? {
         seen.append(await probe())
-        return try await inner.nextCard(in: deckID)
+        return try await inner.nextCard(in: scope)
     }
+    func studyOverview(_ scope: StudyScope) async throws -> StudyOverview { try await inner.studyOverview(scope) }
+    func nextDayCounts(_ scope: StudyScope) async throws -> StudyCounts { try await inner.nextDayCounts(scope) }
+    func setDeckPaused(_ deckID: DeckID, _ paused: Bool) async throws { try await inner.setDeckPaused(deckID, paused) }
+    func setDeckNewLimit(_ deckID: DeckID, _ limit: Int) async throws { try await inner.setDeckNewLimit(deckID, limit) }
 
     func decks() async throws -> [DeckSummary] { try await inner.decks() }
     func createDeck(named name: String) async throws -> DeckSummary { try await inner.createDeck(named: name) }

@@ -79,16 +79,59 @@ public struct DeckSummary: Sendable, Hashable, Codable, Identifiable {
     public var newCount: Int
     public var learnCount: Int
     public var reviewCount: Int
+    /// Cards in the deck and its subdecks.
+    public var cardCount: Int
+    /// This deck's own pause mark; subdecks follow it (see `isPaused(in:)`).
+    public var isPaused: Bool
+    /// New cards per day in force today; `nil` for filtered decks.
+    public var newPerDay: Int?
 
-    public init(id: DeckID, name: String, newCount: Int, learnCount: Int, reviewCount: Int) {
+    public init(
+        id: DeckID,
+        name: String,
+        newCount: Int,
+        learnCount: Int,
+        reviewCount: Int,
+        cardCount: Int = 0,
+        isPaused: Bool = false,
+        newPerDay: Int? = nil
+    ) {
         self.id = id
         self.name = name
         self.newCount = newCount
         self.learnCount = learnCount
         self.reviewCount = reviewCount
+        self.cardCount = cardCount
+        self.isPaused = isPaused
+        self.newPerDay = newPerDay
     }
 
     public var dueCount: Int { newCount + learnCount + reviewCount }
+
+    public var counts: StudyCounts {
+        StudyCounts(newCount: newCount, learnCount: learnCount, reviewCount: reviewCount)
+    }
+
+    /// The last path component, as shown inside its parent.
+    public var title: String { pathComponents.last ?? name }
+
+    /// Left out of today's collection study: paused itself or under a paused deck.
+    public func isPaused(in decks: [DeckSummary]) -> Bool {
+        decks.contains { $0.isPaused && isWithin($0) }
+    }
+
+    /// Direct subdecks, in Anki's order.
+    public func children(in decks: [DeckSummary]) -> [DeckSummary] {
+        let depth = pathComponents.count
+        return decks
+            .filter { $0.pathComponents.count == depth + 1 && $0.isWithin(self) }
+            .sorted { $0.pathComponents.lexicographicallyPrecedes($1.pathComponents) }
+    }
+
+    /// Top-level decks, in Anki's order.
+    public static func topLevel(in decks: [DeckSummary]) -> [DeckSummary] {
+        decks.filter(\.isTopLevel).sorted { $0.pathComponents.lexicographicallyPrecedes($1.pathComponents) }
+    }
 
     /// Anki separates deck hierarchy levels with `::`.
     public var pathComponents: [String] { name.components(separatedBy: "::") }
@@ -151,6 +194,28 @@ public struct StudyCounts: Sendable, Hashable {
         self.newCount = newCount
         self.learnCount = learnCount
         self.reviewCount = reviewCount
+    }
+
+    public var total: Int { newCount + learnCount + reviewCount }
+}
+
+/// What a study session covers.
+public enum StudyScope: Sendable, Hashable {
+    /// Every deck not paused: Mata's daily study (Anki has no such session).
+    case collection
+    /// One deck and its subdecks, paused or not.
+    case deck(DeckID)
+}
+
+/// Today's counts for a scope with a rough duration at the collection's mean answer time.
+public struct StudyOverview: Sendable, Hashable {
+    public var counts: StudyCounts
+    /// `nil` before the first answer.
+    public var estimatedSeconds: Int?
+
+    public init(counts: StudyCounts, estimatedSeconds: Int?) {
+        self.counts = counts
+        self.estimatedSeconds = estimatedSeconds
     }
 }
 

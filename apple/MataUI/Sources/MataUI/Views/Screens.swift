@@ -117,7 +117,16 @@ public struct StudyView: View {
         registry: CardRendererRegistry = CardRendererRegistry(),
         feedback: (any StudyFeedback)? = nil
     ) {
-        self._model = State(initialValue: StudySessionViewModel(deckID: deckID, client: client))
+        self.init(scope: .deck(deckID), client: client, registry: registry, feedback: feedback)
+    }
+
+    public init(
+        scope: StudyScope,
+        client: any MataCoreClient,
+        registry: CardRendererRegistry = CardRendererRegistry(),
+        feedback: (any StudyFeedback)? = nil
+    ) {
+        self._model = State(initialValue: StudySessionViewModel(scope: scope, client: client))
         self._audio = State(initialValue: AudioPlaybackController(client: client))
         self._feedback = State(initialValue: feedback)
         self.registry = registry
