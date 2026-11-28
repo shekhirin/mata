@@ -62,6 +62,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "vocab_models",
         run: crate::vocab_dst::run_vocab_models,
     },
+    Scenario {
+        name: "repeat_spacing",
+        run: crate::spacing_dst::run_repeat_spacing,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -132,6 +136,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "vocab_forged_model_detected",
         run: crate::vocab_dst::canary_vocab_forged_model_detected,
+    },
+    Canary {
+        name: "repeat_spacing_off_by_one_detected",
+        run: crate::spacing_dst::canary_repeat_spacing_off_by_one_detected,
     },
 ];
 

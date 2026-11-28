@@ -15,8 +15,8 @@ use mata_core::schema_proto::{
 use mata_core::{CardRecord, ChangeToken, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval};
 use mata_scheduler::{
     ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, FsrsMemoryState,
-    FsrsScheduler, ModelBundle, Rating as CoreRating, RwkvEngine, SchedTiming, SchedulerConfig,
-    SyncStart, card_history, rank_instant,
+    FsrsScheduler, ModelBundle, Rating as CoreRating, RepeatSpacing, RwkvEngine, SchedTiming,
+    SchedulerConfig, SyncStart, card_history, intervening_reviews, rank_instant,
 };
 
 use crate::error::{FfiResult, MataFfiError};
@@ -157,6 +157,15 @@ fn config_json(col: &Collection, key: &str) -> FfiResult<Option<serde_json::Valu
             ))
         }
         None => Ok(None),
+    }
+}
+
+fn config_bool(col: &Collection, key: &str, default: bool) -> FfiResult<bool> {
+    match config_json(col, key)? {
+        None => Ok(default),
+        Some(value) => value.as_bool().ok_or_else(|| {
+            MataFfiError::invalid(format!("collection config {key} is not a boolean: {value}"))
+        }),
     }
 }
 
@@ -1028,6 +1037,103 @@ pub(crate) fn forecast_next_day(
     QueueCounts::of(&queue?)
 }
 
+/// Upstream's "Allow same day review for (re)learning steps" (on by default). Off, a review
+/// card answered today is not offered again by RWKV-Instant until the next study day.
+const SAME_DAY_REVIEWS_KEY: &str = "fsrsShortTermWithStepsEnabled";
+
+/// Revlog rows that are genuine answers, as the model's history reads them.
+const ANSWER_SQL: &str =
+    "r.ease BETWEEN 1 AND 4 AND r.type IN (0, 1, 2, 3, 4, 5) AND NOT (r.type = 3 AND r.factor = 0)";
+
+/// What RWKV-Instant's repeat spacing needs to know about recent answers.
+struct RecentAnswers {
+    /// Answers to other cards in the studied decks since each card's last answer.
+    intervening: BTreeMap<i64, u32>,
+    /// Last answer (seconds) of every card answered since the lookback start.
+    last_answer_secs: BTreeMap<i64, i64>,
+}
+
+impl RecentAnswers {
+    fn read(col: &Collection, decks: &BTreeSet<i64>, window: u32, since_secs: i64) -> FfiResult<Self> {
+        let conn = col.anki_connection();
+        let mut recent = Vec::new();
+        if window > 0 {
+            // Newest first, stopping once `window` answers in the studied decks are seen.
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT r.cid, CASE WHEN c.odid != 0 THEN c.odid ELSE c.did END \
+                     FROM revlog r JOIN cards c ON c.id = r.cid WHERE {ANSWER_SQL} \
+                     ORDER BY r.id DESC"
+                ))
+                .map_err(MataError::from)?;
+            let mut rows = stmt.query([]).map_err(MataError::from)?;
+            while recent.len() < window as usize {
+                let Some(row) = rows.next().map_err(MataError::from)? else {
+                    break;
+                };
+                let deck: i64 = row.get(1).map_err(MataError::from)?;
+                if decks.contains(&deck) {
+                    recent.push(row.get::<_, i64>(0).map_err(MataError::from)?);
+                }
+            }
+        }
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT r.cid, MAX(r.id) FROM revlog r WHERE r.id >= ?1 AND {ANSWER_SQL} GROUP BY r.cid"
+            ))
+            .map_err(MataError::from)?;
+        let last_answer_secs = stmt
+            .query_map([since_secs.saturating_mul(1000)], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?.div_euclid(1000)))
+            })
+            .map_err(MataError::from)?
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map_err(MataError::from)?;
+        Ok(Self {
+            intervening: intervening_reviews(&recent, window),
+            last_answer_secs,
+        })
+    }
+
+    fn allows(&self, spacing: RepeatSpacing, card_id: i64, now_secs: i64) -> bool {
+        let elapsed = self.last_answer_secs.get(&card_id).map(|&at| now_secs - at);
+        spacing.allows(elapsed, self.intervening.get(&card_id).copied())
+    }
+}
+
+/// The repeat spacing that governs each studied card. Studying a deck uses that deck's
+/// preset for every card, as upstream's queue builder does (a filtered deck has none, so
+/// nothing is spaced); the whole-collection session, which Anki lacks, uses each card's
+/// home deck preset.
+fn repeat_spacing(
+    col: &Collection,
+    scope: StudyScope,
+    tree: &DeckTree,
+    configs: &mut DeckConfigs,
+) -> FfiResult<BTreeMap<i64, RepeatSpacing>> {
+    let of = |config: Option<&DeckConfigProto>| -> FfiResult<RepeatSpacing> {
+        match config {
+            Some(cfg) => Ok(RepeatSpacing::from_deck_config_other(&cfg.other)?),
+            None => Ok(RepeatSpacing { min_intervening_reviews: 0, min_elapsed_secs: 0 }),
+        }
+    };
+    let mut out = BTreeMap::new();
+    match scope {
+        StudyScope::Deck { deck_id } => {
+            let spacing = of(configs.for_deck(col, deck_id)?)?;
+            for deck in tree.ids() {
+                out.insert(deck, spacing);
+            }
+        }
+        StudyScope::Collection => {
+            for deck in tree.ids() {
+                out.insert(deck, of(configs.for_deck(col, deck)?)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn queue_at(
     state: &mut State,
     scope: StudyScope,
@@ -1042,6 +1148,32 @@ fn queue_at(
     let chain = |deck: i64| -> &[i64] { tree.chains.get(&deck).map_or(&[], Vec::as_slice) };
     let now_secs = now_ms.div_euclid(1000);
 
+    // RWKV-Instant's same-day repeat spacing (see `mata_scheduler::RepeatSpacing`).
+    let spacings = repeat_spacing(&state.col, scope, &tree, &mut configs)?;
+    let spacing_of = |c: &CardRow| -> RepeatSpacing {
+        spacings
+            .get(&c.home_deck_id)
+            .or_else(|| spacings.get(&c.deck_id))
+            .copied()
+            .unwrap_or(RepeatSpacing { min_intervening_reviews: 0, min_elapsed_secs: 0 })
+    };
+    let same_day_reviews = config_bool(&state.col, SAME_DAY_REVIEWS_KEY, true)?;
+    let day_start_secs = timing.next_day_at_secs - 86_400;
+    let window = spacings.values().map(|s| s.min_intervening_reviews).max().unwrap_or(0);
+    let max_elapsed = spacings.values().map(|s| i64::from(s.min_elapsed_secs)).max().unwrap_or(0);
+    let lookback = if same_day_reviews {
+        now_secs - max_elapsed
+    } else {
+        (now_secs - max_elapsed).min(day_start_secs)
+    };
+    let recent = RecentAnswers::read(&state.col, &tree.ids(), window, lookback)?;
+    let spaced = |c: &CardRow, relaxed: bool| -> bool {
+        let spacing = spacing_of(c);
+        let spacing = if relaxed { spacing.without_intervening_reviews() } else { spacing };
+        recent.allows(spacing, c.id, now_secs)
+    };
+    let mut learning_blocked = false;
+
     // Upstream v3 presents intraday learning due *now* first, then the main queue,
     // and only shows cards within the learn-ahead window once the main queue is empty
     // (`CardQueues::iter`); otherwise a card answered at a 10m step would jump ahead
@@ -1051,8 +1183,14 @@ fn queue_at(
         .filter(|c| c.queue == QUEUE_LEARNING && c.due <= now_secs + learn_ahead)
         .collect();
     intraday.sort_by_key(|c| (c.due, c.id));
-    let (intraday_now, intraday_ahead): (Vec<&CardRow>, Vec<&CardRow>) =
-        intraday.into_iter().partition(|c| c.due <= now_secs);
+    // Spacing holds learning cards back too, even when a step is due or learn-ahead would
+    // offer it early; their due times are left alone.
+    learning_blocked |= intraday.iter().any(|c| !spaced(c, false));
+    let (intraday_now, intraday_ahead): (Vec<&CardRow>, Vec<&CardRow>) = intraday
+        .iter()
+        .copied()
+        .filter(|c| spaced(c, false))
+        .partition(|c| c.due <= now_secs);
     let learning = |c: &&CardRow| QueuedCard {
         card_id: c.id,
         kind: QueueKind::Learning,
@@ -1065,7 +1203,11 @@ fn queue_at(
         .filter(|c| c.queue == QUEUE_DAY_LEARNING && c.due <= timing.days_elapsed)
         .collect();
     interday.sort_by_key(|c| (c.due, c.id));
-    for c in interday {
+    for &c in &interday {
+        if !spaced(c, false) {
+            learning_blocked = true;
+            continue;
+        }
         if limits.take_review(chain(c.deck_id)) {
             out.push(QueuedCard {
                 card_id: c.id,
@@ -1129,7 +1271,15 @@ fn queue_at(
                 Some(cfg) => retention(cfg)?,
                 None => continue,
             };
-            if score.retrievability < target && limits.take_review(chain(card.deck_id)) {
+            let answered_today = recent
+                .last_answer_secs
+                .get(&card.id)
+                .is_some_and(|&at| at >= day_start_secs);
+            if score.retrievability < target
+                && !(answered_today && !same_day_reviews)
+                && spaced(card, false)
+                && limits.take_review(chain(card.deck_id))
+            {
                 out.push(QueuedCard {
                     card_id: card.id,
                     kind: QueueKind::Review,
@@ -1166,6 +1316,26 @@ fn queue_at(
         }
     }
     out.extend(intraday_ahead.iter().map(learning));
+    if out.is_empty() && learning_blocked {
+        // Upstream drops the intervening-answers minimum for learning cards when nothing
+        // else could be shown: with no other card to answer it would never be met.
+        let (now_due, ahead): (Vec<&CardRow>, Vec<&CardRow>) = intraday
+            .iter()
+            .copied()
+            .filter(|c| spaced(c, true))
+            .partition(|c| c.due <= now_secs);
+        out.extend(now_due.iter().map(learning));
+        for &c in &interday {
+            if spaced(c, true) && limits.take_review(chain(c.deck_id)) {
+                out.push(QueuedCard {
+                    card_id: c.id,
+                    kind: QueueKind::Learning,
+                    retrievability: None,
+                });
+            }
+        }
+        out.extend(ahead.iter().map(learning));
+    }
     Ok(out)
 }
 

@@ -19,6 +19,7 @@ mod id_rng_table;
 mod math;
 mod model;
 mod schedule;
+mod spacing;
 #[doc(hidden)]
 pub mod synthetic;
 mod weights;
@@ -45,6 +46,7 @@ pub use model::{
 pub use schedule::{
     ReviewOutcome, SchedulerConfig, query_card, rank_instant, review_card,
 };
+pub use spacing::{RepeatSpacing, intervening_reviews};
 pub use weights::{WEIGHT_FILE_BYTES_MAX, WEIGHT_FILE_NAME};
 
 use serde::{Deserialize, Serialize};

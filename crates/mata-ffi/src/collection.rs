@@ -57,7 +57,7 @@ const NOTETYPE_KIND_CLOZE: i32 = 1;
 /// `collection.media/`), owned by a dedicated worker thread. Safe to use from any thread.
 #[derive(uniffi::Object)]
 pub struct MataCollection {
-    worker: Worker,
+    pub(crate) worker: Worker,
     directory: PathBuf,
 }
 

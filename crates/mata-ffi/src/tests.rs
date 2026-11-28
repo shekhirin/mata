@@ -80,6 +80,41 @@ fn open(dir: &TempDir) -> Result<(MataCollection, TestClock), MataFfiError> {
     Ok((col, clock))
 }
 
+/// Writes the fork's same-day repeat spacing into the default preset, where AnkiWeb syncs
+/// it (`other["jschoreels.rwkv"]`).
+async fn set_repeat_spacing(
+    col: &MataCollection,
+    min_intervening_reviews: u32,
+    min_elapsed_secs: u32,
+) -> Result<(), MataFfiError> {
+    col.worker
+        .call(move |state| {
+            let conn = state.col.anki_connection();
+            let blob: Vec<u8> = conn
+                .query_row("SELECT config FROM deck_config WHERE id = 1", [], |r| r.get(0))
+                .map_err(MataError::from)?;
+            let mut cfg = mata_core::schema_proto::decode_deck_config(&blob)?;
+            cfg.other = serde_json::to_vec(&serde_json::json!({
+                "jschoreels.rwkv": {
+                    "rwkv_review_min_intervening_reviews": min_intervening_reviews,
+                    "rwkv_review_min_elapsed_secs": min_elapsed_secs,
+                }
+            })).map_err(MataError::from)?;
+            conn.execute(
+                "UPDATE deck_config SET config = ?1 WHERE id = 1",
+                [mata_core::schema_proto::encode_deck_config(&cfg)],
+            )
+            .map_err(MataError::from)?;
+            Ok(())
+        })
+        .await
+}
+
+/// Anki's own queue rules, without the RWKV fork's repeat spacing (as the fork's tests do).
+async fn without_repeat_spacing(col: &MataCollection) -> Result<(), MataFfiError> {
+    set_repeat_spacing(col, 0, 0).await
+}
+
 async fn notetype_id(col: &MataCollection, name: &str) -> Result<i64, MataFfiError> {
     col.notetypes()
         .await?
@@ -150,6 +185,7 @@ fn revlog_rows(dir: &TempDir) -> Result<Vec<(i64, i64, i64, i64)>, MataFfiError>
 async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
     let dir = TempDir::new("review");
     let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
     let deck = col.create_deck("Japanese::Vocab".to_string()).await?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let note = col
@@ -243,6 +279,7 @@ async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
 async fn collection_scope_skips_paused_decks_and_forecasts_tomorrow() -> Result<(), MataFfiError> {
     let dir = TempDir::new("collection-scope");
     let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let japanese = col.create_deck("Japanese".to_string()).await?;
     let kaishi = col.create_deck("Japanese::Kaishi".to_string()).await?;
@@ -340,6 +377,7 @@ async fn collection_scope_skips_paused_decks_and_forecasts_tomorrow() -> Result<
 async fn learn_ahead_cards_wait_behind_new_and_due_cards() -> Result<(), MataFfiError> {
     let dir = TempDir::new("learn-ahead");
     let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let first = col.add_note(basic(1, basic_id, "一", "one")).await?.card_ids[0];
     let second = col.add_note(basic(1, basic_id, "二", "two")).await?.card_ids[0];
@@ -564,14 +602,134 @@ async fn deck_removal_with_review_history_keeps_rwkv_working() -> Result<(), Mat
     Ok(())
 }
 
+/// RWKV-Instant's same-day repeat spacing (the fork's defaults: 5 other answers and 30 s).
+/// A card answered Again relearns with a 10-minute step, which learn-ahead would offer at
+/// once; spacing holds it back until both minimums are met.
+#[tokio::test]
+async fn answered_card_waits_for_repeat_spacing() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("repeat-spacing");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut ids = Vec::new();
+    for i in 0..7 {
+        ids.push(col.add_note(basic(1, basic_id, &format!("語{i}"), "word")).await?.card_ids[0]);
+    }
+    let session = col.review_session(1).await?;
+    // Graduate every card, then let years pass so the review cards are all due again.
+    for &id in &ids {
+        session.answer(id, Rating::Easy, 2_000).await?;
+        clock.advance_ms(2_000);
+    }
+    clock.advance_ms(3 * 365 * DAY_MS);
+    // Unstudied new cards keep the queue from emptying, which would relax the spacing.
+    for i in 0..3 {
+        col.add_note(basic(1, basic_id, &format!("新{i}"), "new")).await?;
+    }
+    let queued = |queue: Vec<QueuedCard>, id: i64| queue.iter().any(|q| q.card_id == id);
+
+    let first = ids[0];
+    session.answer(first, Rating::Again, 2_000).await?;
+    clock.advance_ms(MINUTE_MS);
+    assert!(!queued(session.queue(10).await?, first), "no other answers yet");
+    without_repeat_spacing(&col).await?;
+    assert!(queued(session.queue(10).await?, first), "only spacing holds it back");
+    set_repeat_spacing(&col, 5, 30).await?;
+    for &id in &ids[1..5] {
+        session.answer(id, Rating::Good, 2_000).await?;
+        clock.advance_ms(2_000);
+    }
+    assert!(!queued(session.queue(10).await?, first), "4 other answers < 5");
+    session.answer(ids[5], Rating::Good, 2_000).await?;
+    assert!(queued(session.queue(10).await?, first), "5 other answers and > 30 s");
+
+    // The 30 s minimum on its own.
+    set_repeat_spacing(&col, 0, 30).await?;
+    let second = ids[6];
+    session.answer(second, Rating::Again, 2_000).await?;
+    clock.advance_ms(29_000);
+    assert!(!queued(session.queue(10).await?, second), "29 s < 30 s");
+    clock.advance_ms(1_000);
+    assert!(queued(session.queue(10).await?, second), "30 s");
+    Ok(())
+}
+
+/// A lone card answered Easy is not offered straight back: the fork's spacing waits for
+/// other answers, and with no other card to answer, a review card simply waits.
+#[tokio::test]
+async fn lone_review_card_is_not_repeated_at_once() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("lone-card");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let id = col.add_note(basic(1, basic_id, "本", "book")).await?.card_ids[0];
+    let session = col.review_session(1).await?;
+    session.answer(id, Rating::Easy, 2_000).await?;
+    clock.advance_ms(MINUTE_MS);
+    assert!(session.queue(10).await?.is_empty());
+    Ok(())
+}
+
+/// Spacing holds a learning card back even when its step is due, and falls back to time
+/// only when nothing else could be shown (the fork's relaxed learning guard).
+#[tokio::test]
+async fn learning_card_spacing_relaxes_when_nothing_else_is_left() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("learning-spacing");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let a = col.add_note(basic(1, basic_id, "一", "one")).await?.card_ids[0];
+    let b = col.add_note(basic(1, basic_id, "二", "two")).await?.card_ids[0];
+    let session = col.review_session(1).await?;
+    session.answer(a, Rating::Again, 1_000).await?;
+    clock.advance_ms(MINUTE_MS);
+    // a's 1-minute step is due, but only b could be answered in between: b comes first.
+    let order: Vec<i64> = session.queue(10).await?.iter().map(|q| q.card_id).collect();
+    assert_eq!(order, vec![b]);
+    session.answer(b, Rating::Easy, 1_000).await?;
+    // Nothing else is left, so a no longer waits for answers that cannot come.
+    let order: Vec<i64> = session.queue(10).await?.iter().map(|q| q.card_id).collect();
+    assert_eq!(order, vec![a]);
+    Ok(())
+}
+
+/// With upstream's "Allow same day review for (re)learning steps" off, a review card answered
+/// today is not offered again until tomorrow.
+#[tokio::test]
+async fn same_day_reviews_off_waits_for_tomorrow() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("same-day-off");
+    let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
+    col.worker
+        .call(|state| {
+            state
+                .col
+                .anki_connection()
+                .execute(
+                    "INSERT OR REPLACE INTO config (key, usn, mtime_secs, val) VALUES ('fsrsShortTermWithStepsEnabled', 0, 0, CAST('false' AS BLOB))",
+                    [],
+                )
+                .map_err(MataError::from)?;
+            Ok(())
+        })
+        .await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let id = col.add_note(basic(1, basic_id, "本", "book")).await?.card_ids[0];
+    let session = col.review_session(1).await?;
+    session.answer(id, Rating::Easy, 2_000).await?;
+    clock.advance_ms(MINUTE_MS);
+    assert!(session.queue(10).await?.is_empty(), "answered today");
+    clock.advance_ms(3 * 365 * DAY_MS);
+    assert!(session.queue(10).await?.iter().any(|q| q.card_id == id), "a later day");
+    Ok(())
+}
+
 /// The built-in model is the trained SM98, not random weights: a card's predicted recall
 /// falls between a minute and three years after its answer. With a single answer and no
 /// other history the model is cold (0.81 then 0.79 at the pinned weights), so both
-/// predictions sit below the 0.9 target and the card is queued each time.
+/// predictions sit below the 0.9 target; spacing is off so the card is queued each time.
 #[tokio::test]
 async fn sm98_recall_falls_with_time() -> Result<(), MataFfiError> {
     let dir = TempDir::new("rwkv-sm98");
     let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
     let basic_id = notetype_id(&col, "Basic").await?;
     let id = col
         .add_note(basic(1, basic_id, "本", "book"))

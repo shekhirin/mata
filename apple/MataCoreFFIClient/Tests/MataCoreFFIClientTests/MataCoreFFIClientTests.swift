@@ -47,11 +47,14 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(step.interval == -600, "learning steps use Anki's negative-seconds convention")
     let easy = try await core.answer(card: card.id, rating: .easy, timeTakenMs: 900)
     #expect(easy.interval >= 1)
+    // The RWKV fork's repeat spacing: a lone card just answered waits for other answers.
+    #expect(try await core.nextCard(in: .deck(deck.id)) == nil)
 
     let undo = try await core.undoLastReview()
     #expect(undo.restoredCardID == card.id)
     #expect(undo.removedRevlogID == easy.revlogID)
-    #expect(try await core.nextCard(in: .deck(deck.id))?.id == card.id)
+    // Back in learning, but its Good answer was under 30 s ago: spacing still holds it.
+    #expect(try await core.nextCard(in: .deck(deck.id)) == nil)
 
     try await core.updateNoteFields(noteID: note.id, fields: ["Back": "水 (water)"])
     #expect(try await core.note(id: note.id).fields == ["<b>水</b>", "水 (water)"])
