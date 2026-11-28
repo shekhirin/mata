@@ -507,6 +507,10 @@ mod tests {
     use crate::schema_proto::{DeckKind, FilteredDeck, encode_deck_kind};
     use crate::{NewNote, TemplateSpec};
 
+    fn found<T>(value: Option<T>, what: &str) -> MataResult<T> {
+        value.ok_or_else(|| MataError::InvalidInput(format!("{what} deck is missing")))
+    }
+
     fn setup() -> MataResult<(Collection, DeterministicClock, DeterministicRng, i64)> {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let mut col = Collection::open_in_memory(&clock)?;
@@ -553,11 +557,11 @@ mod tests {
     fn rename_carries_subdecks_and_removal_deletes_their_cards() -> MataResult<()> {
         let (mut col, mut clock, mut rng, nt) = setup()?;
         let child = col.create_deck("A::B", &clock)?;
-        let parent = col.get_deck_by_name("A")?.expect("parent created").id;
+        let parent = found(col.get_deck_by_name("A")?, "parent")?.id;
         let (note, card) = add_note(&mut col, &mut clock, &mut rng, nt, child.id)?;
 
         col.rename_deck(parent, "Z", &clock)?;
-        assert_eq!(col.get_deck(child.id)?.expect("child kept").name, "Z::B");
+        assert_eq!(found(col.get_deck(child.id)?, "child")?.name, "Z::B");
 
         col.set_current_deck(child.id)?;
         let report = col.remove_decks(&[parent], &clock)?;
@@ -644,7 +648,7 @@ mod tests {
         col.rename_deck(DEFAULT_DECK_ID, "Mine", &clock)?;
         let report = col.remove_decks(&[DEFAULT_DECK_ID], &clock)?;
         assert_eq!(report, RemoveDecksReport { removed_decks: 0, removed_cards: 1 });
-        let default = col.get_deck(DEFAULT_DECK_ID)?.expect("Default survives");
+        let default = found(col.get_deck(DEFAULT_DECK_ID)?, "Default")?;
         assert_eq!(default.name, "Default");
         assert_eq!(count(&col, "SELECT COUNT(*) FROM cards")?, 0);
         Ok(())

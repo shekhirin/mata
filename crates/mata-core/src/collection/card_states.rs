@@ -298,11 +298,11 @@ mod tests {
     #[test]
     fn flag_keeps_the_bits_above_it() -> MataResult<()> {
         let (mut col, clock, id) = one_card()?;
-        col.anki_conn.execute("UPDATE cards SET flags = ?2, usn = 0 WHERE id = ?1", (id, 0b1000_101))?;
+        col.anki_conn.execute("UPDATE cards SET flags = ?2, usn = 0 WHERE id = ?1", (id, 0b100_0101))?;
         assert_eq!(col.set_card_flag(&[id], CardFlag::Green, &clock)?, 1);
-        assert_eq!(row(&col, id)?, (QUEUE_NEW, 0b1000_011, -1));
+        assert_eq!(row(&col, id)?, (QUEUE_NEW, 0b100_0011, -1));
         assert_eq!(col.set_card_flag(&[id], CardFlag::Green, &clock)?, 0);
-        assert_eq!(CardFlag::of(0b1000_011), CardFlag::Green);
+        assert_eq!(CardFlag::of(0b100_0011), CardFlag::Green);
         Ok(())
     }
 
