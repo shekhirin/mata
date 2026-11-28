@@ -3,8 +3,8 @@
 //! real release models, at both weight precisions, within the reference's own 1e-5 bound.
 //!
 //! Needs a checkout of the reference: `MATA_RWKV_REFERENCE_DIR`, else
-//! `$HOME/projects/oss/anki-rwkv`. Skipped (with a message) when absent; weights are never
-//! committed to Mata.
+//! `$HOME/projects/oss/anki-rwkv`. Skipped (with a message) only when the variable is unset
+//! and the default checkout is absent; weights are never committed to Mata.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -33,10 +33,19 @@ struct User {
 /// The reference asserts `|a - b| <= 1e-5`; Mata keeps the same bound.
 const TOLERANCE: f32 = 1e-5;
 
+/// An explicit `MATA_RWKV_REFERENCE_DIR` makes the reference mandatory: `scripts/check --full`
+/// and nightly always set it, so a missing or wrong checkout fails the gate instead of
+/// silently skipping parity. Unset, the conventional checkout is used when present.
 fn reference_dir() -> Option<PathBuf> {
-    let dir = std::env::var_os("MATA_RWKV_REFERENCE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("projects/oss/anki-rwkv")))?;
+    if let Some(dir) = std::env::var_os("MATA_RWKV_REFERENCE_DIR").map(PathBuf::from) {
+        assert!(
+            dir.join("qt/aqt/rwkv_inference").is_dir(),
+            "MATA_RWKV_REFERENCE_DIR={} is not an anki-rwkv checkout (no qt/aqt/rwkv_inference)",
+            dir.display()
+        );
+        return Some(dir);
+    }
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join("projects/oss/anki-rwkv");
     dir.join("qt/aqt/rwkv_inference").is_dir().then_some(dir)
 }
 

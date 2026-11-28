@@ -487,16 +487,29 @@ async fn deck_removal_with_review_history_keeps_rwkv_working() -> Result<(), Mat
 /// Real release model, when the anki-rwkv checkout is present (as in parity tests).
 #[tokio::test]
 async fn rwkv_release_model_loads_when_available() -> Result<(), MataFfiError> {
-    let root = std::env::var("MATA_RWKV_REFERENCE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("projects/oss/anki-rwkv")
-        });
-    let bundle = root.join("qt/aqt/rwkv_inference/sm92");
-    if !bundle.join("manifest.json").exists() {
-        eprintln!("SKIP: no anki-rwkv checkout at {}", root.display());
-        return Ok(());
-    }
+    // An explicit MATA_RWKV_REFERENCE_DIR (always set by `scripts/check --full` and nightly)
+    // makes the model mandatory; only an unset variable with no default checkout skips.
+    let bundle = match std::env::var_os("MATA_RWKV_REFERENCE_DIR").map(PathBuf::from) {
+        Some(root) => {
+            let bundle = root.join("qt/aqt/rwkv_inference/sm92");
+            assert!(
+                bundle.join("manifest.json").exists(),
+                "MATA_RWKV_REFERENCE_DIR={} has no sm92 release model",
+                root.display()
+            );
+            bundle
+        }
+        None => {
+            let root = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join("projects/oss/anki-rwkv");
+            let bundle = root.join("qt/aqt/rwkv_inference/sm92");
+            if !bundle.join("manifest.json").exists() {
+                eprintln!("SKIP: no anki-rwkv checkout at {}", root.display());
+                return Ok(());
+            }
+            bundle
+        }
+    };
     let dir = TempDir::new("rwkv-real");
     let (col, _) = open(&dir)?;
     let info = col

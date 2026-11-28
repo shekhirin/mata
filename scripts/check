@@ -7,7 +7,9 @@
 #                          --seeds 64, canaries, mata-fuzz --replay, mata-fuzz --differential
 #                          (vs pinned upstream Anki/AnkiConnect from scripts/fetch-oracles),
 #                          Metal parity, Swift tests (when Apple/FFI changed), nix flake check,
-#                          stray-artifact jj status
+#                          stray-artifact jj status. RWKV parity against anki-rwkv's published
+#                          vectors is mandatory: MATA_RWKV_REFERENCE_DIR (default
+#                          ~/projects/oss/anki-rwkv) must be a checkout, or the gate fails
 # Options: --seeds N, --no-sim, --plan, --full. Logs: output/check/<step>.log
 # Touched files = jj changes not yet on trunk() (`trunk()..@`); without jj, everything.
 set -uo pipefail
@@ -51,6 +53,12 @@ fi
 
 is_darwin=0
 [ "$(uname -s)" = "Darwin" ] && is_darwin=1
+
+# Exporting the reference dir turns every anki-rwkv parity check (scheduler golden vectors,
+# Metal, FFI, mata-fuzz rwkv/reference-vectors) from skip-when-absent into must-run.
+if [ "$full" -eq 1 ]; then
+  export MATA_RWKV_REFERENCE_DIR="${MATA_RWKV_REFERENCE_DIR:-$HOME/projects/oss/anki-rwkv}"
+fi
 
 # --- What changed --------------------------------------------------------------------
 # Only trust jj when this directory is the root of a jj workspace (a scratch copy nested
@@ -106,6 +114,7 @@ fi
 if [ "$plan" -eq 1 ]; then
   echo "PLAN  cargo-check  (${check_scope[*]} --all-targets --profile fast)"
   if [ "$full" -eq 1 ]; then
+    echo "PLAN  rwkv-ref     (anki-rwkv release models + vectors in $MATA_RWKV_REFERENCE_DIR)"
     echo "PLAN  clippy       (workspace --all-targets -D warnings)"
     echo "PLAN  test         (cargo test --workspace)"
   fi
@@ -179,6 +188,20 @@ jj_status_clean() {
     return 1
   fi
 }
+
+# Fails up front with the fix, rather than as assertion failures deep in test/fuzz-replay.
+rwkv_reference_present() {
+  local dir="$MATA_RWKV_REFERENCE_DIR"
+  if [ -d "$dir/qt/aqt/rwkv_inference" ] && [ -d "$dir/rslib/src/rwkv/testdata" ]; then
+    echo "anki-rwkv reference: $dir"
+    return 0
+  fi
+  echo "MATA_RWKV_REFERENCE_DIR=$dir is not an anki-rwkv checkout"
+  echo "(needs qt/aqt/rwkv_inference and rslib/src/rwkv/testdata; nightly.yml pins the commit)"
+  return 1
+}
+
+[ "$full" -eq 1 ] && run_step rwkv-ref rwkv_reference_present
 
 run_step cargo-check cargo check ${locked_flag[@]+"${locked_flag[@]}"} "${check_scope[@]}" --all-targets --profile fast
 

@@ -225,13 +225,24 @@ pub fn synthetic_parity() -> SuiteResult {
     )
 }
 
-pub fn reference_dir() -> Option<PathBuf> {
-    let dir = std::env::var_os("MATA_RWKV_REFERENCE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("projects/oss/anki-rwkv"))
-        })?;
-    dir.join("qt/aqt/rwkv_inference").is_dir().then_some(dir)
+/// An explicit `MATA_RWKV_REFERENCE_DIR` makes the reference mandatory: `scripts/check --full`
+/// and nightly always set it, so a missing or wrong checkout fails the gate instead of
+/// silently skipping parity. Unset, the conventional checkout is used when present.
+pub fn reference_dir() -> Result<Option<PathBuf>, String> {
+    if let Some(dir) = std::env::var_os("MATA_RWKV_REFERENCE_DIR").map(PathBuf::from) {
+        if !dir.join("qt/aqt/rwkv_inference").is_dir() {
+            return Err(format!(
+                "MATA_RWKV_REFERENCE_DIR={} is not an anki-rwkv checkout (no qt/aqt/rwkv_inference)",
+                dir.display()
+            ));
+        }
+        return Ok(Some(dir));
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(None);
+    };
+    let dir = PathBuf::from(home).join("projects/oss/anki-rwkv");
+    Ok(dir.join("qt/aqt/rwkv_inference").is_dir().then_some(dir))
 }
 
 fn floats(v: &Value) -> Vec<f32> {
@@ -246,7 +257,7 @@ fn floats(v: &Value) -> Vec<f32> {
 /// CPU forward pass vs anki-rwkv's published vectors for every supported release model
 /// at both precisions; the same rows then go through Metal and must match the CPU.
 pub fn reference_vectors() -> SuiteResult {
-    let Some(root) = reference_dir() else {
+    let Some(root) = reference_dir()? else {
         return Ok(Verdict::Skip(
             "no anki-rwkv checkout (set MATA_RWKV_REFERENCE_DIR)".to_string(),
         ));

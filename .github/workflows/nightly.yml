@@ -28,7 +28,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       SCCACHE_DIR: /cache/sccache
       # The scheduler's golden parity and rwkv/reference-vectors read anki-rwkv's
-      # published vectors; without them those checks skip.
+      # published vectors; with this set, a missing checkout fails the gate.
       MATA_RWKV_REFERENCE_DIR: ${{ github.workspace }}/output/anki-rwkv
     steps:
       - uses: actions/checkout@v4

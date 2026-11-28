@@ -110,12 +110,24 @@ fn empty_batch_and_shape_errors() {
 
 #[test]
 fn real_models_parity_when_reference_available() {
-    let root = std::env::var_os("MATA_RWKV_REFERENCE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("projects/oss/anki-rwkv")));
-    let Some(dir) = root.map(|r| r.join("qt/aqt/rwkv_inference")).filter(|d| d.is_dir()) else {
-        eprintln!("SKIP: set MATA_RWKV_REFERENCE_DIR to an anki-rwkv checkout");
-        return;
+    // An explicit MATA_RWKV_REFERENCE_DIR (always set by `scripts/check --full` and nightly)
+    // makes the reference mandatory; only an unset variable with no default checkout skips.
+    let dir = match std::env::var_os("MATA_RWKV_REFERENCE_DIR").map(PathBuf::from) {
+        Some(root) => {
+            let dir = root.join("qt/aqt/rwkv_inference");
+            assert!(dir.is_dir(), "MATA_RWKV_REFERENCE_DIR={} is not an anki-rwkv checkout", root.display());
+            dir
+        }
+        None => {
+            let Some(dir) = std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join("projects/oss/anki-rwkv/qt/aqt/rwkv_inference"))
+                .filter(|d| d.is_dir())
+            else {
+                eprintln!("SKIP: set MATA_RWKV_REFERENCE_DIR to an anki-rwkv checkout");
+                return;
+            };
+            dir
+        }
     };
     for model in ["sm98", "sm92"] {
         for precision in [WeightPrecision::F32, WeightPrecision::Int8] {
