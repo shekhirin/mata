@@ -111,7 +111,7 @@ struct MacStudyView: View {
         switch (session.phase.shownCard, session.phase.shownSide) {
         case (_, .question):
             Button("Show Answer") { session.reveal() }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(StudyButtonStyle(.reveal))
                 .accessibilityIdentifier("study.reveal")
         case (let card?, .answer):
             HStack(spacing: Spacing.s) {
@@ -120,14 +120,10 @@ struct MacStudyView: View {
                     Button {
                         Task { await session.answer(rating) }
                     } label: {
-                        VStack(spacing: 2) {
-                            Text(card.nextIntervals[rating] ?? " ").font(.caption)
-                            // The key that answers with this button (1–2 or 1–4).
-                            Text("\(rating.label) (\(buttons == .two ? index + 1 : rating.rawValue))")
-                        }
-                        .frame(maxWidth: .infinity)
+                        // The key that answers with this button (1–2 or 1–4).
+                        RatingLabel("\(rating.label) (\(buttons == .two ? index + 1 : rating.rawValue))", interval: card.nextIntervals[rating])
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(StudyButtonStyle(.rating(rating)))
                     .accessibilityIdentifier("study.rate.\(rating.rawValue)")
                 }
             }

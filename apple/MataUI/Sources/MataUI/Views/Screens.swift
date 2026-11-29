@@ -152,6 +152,10 @@ public struct StudyView: View {
         }
         .background(theme.palette.background)
         .environment(audio)
+        #if os(iOS)
+        // A staged card's dark panel runs up behind the bar; keep its title and buttons legible.
+        .toolbarColorScheme(showsStage ? .dark : nil, for: .navigationBar)
+        #endif
         .toolbar {
             ToolbarItem {
                 Button {
@@ -205,6 +209,11 @@ public struct StudyView: View {
             Task { await model.handle(command) }
             return .handled
         }
+    }
+
+    private var showsStage: Bool {
+        guard let card = model.phase.shownCard, case .vocab = registry.renderer(for: card) else { return false }
+        return true
     }
 
     /// Bury, Suspend and Flag for the shown card. The label shows the card's flag when it
@@ -263,20 +272,16 @@ public struct StudyView: View {
             // No keyboardShortcut: Space is routed through StudyKeyMap via onKeyPress,
             // and binding it twice would reveal and then immediately answer Good.
             Button("Show Answer") { model.reveal() }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(StudyButtonStyle(.reveal))
         case (let card?, .answer):
             HStack(spacing: Spacing.s) {
                 ForEach(answerButtons.ratings, id: \.self) { rating in
                     Button {
                         Task { await model.answer(rating) }
                     } label: {
-                        VStack(spacing: 2) {
-                            Text(card.nextIntervals[rating] ?? " ").font(TypeScale.caption)
-                            Text(rating.label)
-                        }
-                        .frame(maxWidth: .infinity)
+                        RatingLabel(rating.label, interval: card.nextIntervals[rating])
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(StudyButtonStyle(.rating(rating)))
                 }
             }
         default:

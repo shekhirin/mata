@@ -16,7 +16,14 @@ public indirect enum CardBlock: Sendable, Hashable {
     /// Sentence or headword with ruby readings; `hideEmphasis` blanks the mined word.
     case furigana(String, CardFont, hideEmphasis: Bool)
     /// Japanese text already split into ruby runs; `hideTarget` blanks the target word.
-    case ruby([VocabRuby], CardFont, hideTarget: Bool)
+    /// `hideReadings` lays readings out invisibly, so revealing them later moves nothing.
+    case ruby([VocabRuby], CardFont, hideTarget: Bool, hideReadings: Bool = false)
+    /// The prompt on a neutral panel across the top of the card. Both sides draw the same
+    /// panel with the same blocks, so the question holds still when the answer appears.
+    case stage([CardBlock])
+    /// Supporting text set off by a rule on its leading edge (an example sentence and its
+    /// translation).
+    case quote([CardBlock])
     /// Small tags in a wrapping row (parts of speech, usage).
     case chips([String])
     case pitch(PitchAccent)
@@ -46,6 +53,8 @@ public enum CardSpacing: String, Sendable, Hashable, Codable, CaseIterable {
 }
 
 public enum CardFont: String, Sendable, Hashable, Codable, CaseIterable {
+    /// The word on the stage: the largest type on screen.
+    case display
     case headword
     case title
     case body

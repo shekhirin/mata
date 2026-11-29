@@ -7,6 +7,7 @@ struct StudyScreen: View {
     let scope: StudyScope
     let title: String
     @Environment(AppModel.self) private var app
+    @Environment(\.vocabDisplay) private var display
 
     var body: some View {
         StudyView(
@@ -15,7 +16,7 @@ struct StudyScreen: View {
             registry: app.rendering?.registry ?? CardRendererRegistry(),
             feedback: StudyHaptics()
         )
-            .navigationTitle(title)
+            .navigationTitle(display.deckName ? title : "")
             .navigationBarTitleDisplayMode(.inline)
             // Leaving the session changes due counts; refresh the deck pages.
             .onDisappear { app.collectionChanged() }

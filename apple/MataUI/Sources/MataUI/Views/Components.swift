@@ -51,7 +51,10 @@ public enum EmphasisText {
 public struct FuriganaText: View {
     var cells: [Cell]
     var font: Font
+    var hideReadings = false
     @Environment(\.mataTheme) private var theme
+    @Environment(\.furiganaEmphasis) private var emphasis
+    @Environment(\.furiganaLeading) private var leading
 
     /// `source` is a sentence field: Anki bracket furigana (`読[どく]書[しょ]`), HTML
     /// `<ruby>`, and `<b>`/`.term` marking the mined word.
@@ -59,14 +62,17 @@ public struct FuriganaText: View {
         self.init(inlines: RichHTML.inlines(source), font: font, hideEmphasis: hideEmphasis)
     }
 
-    public init(inlines: [RichInline], font: Font = TypeScale.sentence, hideEmphasis: Bool = false) {
+    /// `hideReadings` keeps the readings' room but draws none of them.
+    public init(inlines: [RichInline], font: Font = TypeScale.sentence, hideEmphasis: Bool = false, hideReadings: Bool = false) {
         self.cells = Self.cells(inlines, hideEmphasis: hideEmphasis)
         self.font = font
+        self.hideReadings = hideReadings
     }
 
     public var body: some View {
         let hasReadings = cells.contains { $0.reading != nil }
-        FlowLayout(spacing: 0, lineSpacing: Spacing.xs) {
+        let marksTarget = cells.contains(where: \.emphasized)
+        FlowLayout(spacing: 0, lineSpacing: Spacing.xs, leading: leading) {
             ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
                 if let reading = cell.reading {
                     RubyLayout(overhangLeading: cell.overhangLeading, overhangTrailing: cell.overhangTrailing) {
@@ -74,31 +80,34 @@ public struct FuriganaText: View {
                             .font(TypeScale.furigana)
                             .foregroundStyle(theme.palette.secondaryText)
                             .fixedSize()
-                            .opacity(cell.hidden ? 0 : 1)
-                        base(cell)
+                            .opacity(cell.hidden || hideReadings ? 0 : 1)
+                        base(cell, marksTarget: marksTarget)
                     }
                 } else if hasReadings {
                     VStack(spacing: 0) {
                         // Keeps lines without readings as tall as lines with them.
                         Text(" ").font(TypeScale.furigana).hidden()
-                        base(cell)
+                        base(cell, marksTarget: marksTarget)
                     }
                 } else {
-                    base(cell)
+                    base(cell, marksTarget: marksTarget)
                 }
             }
         }
     }
 
-    private func base(_ cell: Cell) -> some View {
-        Text(cell.base)
+    private func base(_ cell: Cell, marksTarget: Bool) -> some View {
+        let mark = emphasis == .contrast ? theme.palette.text : theme.palette.accent
+        // Contrast marks the target by dimming the rest, so a lone word stays at full strength.
+        let rest = emphasis == .contrast && marksTarget ? theme.palette.text.opacity(0.7) : theme.palette.text
+        return Text(cell.base)
             .font(font)
             .fontWeight(cell.emphasized ? .bold : nil)
-            .foregroundStyle(cell.emphasized ? theme.palette.accent : theme.palette.text)
+            .foregroundStyle(cell.emphasized ? mark : rest)
             .opacity(cell.hidden ? 0 : 1)
             .overlay(alignment: .bottom) {
                 if cell.hidden {
-                    Rectangle().fill(theme.palette.accent).frame(height: 2)
+                    Rectangle().fill(mark).frame(height: 2)
                 }
             }
     }
@@ -137,6 +146,36 @@ public struct FuriganaText: View {
                 return []
             }
         }
+    }
+}
+
+/// How furigana text marks the mined word.
+public enum FuriganaEmphasis: Sendable {
+    /// Bold in the accent colour.
+    case accent
+    /// Bold at full strength with the rest dimmed: for the stage, where colour would compete
+    /// with nothing but itself.
+    case contrast
+}
+
+private struct FuriganaEmphasisKey: EnvironmentKey {
+    static let defaultValue = FuriganaEmphasis.accent
+}
+
+private struct FuriganaLeadingKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    public var furiganaEmphasis: FuriganaEmphasis {
+        get { self[FuriganaEmphasisKey.self] }
+        set { self[FuriganaEmphasisKey.self] = newValue }
+    }
+
+    /// Furigana lines start at the leading edge instead of being centred.
+    var furiganaLeading: Bool {
+        get { self[FuriganaLeadingKey.self] }
+        set { self[FuriganaLeadingKey.self] = newValue }
     }
 }
 
@@ -260,6 +299,8 @@ struct FlowLayout: Layout {
     var lineSpacing: CGFloat
     /// Lines start at the leading edge instead of being centred (prose such as definitions).
     var leading: Bool = false
+    /// Items centre on their line instead of sharing its baseline edge (chips of mixed height).
+    var centersLines: Bool = false
 
     /// Subview sizes, measured once per layout pass instead of on every arrange: card
     /// sentences and glossaries hold hundreds of per-character cells.
@@ -284,7 +325,8 @@ struct FlowLayout: Layout {
             var x = leading ? bounds.minX : bounds.minX + (bounds.width - line.width) / 2
             for index in line.indices {
                 let size = cache[index]
-                subviews[index].place(at: CGPoint(x: x, y: y + line.height - size.height), proposal: .unspecified)
+                let drop = centersLines ? (line.height - size.height) / 2 : line.height - size.height
+                subviews[index].place(at: CGPoint(x: x, y: y + drop), proposal: .unspecified)
                 x += size.width + spacing
             }
             y += line.height + lineSpacing
@@ -325,7 +367,9 @@ struct FlowLayout: Layout {
 
 // MARK: - Pitch accent
 
-/// Classic dot-and-line pitch graph above the reading.
+/// The pitch drawn rather than named: a dot per mora on two levels over the reading, then
+/// a faded particle, because only the particle tells a word that never falls from one that
+/// falls right after it.
 public struct PitchAccentView: View {
     var accent: PitchAccent
     @Environment(\.mataTheme) private var theme
@@ -334,36 +378,44 @@ public struct PitchAccentView: View {
         self.accent = accent
     }
 
-    private let step: CGFloat = 22
-    private let rise: CGFloat = 12
+    private let step: CGFloat = 24
+    private let rise: CGFloat = 14
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
+        let ink = theme.palette.text
+        VStack(spacing: Spacing.xs) {
             Canvas { context, _ in
                 let points = accent.pattern.enumerated().map { index, high in
                     CGPoint(x: step * (CGFloat(index) + 0.5), y: high ? 4 : 4 + rise)
                 }
-                var path = Path()
-                path.addLines(points)
-                context.stroke(path, with: .color(theme.palette.pitchHigh), lineWidth: 1.5)
+                var word = Path()
+                word.addLines(Array(points.dropLast()))
+                context.stroke(word, with: .color(ink), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                var particle = Path()
+                particle.addLines(Array(points.suffix(2)))
+                context.stroke(particle, with: .color(ink.opacity(0.35)), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [2, 4]))
                 for (index, point) in points.enumerated() {
-                    let dot = Path(ellipseIn: CGRect(x: point.x - 3, y: point.y - 3, width: 6, height: 6))
-                    // The trailing particle is drawn hollow, as in NHK-style charts.
+                    let dot = Path(ellipseIn: CGRect(x: point.x - 3.5, y: point.y - 3.5, width: 7, height: 7))
                     if index == points.count - 1 {
-                        context.stroke(dot, with: .color(theme.palette.pitchHigh), lineWidth: 1.5)
+                        context.stroke(dot, with: .color(ink.opacity(0.45)), lineWidth: 1.5)
                     } else {
-                        context.fill(dot, with: .color(theme.palette.pitchHigh))
+                        context.fill(dot, with: .color(ink))
                     }
                 }
             }
             .frame(width: step * CGFloat(accent.pattern.count), height: rise + 8)
             HStack(spacing: 0) {
                 ForEach(Array(accent.morae.enumerated()), id: \.offset) { _, mora in
-                    Text(mora).font(TypeScale.caption).frame(width: step)
+                    Text(mora).frame(width: step)
                 }
+                Text(verbatim: "が").frame(width: step).foregroundStyle(ink.opacity(0.35))
             }
-            .foregroundStyle(theme.palette.secondaryText)
+            .font(TypeScale.caption.weight(.medium))
         }
+        .padding(.horizontal, Spacing.s + 4)
+        .padding(.vertical, Spacing.s)
+        .background(theme.palette.secondaryText.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("Pitch accent \(accent.downstep)")
     }
 }
@@ -423,6 +475,7 @@ public final class AudioPlaybackController {
 public struct AudioButton: View {
     var filenames: [String]
     @Environment(AudioPlaybackController.self) private var audio
+    @Environment(\.mataTheme) private var theme
 
     public init(field: String) {
         self.filenames = AnkiFieldText.soundFilenames(in: field)
@@ -441,9 +494,10 @@ public struct AudioButton: View {
                     }
                 }
             } label: {
-                Image(systemName: "speaker.wave.2")
-                    .imageScale(.large)
-                    .padding(Spacing.s)
+                Image(systemName: "speaker.wave.2.fill")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 40, height: 40)
+                    .background(theme.palette.secondaryText.opacity(0.14), in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Play audio")
@@ -467,9 +521,9 @@ public struct MediaImage: View {
         Group {
             if let image {
                 #if os(macOS)
-                Image(nsImage: image).resizable().scaledToFit()
+                Image(nsImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 #else
-                Image(uiImage: image).resizable().scaledToFit()
+                Image(uiImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 #endif
             } else {
                 Color.clear.frame(height: 0)

@@ -18,11 +18,13 @@ public struct VocabDisplayOptions: Sendable, Hashable, Codable {
     public var autoplayAudio = false
     /// Follow Lapis' card-style flags (sentence, click, audio cards); off tests the word.
     public var cardStyles = true
+    /// The deck's name above the card while studying (the iOS navigation title).
+    public var deckName = true
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case pitch, fullDefinitions, frequency, pictures, source, autoplayAudio, cardStyles
+        case pitch, fullDefinitions, frequency, pictures, source, autoplayAudio, cardStyles, deckName
     }
 
     // Written out: being RawRepresentable as a String would otherwise make Codable encode
@@ -36,6 +38,7 @@ public struct VocabDisplayOptions: Sendable, Hashable, Codable {
         try c.encode(source, forKey: .source)
         try c.encode(autoplayAudio, forKey: .autoplayAudio)
         try c.encode(cardStyles, forKey: .cardStyles)
+        try c.encode(deckName, forKey: .deckName)
     }
 
     // Decoding fills keys added in later versions with their defaults.
@@ -49,6 +52,7 @@ public struct VocabDisplayOptions: Sendable, Hashable, Codable {
         source = try c.decodeIfPresent(Bool.self, forKey: .source) ?? d.source
         autoplayAudio = try c.decodeIfPresent(Bool.self, forKey: .autoplayAudio) ?? d.autoplayAudio
         cardStyles = try c.decodeIfPresent(Bool.self, forKey: .cardStyles) ?? d.cardStyles
+        deckName = try c.decodeIfPresent(Bool.self, forKey: .deckName) ?? d.deckName
     }
 }
 
@@ -95,5 +99,9 @@ public struct VocabDisplaySettings: View {
         Toggle("Source", isOn: $options.source)
         Toggle("Play word audio on answer", isOn: $options.autoplayAudio)
         Toggle("Lapis card styles", isOn: $options.cardStyles)
+        #if os(iOS)
+        // The Mac study screen shows no deck name to hide.
+        Toggle("Deck name while studying", isOn: $options.deckName)
+        #endif
     }
 }

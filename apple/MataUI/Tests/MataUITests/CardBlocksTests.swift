@@ -17,7 +17,7 @@ import Testing
     }
 
     func children(_ note: VocabNote, _ side: CardSide, _ options: VocabDisplayOptions = VocabDisplayOptions()) -> [CardBlock] {
-        guard case .column(.center, .l, false, let children) = VocabBlocks.blocks(note, side: side, options: options) else {
+        guard case .column(.leading, .l, true, let children) = VocabBlocks.blocks(note, side: side, options: options) else {
             Issue.record("root must be the card column")
             return []
         }
@@ -27,7 +27,7 @@ import Testing
     func flattened(_ blocks: [CardBlock]) -> [CardBlock] {
         blocks.flatMap { block -> [CardBlock] in
             switch block {
-            case .column(_, _, _, let c), .row(_, let c), .section(_, _, let c): [block] + flattened(c)
+            case .column(_, _, _, let c), .row(_, let c), .section(_, _, let c), .stage(let c), .quote(let c): [block] + flattened(c)
             default: [block]
             }
         }
@@ -54,25 +54,40 @@ import Testing
         #expect(note.sentence?.audio == ["s.mp3"])
     }
 
+    /// The stage with nothing hidden: what the answer side must draw in the same place.
+    func revealed(_ block: CardBlock) -> CardBlock {
+        switch block {
+        case .ruby(let runs, let font, _, _): .ruby(runs, font, hideTarget: false, hideReadings: false)
+        case .stage(let c): .stage(c.map(revealed))
+        default: block
+        }
+    }
+
     @Test func clickCardBlanksTheWordUntilTheAnswer() throws {
         let note = try Self.fixture()
         let question = children(note, .question)
-        #expect(question.first.map { if case .frequency = $0 { true } else { false } } == true)
-        guard case .ruby(let runs, .sentence, hideTarget: true)? = question.last else {
-            Issue.record("click question is the sentence with its target hidden, got \(question)")
+        guard question.count == 1, case .stage(let prompt) = question[0],
+              case .ruby(_, .sentence, hideTarget: true, hideReadings: true)? = prompt.first else {
+            Issue.record("click question is the staged sentence with its target and readings hidden, got \(question)")
             return
         }
-        // Readings stay hidden on the question.
-        #expect(runs.allSatisfy { $0.reading == nil })
 
         let answer = children(note, .answer)
-        guard case .column(_, _, _, let header)? = answer.dropFirst().first else {
-            Issue.record("answer header first, got \(answer)")
-            return
-        }
-        #expect(header.first == .ruby(note.word.furigana, .headword, hideTarget: false))
-        #expect(header.contains { if case .row = $0 { true } else { false } }, "pitch and audio row")
+        // Nothing on the stage moves: the answer only reveals what the question reserved.
+        #expect(answer.first == revealed(question[0]))
+        #expect(answer.dropFirst().first == .ruby(note.word.furigana, .headword, hideTarget: false, hideReadings: false))
+        #expect(answer.contains { if case .row = $0 { true } else { false } }, "pitch, audio and frequency row")
         #expect(answer.contains(.divider))
+    }
+
+    @Test func everyStyleKeepsTheStageOnReveal() throws {
+        var note = try Self.fixture()
+        for kind in [VocabCardKind.word, .wordAndSentence, .sentence, .click, .audio] {
+            note.kind = kind
+            let question = children(note, .question)
+            #expect(question.count == 1, "the question is the stage alone")
+            #expect(children(note, .answer).first == question.first.map(revealed), "\(kind)")
+        }
     }
 
     @Test func optionsHideParts() throws {
@@ -81,8 +96,8 @@ import Testing
         options.pitch = false
         options.frequency = false
         options.cardStyles = false
-        // Without card styles every card tests the word.
-        #expect(children(note, .question, options) == [.text("読書", .headword, .primary, .leading)])
+        // Without card styles every card tests the word; its reading is laid out but hidden.
+        #expect(children(note, .question, options) == [.stage([.ruby(note.word.furigana, .display, hideTarget: false, hideReadings: true)])])
 
         note.kind = .word
         let short = flattened(children(note, .answer, options))
@@ -114,6 +129,16 @@ import Testing
         let odaka = PitchAccent(contour: VocabPitch(morae: ["は", "な"], high: [false, true], drops: [2]))
         #expect(odaka.pattern == [false, true, false])
         #expect(odaka.downstep == 2)
+    }
+
+    @Test func frequencyBands() {
+        #expect(FrequencyBand(rank: "136") == .essential)
+        #expect(FrequencyBand(rank: "2336") == .common)
+        #expect(FrequencyBand(rank: "6878") == .frequent)
+        #expect(FrequencyBand(rank: "20000") == .uncommon)
+        #expect(FrequencyBand(rank: "50000") == .rare)
+        // Ranks that are not plain numbers show as written.
+        #expect(FrequencyBand(rank: "★3") == nil)
     }
 
     @Test func optionsSurviveStorageAndAddedKeys() throws {

@@ -44,7 +44,9 @@ public enum MataTheme: Sendable, Hashable {
                 secondaryText: Color(red: 0.42, green: 0.42, blue: 0.45),
                 accent: Color(red: 0.20, green: 0.40, blue: 0.75),
                 divider: Color.black.opacity(0.08),
-                pitchHigh: Color(red: 0.85, green: 0.35, blue: 0.25)
+                pitchHigh: Color(red: 0.85, green: 0.35, blue: 0.25),
+                stage: Color(red: 0.11, green: 0.11, blue: 0.13),
+                again: Color(red: 0.85, green: 0.15, blue: 0.18)
             )
         case .dark:
             Palette(
@@ -54,7 +56,9 @@ public enum MataTheme: Sendable, Hashable {
                 secondaryText: Color(red: 0.60, green: 0.60, blue: 0.63),
                 accent: Color(red: 0.45, green: 0.62, blue: 0.95),
                 divider: Color.white.opacity(0.10),
-                pitchHigh: Color(red: 0.95, green: 0.55, blue: 0.45)
+                pitchHigh: Color(red: 0.95, green: 0.55, blue: 0.45),
+                stage: Color(red: 0.16, green: 0.16, blue: 0.19),
+                again: Color(red: 1.0, green: 0.42, blue: 0.42)
             )
         }
     }
@@ -71,6 +75,10 @@ public struct Palette: Sendable, Hashable {
     public var accent: Color
     public var divider: Color
     public var pitchHigh: Color
+    /// The neutral panel a vocab card's prompt sits on, in both appearances.
+    public var stage: Color
+    /// Text of the Again button: the one rating that says "I forgot".
+    public var again: Color
 }
 
 /// 4-pt spacing scale.
@@ -85,6 +93,7 @@ public enum Spacing {
 /// Type scale; Japanese headwords get the largest step because legibility of
 /// kanji strokes is the point of the card.
 public enum TypeScale {
+    public static let display = Font.system(size: 56, weight: .bold)
     public static let headword = Font.system(size: 44, weight: .medium)
     public static let title = Font.system(.title2, design: .default, weight: .semibold)
     public static let body = Font.system(.title3)
