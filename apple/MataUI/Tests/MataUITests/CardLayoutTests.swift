@@ -88,6 +88,12 @@ import Testing
         #expect(cells.map(\.base) == ["食", "べ", "た。"])
     }
 
+    @MainActor @Test func lineBreaksSplitParagraphsAndBlankLinesCollapse() {
+        let paragraphs = FuriganaText.paragraphs([.text("いた\nのり\n\n今日", [])], hideEmphasis: false)
+        #expect(paragraphs.map { $0.map(\.base).joined() } == ["いた", "のり", "今日"])
+        #expect(paragraphs.allSatisfy { $0.allSatisfy { !$0.base.contains("\n") } })
+    }
+
     @Test func rubyGeometryOverhangsBeforeSpacingTheBase() {
         let base = CGSize(width: 20, height: 24)
         let reading = CGSize(width: 36, height: 12)

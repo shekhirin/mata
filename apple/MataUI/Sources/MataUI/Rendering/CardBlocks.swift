@@ -18,9 +18,14 @@ public indirect enum CardBlock: Sendable, Hashable {
     /// Japanese text already split into ruby runs; `hideTarget` blanks the target word.
     /// `hideReadings` lays readings out invisibly, so revealing them later moves nothing.
     case ruby([VocabRuby], CardFont, hideTarget: Bool, hideReadings: Bool = false)
-    /// The prompt on a neutral panel across the top of the card. Both sides draw the same
-    /// panel with the same blocks, so the question holds still when the answer appears.
+    /// The prompt, centred at the top of the card. Both sides draw the same stage with the
+    /// same blocks, so the question holds still when the answer appears.
     case stage([CardBlock])
+    /// A quiet centred line of small facts under the stage (pitch, audio, frequency).
+    case byline([CardBlock])
+    /// One numbered dictionary sense; `lead` sets the first sense as the answer itself when
+    /// the note has no summary to do that.
+    case sense(number: Int, String, lead: Bool)
     /// Supporting text set off by a rule on its leading edge (an example sentence and its
     /// translation).
     case quote([CardBlock])

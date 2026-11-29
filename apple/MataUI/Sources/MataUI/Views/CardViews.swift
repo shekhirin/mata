@@ -38,13 +38,7 @@ public struct CardView: View {
     public var body: some View {
         let renderer = registry.renderer(for: card)
         if let block = renderer.blocks(for: card, side: side, options: vocabDisplay) {
-            Group {
-                if let staged = StagedCard(block) {
-                    NativeCardScroll(inset: false, onTap: onTap) { StagedCardView(card: staged, client: client) }
-                } else {
-                    NativeCardScroll(onTap: onTap) { NativeCardView(block: block, client: client) }
-                }
-            }
+            NativeCardScroll(onTap: onTap) { NativeCardView(block: block, client: client) }
             .task(id: "\(card.id)-\(side)") { await autoplay(renderer) }
         } else if let error = card.templateError {
             // Only vocab notes get here without HTML, and only when the user chose HTML.
@@ -67,71 +61,13 @@ public struct CardView: View {
     }
 }
 
-/// A card whose root column opens with a stage: the stage spans the full width and runs up
-/// under the navigation bar, and the rest sits below it in the usual reading column.
-struct StagedCard {
-    var stage: [CardBlock]
-    var rest: [CardBlock]
-
-    init?(_ block: CardBlock) {
-        guard case .column(_, _, _, let children) = block, case .stage(let stage)? = children.first else { return nil }
-        self.stage = stage
-        self.rest = Array(children.dropFirst())
-    }
-}
-
-struct StagedCardView: View {
-    var card: StagedCard
-    var client: any MataCoreClient
-    @Environment(\.mataTheme) private var theme
-
-    var body: some View {
-        VStack(spacing: 0) {
-            StageView(blocks: card.stage, client: client)
-            if !card.rest.isEmpty {
-                VStack(alignment: .leading, spacing: Spacing.l) {
-                    ForEach(Array(card.rest.enumerated()), id: \.offset) { _, child in
-                        CardBlockView(block: child, client: client)
-                    }
-                }
-                .frame(maxWidth: 640, alignment: .leading)
-                .padding(.horizontal, Spacing.l)
-                .padding(.vertical, Spacing.l)
-                .frame(maxWidth: .infinity)
-                .environment(\.furiganaLeading, true)
-                .environment(\.furiganaEmphasis, .contrast)
-                .foregroundStyle(theme.palette.text)
-            }
-        }
-    }
-}
-
-/// The neutral panel behind the prompt. It is always dark, in either appearance, so the
-/// word reads the same everywhere and Show Answer can share its colour.
-struct StageView: View {
-    var blocks: [CardBlock]
-    var client: any MataCoreClient
-    @Environment(\.mataTheme) private var theme
-
-    var body: some View {
-        let shape = UnevenRoundedRectangle(bottomLeadingRadius: 36, bottomTrailingRadius: 36, style: .continuous)
-        VStack(spacing: Spacing.l) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, child in
-                CardBlockView(block: child, client: client)
-            }
-        }
-        .frame(maxWidth: 640)
-        .padding(.horizontal, Spacing.l)
-        .padding(.top, Spacing.l)
-        .padding(.bottom, Spacing.xl)
-        .frame(maxWidth: .infinity, minHeight: 220)
-        .foregroundStyle(MataTheme.dark.palette.text)
-        .environment(\.mataTheme, .dark)
-        .environment(\.colorScheme, .dark)
-        .environment(\.furiganaEmphasis, .contrast)
-        // Runs on up behind the navigation bar, so the panel meets the top of the screen.
-        .background(alignment: .bottom) {
-            shape.fill(theme.palette.stage).padding(.top, -1000)
+/// Long answers fade out above the answer buttons instead of ending on a hard cut.
+private struct SoftBottomEdge: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, macOS 26, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .bottom)
+        } else {
+            content
         }
     }
 }
@@ -167,8 +103,7 @@ struct CardBlockView: View {
                 stack
             }
         case .row(let spacing, let children):
-            // Wraps rather than squeezing: two pitch graphs, audio and frequency overflow a phone.
-            FlowLayout(spacing: spacing.points, lineSpacing: spacing.points, leading: true, centersLines: true) {
+            HStack(alignment: .center, spacing: spacing.points) {
                 ForEach(Array(children.enumerated()), id: \.offset) { _, child in
                     CardBlockView(block: child, client: client)
                 }
@@ -183,7 +118,31 @@ struct CardBlockView: View {
         case .ruby(let runs, let font, let hideTarget, let hideReadings):
             FuriganaText(inlines: runs.map(\.inline), font: font.font, hideEmphasis: hideTarget, hideReadings: hideReadings)
         case .stage(let children):
-            StageView(blocks: children, client: client)
+            VStack(spacing: Spacing.l) {
+                ForEach(Array(children.enumerated()), id: \.offset) { _, child in
+                    CardBlockView(block: child, client: client)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, Spacing.l)
+        case .byline(let children):
+            // Wraps rather than squeezing: two pitch graphs, audio and frequency overflow a phone.
+            FlowLayout(spacing: Spacing.l, lineSpacing: Spacing.s, centersLines: true) {
+                ForEach(Array(children.enumerated()), id: \.offset) { _, child in
+                    CardBlockView(block: child, client: client)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .environment(\.quietControls, true)
+        case .sense(let number, let text, let lead):
+            HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+                Text(verbatim: "\(number)")
+                    .font((lead ? TypeScale.title : TypeScale.body).monospacedDigit())
+                    .foregroundStyle(theme.palette.secondaryText)
+                Text(text)
+                    .font(lead ? TypeScale.title : TypeScale.body)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         case .quote(let children):
             HStack(alignment: .top, spacing: Spacing.m - 4) {
                 Rectangle().fill(theme.palette.secondaryText.opacity(0.35)).frame(width: 2)
@@ -290,30 +249,24 @@ extension CardFont {
 }
 
 struct NativeCardScroll<Content: View>: View {
-    /// Off for content that lays out its own margins (a staged card spans the full width).
-    var inset = true
     var onTap: (@MainActor (Double) -> Void)?
     @ViewBuilder var content: Content
     @State private var width: CGFloat = 0
 
-    init(inset: Bool = true, onTap: (@MainActor (Double) -> Void)? = nil, @ViewBuilder content: () -> Content) {
-        self.inset = inset
+    init(onTap: (@MainActor (Double) -> Void)? = nil, @ViewBuilder content: () -> Content) {
         self.onTap = onTap
         self.content = content()
     }
 
     var body: some View {
         ScrollView {
-            if inset {
-                content
-                    .frame(maxWidth: 640)
-                    .padding(.horizontal, Spacing.l)
-                    .padding(.vertical, Spacing.xl)
-                    .frame(maxWidth: .infinity)
-            } else {
-                content
-            }
+            content
+                .frame(maxWidth: 640)
+                .padding(.horizontal, Spacing.l)
+                .padding(.vertical, Spacing.xl)
+                .frame(maxWidth: .infinity)
         }
+        .modifier(SoftBottomEdge())
         // The whole card area, including blank space below short cards, is a tap target;
         // child buttons and links take precedence over this parent gesture.
         .contentShape(Rectangle())
@@ -347,6 +300,7 @@ struct FrequencyBadge: View {
     var frequency: LapisFrequency
     @State private var showsEntries = false
     @Environment(\.mataTheme) private var theme
+    @Environment(\.quietControls) private var quiet
 
     var body: some View {
         if frequency.entries.isEmpty {
@@ -373,7 +327,7 @@ struct FrequencyBadge: View {
                 HStack(alignment: .bottom, spacing: 2) {
                     ForEach(0..<FrequencyBand.allCases.count, id: \.self) { index in
                         RoundedRectangle(cornerRadius: 1)
-                            .fill(index < band.bars ? theme.palette.text : theme.palette.text.opacity(0.2))
+                            .fill(index < band.bars ? AnyShapeStyle(.foreground) : AnyShapeStyle(.foreground.opacity(0.25)))
                             .frame(width: 3, height: 5 + CGFloat(index) * 2.5)
                     }
                 }
@@ -383,10 +337,10 @@ struct FrequencyBadge: View {
             }
         }
         .font(.subheadline.weight(.semibold))
-        .foregroundStyle(theme.palette.text)
-        .padding(.horizontal, 14)
+        .foregroundStyle(quiet ? theme.palette.secondaryText : theme.palette.text)
+        .padding(.horizontal, quiet ? 0 : 14)
         .frame(height: 40)
-        .background(theme.palette.secondaryText.opacity(0.14), in: Capsule())
+        .background(quiet ? .clear : theme.palette.secondaryText.opacity(0.14), in: Capsule())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(band.map { "\($0.label), frequency rank \(frequency.rank)" } ?? "Frequency rank \(frequency.rank)")
         .accessibilityIdentifier("card.frequency")

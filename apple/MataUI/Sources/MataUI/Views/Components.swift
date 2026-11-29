@@ -49,11 +49,11 @@ public enum EmphasisText {
 /// Ruby-style furigana: readings sit above their bases and text wraps per
 /// character, as Japanese line breaking allows.
 public struct FuriganaText: View {
-    var cells: [Cell]
+    /// Separated by the source's line breaks; each paragraph wraps on its own.
+    var paragraphs: [[Cell]]
     var font: Font
     var hideReadings = false
     @Environment(\.mataTheme) private var theme
-    @Environment(\.furiganaEmphasis) private var emphasis
     @Environment(\.furiganaLeading) private var leading
 
     /// `source` is a sentence field: Anki bracket furigana (`読[どく]書[しょ]`), HTML
@@ -64,14 +64,21 @@ public struct FuriganaText: View {
 
     /// `hideReadings` keeps the readings' room but draws none of them.
     public init(inlines: [RichInline], font: Font = TypeScale.sentence, hideEmphasis: Bool = false, hideReadings: Bool = false) {
-        self.cells = Self.cells(inlines, hideEmphasis: hideEmphasis)
+        self.paragraphs = Self.paragraphs(inlines, hideEmphasis: hideEmphasis)
         self.font = font
         self.hideReadings = hideReadings
     }
 
     public var body: some View {
-        let hasReadings = cells.contains { $0.reading != nil }
-        let marksTarget = cells.contains(where: \.emphasized)
+        let hasReadings = paragraphs.contains { $0.contains { $0.reading != nil } }
+        VStack(alignment: leading ? .leading : .center, spacing: Spacing.xs) {
+            ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, cells in
+                paragraph(cells, hasReadings: hasReadings)
+            }
+        }
+    }
+
+    private func paragraph(_ cells: [Cell], hasReadings: Bool) -> some View {
         FlowLayout(spacing: 0, lineSpacing: Spacing.xs, leading: leading) {
             ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
                 if let reading = cell.reading {
@@ -81,33 +88,30 @@ public struct FuriganaText: View {
                             .foregroundStyle(theme.palette.secondaryText)
                             .fixedSize()
                             .opacity(cell.hidden || hideReadings ? 0 : 1)
-                        base(cell, marksTarget: marksTarget)
+                        base(cell)
                     }
                 } else if hasReadings {
                     VStack(spacing: 0) {
                         // Keeps lines without readings as tall as lines with them.
                         Text(" ").font(TypeScale.furigana).hidden()
-                        base(cell, marksTarget: marksTarget)
+                        base(cell)
                     }
                 } else {
-                    base(cell, marksTarget: marksTarget)
+                    base(cell)
                 }
             }
         }
     }
 
-    private func base(_ cell: Cell, marksTarget: Bool) -> some View {
-        let mark = emphasis == .contrast ? theme.palette.text : theme.palette.accent
-        // Contrast marks the target by dimming the rest, so a lone word stays at full strength.
-        let rest = emphasis == .contrast && marksTarget ? theme.palette.text.opacity(0.7) : theme.palette.text
-        return Text(cell.base)
+    private func base(_ cell: Cell) -> some View {
+        Text(cell.base)
             .font(font)
             .fontWeight(cell.emphasized ? .bold : nil)
-            .foregroundStyle(cell.emphasized ? mark : rest)
+            .foregroundStyle(cell.emphasized ? theme.palette.accent : theme.palette.text)
             .opacity(cell.hidden ? 0 : 1)
             .overlay(alignment: .bottom) {
                 if cell.hidden {
-                    Rectangle().fill(mark).frame(height: 2)
+                    Rectangle().fill(theme.palette.accent).frame(height: 2)
                 }
             }
     }
@@ -122,8 +126,16 @@ public struct FuriganaText: View {
     }
 
     static func cells(_ inlines: [RichInline], hideEmphasis: Bool) -> [Cell] {
-        RubyText.placeOverhangs(RubyText.attachClosingPunctuation(
-            RubyText.mergeCompounds(rawCells(inlines, hideEmphasis: hideEmphasis))))
+        paragraphs(inlines, hideEmphasis: hideEmphasis).flatMap { $0 }
+    }
+
+    /// Cells per paragraph. A line break inside a cell would make that one cell several
+    /// lines tall and open a gap in the flow, so breaks end paragraphs instead; blank lines
+    /// collapse, since a card has no room for empty paragraphs.
+    static func paragraphs(_ inlines: [RichInline], hideEmphasis: Bool) -> [[Cell]] {
+        rawCells(inlines, hideEmphasis: hideEmphasis)
+            .split(whereSeparator: { $0.reading == nil && $0.base.allSatisfy(\.isNewline) })
+            .map { RubyText.placeOverhangs(RubyText.attachClosingPunctuation(RubyText.mergeCompounds(Array($0)))) }
     }
 
     private static func rawCells(_ inlines: [RichInline], hideEmphasis: Bool) -> [Cell] {
@@ -143,33 +155,26 @@ public struct FuriganaText: View {
             case .link(let label, _), .chip(let label), .symbol(let label, _):
                 return chars(label, [])
             case .lineBreak:
-                return []
+                return [Cell(base: "\n", reading: nil, emphasized: false, hidden: false)]
             }
         }
     }
-}
-
-/// How furigana text marks the mined word.
-public enum FuriganaEmphasis: Sendable {
-    /// Bold in the accent colour.
-    case accent
-    /// Bold at full strength with the rest dimmed: for the stage, where colour would compete
-    /// with nothing but itself.
-    case contrast
-}
-
-private struct FuriganaEmphasisKey: EnvironmentKey {
-    static let defaultValue = FuriganaEmphasis.accent
 }
 
 private struct FuriganaLeadingKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct QuietControlsKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
-    public var furiganaEmphasis: FuriganaEmphasis {
-        get { self[FuriganaEmphasisKey.self] }
-        set { self[FuriganaEmphasisKey.self] = newValue }
+    /// Controls drawn as plain grey glyphs, without their chip backgrounds: for a byline
+    /// of small facts that should not compete with the card's text.
+    var quietControls: Bool {
+        get { self[QuietControlsKey.self] }
+        set { self[QuietControlsKey.self] = newValue }
     }
 
     /// Furigana lines start at the leading edge instead of being centred.
@@ -373,6 +378,7 @@ struct FlowLayout: Layout {
 public struct PitchAccentView: View {
     var accent: PitchAccent
     @Environment(\.mataTheme) private var theme
+    @Environment(\.quietControls) private var quiet
 
     public init(accent: PitchAccent) {
         self.accent = accent
@@ -382,7 +388,7 @@ public struct PitchAccentView: View {
     private let rise: CGFloat = 14
 
     public var body: some View {
-        let ink = theme.palette.text
+        let ink = quiet ? theme.palette.secondaryText : theme.palette.text
         VStack(spacing: Spacing.xs) {
             Canvas { context, _ in
                 let points = accent.pattern.enumerated().map { index, high in
@@ -412,9 +418,9 @@ public struct PitchAccentView: View {
             }
             .font(TypeScale.caption.weight(.medium))
         }
-        .padding(.horizontal, Spacing.s + 4)
-        .padding(.vertical, Spacing.s)
-        .background(theme.palette.secondaryText.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, quiet ? 0 : Spacing.s + 4)
+        .padding(.vertical, quiet ? 0 : Spacing.s)
+        .background(quiet ? .clear : theme.palette.secondaryText.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Pitch accent \(accent.downstep)")
     }
@@ -476,6 +482,7 @@ public struct AudioButton: View {
     var filenames: [String]
     @Environment(AudioPlaybackController.self) private var audio
     @Environment(\.mataTheme) private var theme
+    @Environment(\.quietControls) private var quiet
 
     public init(field: String) {
         self.filenames = AnkiFieldText.soundFilenames(in: field)
@@ -494,10 +501,10 @@ public struct AudioButton: View {
                     }
                 }
             } label: {
-                Image(systemName: "speaker.wave.2.fill")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 40, height: 40)
-                    .background(theme.palette.secondaryText.opacity(0.14), in: Circle())
+                Image(systemName: "speaker.wave.2")
+                    .imageScale(.large)
+                    .foregroundStyle(quiet ? theme.palette.secondaryText : theme.palette.text)
+                    .padding(Spacing.s)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Play audio")

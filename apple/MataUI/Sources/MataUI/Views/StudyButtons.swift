@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// The study screen's answer bar: tall, filled, full-width buttons. Only Again is coloured,
-/// because it is the one answer that changes what happens next; the rest stay neutral.
+/// The study screen's answer bar: tall, full-width buttons. Good and Show Answer, the
+/// answers given most, are filled; Again alone is red, because it is the one answer that
+/// sends the card back; Hard and Easy stay neutral.
 public struct StudyButtonStyle: ButtonStyle {
     public enum Kind: Sendable {
-        /// Show Answer: drawn in the stage's colour, the same panel the prompt sits on.
         case reveal
         case rating(Rating)
     }
@@ -31,9 +31,9 @@ private struct StudyButtonBody<Label: View>: View {
         let palette = theme.palette
         let quiet = palette.secondaryText.opacity(0.14)
         switch kind {
-        case .reveal: return (palette.stage, .white)
+        // The accent is pale in dark mode, where white text on it would wash out.
+        case .reveal, .rating(.good): return (palette.accent, theme == .dark ? palette.background : .white)
         case .rating(.again): return (quiet, palette.again)
-        case .rating(.good): return (palette.text, palette.background)
         case .rating: return (quiet, palette.text)
         }
     }

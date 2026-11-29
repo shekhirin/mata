@@ -45,7 +45,6 @@ public enum MataTheme: Sendable, Hashable {
                 accent: Color(red: 0.20, green: 0.40, blue: 0.75),
                 divider: Color.black.opacity(0.08),
                 pitchHigh: Color(red: 0.85, green: 0.35, blue: 0.25),
-                stage: Color(red: 0.11, green: 0.11, blue: 0.13),
                 again: Color(red: 0.85, green: 0.15, blue: 0.18)
             )
         case .dark:
@@ -57,7 +56,6 @@ public enum MataTheme: Sendable, Hashable {
                 accent: Color(red: 0.45, green: 0.62, blue: 0.95),
                 divider: Color.white.opacity(0.10),
                 pitchHigh: Color(red: 0.95, green: 0.55, blue: 0.45),
-                stage: Color(red: 0.16, green: 0.16, blue: 0.19),
                 again: Color(red: 1.0, green: 0.42, blue: 0.42)
             )
         }
@@ -75,8 +73,6 @@ public struct Palette: Sendable, Hashable {
     public var accent: Color
     public var divider: Color
     public var pitchHigh: Color
-    /// The neutral panel a vocab card's prompt sits on, in both appearances.
-    public var stage: Color
     /// Text of the Again button: the one rating that says "I forgot".
     public var again: Color
 }

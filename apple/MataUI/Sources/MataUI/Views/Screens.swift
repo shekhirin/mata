@@ -178,18 +178,24 @@ public struct StudyView: View {
                     .padding(.horizontal, Spacing.m)
                     .accessibilityIdentifier("study.audioError")
             }
-            StudyCountsView(model.remaining, join: model.reviewJoin)
-                .padding(.top, Spacing.s)
+            if !countsInBar {
+                StudyCountsView(model.remaining, join: model.reviewJoin)
+                    .padding(.top, Spacing.s)
+            }
             controls
                 .padding(Spacing.m)
         }
         .background(theme.palette.background)
         .environment(audio)
-        #if os(iOS)
-        // A staged card's dark panel runs up behind the bar; keep its title and buttons legible.
-        .toolbarColorScheme(showsStage ? .dark : nil, for: .navigationBar)
-        #endif
         .toolbar {
+            #if os(iOS)
+            if #available(iOS 26, *) {
+                // In the bar, so the card and the answer buttons have the screen to themselves.
+                ToolbarItem(placement: .subtitle) {
+                    StudyCountsView(model.remaining, join: model.reviewJoin)
+                }
+            }
+            #endif
             ToolbarItem {
                 Button {
                     Task { await model.undo() }
@@ -244,9 +250,11 @@ public struct StudyView: View {
         }
     }
 
-    private var showsStage: Bool {
-        guard let card = model.phase.shownCard, case .vocab = registry.renderer(for: card) else { return false }
-        return true
+    private var countsInBar: Bool {
+        #if os(iOS)
+        if #available(iOS 26, *) { return true }
+        #endif
+        return false
     }
 
     /// Bury, Suspend and Flag for the shown card. The label shows the card's flag when it

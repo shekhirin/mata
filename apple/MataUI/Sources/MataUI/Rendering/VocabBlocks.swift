@@ -58,44 +58,62 @@ enum VocabBlocks {
             out.append(headword(note.word, font: .headword, hideReading: false))
         }
 
-        var chips: [CardBlock] = []
+        var byline: [CardBlock] = []
         let pitch = options.pitch ? note.word.pitch.compactMap(pitch) : []
         // A reading only when neither furigana nor a pitch graph spells it out.
         if pitch.isEmpty, let reading = note.word.reading, !note.word.furigana.contains(where: { $0.reading != nil }), reading != note.word.text {
-            chips.append(.text(reading, .body, .primary, .leading))
+            byline.append(.text(reading, .body, .primary, .leading))
         }
-        chips += pitch
-        chips += CardBlocks.audio(names: note.word.audio)
-        if options.frequency, let badge = frequency(note.frequency) {
-            chips.append(.frequency(badge))
-        }
-        if !chips.isEmpty {
-            out.append(.row(spacing: .s, chips))
-        }
-        if let summary = note.definitions.summary {
-            out.append(.text(summary, .title, .primary, .leading))
-        }
+        byline += pitch
+        byline += CardBlocks.audio(names: note.word.audio)
+
+        var quote: [CardBlock] = []
         if let sentence = note.sentence {
-            var quote: [CardBlock] = []
             if !stagesSentence(note, kind: kind) {
                 quote.append(.ruby(sentence.text, .sentence, hideTarget: false))
             }
             if let translation = sentence.translation {
                 quote.append(.text(translation, .caption, .secondary, .leading))
             }
-            quote += CardBlocks.audio(names: sentence.audio)
-            if !quote.isEmpty {
-                out.append(.quote(quote))
+        }
+        let sentenceAudio = note.sentence.map { CardBlocks.audio(names: $0.audio) } ?? []
+        // A quote holding nothing but a speaker reads as an empty box, so the byline takes it,
+        // labelled: two bare speakers side by side give no hint which plays the word.
+        if quote.isEmpty {
+            if !sentenceAudio.isEmpty {
+                byline.append(.row(spacing: .s, sentenceAudio + [.text("Sentence", .footnote, .secondary, .leading)]))
             }
+        } else {
+            quote += sentenceAudio
+        }
+        if options.frequency, let badge = frequency(note.frequency) {
+            byline.append(.frequency(badge))
+        }
+        if !byline.isEmpty {
+            out.append(.byline(byline))
+        }
+
+        // Without a summary the first sense is the answer, so the senses come first and the
+        // first leads at the summary's size.
+        let summary = note.definitions.summary
+        var leads = summary == nil
+        var senses: [CardBlock] = []
+        for entry in note.definitions.entries {
+            senses += definition(entry, full: options.fullDefinitions, leads: &leads)
+        }
+        if let summary {
+            out.append(.text(summary, .title, .primary, .leading))
+        } else if !senses.isEmpty {
+            out.append(.column(.leading, spacing: .m, fill: false, senses))
+        }
+        if !quote.isEmpty {
+            out.append(.quote(quote))
         }
         if options.pictures {
             out += note.pictures.map { .image($0, maxHeight: 320) }
         }
 
-        var body: [CardBlock] = []
-        for entry in note.definitions.entries {
-            body += definition(entry, full: options.fullDefinitions)
-        }
+        var body: [CardBlock] = summary == nil ? [] : senses
         var notes: [String] = []
         if let text = note.notes { notes.append(text) }
         if options.pitch, let text = note.word.pitchNotes { notes.append(text) }
@@ -111,18 +129,22 @@ enum VocabBlocks {
         return out
     }
 
-    /// One dictionary's entry: part-of-speech chips per group, then numbered senses.
-    private static func definition(_ entry: VocabDictionaryEntry, full: Bool) -> [CardBlock] {
+    /// One dictionary's entry: a quiet part-of-speech line per group, written only when it
+    /// differs from the group before, then numbered senses.
+    private static func definition(_ entry: VocabDictionaryEntry, full: Bool, leads: inout Bool) -> [CardBlock] {
         var out: [CardBlock] = []
         var number = 0
+        var shownLabels: [String] = []
         for group in entry.groups {
-            let chips = group.partsOfSpeech.map(\.label) + group.restrictions.map { "\($0) only" }
-            if !chips.isEmpty {
-                out.append(.chips(chips))
+            let labels = group.partsOfSpeech.map(\.label) + group.restrictions.map { "\($0) only" }
+            if !labels.isEmpty, labels != shownLabels {
+                out.append(.text(labels.joined(separator: " · "), .footnote, .secondary, .leading))
+                shownLabels = labels
             }
             for sense in group.senses where !sense.glosses.isEmpty {
                 number += 1
-                out.append(.column(.leading, spacing: .s, fill: false, senseBlocks(sense, number: number, full: full)))
+                out.append(.column(.leading, spacing: .s, fill: false, senseBlocks(sense, number: number, full: full, lead: leads)))
+                leads = false
             }
         }
         if full, !entry.forms.isEmpty {
@@ -132,13 +154,13 @@ enum VocabBlocks {
         return out
     }
 
-    private static func senseBlocks(_ sense: VocabSense, number: Int, full: Bool) -> [CardBlock] {
+    private static func senseBlocks(_ sense: VocabSense, number: Int, full: Bool, lead: Bool) -> [CardBlock] {
         var out: [CardBlock] = []
         let tags = sense.tags.map(\.label) + sense.restrictions.map { "\($0) only" }
         if !tags.isEmpty {
-            out.append(.chips(tags))
+            out.append(.text(tags.joined(separator: " · "), .footnote, .secondary, .leading))
         }
-        out.append(.text("\(circled(number)) \(sense.glosses.joined(separator: "; "))", .body, .primary, .leading))
+        out.append(.sense(number: number, sense.glosses.joined(separator: "; "), lead: lead))
         guard full else { return out }
         for info in sense.info {
             let line = info.label.isEmpty ? info.text : "\(info.label): \(info.text)"
@@ -156,11 +178,6 @@ enum VocabBlocks {
             }
         }
         return out
-    }
-
-    /// ①–⑳, then plain numbers.
-    static func circled(_ n: Int) -> String {
-        (1...20).contains(n) ? String(UnicodeScalar(0x2460 + n - 1).map(Character.init) ?? "•") : "\(n)."
     }
 
     private static func frequency(_ frequency: VocabFrequency?) -> LapisFrequency? {

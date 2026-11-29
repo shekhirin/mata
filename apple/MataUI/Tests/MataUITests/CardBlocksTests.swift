@@ -27,7 +27,7 @@ import Testing
     func flattened(_ blocks: [CardBlock]) -> [CardBlock] {
         blocks.flatMap { block -> [CardBlock] in
             switch block {
-            case .column(_, _, _, let c), .row(_, let c), .section(_, _, let c), .stage(let c), .quote(let c): [block] + flattened(c)
+            case .column(_, _, _, let c), .row(_, let c), .section(_, _, let c), .stage(let c), .quote(let c), .byline(let c): [block] + flattened(c)
             default: [block]
             }
         }
@@ -76,7 +76,7 @@ import Testing
         // Nothing on the stage moves: the answer only reveals what the question reserved.
         #expect(answer.first == revealed(question[0]))
         #expect(answer.dropFirst().first == .ruby(note.word.furigana, .headword, hideTarget: false, hideReadings: false))
-        #expect(answer.contains { if case .row = $0 { true } else { false } }, "pitch, audio and frequency row")
+        #expect(answer.contains { if case .byline = $0 { true } else { false } }, "pitch, audio and frequency byline")
         #expect(answer.contains(.divider))
     }
 
@@ -102,7 +102,9 @@ import Testing
         note.kind = .word
         let short = flattened(children(note, .answer, options))
         #expect(!short.contains { if case .pitch = $0 { true } else { false } })
-        #expect(short.contains(.text("① reading; book reading", .body, .primary, .leading)))
+        // With no summary the first sense is the answer, so it leads.
+        #expect(short.contains(.sense(number: 1, "reading; book reading", lead: true)))
+        #expect(!short.contains { if case .sense(_, _, lead: true) = $0 { $0 != .sense(number: 1, "reading; book reading", lead: true) } else { false } })
         #expect(!short.contains(.text("Note: formal", .caption, .secondary, .leading)))
 
         options.fullDefinitions = true
