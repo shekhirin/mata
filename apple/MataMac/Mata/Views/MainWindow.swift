@@ -80,8 +80,8 @@ struct MainWindow: View {
         Binding(
             get: {
                 switch model.syncPhase {
-                case .running, .needsFullSync: true
-                case .idle, .finished, .failed: false
+                case .running(_, .user), .needsFullSync: true
+                case .running(_, .automatic), .idle, .finished, .failed: false
                 }
             },
             set: { if !$0 { model.dismissSyncResult() } }
@@ -233,7 +233,12 @@ struct SyncToolbarButton: View {
         Button {
             Task { await model.sync() }
         } label: {
-            Label("Sync", systemImage: symbol)
+            // The sheet shows a sync the user started; this is all an automatic one shows.
+            if case .running(_, .automatic) = model.syncPhase {
+                ProgressView().controlSize(.small)
+            } else {
+                Label("Sync", systemImage: symbol)
+            }
         }
         .help(help)
         .disabled(!model.isLoggedIn || model.syncPhase.isRunning)

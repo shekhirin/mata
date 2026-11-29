@@ -463,6 +463,13 @@ public enum FullSyncDirection: Sendable, Hashable {
     case download
 }
 
+/// Who started a sync. Automatic syncs (on open, on close, after study, as in Anki) must
+/// not take over the screen or the system's progress UI the way a tapped Sync may.
+public enum SyncTrigger: Sendable, Hashable {
+    case user
+    case automatic
+}
+
 /// Typed errors surfaced from the core (mirrors `mata_core::MataError` categories).
 public enum MataCoreError: Error, Sendable, Hashable {
     case notFound(String)

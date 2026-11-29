@@ -22,6 +22,7 @@ struct MacStudyView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.palette.background)
+        .onDisappear { Task { await model.syncAutomatically() } }
         .task {
             guard session == nil, let client = model.client else { return }
             let study = StudySessionViewModel(deckID: deckID, client: client)

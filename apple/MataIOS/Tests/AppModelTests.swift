@@ -70,6 +70,15 @@ import Testing
         #expect(note.tags == ["added"])
     }
 
+    @Test func automaticSyncIsOnUntilTurnedOff() throws {
+        let defaults = Self.suite()
+        let (app, dir) = try Self.makeModel(defaults: defaults)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(app.syncsAutomatically)
+        defaults.set(false, forKey: AppModel.autoSyncKey)
+        #expect(!app.syncsAutomatically)
+    }
+
     @Test func rejectsNonPackageFiles() async throws {
         let (app, dir) = try Self.makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -158,8 +167,8 @@ import Testing
     /// and grants must end cleanly whether or not the system ran the task.
     @MainActor
     @Test func applicationGrantsBeginReportAndEnd() {
-        for succeeded in [true, false] {
-            let lease = BackgroundExecution.application.begin("Syncing") {}
+        for (succeeded, trigger) in [(true, SyncTrigger.user), (false, .user), (true, .automatic)] {
+            let lease = BackgroundExecution.application.begin("Syncing", trigger) {}
             lease.report("Connecting…", 0, 1)
             lease.end(succeeded)
             lease.end(succeeded)

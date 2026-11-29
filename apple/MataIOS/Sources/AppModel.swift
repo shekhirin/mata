@@ -45,6 +45,9 @@ final class AppModel {
     /// AnkiWeb's sync entry point, upstream Anki's default. AnkiWeb then redirects each
     /// account to its own sync host, which `adoptMovedSyncEndpoint` persists.
     nonisolated static let ankiWebSyncEndpoint = "https://sync.ankiweb.net/"
+    /// Device-local, as in Anki: whether syncing unasked suits a device depends on its
+    /// network and how it is used.
+    nonisolated static let autoSyncKey = "autoSync"
 
     init(
         configuration: LaunchConfiguration,
@@ -86,6 +89,7 @@ final class AppModel {
                 self?.collectionChanged()
             }
             await restoreSyncAccount()
+            syncAutomatically()
             await refreshWidgets()
             if let fixture = configuration.fixturePackage {
                 await importPackage(data: fixture, filename: "fixture.apkg")
@@ -206,6 +210,19 @@ final class AppModel {
         guard configuration.sharing == .iCloud else { return }
         try? KeychainStore(service: keychain.service, scope: .thisDevice).deleteAll()
         configuration.defaults.removeObject(forKey: "syncEndpoint")
+    }
+
+    // MARK: Sync
+
+    var syncsAutomatically: Bool {
+        configuration.defaults.object(forKey: Self.autoSyncKey) as? Bool ?? true
+    }
+
+    /// Anki's automatic sync: on open, on close, and after studying, so reviews reach the
+    /// user's other devices without a tap. Not awaited: callers are lifecycle events.
+    func syncAutomatically() {
+        guard isLoggedIn, syncsAutomatically, let sync else { return }
+        Task { await sync.sync(.automatic) }
     }
 
     // MARK: Sync account

@@ -70,6 +70,7 @@ private struct SyncAccountView: View {
     @State private var password = ""
     @State private var isWorking = false
     @State private var error: String?
+    @AppStorage(AppModel.autoSyncKey) private var syncsAutomatically = true
 
     var body: some View {
         if app.isLoggedIn, let endpoint = app.syncEndpoint {
@@ -79,6 +80,11 @@ private struct SyncAccountView: View {
             }
             Button("Sync Now") { Task { await app.sync?.sync() } }
                 .disabled(app.sync?.isRunning ?? true)
+            Toggle(isOn: $syncsAutomatically) {
+                Text("Sync automatically")
+                Text("When Mata opens or goes to the background, and after studying.")
+            }
+            .accessibilityIdentifier("sync.automatic")
             Button("Log Out", role: .destructive) { app.logout() }
             if endpoint.host()?.hasSuffix("ankiweb.net") == true {
                 AnkiWebAttribution()

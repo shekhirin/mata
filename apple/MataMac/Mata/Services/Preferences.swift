@@ -15,6 +15,8 @@ final class Preferences {
     /// Device-local: whether study shows buttons depends on how this device is used.
     var showsStudyButtons: Bool { didSet { defaults.set(showsStudyButtons, forKey: Key.showsStudyButtons) } }
     var syncMedia: Bool { didSet { defaults.set(syncMedia, forKey: Key.syncMedia) } }
+    /// Device-local, as in Anki: whether syncing unasked suits a Mac depends on its network.
+    var syncsAutomatically: Bool { didSet { defaults.set(syncsAutomatically, forKey: Key.syncsAutomatically) } }
     var ankiConnectEnabled: Bool { didSet { defaults.set(ankiConnectEnabled, forKey: Key.ankiConnectEnabled) } }
     var ankiConnectPort: Int { didSet { defaults.set(ankiConnectPort, forKey: Key.ankiConnectPort) } }
     var ankiConnectAllowedOrigins: [String] {
@@ -27,6 +29,7 @@ final class Preferences {
         answerButtons = defaults.string(forKey: Key.answerButtons).flatMap(AnswerButtons.init(rawValue:)) ?? .two
         showsStudyButtons = defaults.object(forKey: Key.showsStudyButtons) as? Bool ?? true
         syncMedia = defaults.object(forKey: Key.syncMedia) as? Bool ?? true
+        syncsAutomatically = defaults.object(forKey: Key.syncsAutomatically) as? Bool ?? true
         ankiConnectEnabled = defaults.object(forKey: Key.ankiConnectEnabled) as? Bool ?? true
         ankiConnectPort = defaults.object(forKey: Key.ankiConnectPort) as? Int ?? AnkiConnectConfiguration.defaultPort
         ankiConnectAllowedOrigins = defaults.stringArray(forKey: Key.ankiConnectAllowedOrigins) ?? []
@@ -60,6 +63,7 @@ final class Preferences {
         static let answerButtons = "answerButtons"
         static let showsStudyButtons = "studyButtons"
         static let syncMedia = "sync.media"
+        static let syncsAutomatically = "sync.automatic"
         static let ankiConnectEnabled = "ankiConnect.enabled"
         static let ankiConnectPort = "ankiConnect.port"
         static let ankiConnectAllowedOrigins = "ankiConnect.allowedOrigins"

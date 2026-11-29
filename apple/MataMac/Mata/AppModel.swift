@@ -10,7 +10,8 @@ private let log = Logger(subsystem: "dev.mata.mac", category: "app")
 /// schemas diverged and only an explicit upload or download can reconcile them.
 enum SyncPhase: Sendable, Hashable {
     case idle
-    case running(MataUI.SyncProgress?)
+    /// Only a sync the user started shows its progress in a sheet.
+    case running(MataUI.SyncProgress?, SyncTrigger)
     case needsFullSync
     case finished(SyncOutcome, Date)
     case failed(String)
@@ -127,6 +128,7 @@ final class AppModel {
             log.notice("ready (model: \(self.modelStatus, privacy: .public))")
             launchState = .ready
             await refresh()
+            await syncAutomatically()
         } catch {
             log.error("launch failed: \(String(describing: error), privacy: .public)")
             launchState = .failed(String(describing: error))
@@ -356,22 +358,29 @@ final class AppModel {
         isLoggedIn = false
     }
 
-    func sync() async {
+    func sync(_ trigger: SyncTrigger = .user) async {
         guard let client, !syncPhase.isRunning else { return }
-        await run(client.sync())
+        await run(client.sync(), trigger)
+    }
+
+    /// Anki's automatic sync: on open, on quit, and after studying, so reviews reach the
+    /// user's other devices without a click.
+    func syncAutomatically() async {
+        guard isLoggedIn, preferences.syncsAutomatically else { return }
+        await sync(.automatic)
     }
 
     func fullSync(_ direction: MataUI.FullSyncDirection) async {
         guard let client, !syncPhase.isRunning else { return }
-        await run(client.fullSync(direction))
+        await run(client.fullSync(direction), .user)
     }
 
     func dismissSyncResult() {
         if !syncPhase.isRunning { syncPhase = .idle }
     }
 
-    private func run(_ stream: AsyncThrowingStream<MataUI.SyncProgress, Error>) async {
-        syncPhase = .running(nil)
+    private func run(_ stream: AsyncThrowingStream<MataUI.SyncProgress, Error>, _ trigger: SyncTrigger) async {
+        syncPhase = .running(nil, trigger)
         do {
             for try await progress in stream {
                 switch progress {
@@ -380,7 +389,7 @@ final class AppModel {
                 case .finished(let outcome):
                     syncPhase = .finished(outcome, Date())
                 default:
-                    syncPhase = .running(progress)
+                    syncPhase = .running(progress, trigger)
                 }
             }
         } catch {

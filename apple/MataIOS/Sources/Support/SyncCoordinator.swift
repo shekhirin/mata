@@ -13,8 +13,9 @@ final class SyncCoordinator {
         case needsFullSyncChoice
         case done(SyncOutcome)
         case failed(String)
-        /// iOS suspended the app mid-sync; it reruns when the app is active again.
-        case interrupted
+        /// iOS suspended the app mid-sync; it reruns, started the same way, when the app
+        /// is active again.
+        case interrupted(SyncTrigger)
     }
 
     private(set) var phase: Phase = .idle
@@ -63,25 +64,25 @@ final class SyncCoordinator {
         }
     }
 
-    func sync() async {
+    func sync(_ trigger: SyncTrigger = .user) async {
         guard !isRunning else { return }
         fullSyncOffered = false
-        await run(client.sync())
+        await run(client.sync(), trigger)
     }
 
     /// Reruns a sync that iOS cut off by suspending the app. A rerun is a normal sync even
     /// after an interrupted full sync: the server then asks for the full sync again rather
     /// than the earlier choice being applied to a collection that may have changed since.
     func resumeIfInterrupted() async {
-        guard phase == .interrupted else { return }
-        await sync()
+        guard case .interrupted(let trigger) = phase else { return }
+        await sync(trigger)
     }
 
     /// Runs the full sync the server asked for; a no-op unless it asked.
     func fullSync(_ direction: FullSyncDirection) async {
         guard fullSyncOffered, !isRunning else { return }
         fullSyncOffered = false
-        await run(client.fullSync(direction))
+        await run(client.fullSync(direction), .user)
     }
 
     /// The dialog went away (any reason): stop showing it, keep the offer for a tap
@@ -96,11 +97,11 @@ final class SyncCoordinator {
         dismissFullSyncChoice()
     }
 
-    private func run(_ stream: AsyncThrowingStream<SyncProgress, Error>) async {
+    private func run(_ stream: AsyncThrowingStream<SyncProgress, Error>, _ trigger: SyncTrigger) async {
         guard !isRunning else { return }
         phase = .running(.connecting)
         var suspended = false
-        let lease = background.begin("Syncing") { suspended = true }
+        let lease = background.begin("Syncing", trigger) { suspended = true }
         report(to: lease)
         do {
             for try await progress in stream {
@@ -122,14 +123,14 @@ final class SyncCoordinator {
         } catch {
             // After background time expires, suspension drops the sync's sockets; the
             // resulting error says nothing about the server or the network.
-            phase = suspended ? .interrupted : .failed(Self.describe(error))
+            phase = suspended ? .interrupted(trigger) : .failed(Self.describe(error))
         }
         lease.end(Self.succeeded(phase))
         await onFinished()
         // The app may have come back before the dropped request surfaced as an error, so
         // the activation that would resume it has already passed.
-        if phase == .interrupted, background.isActive() {
-            await sync()
+        if phase == .interrupted(trigger), background.isActive() {
+            await sync(trigger)
         }
     }
 

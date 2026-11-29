@@ -1,4 +1,5 @@
 import BackgroundTasks
+import MataUI
 import UIKit
 
 /// Lets a user-started job outlive the app leaving the foreground. iOS suspends a
@@ -9,10 +10,11 @@ import UIKit
 /// with a system progress UI for as long as the job reports progress. Where that is
 /// unavailable or the system declines it, a UIKit background task buys the OS's remaining
 /// background time (about 30 s). Either way `onExpiry` runs just before the app would be
-/// suspended so the job can be resumed once the app is active again.
+/// suspended so the job can be resumed once the app is active again. Automatic jobs get
+/// only the UIKit task: continued processing is for work the user started and watches.
 @MainActor
 struct BackgroundExecution {
-    var begin: @MainActor (_ title: String, _ onExpiry: @escaping @MainActor () -> Void) -> Lease
+    var begin: @MainActor (_ title: String, _ trigger: SyncTrigger, _ onExpiry: @escaping @MainActor () -> Void) -> Lease
     var isActive: @MainActor () -> Bool
 
     /// Held for the job's lifetime.
@@ -26,14 +28,14 @@ struct BackgroundExecution {
 
     /// No OS involvement: the app is always considered active and never expires.
     static let foregroundOnly = BackgroundExecution(
-        begin: { _, _ in Lease(report: { _, _, _ in }, end: { _ in }) },
+        begin: { _, _, _ in Lease(report: { _, _, _ in }, end: { _ in }) },
         isActive: { true }
     )
 
     static let application = BackgroundExecution(
-        begin: { title, onExpiry in
+        begin: { title, trigger, onExpiry in
             let grant = Grant(onExpiry: onExpiry)
-            grant.start(title: title)
+            grant.start(title: title, trigger: trigger)
             return Lease(
                 report: { subtitle, completed, total in grant.report(subtitle: subtitle, completed: completed, total: total) },
                 end: { succeeded in grant.end(succeeded: succeeded) }
@@ -75,12 +77,12 @@ private final class Grant {
         self.onExpiry = onExpiry
     }
 
-    func start(title: String) {
+    func start(title: String, trigger: SyncTrigger) {
         uiTask = UIApplication.shared.beginBackgroundTask(withName: title) { [weak self] in
             // The OS requires the task to end inside this handler or it kills the app.
             MainActor.assumeIsolated { self?.uiTaskExpired() }
         }
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), trigger == .user {
             startContinued(title: title)
         }
     }

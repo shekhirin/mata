@@ -70,14 +70,16 @@ final class FakeBackground {
     var expiringGrants = 0
     var active = false
     private(set) var begun = 0
+    private(set) var triggers: [SyncTrigger] = []
     private(set) var released = 0
     private(set) var reports: [Report] = []
     private(set) var results: [Bool] = []
 
     var execution: BackgroundExecution {
         BackgroundExecution(
-            begin: { [self] _, onExpiry in
+            begin: { [self] _, trigger, onExpiry in
                 begun += 1
+                triggers.append(trigger)
                 if expiringGrants > 0 {
                     expiringGrants -= 1
                     onExpiry()
@@ -176,7 +178,7 @@ final class FakeBackground {
         background.expiringGrants = 1
         let sync = SyncCoordinator(client: client, background: background.execution)
         await sync.sync()
-        #expect(sync.phase == .interrupted)
+        #expect(sync.phase == .interrupted(.user))
         #expect(sync.statusText == "Sync paused in background")
         #expect(background.released == background.begun)
 
@@ -234,6 +236,27 @@ final class FakeBackground {
         ])
         #expect(background.reports.allSatisfy { $0.total > 0 && $0.completed <= $0.total })
         #expect(background.results == [true])
+    }
+
+    /// An automatic sync must not raise the system's progress UI, also when it is rerun
+    /// after suspension; a tapped Sync and the full sync it leads to may.
+    @Test func triggerReachesTheGrantAndSurvivesSuspension() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [.connecting]
+        client.syncError = .sync("The network connection was lost.")
+        let background = FakeBackground()
+        background.expiringGrants = 1
+        let sync = SyncCoordinator(client: client, background: background.execution)
+        await sync.sync(.automatic)
+        #expect(sync.phase == .interrupted(.automatic))
+
+        client.syncScript = [.connecting, .finished(.fullSyncRequired)]
+        client.syncError = nil
+        await sync.resumeIfInterrupted()
+        client.fullSyncScript = [.connecting, .finished(.synced)]
+        await sync.fullSync(.download)
+        #expect(sync.phase == .done(.synced))
+        #expect(background.triggers == [.automatic, .automatic, .user])
     }
 
     @Test func failedSyncEndsTheGrantUnsuccessfully() async {

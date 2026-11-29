@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task {
+            await model.syncAutomatically()
             await model.shutdown()
             sender.reply(toApplicationShouldTerminate: true)
         }

@@ -8,7 +8,7 @@ struct SyncSheet: View {
     var body: some View {
         VStack(spacing: Spacing.m) {
             switch model.syncPhase {
-            case .running(let progress):
+            case .running(let progress, _):
                 if case .media(let done, let total)? = progress, total > 0 {
                     ProgressView(value: min(1, Double(done) / Double(total)))
                         .frame(width: 240)

@@ -52,6 +52,10 @@ struct SyncSettingsView: View {
                 LabeledContent("Server", value: account.endpoint.absoluteString)
                 LabeledContent("Account", value: account.username)
                 Toggle("Sync media", isOn: $preferences.syncMedia)
+                Toggle(isOn: $preferences.syncsAutomatically) {
+                    Text("Sync automatically")
+                    Text("When Mata opens or quits, and after studying.")
+                }
                 Button("Log Out") { model.logOut() }
             } else {
                 if let account = model.syncAccount {
