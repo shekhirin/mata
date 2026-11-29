@@ -72,12 +72,43 @@ private func london() throws -> Calendar {
         #expect(activity([]).currentStreak == 0)
     }
 
+}
+
+@Suite struct WidgetSnapshotTests {
+    let due = StudyCounts(newCount: 10, learnCount: 2, reviewCount: 30)
+    let dueNextDay = StudyCounts(newCount: 20, learnCount: 1, reviewCount: 45)
+
+    func snapshot(todayStart: Date) -> WidgetSnapshot {
+        WidgetSnapshot(
+            activity: ReviewActivity(todayStart: todayStart, rolloverHour: 7, dailyReviews: [3, 4], streakBeforeToday: 1),
+            due: due,
+            dueNextDay: dueNextDay
+        )
+    }
+
+    @Test func dueCardsTurnOverOnceAndThenAreUnknown() throws {
+        let calendar = try london()
+        // The 25-hour day the clocks went back: 06:30 GMT on the 25th is still the 24th.
+        let snapshot = snapshot(todayStart: try utc("2026-10-24T06:00:00Z"))
+        let sameDay = try snapshot.asOf(utc("2026-10-25T06:30:00Z"), in: calendar)
+        #expect(sameDay == WidgetDay(activity: snapshot.activity, due: due))
+        let nextDay = try snapshot.asOf(utc("2026-10-25T07:00:00Z"), in: calendar)
+        #expect(nextDay.due == dueNextDay)
+        #expect(nextDay.activity.dailyReviews == [4, 0])
+        #expect(try snapshot.asOf(utc("2026-10-26T07:00:00Z"), in: calendar).due == nil)
+    }
+
+    @Test func aClockBeforeTheSnapshotKeepsItsDay() throws {
+        let snapshot = snapshot(todayStart: try utc("2026-10-24T06:00:00Z"))
+        #expect(try snapshot.asOf(utc("2026-10-20T12:00:00Z"), in: london()).due == due)
+    }
+
     @Test func storeRoundTrips() throws {
-        let url = FileManager.default.temporaryDirectory.appending(path: "activity-\(UUID().uuidString).json")
+        let url = FileManager.default.temporaryDirectory.appending(path: "widget-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: url) }
-        let store = ReviewActivityStore(url: url)
+        let store = WidgetSnapshotStore(url: url)
         #expect(try store.load() == nil)
-        let snapshot = activity([0, 7], streakBeforeToday: 12)
+        let snapshot = snapshot(todayStart: Date(timeIntervalSince1970: 1_700_000_000))
         try store.save(snapshot)
         #expect(try store.load() == snapshot)
     }

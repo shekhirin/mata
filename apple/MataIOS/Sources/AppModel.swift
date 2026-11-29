@@ -120,11 +120,15 @@ final class AppModel {
     /// counted over the whole history regardless.
     private static let widgetHistoryDays: UInt32 = 53 * 7
 
-    /// Rewrites the review-activity snapshot the widgets draw and asks them to redraw.
+    /// Rewrites the snapshot the widgets draw and asks them to redraw.
     func refreshWidgets() async {
-        guard let client, let store = configuration.reviewActivityStore else { return }
+        guard let client, let store = configuration.widgetSnapshotStore else { return }
         do {
-            try store.save(try await client.reviewActivity(days: Self.widgetHistoryDays))
+            try store.save(WidgetSnapshot(
+                activity: try await client.reviewActivity(days: Self.widgetHistoryDays),
+                due: try await client.studyOverview(.collection).counts,
+                dueNextDay: try await client.nextDayCounts(.collection)
+            ))
             WidgetCenter.shared.reloadAllTimelines()
         } catch {
             // The widgets keep showing the previous snapshot; the next change retries.

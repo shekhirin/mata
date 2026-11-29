@@ -12,8 +12,8 @@ struct LaunchConfiguration {
     /// `.apkg` bytes to import at launch (UI tests only).
     var fixturePackage: Data?
     var defaults: UserDefaults
-    /// Where the widgets read review activity; `nil` keeps tests off the real snapshot.
-    var reviewActivityStore: ReviewActivityStore? = nil
+    /// Where the widgets read what they draw; `nil` keeps tests off the real snapshot.
+    var widgetSnapshotStore: WidgetSnapshotStore? = nil
     /// Whether settings and the sync host key follow the user through iCloud.
     var sharing: SharingScope
     /// Where settings shared across devices live (`sharing` decides which store).
@@ -48,7 +48,7 @@ struct LaunchConfiguration {
         }
         return LaunchConfiguration(
             collectionDirectory: dir, isUITest: false, fixturePackage: nil,
-            defaults: .standard, reviewActivityStore: .shared, sharing: sharing, sharedStore: store
+            defaults: .standard, widgetSnapshotStore: .shared, sharing: sharing, sharedStore: store
         )
     }
 

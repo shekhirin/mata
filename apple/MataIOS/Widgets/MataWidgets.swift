@@ -9,41 +9,42 @@ struct MataWidgets: WidgetBundle {
     }
 }
 
-/// GitHub-style grid of the days you reviewed, from the snapshot the app writes to the
-/// shared App Group container.
+/// Cards due today over a GitHub-style grid of the days you reviewed, from the snapshot
+/// the app writes to the shared App Group container.
 struct ReviewHeatmapWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "ReviewHeatmap", provider: ActivityProvider()) { entry in
-            HeatmapWidgetView(entry: entry)
+        // The kind stays "ReviewHeatmap": renaming it would drop widgets already placed.
+        StaticConfiguration(kind: "ReviewHeatmap", provider: SnapshotProvider()) { entry in
+            StudyWidgetView(entry: entry)
                 .containerBackground(.background, for: .widget)
         }
-        .configurationDisplayName("Review Heatmap")
-        .description("The days you reviewed, GitHub style.")
+        .configurationDisplayName("Study")
+        .description("Cards due today and the days you reviewed.")
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }
 
-struct ActivityEntry: TimelineEntry {
+struct SnapshotEntry: TimelineEntry {
     var date: Date
     var content: Content
 
     enum Content {
-        case activity(ReviewActivity)
+        case snapshot(WidgetSnapshot)
         /// The app has not written a snapshot yet (never opened since install).
         case empty
         case failed(String)
     }
 }
 
-struct ActivityProvider: TimelineProvider {
-    func placeholder(in context: Context) -> ActivityEntry {
-        ActivityEntry(date: .now, content: .activity(.sample(endingAt: .now)))
+struct SnapshotProvider: TimelineProvider {
+    func placeholder(in context: Context) -> SnapshotEntry {
+        SnapshotEntry(date: .now, content: .snapshot(.sample(endingAt: .now)))
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (ActivityEntry) -> Void) {
+    func getSnapshot(in context: Context, completion: @escaping (SnapshotEntry) -> Void) {
         let entry = load(at: .now)
         switch entry.content {
-        case .activity:
+        case .snapshot:
             completion(entry)
         case .empty, .failed:
             // The gallery shows what the widget looks like, even before any reviews.
@@ -51,46 +52,47 @@ struct ActivityProvider: TimelineProvider {
         }
     }
 
-    /// The app reloads the timeline whenever reviews change; on its own the grid only
-    /// needs to move on when the next study day starts.
-    func getTimeline(in context: Context, completion: @escaping (Timeline<ActivityEntry>) -> Void) {
+    /// The app reloads the timeline whenever reviews or due cards change; on its own the
+    /// widget only needs to move on when the next study day starts.
+    func getTimeline(in context: Context, completion: @escaping (Timeline<SnapshotEntry>) -> Void) {
         let now = Date.now
         let entry = load(at: now)
-        guard case .activity(let activity) = entry.content else {
+        guard case .snapshot(let snapshot) = entry.content else {
             completion(Timeline(entries: [entry], policy: .never))
             return
         }
         do {
-            let rollover = try activity.asOf(now, in: .current).nextDayStart(in: .current)
+            let rollover = try snapshot.activity.asOf(now, in: .current).nextDayStart(in: .current)
             completion(Timeline(entries: [entry, load(at: rollover)], policy: .atEnd))
         } catch {
-            completion(Timeline(entries: [ActivityEntry(date: now, content: .failed(error.localizedDescription))], policy: .never))
+            completion(Timeline(entries: [SnapshotEntry(date: now, content: .failed(error.localizedDescription))], policy: .never))
         }
     }
 
-    private func load(at date: Date) -> ActivityEntry {
-        guard let store = ReviewActivityStore.shared else {
-            return ActivityEntry(date: date, content: .failed("No shared container"))
+    private func load(at date: Date) -> SnapshotEntry {
+        guard let store = WidgetSnapshotStore.shared else {
+            return SnapshotEntry(date: date, content: .failed("No shared container"))
         }
         do {
-            guard let activity = try store.load() else { return ActivityEntry(date: date, content: .empty) }
-            return ActivityEntry(date: date, content: .activity(activity))
+            guard let snapshot = try store.load() else { return SnapshotEntry(date: date, content: .empty) }
+            return SnapshotEntry(date: date, content: .snapshot(snapshot))
         } catch {
-            return ActivityEntry(date: date, content: .failed(error.localizedDescription))
+            return SnapshotEntry(date: date, content: .failed(error.localizedDescription))
         }
     }
 }
 
-struct HeatmapWidgetView: View {
-    var entry: ActivityEntry
+struct StudyWidgetView: View {
+    var entry: SnapshotEntry
 
     @Environment(\.calendar) private var calendar
+    @Environment(\.widgetFamily) private var family
 
     var body: some View {
         switch entry.content {
-        case .activity(let snapshot):
+        case .snapshot(let snapshot):
             switch Result(catching: { try snapshot.asOf(entry.date, in: calendar) }) {
-            case .success(let activity): heatmap(activity)
+            case .success(let day): content(day)
             case .failure(let error): message(error.localizedDescription)
             }
         case .empty:
@@ -100,19 +102,48 @@ struct HeatmapWidgetView: View {
         }
     }
 
-    private func heatmap(_ activity: ReviewActivity) -> some View {
+    private func content(_ day: WidgetDay) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ReviewHeatmap(activity: activity)
+            due(day.due)
+            ReviewHeatmap(activity: day.activity)
             HStack(alignment: .firstTextBaseline) {
-                Text("\(activity.today) today")
+                Text("\(day.activity.today) done")
                 Spacer(minLength: 4)
-                Text("\(activity.currentStreak)d streak")
+                Text("\(day.activity.currentStreak)d streak")
             }
             .font(.caption2.weight(.medium))
             .foregroundStyle(.secondary)
             .monospacedDigit()
             .lineLimit(1)
         }
+    }
+
+    @ViewBuilder
+    private func due(_ counts: StudyCounts?) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            switch counts {
+            case .some(let counts) where counts.total > 0:
+                Text("\(counts.total) due")
+                    .font(.headline)
+                    .monospacedDigit()
+                    .widgetAccentable()
+                if family != .systemSmall {
+                    Spacer(minLength: 4)
+                    StudyCountsView(counts)
+                }
+            case .some:
+                Label("Done for today", systemImage: "checkmark.circle.fill")
+                    .font(.headline)
+                    .widgetAccentable()
+            case .none:
+                // Two study days on, reviews have come due that only the app can count.
+                Text("Open Mata for today's cards")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
     }
 
     private func message(_ text: String) -> some View {
@@ -123,25 +154,29 @@ struct HeatmapWidgetView: View {
     }
 }
 
-extension ReviewActivity {
+extension WidgetSnapshot {
     /// A plausible-looking year for the widget gallery, before the app has written data.
-    static func sample(endingAt now: Date) -> ReviewActivity {
+    static func sample(endingAt now: Date) -> WidgetSnapshot {
         let days = 53 * 7
         let counts = (0..<days).map { day in
             day % 9 == 4 || day % 13 == 7 ? 0 : (day * 37 + day / 7 * 11) % 60
         }
-        return ReviewActivity(todayStart: now, rolloverHour: 4, dailyReviews: counts, streakBeforeToday: 0)
+        return WidgetSnapshot(
+            activity: ReviewActivity(todayStart: now, rolloverHour: 4, dailyReviews: counts, streakBeforeToday: 0),
+            due: StudyCounts(newCount: 10, learnCount: 3, reviewCount: 29),
+            dueNextDay: StudyCounts(newCount: 20, learnCount: 0, reviewCount: 41)
+        )
     }
 }
 
 #Preview(as: .systemSmall) {
     ReviewHeatmapWidget()
 } timeline: {
-    ActivityEntry(date: .now, content: .activity(.sample(endingAt: .now)))
+    SnapshotEntry(date: .now, content: .snapshot(.sample(endingAt: .now)))
 }
 
 #Preview(as: .systemMedium) {
     ReviewHeatmapWidget()
 } timeline: {
-    ActivityEntry(date: .now, content: .activity(.sample(endingAt: .now)))
+    SnapshotEntry(date: .now, content: .snapshot(.sample(endingAt: .now)))
 }

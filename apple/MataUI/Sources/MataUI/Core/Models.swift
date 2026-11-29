@@ -185,7 +185,7 @@ public struct Note: Sendable, Hashable, Codable, Identifiable {
 /// Today's study counts for a deck tree, as its queue would present them: under
 /// RWKV-Instant reviews are the cards below their target recall now, so one answer can
 /// move the count by more than one.
-public struct StudyCounts: Sendable, Hashable {
+public struct StudyCounts: Sendable, Hashable, Codable {
     public var newCount: Int
     public var learnCount: Int
     public var reviewCount: Int
