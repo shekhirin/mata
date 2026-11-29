@@ -96,6 +96,13 @@ public enum TypeScale {
     public static let sentence = Font.system(size: 22)
     public static let caption = Font.system(.callout)
     public static let furigana = Font.system(size: 12)
+
+    /// Furigana sized to the text it reads: a fixed 12pt is a speck over a 56pt word.
+    /// Roughly 40% of the base at display sizes and 60% at sentence size, where readings
+    /// must stay legible without crowding the line above.
+    public static func furigana(over base: CGFloat) -> Font {
+        .system(size: max(12, (base * (base >= 40 ? 0.38 : 0.6)).rounded()))
+    }
 }
 
 private struct ThemeKey: EnvironmentKey {

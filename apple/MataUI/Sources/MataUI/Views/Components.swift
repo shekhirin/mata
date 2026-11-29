@@ -52,6 +52,7 @@ public struct FuriganaText: View {
     /// Separated by the source's line breaks; each paragraph wraps on its own.
     var paragraphs: [[Cell]]
     var font: Font
+    var rubyFont = TypeScale.furigana
     var hideReadings = false
     @Environment(\.mataTheme) private var theme
     @Environment(\.furiganaLeading) private var leading
@@ -63,9 +64,10 @@ public struct FuriganaText: View {
     }
 
     /// `hideReadings` keeps the readings' room but draws none of them.
-    public init(inlines: [RichInline], font: Font = TypeScale.sentence, hideEmphasis: Bool = false, hideReadings: Bool = false) {
+    public init(inlines: [RichInline], font: Font = TypeScale.sentence, rubyFont: Font = TypeScale.furigana, hideEmphasis: Bool = false, hideReadings: Bool = false) {
         self.paragraphs = Self.paragraphs(inlines, hideEmphasis: hideEmphasis)
         self.font = font
+        self.rubyFont = rubyFont
         self.hideReadings = hideReadings
     }
 
@@ -84,7 +86,7 @@ public struct FuriganaText: View {
                 if let reading = cell.reading {
                     RubyLayout(overhangLeading: cell.overhangLeading, overhangTrailing: cell.overhangTrailing) {
                         Text(reading)
-                            .font(TypeScale.furigana)
+                            .font(rubyFont)
                             .foregroundStyle(theme.palette.secondaryText)
                             .fixedSize()
                             .opacity(cell.hidden || hideReadings ? 0 : 1)
@@ -93,7 +95,7 @@ public struct FuriganaText: View {
                 } else if hasReadings {
                     VStack(spacing: 0) {
                         // Keeps lines without readings as tall as lines with them.
-                        Text(" ").font(TypeScale.furigana).hidden()
+                        Text(" ").font(rubyFont).hidden()
                         base(cell)
                     }
                 } else {

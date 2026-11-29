@@ -116,7 +116,7 @@ struct CardBlockView: View {
         case .furigana(let source, let font, let hideEmphasis):
             FuriganaText(source, font: font.font, hideEmphasis: hideEmphasis)
         case .ruby(let runs, let font, let hideTarget, let hideReadings):
-            FuriganaText(inlines: runs.map(\.inline), font: font.font, hideEmphasis: hideTarget, hideReadings: hideReadings)
+            FuriganaText(inlines: runs.map(\.inline), font: font.font, rubyFont: font.rubyFont, hideEmphasis: hideTarget, hideReadings: hideReadings)
         case .stage(let children):
             VStack(spacing: Spacing.l) {
                 ForEach(Array(children.enumerated()), id: \.offset) { _, child in
@@ -244,6 +244,15 @@ extension CardFont {
         case .sentence: TypeScale.sentence
         case .caption: TypeScale.caption
         case .footnote: .footnote
+        }
+    }
+
+    var rubyFont: Font {
+        switch self {
+        case .display: TypeScale.furigana(over: 56)
+        case .headword: TypeScale.furigana(over: 44)
+        case .sentence: TypeScale.furigana(over: 22)
+        case .title, .body, .caption, .footnote: TypeScale.furigana
         }
     }
 }
