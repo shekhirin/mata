@@ -129,8 +129,16 @@ public actor FakeMataCoreClient: MataCoreClient {
         guard let queue = studied(scope).lazy.compactMap({ self.queues[$0] }).first(where: { !$0.isEmpty }),
               var card = queue.first else { return nil }
         card.remaining = StudyCounts(reviewCount: queue.count)
+        card.kind = .review
         card.flag = flags[card.id] ?? .none
         return card
+    }
+
+    /// Adds cards to their deck's queue mid-session, as RWKV-Instant re-ranking does.
+    public func enqueue(_ cards: [StudyCard]) {
+        for card in cards {
+            queues[card.deckID, default: []].append(card)
+        }
     }
 
     public func suspendCards(_ cardIDs: [CardID]) async throws -> Int {

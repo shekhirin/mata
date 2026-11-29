@@ -51,10 +51,16 @@ public struct DeckListView: View {
 /// New, learning and review counts in the deck list's colors.
 public struct StudyCountsView: View {
     var counts: StudyCounts
+    var join: ReviewJoin?
     @Environment(\.mataTheme) private var theme
+    @State private var shownJoin: ReviewJoin?
 
-    public init(_ counts: StudyCounts) {
+    /// How long "+N" stays beside the review count: long enough to read after answering.
+    private static let joinVisible = Duration.seconds(2.5)
+
+    public init(_ counts: StudyCounts, join: ReviewJoin? = nil) {
         self.counts = counts
+        self.join = join
     }
 
     public var body: some View {
@@ -63,10 +69,37 @@ public struct StudyCountsView: View {
             count(counts.newCount, theme.palette.accent)
             count(counts.learnCount, theme.palette.pitchHigh)
             count(counts.reviewCount, .green)
+                .overlay(alignment: .trailing) {
+                    // Overlaid past the count's trailing edge so the counts stay centred.
+                    if let shownJoin {
+                        Text(verbatim: "+\(shownJoin.count)")
+                            .font(TypeScale.caption.monospacedDigit())
+                            .foregroundStyle(.green.opacity(0.7))
+                            .fixedSize()
+                            .alignmentGuide(.trailing) { $0[.leading] - Spacing.xs }
+                            .transition(.opacity)
+                            .accessibilityIdentifier("study.reviewJoin")
+                    }
+                }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(counts.newCount) new, \(counts.learnCount) learning, \(counts.reviewCount) to review")
+        .accessibilityLabel(accessibilityText)
         .accessibilityIdentifier("study.remaining")
+        .task(id: join) {
+            guard let join else {
+                shownJoin = nil
+                return
+            }
+            withAnimation { shownJoin = join }
+            try? await Task.sleep(for: Self.joinVisible)
+            withAnimation { shownJoin = nil }
+        }
+    }
+
+    private var accessibilityText: String {
+        let counts = String(localized: "\(counts.newCount) new, \(counts.learnCount) learning, \(counts.reviewCount) to review")
+        guard let shownJoin else { return counts }
+        return counts + ", " + String(localized: "\(shownJoin.count) more joined")
     }
 
     private func count(_ value: Int, _ color: Color) -> some View {
@@ -145,7 +178,7 @@ public struct StudyView: View {
                     .padding(.horizontal, Spacing.m)
                     .accessibilityIdentifier("study.audioError")
             }
-            StudyCountsView(model.remaining)
+            StudyCountsView(model.remaining, join: model.reviewJoin)
                 .padding(.top, Spacing.s)
             controls
                 .padding(Spacing.m)

@@ -75,6 +75,8 @@ public final class StudySessionViewModel {
     /// What is left of today's queue (the shown card included); kept while the next card
     /// loads so the counts do not flicker.
     public private(set) var remaining = StudyCounts()
+    /// Reviews the last answer added to the queue, shown beside the review count.
+    public private(set) var reviewJoin: ReviewJoin?
     /// Set when the user asks to edit the current note; the view presents the editor.
     public var editingNoteID: NoteID?
     public var lastError: String?
@@ -166,7 +168,12 @@ public final class StudySessionViewModel {
             _ = try await client.answer(card: card.id, rating: rating, timeTakenMs: elapsed)
             reviewedCount += 1
             feedback?.didAnswer(rating)
+            let before = remaining.reviewCount
             await loadNext()
+            // The answered card leaves the review count whatever the rating (a lapse moves
+            // it to learning), so anything above that joined.
+            let joined = remaining.reviewCount - (before - (card.kind == .review ? 1 : 0))
+            reviewJoin = joined > 0 ? ReviewJoin(count: joined, answer: reviewedCount) : nil
         } catch {
             lastError = String(describing: error)
             phase = .answer(card, shownAt: shownAt)
@@ -182,6 +189,7 @@ public final class StudySessionViewModel {
         do {
             _ = try await client.undoLastReview()
             reviewedCount -= 1
+            reviewJoin = nil
             feedback?.didUndo()
             await loadNext()
         } catch {

@@ -199,6 +199,44 @@ public struct StudyCounts: Sendable, Hashable {
     public var total: Int { newCount + learnCount + reviewCount }
 }
 
+/// Which of today's counts a queued card belongs to.
+public enum StudyCardKind: Sendable, Hashable {
+    case new, learning, review
+}
+
+/// Reviews that joined the queue with the last answer: RWKV-Instant re-ranks after every
+/// answer, and an answer can pull related cards under their desired retention.
+public struct ReviewJoin: Sendable, Hashable {
+    public var count: Int
+    /// The answer that caused it, so two equal joins in a row still read as new.
+    public var answer: Int
+}
+
+/// "About how long" for a session, rounded to what an estimate can honestly claim: the
+/// estimate is a snapshot (reviews join as the session runs), so minutes past ten round
+/// to five and hours to ten minutes.
+public enum StudyEstimate {
+    public static func label(seconds: Int) -> String {
+        let minutes = (seconds + 30) / 60
+        switch minutes {
+        case 0:
+            return String(localized: "under a minute")
+        case ..<10:
+            return String(localized: "about \(minutes) min")
+        case ..<58:
+            return String(localized: "about \(rounded(minutes, to: 5)) min")
+        default:
+            let duration = Duration.seconds(rounded(minutes, to: 10) * 60)
+            let text = duration.formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
+            return String(localized: "about \(text)")
+        }
+    }
+
+    private static func rounded(_ minutes: Int, to step: Int) -> Int {
+        (minutes + step / 2) / step * step
+    }
+}
+
 /// What a study session covers.
 public enum StudyScope: Sendable, Hashable {
     /// Every deck not paused: Mata's daily study (Anki has no such session).
@@ -274,6 +312,8 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
     public var nextIntervals: [Rating: String]
     /// What is left of today's queue, this card included.
     public var remaining: StudyCounts
+    /// Which of the counts the card is drawn from.
+    public var kind: StudyCardKind
     /// The note parsed by the core, for notes of a recognised vocab notetype.
     public var vocab: VocabNote?
     /// Why the template HTML could not be rendered (vocab notes still show natively).
@@ -292,6 +332,7 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
         answerHTML: String,
         nextIntervals: [Rating: String] = [:],
         remaining: StudyCounts = StudyCounts(),
+        kind: StudyCardKind = .new,
         vocab: VocabNote? = nil,
         templateError: String? = nil,
         flag: CardFlag = .none
@@ -310,6 +351,7 @@ public struct StudyCard: Sendable, Hashable, Identifiable {
         self.answerHTML = answerHTML
         self.nextIntervals = nextIntervals
         self.remaining = remaining
+        self.kind = kind
     }
 
     /// Field value by notetype field name.

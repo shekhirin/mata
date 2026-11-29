@@ -257,10 +257,19 @@ public actor MataCoreFFIClient: MataCoreClient {
                 .easy: IntervalLabel.format(seconds: preview.easySecs),
             ],
             remaining: Self.counts(counts),
+            kind: Self.kind(next.queued.kind),
             vocab: try rendered.vocabJson.map(Self.decodeVocab),
             templateError: rendered.templateError,
             flag: Self.flag(of: card)
         )
+    }
+
+    private static func kind(_ kind: QueueKind) -> StudyCardKind {
+        switch kind {
+        case .new: .new
+        case .learning: .learning
+        case .review: .review
+        }
     }
 
     public func answer(card cardID: CardID, rating: MataUI.Rating, timeTakenMs: Int64) async throws -> AnswerOutcome {

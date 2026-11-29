@@ -11,6 +11,7 @@ use mata_core::{
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
 use crate::clock::{SystemClock, entropy_seed};
 use crate::error::{FfiResult, MataFfiError};
+use crate::estimate;
 use crate::review::ReviewSession;
 use crate::scheduling::{self, ModelInfo, QueueCounts, StudyScope};
 use crate::sync::{
@@ -173,22 +174,22 @@ impl MataCollection {
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                let counts = QueueCounts::of(&scheduling::build_queue(state, scope, now)?)?;
-                let mean_answer_ms: Option<f64> = state
-                    .col
-                    .anki_connection()
-                    .query_row("SELECT AVG(time) FROM revlog WHERE time > 0", [], |r| {
-                        r.get(0)
-                    })
-                    .map_err(MataError::from)?;
-                let answers = u64::from(counts.new_count)
-                    + u64::from(counts.learn_count)
-                    + u64::from(counts.review_count);
+                let queue = scheduling::build_queue(state, scope, now)?;
+                let history = estimate::AnswerHistory::load(
+                    &state.col,
+                    estimate::HistoryWindow::recent(
+                        now,
+                        scheduling::rollover_hour(&state.col)?,
+                        state.utc_offset_secs,
+                    ),
+                )?;
+                let pending = estimate::pending(&state.col, &queue)?;
                 Ok(StudyOverview {
-                    counts,
-                    // Rounded to whole seconds; the mean is at most Anki's 60 s answer cap.
-                    estimated_secs: mean_answer_ms
-                        .map(|ms| (ms * answers as f64 / 1000.0).round() as u64),
+                    counts: QueueCounts::of(&queue)?,
+                    // Whole seconds; answer times are at most Anki's 60 s cap, so the
+                    // product stays far inside u64.
+                    estimated_secs: estimate::expected_ms(&history, &pending)
+                        .map(|ms| (ms / 1000.0).round() as u64),
                 })
             })
             .await

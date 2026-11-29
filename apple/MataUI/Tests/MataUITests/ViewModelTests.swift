@@ -16,6 +16,27 @@ import Testing
         )
     }
 
+    @Test func reviewsJoiningAfterAnAnswerAreReported() async {
+        let client = makeClient()
+        let model = StudySessionViewModel(deckID: 1, client: client)
+        await model.start()
+        #expect(model.remaining.reviewCount == 2)
+        model.reveal()
+        await model.answer(.good)
+        #expect(model.reviewJoin == nil, "the answered review just left")
+
+        await client.enqueue([
+            Fixtures.card(Fixtures.basic, ["鳥", "bird"], id: 3),
+            Fixtures.card(Fixtures.basic, ["魚", "fish"], id: 4),
+        ])
+        model.reveal()
+        await model.answer(.good)
+        #expect(model.remaining.reviewCount == 2)
+        #expect(model.reviewJoin == ReviewJoin(count: 2, answer: 2))
+        await model.undo()
+        #expect(model.reviewJoin == nil)
+    }
+
     @Test func questionRevealAnswerFinish() async {
         let client = makeClient()
         let model = StudySessionViewModel(deckID: 1, client: client)
@@ -139,6 +160,17 @@ import Testing
         let model = StudySessionViewModel(deckID: 42, client: makeClient())
         await model.start()
         #expect(model.phase == .finished)
+    }
+}
+
+@Suite struct StudyEstimateTests {
+    @Test func roundsToWhatAnEstimateCanClaim() {
+        #expect(StudyEstimate.label(seconds: 20) == "under a minute")
+        #expect(StudyEstimate.label(seconds: 7 * 60 + 10) == "about 7 min")
+        #expect(StudyEstimate.label(seconds: 23 * 60) == "about 25 min")
+        #expect(StudyEstimate.label(seconds: 57 * 60) == "about 55 min")
+        #expect(StudyEstimate.label(seconds: 57 * 60 + 40) == StudyEstimate.label(seconds: 60 * 60), "never “about 60 min”")
+        #expect(StudyEstimate.label(seconds: 84 * 60) == StudyEstimate.label(seconds: 80 * 60))
     }
 }
 

@@ -10,6 +10,7 @@ mod ankiconnect;
 mod clock;
 mod collection;
 mod error;
+pub mod estimate;
 mod review;
 mod scheduling;
 mod sync;

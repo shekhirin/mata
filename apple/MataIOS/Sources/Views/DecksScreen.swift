@@ -376,8 +376,7 @@ struct StudyHeader: View {
 
     private func dueCaption(_ overview: StudyOverview) -> String {
         guard let seconds = overview.estimatedSeconds else { return String(localized: "due") }
-        let minutes = (seconds + 30) / 60
-        return minutes == 0 ? String(localized: "due · under a minute") : String(localized: "due · about \(minutes) min")
+        return String(localized: "due · \(StudyEstimate.label(seconds: seconds))")
     }
 
     private func count(_ value: Int, _ label: LocalizedStringKey, _ color: Color) -> some View {
