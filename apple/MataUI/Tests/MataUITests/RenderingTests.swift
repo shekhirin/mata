@@ -30,6 +30,13 @@ enum Fixtures {
         ]
     )
 
+    // Mirrors the shared "文法" grammar deck: 15 example fields, some left empty per note.
+    static let grammar = Notetype(
+        id: 6, name: "文法",
+        fields: ["文型", "意味", "接続", "JLPTレベル", "備考"] + (1...15).map { "例文\($0)" },
+        templates: [TemplateSpec(name: "recognition", qfmt: "<div id=\"concept\">{{文型}}</div>", afmt: "")]
+    )
+
     static func card(_ notetype: Notetype, _ fields: [String], id: CardID = 1, ord: Int = 0, deck: DeckID = 1) -> StudyCard {
         StudyCard(id: id, noteID: id * 10, deckID: deck, ord: ord, notetype: notetype, fields: fields, questionHTML: "q\(id)", answerHTML: "a\(id)")
     }
@@ -68,6 +75,58 @@ enum Fixtures {
             return
         }
         #expect(question.first == .text("cat", .headword, .primary, .center))
+    }
+
+    func grammarCard(examples: Int, level: String = "N5", notes: String = "") -> StudyCard {
+        let examples = (1...15).map { $0 <= examples ? "例\($0)<strong>すぎ</strong>" : "" }
+        return Fixtures.card(Fixtures.grammar, ["<h2>～すぎです</h2>", "非常に〜だ。", "V（ます形）ます + すぎです。", level, notes] + examples)
+    }
+
+    /// The question stages the pattern over the deck template's three prompt examples.
+    @Test func grammarQuestionStagesThePatternOverExamples() {
+        let card = grammarCard(examples: 5)
+        #expect(presetName(card) == "Grammar")
+        let question = blocks(card, .question)
+        #expect(question.first == .stage([.text("～すぎです", .headword, .primary, .center)]))
+        guard case .column(_, _, _, let examples)? = question.last else {
+            Issue.record("expected the prompt examples, got \(question)")
+            return
+        }
+        #expect(examples == (1...3).map { .quote([.rich("例\($0)<strong>すぎ</strong>", .sentence)]) })
+    }
+
+    /// The answer keeps the stage, explains the pattern, then lists every filled example.
+    @Test func grammarAnswerExplainsAndListsEveryExample() {
+        let card = grammarCard(examples: 2, notes: "助言に使う。")
+        let answer = blocks(card, .answer)
+        #expect(answer.first == .stage([.text("～すぎです", .headword, .primary, .center)]))
+        #expect(answer.contains(.column(.leading, spacing: .m, fill: true, [
+            .chips(["N5"]),
+            .rich("非常に〜だ。", .title),
+            .section(title: "接続", expanded: true, [.rich("V（ます形）ます + すぎです。", .body)]),
+            .section(title: "備考", expanded: true, [.rich("助言に使う。", .body)]),
+        ])))
+        #expect(answer.contains(.divider))
+        #expect(answer.last == .column(.leading, spacing: .m, fill: true,
+                                       (1...2).map { .quote([.rich("例\($0)<strong>すぎ</strong>", .sentence)]) }))
+    }
+
+    @Test func grammarOptionalFieldsDropOut() {
+        let answer = blocks(grammarCard(examples: 1, level: ""), .answer)
+        #expect(answer.contains(.column(.leading, spacing: .m, fill: true, [
+            .rich("非常に〜だ。", .title),
+            .section(title: "接続", expanded: true, [.rich("V（ます形）ます + すぎです。", .body)]),
+        ])))
+    }
+
+    /// Without numbered examples, or with a template that does not ask the pattern, the
+    /// notetype keeps its HTML.
+    @Test func grammarNeedsExamplesAndAPatternPrompt() {
+        let noExamples = Notetype(id: 8, name: "文法", fields: ["文型", "意味"], templates: Fixtures.grammar.templates)
+        #expect(registry.renderer(for: Fixtures.card(noExamples, ["a", "b"])) == .web(.noPreset))
+        var reversed = Fixtures.grammar
+        reversed.templates = [TemplateSpec(name: "production", qfmt: "{{意味}}", afmt: "")]
+        #expect(registry.renderer(for: Fixtures.card(reversed, grammarCard(examples: 1).fields)) == .web(.noPreset))
     }
 
     @Test func complexHTMLUsesTheNotetypeHTML() {

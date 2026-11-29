@@ -71,6 +71,10 @@ public struct LayoutNode: Sendable, Hashable, Codable {
 public enum LayoutElement: Sendable, Hashable, Codable {
     case column(alignment: CardAlignment, spacing: CardSpacing, fill: Bool, children: [LayoutNode])
     case row(spacing: CardSpacing, children: [LayoutNode])
+    /// The prompt panel; it only takes the full-width treatment as a layout's first node.
+    case stage(children: [LayoutNode])
+    /// Supporting content set off by a rule, such as an example sentence.
+    case quote(children: [LayoutNode])
     /// The word being learned; its furigana replaces it on `furiganaOn` sides.
     case headword(text: FieldRef, furigana: FieldRef?, furiganaOn: SideFilter)
     /// A sentence with ruby; `hideTarget` blanks the mined word on the question.
@@ -82,13 +86,15 @@ public enum LayoutElement: Sendable, Hashable, Codable {
     case audio(field: FieldRef)
     case images(field: FieldRef, maxHeight: Double)
     case frequency(rank: FieldRef?, entries: FieldRef?)
+    /// One tag per list item or line of the field (a JLPT level).
+    case chips(field: FieldRef)
     case source(field: FieldRef)
     case cloze(field: FieldRef)
     case divider
 
     public var children: [LayoutNode]? {
         switch self {
-        case .column(_, _, _, let children), .row(_, let children): children
+        case .column(_, _, _, let children), .row(_, let children), .stage(let children), .quote(let children): children
         default: nil
         }
     }
@@ -100,13 +106,13 @@ public enum LayoutElement: Sendable, Hashable, Codable {
         case .headword(let text, let furigana, _), .sentence(let text, let furigana, _, _):
             [text] + (furigana.map { [$0] } ?? [])
         case .text(let field, _, _, _), .rich(let field, _), .section(_, _, let field, _),
-             .source(let field), .cloze(let field):
+             .source(let field), .cloze(let field), .chips(let field):
             [field]
         case .pitch(let pitch, let reading):
             [pitch, reading]
         case .frequency(_, let entries):
             entries.map { [$0] } ?? []
-        case .column, .row, .audio, .images, .divider:
+        case .column, .row, .stage, .quote, .audio, .images, .divider:
             []
         }
     }

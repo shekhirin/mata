@@ -167,6 +167,12 @@ private struct LayoutResolver {
             return [.column(alignment, spacing: spacing, fill: fill, blocks(children))]
         case .row(let spacing, let children):
             return [.row(spacing: spacing, blocks(children))]
+        case .stage(let children):
+            let inner = blocks(children)
+            return inner.isEmpty ? [] : [.stage(inner)]
+        case .quote(let children):
+            let inner = blocks(children)
+            return inner.isEmpty ? [] : [.quote(inner)]
         case .headword(let text, let furigana, let furiganaOn):
             return [CardBlocks.headword(card, text: index(text), furigana: furiganaOn.includes(side) ? furigana.map(index) : nil)]
         case .sentence(let text, let furigana, let furiganaOn, let hideTarget):
@@ -190,6 +196,9 @@ private struct LayoutResolver {
             return LapisFrequency(rank: value(rank), entries: value(entries)).map { [.frequency($0)] } ?? []
         case .source(let field):
             return value(field).map { [.source($0)] } ?? []
+        case .chips(let field):
+            let labels = value(field).map(RichHTML.listItems) ?? []
+            return labels.isEmpty ? [] : [.chips(labels)]
         case .cloze(let field):
             return [.cloze(Cloze.render(card.fields[index(field)], clozeNumber: card.ord + 1, side: side))]
         case .divider:
