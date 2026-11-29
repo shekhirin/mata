@@ -5,6 +5,7 @@ struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
     @AppStorage("theme") private var theme: Appearance = .system
     @AppStorage("answerButtons") private var answerButtons: AnswerButtons = .two
+    @AppStorage("studyButtons") private var showsStudyButtons = true
     @AppStorage("vocabDisplay") private var vocabDisplay = VocabDisplayOptions()
 
     var body: some View {
@@ -22,6 +23,15 @@ struct SettingsScreen: View {
                 Text("Scheduling")
             } footer: {
                 Text("Mata always shows the card you are most likely to forget now (RWKV-Instant). Two buttons grade each review as pass or fail, which the model learns from cleanly.")
+            }
+
+            Section {
+                Toggle("Show study buttons", isOn: $showsStudyButtons)
+                    .accessibilityIdentifier("settings.studyButtons")
+            } header: {
+                Text("Study")
+            } footer: {
+                Text("Hides Show Answer and the answer buttons. Tap the card to show the answer, then tap or swipe left for Again and right for Good.")
             }
 
             Section("Sync") {

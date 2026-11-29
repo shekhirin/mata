@@ -28,6 +28,10 @@ struct GeneralSettings: View {
             Picker("Answer buttons", selection: $preferences.answerButtons) {
                 ForEach(AnswerButtons.allCases, id: \.self) { Text($0.label).tag($0) }
             }
+            Toggle(isOn: $preferences.showsStudyButtons) {
+                Text("Show study buttons")
+                Text("Without them, Space shows the answer and 1–4 answer.")
+            }
         }
         .formStyle(.grouped)
     }

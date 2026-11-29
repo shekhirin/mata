@@ -12,6 +12,8 @@ final class Preferences {
 
     var theme: Appearance { didSet { defaults.set(theme.rawValue, forKey: Key.theme) } }
     var answerButtons: AnswerButtons { didSet { defaults.set(answerButtons.rawValue, forKey: Key.answerButtons) } }
+    /// Device-local: whether study shows buttons depends on how this device is used.
+    var showsStudyButtons: Bool { didSet { defaults.set(showsStudyButtons, forKey: Key.showsStudyButtons) } }
     var syncMedia: Bool { didSet { defaults.set(syncMedia, forKey: Key.syncMedia) } }
     var ankiConnectEnabled: Bool { didSet { defaults.set(ankiConnectEnabled, forKey: Key.ankiConnectEnabled) } }
     var ankiConnectPort: Int { didSet { defaults.set(ankiConnectPort, forKey: Key.ankiConnectPort) } }
@@ -23,6 +25,7 @@ final class Preferences {
         self.defaults = defaults
         theme = defaults.string(forKey: Key.theme).flatMap(Appearance.init(rawValue:)) ?? .system
         answerButtons = defaults.string(forKey: Key.answerButtons).flatMap(AnswerButtons.init(rawValue:)) ?? .two
+        showsStudyButtons = defaults.object(forKey: Key.showsStudyButtons) as? Bool ?? true
         syncMedia = defaults.object(forKey: Key.syncMedia) as? Bool ?? true
         ankiConnectEnabled = defaults.object(forKey: Key.ankiConnectEnabled) as? Bool ?? true
         ankiConnectPort = defaults.object(forKey: Key.ankiConnectPort) as? Int ?? AnkiConnectConfiguration.defaultPort
@@ -55,6 +58,7 @@ final class Preferences {
     private enum Key {
         static let theme = "theme"
         static let answerButtons = "answerButtons"
+        static let showsStudyButtons = "studyButtons"
         static let syncMedia = "sync.media"
         static let ankiConnectEnabled = "ankiConnect.enabled"
         static let ankiConnectPort = "ankiConnect.port"

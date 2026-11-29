@@ -140,4 +140,15 @@ extension EnvironmentValues {
         get { self[AnswerButtonsKey.self] }
         set { self[AnswerButtonsKey.self] = newValue }
     }
+
+    /// Whether study shows Show Answer and the answer buttons; without them the user
+    /// answers with taps, swipes or keys.
+    public var showsStudyButtons: Bool {
+        get { self[ShowsStudyButtonsKey.self] }
+        set { self[ShowsStudyButtonsKey.self] = newValue }
+    }
+}
+
+private struct ShowsStudyButtonsKey: EnvironmentKey {
+    static let defaultValue = true
 }

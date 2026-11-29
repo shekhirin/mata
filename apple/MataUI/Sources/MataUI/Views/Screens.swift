@@ -143,6 +143,7 @@ public struct StudyView: View {
     @State private var feedback: (any StudyFeedback)?
     @Environment(\.mataTheme) private var theme
     @Environment(\.answerButtons) private var answerButtons
+    @Environment(\.showsStudyButtons) private var showsStudyButtons
 
     public init(
         deckID: DeckID,
@@ -182,8 +183,10 @@ public struct StudyView: View {
                 StudyCountsView(model.remaining, join: model.reviewJoin)
                     .padding(.top, Spacing.s)
             }
-            controls
-                .padding(Spacing.m)
+            if showsStudyButtons {
+                controls
+                    .padding(Spacing.m)
+            }
         }
         .background(theme.palette.background)
         .environment(audio)

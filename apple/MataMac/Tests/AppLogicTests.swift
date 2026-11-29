@@ -49,6 +49,7 @@ import MataUI
         #expect(preferences.ankiConnectEnabled)
         #expect(preferences.ankiConnectPort == 8765)
         #expect(preferences.syncMedia)
+        #expect(preferences.showsStudyButtons)
     }
 
     @Test func persistsChanges() {
@@ -57,7 +58,9 @@ import MataUI
         first.ankiConnectPort = 9000
         first.ankiConnectAllowedOrigins = ["chrome-extension://abc"]
         first.theme = .dark
+        first.showsStudyButtons = false
         let second = Preferences(defaults: defaults)
+        #expect(!second.showsStudyButtons)
         #expect(second.ankiConnect == AnkiConnectConfiguration(enabled: true, port: 9000, allowedOrigins: ["chrome-extension://abc"]))
         #expect(second.theme == .dark)
     }

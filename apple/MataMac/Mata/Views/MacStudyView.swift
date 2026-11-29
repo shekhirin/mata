@@ -38,8 +38,10 @@ struct MacStudyView: View {
         return VStack(spacing: 0) {
             card(session: session, client: client)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            controls(session: session)
-                .padding(Spacing.m)
+            if model.preferences.showsStudyButtons {
+                controls(session: session)
+                    .padding(Spacing.m)
+            }
             footer(session: session)
         }
         .focusable()
