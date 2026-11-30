@@ -991,7 +991,9 @@ impl Collection {
         let mut conditions = vec!["n.csum = ?1".to_string()];
         if !check_all_models {
             params.push(Value::Integer(input.notetype_id));
-            conditions.push(format!("n.mid = ?{}", params.len()));
+            // Unary `+` keeps `idx_notes_mid` out of the plan: without statistics SQLite
+            // prefers it to `ix_notes_csum` and scans every note of the notetype.
+            conditions.push(format!("+n.mid = ?{}", params.len()));
         }
         if let Some((deck, check_children)) = deck_filter {
             sql.push_str(" JOIN cards c ON c.nid = n.id JOIN decks d ON d.id = c.did");
