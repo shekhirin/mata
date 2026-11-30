@@ -134,7 +134,7 @@ impl OracleEnv {
     }
 
     /// Mata's own `mata-server`, built next to this binary (`cargo build -p mata-server`).
-    pub fn mata_server(&self, work: &Path, args: &[&str]) -> Result<MataServer, String> {
+    pub fn mata_server_bin() -> Result<PathBuf, String> {
         let bin = std::env::current_exe()
             .map_err(|e| format!("current exe: {e}"))?
             .with_file_name("mata-server");
@@ -144,6 +144,11 @@ impl OracleEnv {
                 bin.display()
             ));
         }
+        Ok(bin)
+    }
+
+    pub fn mata_server(&self, work: &Path, args: &[&str]) -> Result<MataServer, String> {
+        let bin = Self::mata_server_bin()?;
         Ok(MataServer {
             bin,
             data_dir: work.join("mata-server"),

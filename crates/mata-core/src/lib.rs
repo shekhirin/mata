@@ -69,12 +69,14 @@ pub use study_days::{
     LoggedReview, ServerSupport, StudyDay, StudyDayRecord, StudyDays, StudyDaysServer, replay_cards_left,
 };
 pub use sync_support::{
-    ChunkCursor, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
+    ChunkCursor, CollectionChanges, GraveBatch, LocalPending, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
     SanityCheckCounts, SyncCardRow, SyncChunkData, SyncConfigRow, SyncDeckConfigRow, SyncDeckRow,
     SyncFieldRow, SyncNoteRow, SyncNotetypeRow, SyncRevlogRow, SyncTagRow, SyncTemplateRow,
-    CollectionSnapshot, apply_changes, apply_chunk, apply_chunk_from_peer, apply_chunk_merging_pending, apply_graves, compute_sanity_counts, export_sqlite_bytes,
-    extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
-    mark_modified, mark_synced_as_server, record_graves, replace_from_sqlite_bytes,
+    CollectionSnapshot, apply_changes, apply_chunk, apply_chunk_from_peer,
+    apply_chunk_merging_pending, apply_graves, clear_config_usns, compute_sanity_counts,
+    export_sqlite_bytes, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
+    mark_synced, mark_modified, mark_synced_as_server, prepare_full_upload, record_graves,
+    replace_all_config, replace_from_sqlite_bytes,
 };
 pub use template::{
     RenderContext, SpecialFields, TEMPLATE_DEPTH_MAX, TEMPLATE_OUTPUT_BYTES_MAX, card_field_map, render_template,

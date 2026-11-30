@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::format::exchange::{self, LayerResponse};
 use mata_core::{
-    ChunkCursor, Clock, Collection, MataError, MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX,
-    SYNC_DB_BYTES_MAX, CollectionSnapshot, StudyDays, apply_changes, apply_chunk_merging_pending, apply_graves,
-    compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
-    extract_graves_since_usn, mark_synced, replace_from_sqlite_bytes,
+    ChunkCursor, Clock, Collection, CollectionSnapshot, MataError, MediaStamp, MediaStore, Rng,
+    SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, StudyDays, apply_changes, apply_chunk_merging_pending,
+    apply_graves, clear_config_usns, compute_sanity_counts, export_sqlite_bytes,
+    extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
+    prepare_full_upload, replace_all_config, replace_from_sqlite_bytes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -515,8 +516,15 @@ impl SyncClient {
             skey,
             &ApplyChangesRequest { changes: outgoing },
         )?;
-        let incoming_rows = changes_from_wire(&incoming, server_usn, clock.now_epoch_secs())?;
+        if local_is_newer {
+            clear_config_usns(col)?;
+        }
+        let mut incoming_rows = changes_from_wire(&incoming, server_usn, clock.now_epoch_secs())?;
+        let incoming_config = std::mem::take(&mut incoming_rows.config);
         apply_changes(col, &incoming_rows)?;
+        if incoming.config.is_some() {
+            replace_all_config(col, &incoming_config)?;
+        }
         if let Some(crt) = incoming.creation_stamp {
             set_creation_stamp(col, crt)?;
         }
@@ -569,7 +577,7 @@ impl SyncClient {
         // Everything pending has been sent: it now carries the server's usn,
         // which is also what makes the counts comparable.
         mark_synced(col, server_usn, local.modified_ms)?;
-        let counts = WireSanityCounts::from(&compute_sanity_counts(col, clock)?);
+        let counts = WireSanityCounts::try_from(&compute_sanity_counts(col, clock)?)?;
         let sanity: SanityCheckResponse = self.call_json(
             transport,
             SyncEndpoint::SanityCheck2,
@@ -651,10 +659,7 @@ impl SyncClient {
         transport: &mut dyn SyncTransport,
         col: &mut Collection,
     ) -> ClientResult<()> {
-        let local = read_markers(col)?;
-        // After the upload the server holds exactly these rows, so nothing is
-        // pending any more.
-        mark_synced(col, local.usn, local.modified_ms)?;
+        prepare_full_upload(col)?;
         let bytes = export_sqlite_bytes(col)?;
         let reply = self.call(transport, SyncEndpoint::Upload, "", &bytes)?;
         if reply != b"OK" {

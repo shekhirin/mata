@@ -94,9 +94,6 @@ async fn handle(state: AppState, path: &str, headers: &HeaderMap, body: Bytes) -
     if endpoint == SyncEndpoint::HostKey {
         return to_http(SyncResponse::from_result(host_key(&state, &body).await));
     }
-    if header.host_key.is_empty() {
-        return to_http(SyncResponse::error(&SyncError::Unauthorized));
-    }
     let Some(username) = state.accounts.user_for_host_key(&header.host_key) else {
         return to_http(SyncResponse::error(&SyncError::Forbidden));
     };

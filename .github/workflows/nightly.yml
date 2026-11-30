@@ -47,6 +47,10 @@ jobs:
           mkdir -p /cache/oracles output
           ln -sfn /cache/oracles output/oracles
           want=$(cat oracles/pins.json oracles/uv.lock | sha256sum | cut -d' ' -f1)
+          # Nightly and the hourly fuzz share /cache/oracles, and fetch-oracles refetches in
+          # place: one installs while the other waits, then sees the fresh stamp.
+          exec 9>/cache/oracles.lock
+          flock 9
           if [ "$(cat output/oracles/stamp 2>/dev/null)" != "$want" ]; then
             nix develop --command scripts/fetch-oracles
           fi

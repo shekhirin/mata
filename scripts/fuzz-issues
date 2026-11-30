@@ -67,7 +67,7 @@ while read -r group; do
 **Run:** $run_link}
 **Failing seeds this run:** $count
 
-Replay (inside \`nix develop\`, after \`cargo build --profile fuzz -p mata-sim\`):
+Replay (inside \`nix develop\`, after \`cargo build --profile fuzz -p mata-sim -p mata-fuzz -p mata-server\`; \`diff/*\` scenarios also need \`scripts/fetch-oracles\`):
 "
   # Leave room for the code fence and the omitted-seeds note.
   replay_chars_max=$(( body_chars_max - ${#header} - 200 ))

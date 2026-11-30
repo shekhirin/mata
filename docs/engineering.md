@@ -32,8 +32,9 @@ deliberately broken variant of the code (a swallowed sync chunk, a USN that goes
 backwards, an off-by-one in repeat spacing, a backup that skips its guard) that the
 simulator has to catch. If a refactor quietly blinds a check, its canary goes red.
 
-Every hour, `scripts/fuzz` runs each scenario on random 62-bit seeds. Each new failure
-signature becomes a GitHub issue with its replay command.
+Every hour, `scripts/fuzz --differential` runs each scenario, and the seeded differential
+suites below, on random 62-bit seeds. Each new failure signature becomes a GitHub issue
+with its replay command.
 
 ## Differential testing against upstream
 
@@ -45,7 +46,11 @@ and compares results:
 
 - collection operations, `.apkg` export and import in both directions, template rendering
   (cloze, furigana, conditionals), and search
-- Sync v11 and media sync through upstream's own server and through `mata-server`
+- Sync v11 and media sync against upstream's own server and `mata-server` in lockstep: a
+  tee sends every request from Mata's client and upstream's client to both servers and
+  compares the answers, some seeds inject mutated or replayed requests that only the
+  servers see, and the clients must converge. It takes arbitrary seeds
+  (`mata-fuzz --differential --suite diff/sync --seeds A..B`)
 - AnkiConnect over HTTP against the real add-on, running inside offscreen Anki
 - RWKV predictions: Metal against CPU, and both against upstream's SM98 vectors, within
   fixed floating-point tolerances

@@ -618,6 +618,29 @@ pub fn apply_graves(col: &mut Collection, graves: &GraveBatch) -> MataResult<()>
 /// whose field or template count differs means the peers diverged in schema,
 /// which only a full sync can resolve; names that collide with a different
 /// object get `+` appended (the name columns are unique); tags are only added.
+/// A sync peer's whole config replaces ours (upstream `set_all_config`): the
+/// sender always sends every key, so a key it lacks was removed there.
+pub fn replace_all_config(col: &mut Collection, rows: &[SyncConfigRow]) -> MataResult<()> {
+    let tx = col.anki_connection_mut().unchecked_transaction()?;
+    tx.execute("DELETE FROM config", [])?;
+    for cfg in rows {
+        tx.execute(
+            "INSERT INTO config (KEY, usn, mtime_secs, val) VALUES (?1, ?2, ?3, ?4)",
+            (&cfg.key, cfg.usn, cfg.mtime_secs, &cfg.val),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Once our whole config has gone to a sync peer, no key is pending any more
+/// (upstream `changed_config` → `clear_config_usns`).
+pub fn clear_config_usns(col: &mut Collection) -> MataResult<()> {
+    col.anki_connection()
+        .execute("UPDATE config SET usn = 0 WHERE usn != 0", [])?;
+    Ok(())
+}
+
 pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataResult<()> {
     let tx = col.anki_connection_mut().unchecked_transaction()?;
 
@@ -756,9 +779,28 @@ pub fn apply_chunk(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()
     })
 }
 
+/// Which of our rows changed since the peer last saw them (upstream
+/// `Usn::is_pending_sync`), and so compete with the peer's copy by `mod`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalPending {
+    /// A client's rows not yet sent (`usn = -1`).
+    Unsynced,
+    /// A server's rows stamped after the client's last sync (`usn > since_usn`):
+    /// another device wrote them, and this client has not seen them.
+    AfterUsn(i64),
+}
+
+impl LocalPending {
+    fn contains(self, usn: i64) -> bool {
+        match self {
+            Self::Unsynced => usn == -1,
+            Self::AfterUsn(since_usn) => usn > since_usn,
+        }
+    }
+}
+
 /// Applies a chunk received from a sync peer with Anki's merge rule: the
-/// peer's row replaces ours unless ours is still pending locally (its usn is
-/// in `local_pending_usns`) and at least as recent.
+/// peer's row replaces ours unless ours is `pending` and at least as recent.
 ///
 /// Unlike [`apply_chunk`]'s plain newest-`mod`-wins, this converges under
 /// clock skew: a row already synced is always superseded by the peer's newer
@@ -766,10 +808,10 @@ pub fn apply_chunk(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()
 pub fn apply_chunk_from_peer(
     col: &mut Collection,
     chunk: &SyncChunkData,
-    local_pending_usns: &[i64],
+    pending: LocalPending,
 ) -> MataResult<()> {
     apply_chunk_with(col, chunk, |existing_usn, existing_mod, incoming_mod| {
-        !local_pending_usns.contains(&existing_usn) || existing_mod < incoming_mod
+        !pending.contains(existing_usn) || existing_mod < incoming_mod
     })
 }
 
@@ -847,8 +889,14 @@ pub fn apply_chunk_merging_pending(col: &mut Collection, chunk: &SyncChunkData) 
     apply_chunk_with(col, &plain, |_, _, _| true)?;
 
     let tx = col.anki_connection().unchecked_transaction()?;
-    for (remote, merged, flags, data, keep_local) in merged_notes {
-        if !keep_local {
+    for (remote, mut merged, flags, data, keep_local) in merged_notes {
+        // A merge that differs from the incoming row is a new edit superseding it. Servers
+        // (upstream's, AnkiWeb's, mata-server's) keep their own row unless the incoming one
+        // is strictly newer, so it must leave here with a later `mod` than the server's;
+        // otherwise a same-second merge is dropped and this device never converges.
+        let supersedes = merged.mod_secs > remote.mod_secs;
+        merged.mod_secs = merged.mod_secs.max(remote.mod_secs + 1);
+        if !keep_local || !supersedes {
             let keys = crate::collection::derive_note_keys(&tx, merged.notetype_id, &merged.fields)?;
             tx.execute(
                 "UPDATE notes SET mid = ?1, flds = ?2, sfld = ?3, csum = ?4, tags = ?5, mod = ?6,
@@ -874,8 +922,11 @@ pub fn apply_chunk_merging_pending(col: &mut Collection, chunk: &SyncChunkData) 
             (remote.id, &remote.guid, remote.mid, remote.mod_secs, remote.usn, &remote.tags, &remote.flds),
         )?;
     }
-    for (remote, merged, keep_local) in merged_cards {
-        if !keep_local {
+    for (remote, mut merged, keep_local) in merged_cards {
+        // As for notes: the merged card must be strictly newer than the server's.
+        let supersedes = merged.mod_secs > remote.mod_secs;
+        merged.mod_secs = merged.mod_secs.max(remote.mod_secs + 1);
+        if !keep_local || !supersedes {
             tx.execute(
                 "UPDATE cards SET did = ?1, mod = ?2, usn = -1, type = ?3, queue = ?4, due = ?5,
                      ivl = ?6, factor = ?7, reps = ?8, lapses = ?9, left = ?10, odue = ?11,
@@ -1067,17 +1118,43 @@ pub fn mark_synced(col: &mut Collection, new_usn: i64, synced_mod_ms: i64) -> Ma
     Ok(())
 }
 
+/// Readies a collection to be uploaded whole (upstream `before_upload`): the
+/// server stores the file as sent, so the uploader does the bookkeeping. Nothing
+/// is pending any more (usns 0), deletions are moot (graves cleared), and the
+/// usn moves past every stamp in the file so the next session's rows sort after.
+pub fn prepare_full_upload(col: &mut Collection) -> MataResult<()> {
+    let tx = col.anki_connection_mut().unchecked_transaction()?;
+    tx.execute("DELETE FROM graves", [])?;
+    for table in ["notes", "cards", "revlog", "templates", "config"] {
+        tx.execute(&format!("UPDATE {table} SET usn = 0 WHERE usn = -1"), [])?;
+    }
+    for table in ["tags", "deck_config", "decks", "notetypes"] {
+        tx.execute(&format!("UPDATE {table} SET usn = 0 WHERE usn != 0"), [])?;
+    }
+    tx.execute(
+        "UPDATE col SET usn = usn + 1, ls = mod, dty = 0 WHERE id = 1",
+        [],
+    )?;
+    tx.commit()?;
+    col.clear_undo_checkpoints()?;
+    Ok(())
+}
+
 /// Records deletions received from a sync peer as pending (`usn = -1`) graves.
 ///
 /// A sync server must remember every deletion so that other devices learn about
 /// it on their next incremental sync; `apply_graves` alone only removes the rows.
+///
+/// A deletion the server already holds keeps its usn (upstream `add_grave` is
+/// `INSERT OR IGNORE`): re-stamping it would send it again to the devices that
+/// already applied it, including the one that deleted the row first.
 pub fn record_graves(col: &mut Collection, graves: &GraveBatch) -> MataResult<()> {
     let tx = col.anki_connection_mut().unchecked_transaction()?;
     // Grave `type` codes follow Anki: 0 = card, 1 = note, 2 = deck.
     for (kind, ids) in [(0i64, &graves.cards), (1, &graves.notes), (2, &graves.decks)] {
         for &oid in ids {
             tx.execute(
-                "INSERT OR REPLACE INTO graves (oid, type, usn) VALUES (?1, ?2, -1)",
+                "INSERT OR IGNORE INTO graves (oid, type, usn) VALUES (?1, ?2, -1)",
                 (oid, kind),
             )?;
         }

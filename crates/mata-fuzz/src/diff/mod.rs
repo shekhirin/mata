@@ -75,8 +75,8 @@ pub fn canaries() -> SuiteResult {
         return Err("a divergences.json entry that matched nothing was not reported".to_string());
     }
     Ok(Verdict::Pass {
-        cases: 4,
-        note: "corrupted note and card flag, drifted sync device, wrong AnkiConnect id, stale divergence: all caught"
+        cases: 5,
+        note: "corrupted note and card flag, drifted sync device, drifted sync server, wrong AnkiConnect id, stale divergence: all caught"
             .to_string(),
     })
 }

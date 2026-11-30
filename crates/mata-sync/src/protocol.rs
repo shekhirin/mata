@@ -38,6 +38,14 @@ pub struct MediaBeginData {
 
 pub type MediaBeginResponse = MediaResult<MediaBeginData>;
 
+/// `msync/begin` body (upstream `SyncBeginRequest`). Legacy multipart clients sent
+/// the version in the wrapper; header clients must send a non-empty `v`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaBeginRequest {
+    #[serde(rename = "v", default)]
+    pub client_version: String,
+}
+
 /// `[fname, usn, sha1-hex]`; an empty sha1 marks a deletion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaChange(pub String, pub i64, pub String);

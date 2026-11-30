@@ -16,7 +16,7 @@
 //! endpoints, retries) that only the servers see; there the clients may fail and only the
 //! two servers must agree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -154,6 +154,10 @@ impl MataDevice {
             .map_err(|e| format!("mata media sync: {e}"))
     }
 
+    fn row_ids(&self) -> Result<BTreeSet<i64>, String> {
+        Ok(self.ids(ROW_IDS_SQL)?.into_iter().collect())
+    }
+
     fn ids(&self, sql: &str) -> Result<Vec<i64>, String> {
         let conn = self.col.anki_connection();
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -276,12 +280,30 @@ impl MataDevice {
     }
 }
 
+/// Every id a device can mint for a new row. Both clients mint them from the same
+/// millisecond clock, and the harness runs both on one machine: unlike real devices
+/// they can mint the same id in the same millisecond, after which each keeps its own
+/// row under it (upstream and Mata alike) and the clients cannot converge.
+const ROW_IDS_SQL: &str = "SELECT id FROM notes UNION SELECT id FROM cards UNION SELECT id FROM decks";
+
+/// Ids each device created locally, to tell an id collision from a merge bug.
+#[derive(Default)]
+struct Minted {
+    mata: BTreeSet<i64>,
+    upstream: BTreeSet<i64>,
+}
+
 /// Upstream's client in `anki_oracle.py`.
 struct UpstreamDevice<'a> {
     pylib: &'a mut Pylib,
 }
 
 impl UpstreamDevice<'_> {
+    fn row_ids(&mut self) -> Result<BTreeSet<i64>, String> {
+        let ids = self.pylib.ok(json!({"op": "row_ids", "sql": ROW_IDS_SQL}))?;
+        Ok(ids.as_array().into_iter().flatten().filter_map(Value::as_i64).collect())
+    }
+
     fn sync(&mut self, addr: SocketAddr) -> Result<(), String> {
         let req = json!({
             "op": "sync", "endpoint": format!("http://{addr}/"),
@@ -450,9 +472,10 @@ fn mata_state(dev: &MataDevice) -> Result<(Value, Value), String> {
 
 /// Compares what the two servers answered to one request.
 struct Lockstep {
-    /// `mata-server`'s `finish` timestamps → upstream's: each server stamps the
-    /// collection with its own clock when a sync finishes, and `meta` reports it back.
-    finish_ms: BTreeMap<i64, i64>,
+    /// `mata-server`'s collection stamps → upstream's: each server stamps the
+    /// collection with its own clock when a sync finishes or a full download is
+    /// served, and `meta` reports it back.
+    server_stamps: BTreeMap<i64, i64>,
     scratch: std::path::PathBuf,
     /// Once injected requests make the servers disagree, every later answer differs as a
     /// consequence; only the first disagreement is the finding.
@@ -465,7 +488,7 @@ struct Lockstep {
 impl Lockstep {
     fn new(scratch: std::path::PathBuf, first_only: bool) -> Self {
         Self {
-            finish_ms: BTreeMap::new(),
+            server_stamps: BTreeMap::new(),
             scratch,
             first_only,
             diverged: false,
@@ -497,8 +520,11 @@ impl Lockstep {
             Some(_) => "upstream-client",
             None => "no-header",
         };
+        let request = decode_body(&ex.sent.body, mata_sync::SYNC_DB_BYTES_MAX)
+            .map(|b| snippet(&b))
+            .unwrap_or_else(|e| format!("<undecodable: {e}>"));
         self.trace.push(format!(
-            "#{} {:?} {device} {} mata {} upstream {}{}",
+            "#{} {:?} {device} {} mata {} upstream {}{} :: {request}",
             ex.seq,
             ex.origin,
             ex.sent.path,
@@ -517,6 +543,11 @@ impl Lockstep {
         let (up, mata) = match (&ex.upstream, &ex.mata) {
             (Ok(up), Ok(mata)) => (up, mata),
             (Err(_), Err(_)) => return,
+            // A server that rejects a request from its head alone (a malformed
+            // header) answers 400 and closes without draining the body, and the
+            // kernel turns the unread bytes into a reset that discards the answer.
+            // Both servers do it on some paths, so a reset matches a 400.
+            (Err(e), Ok(r)) | (Ok(r), Err(e)) if r.status == 400 && is_reset(e) => return,
             (up, mata) => {
                 out.push(format!(
                     "{label}: connection: mata {} upstream {}",
@@ -560,7 +591,7 @@ impl Lockstep {
             Some(SyncEndpoint::MediaDownloadFiles) => media_zips(&mata_body, &up_body),
             Some(SyncEndpoint::Finish) => match (json_int(&mata_body), json_int(&up_body)) {
                 (Some(m), Some(u)) => {
-                    self.finish_ms.insert(m, u);
+                    self.server_stamps.insert(m, u);
                     Ok(Vec::new())
                 }
                 _ => Ok(vec![format!(
@@ -611,7 +642,7 @@ impl Lockstep {
                 strip(&mut m, "/ts");
                 strip(&mut u, "/ts");
                 if let Some(mm) = m.get("mod").and_then(Value::as_i64)
-                    && let Some(mapped) = self.finish_ms.get(&mm)
+                    && let Some(mapped) = self.server_stamps.get(&mm)
                 {
                     m["mod"] = Value::from(*mapped);
                 }
@@ -653,17 +684,55 @@ impl Lockstep {
         Ok(canon::diff(&m, &u))
     }
 
-    fn collections(&self, seq: u64, mata: &[u8], up: &[u8]) -> Result<Vec<String>, String> {
-        let dump = |name: &str, bytes: &[u8]| -> Result<Value, String> {
+    fn collections(&mut self, seq: u64, mata: &[u8], up: &[u8]) -> Result<Vec<String>, String> {
+        let dump = |name: &str, bytes: &[u8]| -> Result<(Value, i64), String> {
             let path = self.scratch.join(format!("download-{seq}-{name}.anki2"));
             std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-            canon::dump(&canon::open(&path)?, &mut Symbols::default(), Guids::Exact)
+            let conn = canon::open(&path)?;
+            let stamp = conn
+                .query_row("SELECT mod FROM col", [], |r| r.get(0))
+                .map_err(|e| format!("{}: col.mod: {e}", path.display()))?;
+            Ok((
+                canon::dump(&conn, &mut Symbols::default(), Guids::Exact)?,
+                stamp,
+            ))
         };
-        Ok(canon::diff(&dump("mata", mata)?, &dump("upstream", up)?)
+        let (mata, mata_stamp) = dump("mata", mata)?;
+        let (up, up_stamp) = dump("upstream", up)?;
+        self.server_stamps.insert(mata_stamp, up_stamp);
+        Ok(canon::diff(&mata, &up)
             .into_iter()
             .map(|d| format!("collection {d}"))
             .collect())
     }
+}
+
+/// Splits off the rows two clients disagree on only because both edited them in
+/// the same second. Upstream keeps the local pending copy unless the incoming one
+/// is strictly newer (`existing.mtime < entry.mtime`, on server and client alike),
+/// so on a tie each side keeps its own: two upstream clients diverge the same way.
+/// Such a row differs in content but not in `mod`; a row that failed to travel
+/// keeps an older `mod` and is still reported.
+fn split_same_second_conflicts(diffs: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let row = |d: &str| -> Option<String> {
+        let (row, _) = d.split_once("].")?;
+        (row.starts_with("notes[") || row.starts_with("cards[")).then(|| format!("{row}]"))
+    };
+    let mod_differs: std::collections::BTreeSet<String> = diffs
+        .iter()
+        .filter(|d| {
+            d.split_once("].")
+                .is_some_and(|(_, field)| field.starts_with("mod:"))
+        })
+        .filter_map(|d| row(d))
+        .collect();
+    diffs
+        .into_iter()
+        .partition(|d| row(d).is_none_or(|r| mod_differs.contains(&r)))
+}
+
+fn is_reset(err: &str) -> bool {
+    err.contains("Connection reset by peer") || err.contains("Broken pipe")
 }
 
 fn strip(v: &mut Value, pointer: &str) {
@@ -777,15 +846,20 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
     settle(&mut lockstep, &mut failures);
 
     let rounds = 1 + pick(&mut rng, ROUNDS_MAX);
+    let mut minted = Minted::default();
     for round in 0..rounds {
+        let before = dev.row_ids()?;
         for i in 0..pick(&mut rng, EDITS_MAX) {
             let did = dev.edit(&mut rng, &format!("{seed}.{round}.{i}"))?;
             log.push(format!("round {round}: mata {did}"));
         }
+        minted.mata.extend(dev.row_ids()?.difference(&before));
+        let before = up.row_ids()?;
         for i in 0..pick(&mut rng, EDITS_MAX) {
             let did = up.edit(&mut rng, &format!("{seed}.{round}.{i}"))?;
             log.push(format!("round {round}: upstream {did}"));
         }
+        minted.upstream.extend(up.row_ids()?.difference(&before));
         // Who syncs first decides conflicts; sometimes one side sits a round out.
         match pick(&mut rng, 4) {
             0 => {
@@ -842,14 +916,21 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
     client("final mata sync", dev.sync(&mut t), &mut failures, &mut log);
     settle(&mut lockstep, &mut failures);
 
-    if !injecting {
+    let collided: Vec<&i64> = minted.mata.intersection(&minted.upstream).collect();
+    if !collided.is_empty() {
+        log.push(format!(
+            "both devices minted ids {collided:?}: convergence not checked"
+        ));
+    }
+    if !injecting && collided.is_empty() {
         let (mdump, mmedia) = mata_state(&dev)?;
         let (udump, umedia) = upstream_state(up.pylib, &work)?;
-        failures.extend(
-            canon::diff(&mdump, &udump)
-                .into_iter()
-                .map(|d| format!("converge {d}")),
+        let (diffs, ties) = split_same_second_conflicts(canon::diff(&mdump, &udump));
+        log.extend(
+            ties.into_iter()
+                .map(|d| format!("same-second conflict: {d}")),
         );
+        failures.extend(diffs.into_iter().map(|d| format!("converge {d}")));
         failures.extend(
             canon::diff(&mmedia, &umedia)
                 .into_iter()
@@ -901,6 +982,9 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
         })
         .collect();
     let _ = std::fs::write(work.join("script.log"), log.join("\n") + "\n");
+    if let Ok(bytes) = mata_core::export_sqlite_bytes(&dev.col) {
+        let _ = std::fs::write(work.join("mata-client.anki2"), bytes);
+    }
     let _ = std::fs::write(work.join("exchanges.log"), lockstep.trace.join("\n") + "\n");
     Ok(SeedReport {
         failures,
@@ -928,6 +1012,32 @@ pub fn sync() -> SuiteResult {
     )
 }
 
+/// A failure without what varies between seeds hitting the same bug (the seed's
+/// role labels, the exchange's position, ids and the raw bodies), so
+/// `scripts/fuzz-issues` files them together.
+fn signature(failure: &str) -> String {
+    let rest = failure.split_once("): ").map_or(failure, |(_, rest)| rest);
+    let rest = rest.split_once(" (mata ").map_or(rest, |(head, _)| head);
+    let rest = rest.split_once(": mata ").map_or(rest, |(head, _)| head);
+    let mut out = String::with_capacity(rest.len());
+    let mut digits = 0usize;
+    for c in rest.chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+            continue;
+        }
+        if digits > 0 {
+            out.push('N');
+            digits = 0;
+        }
+        out.push(c);
+    }
+    if digits > 0 {
+        out.push('N');
+    }
+    out
+}
+
 /// `--seeds` mode: one seed's remaining differences after known divergences. Unused
 /// divergence entries are not an error here: one seed need not hit every entry.
 pub fn fuzz_seed(seed: u64) -> Result<(), String> {
@@ -942,7 +1052,7 @@ pub fn fuzz_seed(seed: u64) -> Result<(), String> {
     Err(format!(
         "{} differences from upstream (first: {}; all in {log})",
         failures.len(),
-        failures[0]
+        signature(&failures[0])
     ))
 }
 

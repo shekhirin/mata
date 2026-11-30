@@ -90,9 +90,6 @@ impl InMemorySyncServer {
             )?;
             return Ok(SyncResponse::ok_json(&HostKeyResponse { key }));
         }
-        if header.host_key.is_empty() {
-            return Err(SyncError::Unauthorized);
-        }
         let username = self
             .registry
             .user_for_host_key(&header.host_key)

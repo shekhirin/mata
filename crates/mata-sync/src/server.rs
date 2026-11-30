@@ -16,13 +16,13 @@ use crate::media::{
     zip_files_for_download,
 };
 use crate::protocol::{
-    MEDIA_SANITY_FAILED, MEDIA_SANITY_OK, MediaBeginData, MediaBeginResponse, MediaChangesResponse,
-    MediaDownloadRequest, MediaResult, MediaSanityResponse, MediaUploadData, integer_field,
-    parse_json, parse_object,
+    MEDIA_SANITY_FAILED, MEDIA_SANITY_OK, MediaBeginData, MediaBeginRequest, MediaBeginResponse,
+    MediaChangesResponse, MediaDownloadRequest, MediaResult, MediaSanityResponse, MediaUploadData,
+    integer_field, parse_json, parse_object,
 };
 use crate::wire::{
-    ApplyChangesRequest, ApplyChunkRequest, ApplyGravesRequest, MetaRequest, SanityCheckRequest,
-    StartRequest,
+    ApplyChangesRequest, ApplyChunkRequest, ApplyGravesRequest, EmptyInput, MetaRequest,
+    SanityCheckRequest, StartRequest,
 };
 
 /// Everything a user's sync request may touch, borrowed from the owning worker.
@@ -117,8 +117,8 @@ impl UserSyncState {
                 SyncResponse::ok_json(&theirs)
             }
             SyncEndpoint::Chunk => {
-                // The server tracks the cursor; the body only has to be JSON.
-                let _: Value = parse_json(&body)?;
+                // The server tracks the cursor; the body carries nothing.
+                let _: EmptyInput = parse_json(&body)?;
                 SyncResponse::ok_json(&self.collection.chunk(skey)?)
             }
             SyncEndpoint::ApplyChunk => {
@@ -131,10 +131,11 @@ impl UserSyncState {
                 SyncResponse::ok_json(&self.collection.sanity_check(skey, req.client, ctx.clock)?)
             }
             SyncEndpoint::Finish => {
-                let _: Value = parse_json(&body)?;
+                let _: EmptyInput = parse_json(&body)?;
                 SyncResponse::ok_json(&self.collection.finish(col, skey, ctx.clock)?)
             }
             SyncEndpoint::Abort => {
+                let _: EmptyInput = parse_json(&body)?;
                 self.collection.abort();
                 SyncResponse::ok_json(&null)
             }
@@ -143,8 +144,15 @@ impl UserSyncState {
                 UploadOutcome::Accepted => SyncResponse::ok(b"OK"),
                 UploadOutcome::Rejected(message) => SyncResponse::ok(message.as_bytes()),
             },
-            SyncEndpoint::Download => SyncResponse::ok(&self.collection.download(col)?),
+            SyncEndpoint::Download => {
+                let _: EmptyInput = parse_json(&body)?;
+                SyncResponse::ok(&self.collection.download(col, ctx.clock)?)
+            }
             SyncEndpoint::MediaBegin => {
+                let req: MediaBeginRequest = parse_json(&body)?;
+                if req.client_version.is_empty() {
+                    return Err(SyncError::BadRequest("missing client version".to_string()));
+                }
                 self.media_index.reconcile(ctx.media)?;
                 let usn = self.media_index.last_usn()?;
                 SyncResponse::ok_json(&MediaBeginResponse {
@@ -157,7 +165,10 @@ impl UserSyncState {
             }
             SyncEndpoint::MediaChanges => {
                 let req = parse_object(&body)?;
-                let last_usn = integer_field(&req, &["lastUsn", "last_usn"])?.unwrap_or(0);
+                // Required, as upstream's `MediaChangesRequest.last_usn`: a client
+                // that omits it has no position to resume from.
+                let last_usn = integer_field(&req, &["lastUsn", "last_usn"])?
+                    .ok_or_else(|| SyncError::BadRequest("missing lastUsn".to_string()))?;
                 self.media_index.reconcile(ctx.media)?;
                 let changes = self.media_index.changes_since(last_usn)?;
                 SyncResponse::ok_json(&MediaChangesResponse {

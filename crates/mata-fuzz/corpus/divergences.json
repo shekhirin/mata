@@ -70,6 +70,34 @@
       ],
       "pattern": "vector *: mata q=\"*\" a=\"*\" upstream q=\"*<div>The front of this card is blank.<br><a href='https://docs.ankiweb.net/templates/errors.html#front-of-card-is-blank'>More information</a></div>\" a=\"<div>The front of this card is blank.<br><a href='https://docs.ankiweb.net/templates/errors.html#front-of-card-is-blank'>More information</a></div>\"",
       "why": "Upstream's render_card appends a card-level notice when a non-cloze question shows no field; mata_core::render_template renders one template face and leaves card existence to card generation (cardgen), so these vectors render the bare template."
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
+      "pattern": "seed * lockstep #* client /sync/download: collection graves[*]: mata <absent> upstream *",
+      "why": "Upstream serves its collection file as stored, graves included; mata-server strips graves from a full download (CollectionSync::download). A full download replaces the receiver wholesale and graves at usn >= 0 are never sent again, so no client reads them."
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
+      "pattern": "seed * lockstep #* /sync/*: *lastUnburied*: mata <absent> upstream *",
+      "why": "Upstream's server runs the desktop scheduler's day-rollover unbury at /sync/start (unbury_if_day_rolled_over), which writes lastUnburied in the server's own timezone; mata-server runs no scheduler. Each client unburies on its own rollover, and upstream's unbury does not mark cards modified, so no card state travels either way."
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
+      "pattern": "seed * lockstep #* /sync/*: *rollover*: mata <absent> upstream *",
+      "why": "Written alongside lastUnburied by the same server-side scheduler timing check (set_v2_rollover(4) on first use); mata-server runs no scheduler, and clients treat an absent rollover as the default 4."
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
+      "pattern": "seed * lockstep #* injected /sync/start: status: mata 409 upstream 200 (mata \"conflict: session key already used*",
+      "why": "Upstream's start_new_sync silently restarts a session under a key it already opened; a delayed or replayed start then discards what the client already pushed, and finish commits without it. mata-server rejects a reused session key with 409 (CollectionSync::start), so a real client, which mints a fresh key per sync, never sees it. Only the tee's retry mutation reuses one."
     }
   ]
 }

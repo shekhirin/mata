@@ -1,6 +1,7 @@
-# Continuous DST fuzzing: every hour, run every mata-sim scenario on fresh random seeds for
-# most of the hour and file each new failure signature as a `fuzz` issue (see scripts/fuzz
-# and scripts/fuzz-issues). Runs on the self-hosted `mata-box` runner set (box-infra),
+# Continuous DST fuzzing: every hour, run every mata-sim scenario, and the seeded
+# differential suites against upstream (diff/sync: mata-server and upstream's sync server
+# in lockstep), on fresh random seeds for most of the hour and file each new failure
+# signature as a `fuzz` issue (see scripts/fuzz and scripts/fuzz-issues). Runs on the self-hosted `mata-box` runner set (box-infra),
 # whose /cache volume keeps sccache warm between runs and whose RUNNER_CPUS is the CPU
 # share a job may use (containers see every host CPU).
 #
@@ -44,7 +45,22 @@ jobs:
       - name: Cache the dev shell
         run: nix-cache-push
 
-      - name: Fuzz mata-sim
+      # As in nightly.yml: the oracles live on the /cache volume, refetched only when the
+      # stamp does not match the pins.
+      - name: Upstream oracles
+        run: |
+          mkdir -p /cache/oracles output
+          ln -sfn /cache/oracles output/oracles
+          want=$(cat oracles/pins.json oracles/uv.lock | sha256sum | cut -d' ' -f1)
+          # Nightly and the hourly fuzz share /cache/oracles, and fetch-oracles refetches in
+          # place: one installs while the other waits, then sees the fresh stamp.
+          exec 9>/cache/oracles.lock
+          flock 9
+          if [ "$(cat output/oracles/stamp 2>/dev/null)" != "$want" ]; then
+            nix develop --command scripts/fetch-oracles
+          fi
+
+      - name: Fuzz mata-sim and differential suites
         id: fuzz
         env:
           BUDGET: ${{ inputs.budget || '3000' }}
@@ -52,7 +68,7 @@ jobs:
         # it breaks, so a recorded failures.jsonl is what tells the two apart.
         run: |
           status=0
-          nix develop --command scripts/fuzz --budget "$BUDGET" --jobs "$RUNNER_CPUS" || status=$?
+          nix develop --command scripts/fuzz --budget "$BUDGET" --jobs "$RUNNER_CPUS" --differential || status=$?
           if [ "$status" -eq 1 ] && [ -s output/sim-fuzz/failures.jsonl ]; then
             echo "found=true" >>"$GITHUB_OUTPUT"
             echo "::notice::scripts/fuzz recorded $(wc -l <output/sim-fuzz/failures.jsonl) failing seeds; filing them as issues"

@@ -200,7 +200,12 @@ impl Collection {
             if next == card.flags {
                 continue;
             }
-            tx.execute("UPDATE cards SET flags = ?2, usn = -1 WHERE id = ?1", (card.id, next))?;
+            // Upstream `set_user_flag_for_cards` goes through `set_modified`: a sync peer
+            // whose copy changed too keeps whichever is newer, so an unbumped `mod` loses.
+            tx.execute(
+                "UPDATE cards SET flags = ?2, mod = ?3, usn = -1 WHERE id = ?1",
+                (card.id, next, clock.now_epoch_secs()),
+            )?;
             changed += 1;
         }
         if changed > 0 {
@@ -299,8 +304,13 @@ mod tests {
     fn flag_keeps_the_bits_above_it() -> MataResult<()> {
         let (mut col, clock, id) = one_card()?;
         col.anki_conn.execute("UPDATE cards SET flags = ?2, usn = 0 WHERE id = ?1", (id, 0b100_0101))?;
+        col.anki_conn.execute("UPDATE cards SET mod = 0 WHERE id = ?1", [id])?;
         assert_eq!(col.set_card_flag(&[id], CardFlag::Green, &clock)?, 1);
         assert_eq!(row(&col, id)?, (QUEUE_NEW, 0b100_0011, -1));
+        let mod_secs: i64 =
+            col.anki_conn
+                .query_row("SELECT mod FROM cards WHERE id = ?1", [id], |r| r.get(0))?;
+        assert_eq!(mod_secs, clock.now_epoch_secs());
         assert_eq!(col.set_card_flag(&[id], CardFlag::Green, &clock)?, 0);
         assert_eq!(CardFlag::of(0b100_0011), CardFlag::Green);
         Ok(())

@@ -604,17 +604,20 @@ pub fn notetype_shapes(
 // ---------------------------------------------------------------------------
 
 /// `[[new, learn, review], cards, notes, revlog, graves, models, decks, deck_config]`.
+///
+/// Unsigned 32-bit as upstream's `SanityCheckCounts`: a request with a negative or
+/// wider count fails to parse there (HTTP 400) instead of comparing as "bad".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct WireSanityCounts {
-    pub counts: (i64, i64, i64),
-    pub cards: i64,
-    pub notes: i64,
-    pub revlog: i64,
-    pub graves: i64,
+    pub counts: (u32, u32, u32),
+    pub cards: u32,
+    pub notes: u32,
+    pub revlog: u32,
+    pub graves: u32,
     #[serde(rename = "models")]
-    pub notetypes: i64,
-    pub decks: i64,
-    pub deck_config: i64,
+    pub notetypes: u32,
+    pub decks: u32,
+    pub deck_config: u32,
 }
 
 impl Serialize for WireSanityCounts {
@@ -633,18 +636,28 @@ impl Serialize for WireSanityCounts {
     }
 }
 
-impl From<&SanityCheckCounts> for WireSanityCounts {
-    fn from(c: &SanityCheckCounts) -> Self {
-        Self {
-            counts: (c.due_counts[0], c.due_counts[1], c.due_counts[2]),
-            cards: c.cards,
-            notes: c.notes,
-            revlog: c.revlog,
-            graves: c.graves,
-            notetypes: c.notetypes,
-            decks: c.decks,
-            deck_config: c.deck_config,
-        }
+impl TryFrom<&SanityCheckCounts> for WireSanityCounts {
+    type Error = SyncError;
+
+    fn try_from(c: &SanityCheckCounts) -> SyncResult<Self> {
+        let wire = |name: &str, n: i64| {
+            u32::try_from(n)
+                .map_err(|_| SyncError::Internal(format!("sanity count {name} = {n} is not a u32")))
+        };
+        Ok(Self {
+            counts: (
+                wire("new", c.due_counts[0])?,
+                wire("learn", c.due_counts[1])?,
+                wire("review", c.due_counts[2])?,
+            ),
+            cards: wire("cards", c.cards)?,
+            notes: wire("notes", c.notes)?,
+            revlog: wire("revlog", c.revlog)?,
+            graves: wire("graves", c.graves)?,
+            notetypes: wire("models", c.notetypes)?,
+            decks: wire("decks", c.decks)?,
+            deck_config: wire("deck_config", c.deck_config)?,
+        })
     }
 }
 
@@ -656,6 +669,16 @@ impl WireSanityCounts {
         self.graves = 0;
         self
     }
+}
+
+/// The body of `chunk`, `finish`, `abort` and `download` (upstream `EmptyInput`,
+/// with the same serde shape): `{}` or `{"_pad": null}`. Anything else is a
+/// malformed request there (HTTP 400), so it is here too.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyInput {
+    #[serde(default)]
+    _pad: std::marker::PhantomData<()>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -774,6 +797,13 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<SanityCheckRequest>(json)?.client,
             counts
+        );
+        // Upstream's counts are u32: a negative one is a malformed request.
+        assert!(
+            serde_json::from_value::<SanityCheckRequest>(
+                json!({"client": [[0, 0, 0], 4, 5, -1, 7, 8, 9, 10]})
+            )
+            .is_err()
         );
 
         let legacy: StartRequest = serde_json::from_value(json!({

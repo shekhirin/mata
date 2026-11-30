@@ -208,6 +208,10 @@ def op_notes_info(req):
             for nid in c.find_notes('')]
 
 
+def op_row_ids(req):
+    return col().db.list(req['sql'])
+
+
 def joined(nodes, front_side=None):
     # Partial render stops before `[sound:]` extraction, the stage a template renderer
     # (not the reviewer) produces. The rest mirrors `anki.template.apply_custom_filters`
@@ -306,6 +310,7 @@ OPS = {
     'default_deck_hidden': op_default_deck_hidden,
     'find_cards': op_find,
     'notes_info': op_notes_info,
+    'row_ids': op_row_ids,
     'render': op_render,
     'import_apkg': op_import_apkg,
     'export_apkg': op_export_apkg,

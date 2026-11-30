@@ -8,10 +8,11 @@
 use std::collections::BTreeSet;
 
 use mata_core::{
-    ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
-    SyncChunkData, apply_changes, apply_chunk_from_peer, apply_graves, compute_sanity_counts,
-    derive_note_keys, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
-    extract_graves_since_usn, mark_synced_as_server, record_graves, replace_from_sqlite_bytes,
+    ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, LocalPending, SYNC_CHUNK_BYTES_MAX,
+    SYNC_DB_BYTES_MAX, SyncChunkData, apply_changes, apply_chunk_from_peer, apply_graves,
+    clear_config_usns, compute_sanity_counts, derive_note_keys, export_sqlite_bytes,
+    extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced_as_server,
+    record_graves, replace_all_config, replace_from_sqlite_bytes,
 };
 use rusqlite::OptionalExtension;
 
@@ -273,7 +274,11 @@ impl CollectionSyncServer {
             let mut incoming = changes_from_wire(&changes, -1, clock.now_epoch_secs())?;
             mark_changes_pending(&mut incoming);
             validate_changes(&s.working, &incoming)?;
-            let ours = extract_changes_since_usn(&s.working, s.since_usn)?;
+            let mut ours = extract_changes_since_usn(&s.working, s.since_usn)?;
+            // Rows still pending here came from this session's client (a retried
+            // applyChanges sees its own first attempt); upstream already stamped
+            // them with the session's usn, so the client takes them as synced.
+            stamp_pending(&mut ours, s.pending_usn);
             let (config, creation_stamp) = if s.client_is_newer {
                 (None, None)
             } else {
@@ -283,7 +288,15 @@ impl CollectionSyncServer {
                 )
             };
             let reply = changes_to_wire(&ours, None, config, creation_stamp)?;
+            if !s.client_is_newer {
+                clear_config_usns(&mut s.working)?;
+            }
+            let incoming_config = std::mem::take(&mut incoming.config);
             apply_changes(&mut s.working, &incoming).map_err(SyncError::from_peer_data)?;
+            if changes.config.is_some() {
+                replace_all_config(&mut s.working, &incoming_config)
+                    .map_err(SyncError::from_peer_data)?;
+            }
             if let Some(crt) = changes.creation_stamp {
                 set_creation_stamp(&s.working, crt)?;
             }
@@ -313,10 +326,11 @@ impl CollectionSyncServer {
             normalize_peer_chunk(&s.working, &mut rows)?;
             mark_chunk_pending(&mut rows);
             skip_unchanged_rows(&s.working, &mut rows)?;
-            // Server rows written locally since the last sync (stamped with the
-            // session's pending usn at start) compete with the client's by
-            // `mod`; anything older the client has already seen, so it wins.
-            apply_chunk_from_peer(&mut s.working, &rows, &[s.pending_usn])
+            // Upstream `server_apply_chunk`: every server row stamped after the
+            // client's last sync (by another device, or locally and stamped at
+            // start) is one this client never saw, so it competes by `mod`;
+            // anything older the client has already seen, so its copy wins.
+            apply_chunk_from_peer(&mut s.working, &rows, LocalPending::AfterUsn(s.since_usn))
                 .map_err(SyncError::from_peer_data)?;
             s.sanity = SanityState::Unchecked;
             Ok(())
@@ -333,7 +347,7 @@ impl CollectionSyncServer {
     ) -> SyncResult<SanityCheckResponse> {
         let session = self.session(key)?;
         let client = client.comparable();
-        let server = WireSanityCounts::from(&compute_sanity_counts(&session.working, clock)?)
+        let server = WireSanityCounts::try_from(&compute_sanity_counts(&session.working, clock)?)?
             .comparable();
         let ok = client == server;
         if ok {
@@ -387,9 +401,10 @@ impl CollectionSyncServer {
     /// Full upload: validated wholesale replacement of the collection. Upstream
     /// answers a corrupt upload with HTTP 200 and an explanation instead of `OK`.
     ///
-    /// Rows the uploader still had pending are now on the server: they are
-    /// stamped with a fresh usn once, so clients that never synced still pull
-    /// them while devices downloading afterwards are not sent them again.
+    /// The file is kept as sent, as upstream's `handle_received_upload` does:
+    /// the uploader already cleared its pending usns and moved its usn on
+    /// (`before_upload`), so a further bump here would put every later stamp
+    /// one ahead of what AnkiWeb hands the same clients.
     pub fn upload(&mut self, col: &mut Collection, sqlite_bytes: &[u8]) -> SyncResult<UploadOutcome> {
         self.abort();
         if sqlite_bytes.len() >= SYNC_DB_BYTES_MAX {
@@ -398,12 +413,6 @@ impl CollectionSyncServer {
         if replace_from_sqlite_bytes(col, sqlite_bytes).is_err() {
             return Ok(UploadOutcome::Rejected(CORRUPT_UPLOAD_MESSAGE.to_string()));
         }
-        let markers = read_markers(col)?;
-        let usn = markers
-            .usn
-            .checked_add(1)
-            .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
-        mark_synced_as_server(col, usn, markers.modified_ms)?;
         Ok(UploadOutcome::Accepted)
     }
 
@@ -411,8 +420,25 @@ impl CollectionSyncServer {
     ///
     /// Graves are omitted: a full download replaces the receiver entirely, so
     /// deletion markers carry no information for it.
-    pub fn download(&mut self, col: &Collection) -> SyncResult<Vec<u8>> {
+    ///
+    /// Upstream `server_download` bumps the server usn first, in a transaction
+    /// that also stamps `mod` with the server's clock, and both stay: `meta`
+    /// answers them and the next session stamps its rows with that usn. A server
+    /// that skipped it would stamp every later change one lower than AnkiWeb.
+    pub fn download(&mut self, col: &mut Collection, clock: &dyn Clock) -> SyncResult<Vec<u8>> {
         self.abort();
+        let markers = read_markers(col)?;
+        let next_usn = markers
+            .usn
+            .checked_add(1)
+            .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
+        let now_ms = clock
+            .now_epoch_ms()
+            .max(markers.modified_ms.saturating_add(1));
+        col.anki_connection().execute(
+            "UPDATE col SET usn = ?1, mod = ?2 WHERE id = 1",
+            (next_usn, now_ms),
+        )?;
         let bytes = export_sqlite_bytes(col)?;
         strip_graves(&bytes)
     }
@@ -563,6 +589,20 @@ fn validate_changes(working: &Collection, changes: &CollectionChanges) -> SyncRe
 
 /// Rows from a peer become pending on the server so `finish` assigns them the
 /// session's usn and other devices pick them up.
+fn stamp_pending(changes: &mut CollectionChanges, usn: i64) {
+    let stamp = |r: &mut i64| {
+        if *r == -1 {
+            *r = usn;
+        }
+    };
+    changes.notetypes.iter_mut().for_each(|r| stamp(&mut r.usn));
+    changes.templates.iter_mut().for_each(|r| stamp(&mut r.usn));
+    changes.decks.iter_mut().for_each(|r| stamp(&mut r.usn));
+    changes.deck_config.iter_mut().for_each(|r| stamp(&mut r.usn));
+    changes.config.iter_mut().for_each(|r| stamp(&mut r.usn));
+    changes.tags.iter_mut().for_each(|r| stamp(&mut r.usn));
+}
+
 fn mark_changes_pending(changes: &mut CollectionChanges) {
     changes.notetypes.iter_mut().for_each(|r| r.usn = -1);
     changes.templates.iter_mut().for_each(|r| r.usn = -1);

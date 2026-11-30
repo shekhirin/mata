@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # scripts/fuzz: continuous DST fuzzing. Runs every mata-sim scenario on fresh random seeds
 # until the time budget is spent, recording each failing seed with its replay command.
-#   scripts/fuzz --budget SECS [--jobs N] [--job-secs SECS] [--out DIR]
-#     --budget    stop starting new jobs after SECS (required)
-#     --jobs      parallel mata-sim workers (default: one per CPU)
-#     --job-secs  target wall time of one mata-sim run; seed batches adapt to it (default 60)
-#     --out       output directory (default output/sim-fuzz), cleared first
-# Writes DIR/results.jsonl (one line per mata-sim run), DIR/failures.jsonl (one line per
+#   scripts/fuzz --budget SECS [--jobs N] [--job-secs SECS] [--differential] [--out DIR]
+#     --budget        stop starting new jobs after SECS (required)
+#     --jobs          parallel workers (default: one per CPU)
+#     --job-secs      target wall time of one run; seed batches adapt to it (default 60)
+#     --differential  also run the seeded mata-fuzz differential suites (diff/sync: Mata
+#                     and upstream's sync server in lockstep) on random seeds; needs the
+#                     oracles scripts/fetch-oracles installs
+#     --out           output directory (default output/sim-fuzz), cleared first
+# Writes DIR/results.jsonl (one line per run), DIR/failures.jsonl (one line per
 # failing seed), DIR/summary.md, and DIR/logs/ for failing runs.
 # Exit status: 0 no failures; 1 failing seeds (in DIR/failures.jsonl); 2 bad usage;
-# 3 could not fuzz (build failed, no scenarios, no run finished in the budget).
+# 3 could not fuzz (build failed, no scenarios, oracles missing, no run finished in the budget).
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,10 +21,11 @@ cd "$root" || exit 3
 budget=""
 jobs=""
 job_secs=60
+differential=0
 out=output/sim-fuzz
 
 usage() {
-  sed -n '2,12p' "$0" >&2
+  sed -n '2,15p' "$0" >&2
   exit 2
 }
 
@@ -30,6 +34,7 @@ while [ $# -gt 0 ]; do
     --budget) shift; budget="${1:-}" ;;
     --jobs) shift; jobs="${1:-}" ;;
     --job-secs) shift; job_secs="${1:-}" ;;
+    --differential) differential=1 ;;
     --out) shift; out="${1:-}" ;;
     -h|--help) usage ;;
     *) echo "scripts/fuzz: unknown option: $1" >&2; usage ;;
@@ -46,15 +51,27 @@ fi
 positive "$jobs" || { echo "scripts/fuzz: --jobs requires a positive integer" >&2; exit 2; }
 [ -n "$out" ] || { echo "scripts/fuzz: --out requires a directory" >&2; exit 2; }
 
-echo "fuzz: building mata-sim ([profile.fuzz])"
+packages=(-p mata-sim)
+# The differential suites start the mata-server binary built next to mata-fuzz.
+[ "$differential" -eq 1 ] && packages+=(-p mata-fuzz -p mata-server)
+echo "fuzz: building ${packages[*]} ([profile.fuzz])"
 locked_flag=()
 [ -f Cargo.lock ] && locked_flag=(--locked)
-cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fuzz -p mata-sim || exit 3
+cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fuzz "${packages[@]}" || exit 3
 target_dir=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
 bin="$target_dir/fuzz/mata-sim"
+fuzz_bin="$target_dir/fuzz/mata-fuzz"
 
 mapfile -t scenarios < <("$bin" --list | sed -n 's/^SCENARIO //p')
 [ "${#scenarios[@]}" -gt 0 ] || { echo "scripts/fuzz: mata-sim --list reported no scenarios" >&2; exit 3; }
+# Seeded differential suites share mata-sim's seed/FAIL/RESULT protocol; their names
+# (`diff/...`) never collide with mata-sim scenarios.
+diff_suites=()
+if [ "$differential" -eq 1 ]; then
+  diff_suites=(diff/sync)
+  scenarios+=("${diff_suites[@]}")
+fi
+is_diff() { [[ "$1" == diff/* ]]; }
 
 rm -rf "$out"
 mkdir -p "$out/logs" "$out/workers"
@@ -91,9 +108,19 @@ worker() {
     # No single run may outlast the whole budget; anything longer is a hang.
     timeout_secs=$budget
     start=$(now_ms)
-    timeout "$timeout_secs" "$bin" --scenario "$name" --seeds "$seed..$(( seed + count ))" \
-      >"$run_out" 2>"$run_err"
+    if is_diff "$name"; then
+      timeout "$timeout_secs" "$fuzz_bin" --differential --suite "$name" \
+        --seeds "$seed..$(( seed + count ))" >"$run_out" 2>"$run_err"
+    else
+      timeout "$timeout_secs" "$bin" --scenario "$name" --seeds "$seed..$(( seed + count ))" \
+        >"$run_out" 2>"$run_err"
+    fi
     status=$?
+    if [ "$status" -eq 3 ] && is_diff "$name"; then
+      # mata-fuzz could not reach the oracles: no seed ran, so nothing to record.
+      cp "$run_err" "$out/workers/$idx.broken"
+      break
+    fi
     wall_ms=$(( $(now_ms) - start ))
     passed=$(sed -n 's/^RESULT passed=\([0-9]*\) .*/\1/p' "$run_out")
     failed=$(sed -n 's/^RESULT .* failed=\([0-9]*\)$/\1/p' "$run_out")
@@ -105,14 +132,16 @@ worker() {
         passed: $passed, failed: $failed}' >>"$results"
 
     if [ "$status" -ne 0 ]; then
-      local log="logs/$name-$seed.log"
+      local log="logs/${name//\//-}-$seed.log"
       { echo "## stdout"; cat "$run_out"; echo "## stderr"; cat "$run_err"; } >"$out/$log"
       if [ -n "$failed" ]; then
         local line fail_seed replay message
         while read -r line; do
           fail_seed=$(sed -n 's/^FAIL scenario=[^ ]* seed=\([0-9]*\) .*/\1/p' <<<"$line")
           replay=${line#* :: replay: }
-          message=$(grep -m1 "^$name seed $fail_seed: " "$run_err" | sed "s/^$name seed $fail_seed: //")
+          # Fixed-string match: scenario names may contain `/` (diff/sync).
+          message=$(grep -m1 -F -- "$name seed $fail_seed: " "$run_err")
+          message=${message#"$name seed $fail_seed: "}
           jq -cn --arg scenario "$name" --argjson seed "$fail_seed" --arg replay "$replay" \
             --arg message "${message:-no error line on stderr}" --arg log "$log" --arg commit "$commit" \
             '{scenario: $scenario, seed: $seed, replay: $replay, message: $message, log: $log,
@@ -125,10 +154,12 @@ worker() {
         if [ "$status" -eq 124 ]; then
           message="timed out after ${timeout_secs}s"
         else
-          message="mata-sim exited $status without a RESULT line: $(tail -1 "$run_err")"
+          message="$(is_diff "$name" && echo mata-fuzz || echo mata-sim) exited $status without a RESULT line: $(tail -1 "$run_err")"
         fi
+        local whole="mata-sim --scenario $name --seeds $seed..$(( seed + count ))"
+        is_diff "$name" && whole="mata-fuzz --differential --suite $name --seeds $seed..$(( seed + count ))"
         jq -cn --arg scenario "$name" --argjson seed "$seed" \
-          --arg replay "mata-sim --scenario $name --seeds $seed..$(( seed + count ))" \
+          --arg replay "$whole" \
           --arg message "$message" --arg log "$log" --arg commit "$commit" \
           '{scenario: $scenario, seed: $seed, replay: $replay, message: $message, log: $log,
             commit: $commit}' >>"$failures"
@@ -151,7 +182,13 @@ wait
 
 cat "$out"/workers/*.results >"$out/results.jsonl"
 cat "$out"/workers/*.failures >"$out/failures.jsonl"
+broken=$(cat "$out"/workers/*.broken 2>/dev/null)
 rm -rf "$out/workers"
+if [ -n "$broken" ]; then
+  echo "scripts/fuzz: differential suites could not run:" >&2
+  echo "$broken" | sort -u >&2
+  exit 3
+fi
 if [ ! -s "$out/results.jsonl" ]; then
   echo "scripts/fuzz: no mata-sim run completed within the budget" >&2
   exit 3

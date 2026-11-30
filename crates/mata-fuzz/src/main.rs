@@ -158,6 +158,14 @@ fn sweep_seeds(suites: &[String], seeds: std::ops::Range<u64>) -> ExitCode {
         eprintln!("mata-fuzz: --seeds needs --suite NAME");
         return ExitCode::from(2);
     }
+    // A missing or stale install, or an unbuilt mata-server, fails every seed alike;
+    // that is not a finding.
+    if let Err(err) =
+        oracle::OracleEnv::locate().and_then(|_| oracle::OracleEnv::mata_server_bin())
+    {
+        eprintln!("mata-fuzz: {err}");
+        return ExitCode::from(3);
+    }
     let (mut passed, mut failed) = (0u64, 0u64);
     for seed in seeds {
         for (name, run) in &selected {

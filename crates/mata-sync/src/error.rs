@@ -8,11 +8,8 @@ pub enum SyncError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
-    /// No host key was presented at all.
-    #[error("missing host key")]
-    Unauthorized,
-
-    /// Credentials or host key were presented but are not valid.
+    /// Credentials or host key are not valid. Upstream answers a missing host key
+    /// the same way (an empty key matches no user), never 401.
     #[error("invalid credentials")]
     Forbidden,
 
@@ -41,7 +38,6 @@ impl SyncError {
     pub fn status(&self) -> u16 {
         match self {
             Self::BadRequest(_) => 400,
-            Self::Unauthorized => 401,
             Self::Forbidden => 403,
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
