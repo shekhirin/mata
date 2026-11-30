@@ -24,8 +24,10 @@ use crate::template::renders_with_fields;
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
 
 mod card_states;
+mod conflict_resolution;
 mod decks;
 mod field_types;
+mod history_retention;
 mod links;
 mod media_index;
 mod noop_writes;
@@ -34,6 +36,8 @@ mod search_index;
 mod upstream;
 
 pub use card_states::CardFlag;
+pub use conflict_resolution::conflict_restorable;
+pub use history_retention::HistoryRetention;
 pub use decks::RemoveDecksReport;
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
@@ -1769,20 +1773,31 @@ impl Collection {
                 current.notetype_id
             )));
         }
-        // Restoring the content the note already has would only mark it for sync.
-        if current.fields == revision.fields && current.tags == revision.tags {
+        self.replace_note_content(current, &revision.fields, &revision.tags, clock)
+    }
+
+    /// Writes a note's fields and tags as one edit, so the version it replaces is recorded
+    /// once in history. `fields` must already match the notetype.
+    pub(crate) fn replace_note_content(
+        &mut self,
+        current: NoteRecord,
+        fields: &[String],
+        tags: &[String],
+        clock: &dyn Clock,
+    ) -> MataResult<NoteRecord> {
+        // Writing the content the note already has would only mark it for sync.
+        if current.fields == fields && current.tags == tags {
             return Ok(current);
         }
-        let keys = derive_note_keys(&self.anki_conn, current.notetype_id, &revision.fields)?;
+        let keys = derive_note_keys(&self.anki_conn, current.notetype_id, fields)?;
         let mod_secs = clock.now_epoch_secs();
         let tx = self.anki_conn.unchecked_transaction()?;
-        let tags = crate::tags::canonify_tags(&tx, &revision.tags, -1)?;
-        // One write, so the version it replaces is recorded once.
+        let tags = crate::tags::canonify_tags(&tx, tags, -1)?;
         tx.execute(
             "UPDATE notes SET flds = ?1, sfld = ?2, csum = ?3, tags = ?4, mod = ?5, usn = -1
              WHERE id = ?6",
             (
-                revision.fields.join(&ANKI_FIELD_SEPARATOR.to_string()),
+                fields.join(&ANKI_FIELD_SEPARATOR.to_string()),
                 &keys.sort_field,
                 keys.checksum,
                 format_anki_tags(&tags),
@@ -1797,7 +1812,7 @@ impl Collection {
             &CardGenRequest {
                 note_id: current.id,
                 notetype_id: current.notetype_id,
-                fields: &revision.fields,
+                fields,
                 has_tags: !tags.is_empty(),
                 target_deck_id: None,
                 mod_secs,

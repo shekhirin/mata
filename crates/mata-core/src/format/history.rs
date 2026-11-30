@@ -306,10 +306,15 @@ pub fn prune_note_revisions(conn: &Connection, before_mod_secs: i64) -> MataResu
         "DELETE FROM mata.note_revisions
          WHERE mod < ?1
            AND id NOT IN (
-               SELECT (SELECT r.id FROM mata.note_revisions AS r
-                       WHERE r.note_id = n.id AND r.usn != -1 AND r.deleted = 0
-                       ORDER BY r.usn DESC, r.mod DESC, r.id DESC LIMIT 1)
-               FROM main.notes AS n WHERE n.usn = -1
+               SELECT base FROM (
+                   SELECT (SELECT r.id FROM mata.note_revisions AS r
+                           WHERE r.note_id = n.id AND r.usn != -1 AND r.deleted = 0
+                           ORDER BY r.usn DESC, r.mod DESC, r.id DESC LIMIT 1) AS base
+                   FROM main.notes AS n WHERE n.usn = -1
+               )
+               -- A pending note never synced has no base; one NULL here would make
+               -- `NOT IN` NULL for every row and prune nothing.
+               WHERE base IS NOT NULL
            )",
         [before_mod_secs],
     )?)

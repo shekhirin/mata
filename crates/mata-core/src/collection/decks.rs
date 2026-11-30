@@ -41,11 +41,11 @@ pub struct RemoveDecksReport {
     pub removed_cards: usize,
 }
 
-struct DeckRow {
+pub(super) struct DeckRow {
     id: i64,
     /// Native `\x1f`-separated form.
     name: String,
-    filtered: bool,
+    pub(super) filtered: bool,
 }
 
 type RawDeckRow = (i64, String, Vec<u8>);
@@ -62,7 +62,7 @@ fn to_deck_row((id, name, kind): RawDeckRow) -> MataResult<DeckRow> {
     Ok(DeckRow { id, name, filtered })
 }
 
-fn get_deck_row(conn: &Connection, id: i64) -> MataResult<Option<DeckRow>> {
+pub(super) fn get_deck_row(conn: &Connection, id: i64) -> MataResult<Option<DeckRow>> {
     conn.query_row(
         "SELECT id, name, kind FROM decks WHERE id = ?1",
         [id],

@@ -11,9 +11,9 @@ use super::{Collection, set_config_json};
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
 
-const QUEUE_USER_BURIED: i64 = -3;
-const QUEUE_SCHED_BURIED: i64 = -2;
-const QUEUE_SUSPENDED: i64 = -1;
+pub(super) const QUEUE_USER_BURIED: i64 = -3;
+pub(super) const QUEUE_SCHED_BURIED: i64 = -2;
+pub(super) const QUEUE_SUSPENDED: i64 = -1;
 const QUEUE_NEW: i64 = 0;
 const QUEUE_LEARNING: i64 = 1;
 const QUEUE_REVIEW: i64 = 2;
