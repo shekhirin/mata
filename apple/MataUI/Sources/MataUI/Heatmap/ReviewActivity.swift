@@ -49,8 +49,9 @@ public struct StudyCalendar: Sendable {
 public enum DayMark: Sendable, Equatable {
     /// A single answer while cards were left: the streak kept, nothing more.
     case oneCard
-    /// Answers, but cards were still left at the end of the day.
-    case unfinished
+    /// Answers, but cards were still left at the end of the day. `completion` is the
+    /// share of the day's work done, answers over answers plus cards left, in (0, 1).
+    case unfinished(completion: Double)
 }
 
 /// Answers per study day, oldest first, for a review heatmap; the last entry is the study
@@ -111,7 +112,7 @@ public struct ReviewActivity: Codable, Sendable, Equatable {
         let index = dailyReviews.count - 1 - daysAgo
         let reviews = dailyReviews[index]
         guard reviews > 0, let left = dailyCardsLeft[index], left > 0 else { return nil }
-        return reviews == 1 ? .oneCard : .unfinished
+        return reviews == 1 ? .oneCard : .unfinished(completion: Double(reviews) / Double(reviews + left))
     }
 
     public var today: Int { dailyReviews.last ?? 0 }

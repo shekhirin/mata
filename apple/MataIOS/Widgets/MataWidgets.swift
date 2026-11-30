@@ -153,7 +153,7 @@ extension WidgetSnapshot {
         let counts = (0..<days).map { day in
             day % 9 == 4 || day % 13 == 7 ? 0 : day % 17 == 3 ? 1 : (day * 37 + day / 7 * 11) % 60
         }
-        let left = (0..<days).map { day -> Int? in day % 5 == 1 || day % 17 == 3 ? 12 : 0 }
+        let left = (0..<days).map { day -> Int? in day % 5 == 1 || day % 17 == 3 ? (day * 13) % 60 + 1 : 0 }
         return WidgetSnapshot(
             activity: try ReviewActivity(
                 todayStart: now, rolloverHour: 4, dailyReviews: counts, dailyCardsLeft: left, streakBeforeToday: 0

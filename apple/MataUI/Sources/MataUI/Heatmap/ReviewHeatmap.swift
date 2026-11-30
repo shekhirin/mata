@@ -2,7 +2,8 @@ import SwiftUI
 
 /// GitHub-style contribution grid of answers per study day: one column per week (the
 /// current week rightmost), one row per weekday starting at the calendar's first weekday.
-/// A past day that left cards gets a border: red after a single answer, orange otherwise.
+/// A past day that left cards is painted by how far it got: red after a single answer,
+/// otherwise from orange (little done) through yellow toward green (nearly done).
 /// Fits as many whole weeks of square cells as the proposed size allows.
 public struct ReviewHeatmap: View {
     public var activity: ReviewActivity
@@ -41,18 +42,8 @@ public struct ReviewHeatmap: View {
                     )
                     context.fill(
                         Path(roundedRect: rect, cornerRadius: cell * 0.22),
-                        with: .color(Self.color(level: levels.level(count)))
+                        with: .color(Self.color(level: levels.level(count), mark: activity.mark(daysAgo: ago)))
                     )
-                    if let mark = activity.mark(daysAgo: ago) {
-                        // Inside the cell, so marks never bleed into the spacing.
-                        let width = max(1, cell * 0.14)
-                        let inset = rect.insetBy(dx: width / 2, dy: width / 2)
-                        context.stroke(
-                            Path(roundedRect: inset, cornerRadius: max(0, cell * 0.22 - width / 2)),
-                            with: .color(Self.color(mark: mark)),
-                            lineWidth: width
-                        )
-                    }
                 }
             }
         }
@@ -60,21 +51,43 @@ public struct ReviewHeatmap: View {
         .accessibilityLabel(Text("Reviews: \(activity.today) today, \(activity.currentStreak)-day streak"))
     }
 
-    /// One green at rising opacity, so the system's tinted and monochrome widget modes
-    /// keep the intensity ramp.
-    private static func color(level: Int) -> Color {
+    /// One hue at rising opacity, so the system's tinted and monochrome widget modes keep
+    /// the intensity ramp: green for finished (or unknown) days, orange blending to green
+    /// with the share done, and solid red for a single answer.
+    private static func color(level: Int, mark: DayMark?) -> Color {
         let opacity: [Double] = [0, 0.3, 0.5, 0.75, 1]
-        return level == 0 ? Color.primary.opacity(0.08) : green.opacity(opacity[level])
-    }
-
-    private static let green = Color(red: 0.16, green: 0.73, blue: 0.33)
-
-    private static func color(mark: DayMark) -> Color {
+        guard level > 0 else { return Color.primary.opacity(0.08) }
         switch mark {
-        case .oneCard: .red
-        case .unfinished: .orange
+        case .oneCard?:
+            return red
+        case .unfinished(let completion)?:
+            return orange.blended(toward: green, by: completion).color.opacity(opacity[level])
+        case nil:
+            return green.color.opacity(opacity[level])
         }
     }
+
+    private static let green = HSB(hue: 0.385, saturation: 0.78, brightness: 0.73)
+    private static let orange = HSB(hue: 0.09, saturation: 1, brightness: 1)
+    private static let red = Color(red: 0.93, green: 0.2, blue: 0.2)
+}
+
+/// Blended by hue so the way from orange to green runs through yellow; blending sRGB
+/// channels muddies the middle into olive. (SwiftUI's `Color.mix` needs iOS 18.)
+struct HSB: Equatable {
+    var hue: Double
+    var saturation: Double
+    var brightness: Double
+
+    func blended(toward other: HSB, by fraction: Double) -> HSB {
+        HSB(
+            hue: hue + (other.hue - hue) * fraction,
+            saturation: saturation + (other.saturation - saturation) * fraction,
+            brightness: brightness + (other.brightness - brightness) * fraction
+        )
+    }
+
+    var color: Color { Color(hue: hue, saturation: saturation, brightness: brightness) }
 }
 
 /// Grid geometry: which day each cell shows.

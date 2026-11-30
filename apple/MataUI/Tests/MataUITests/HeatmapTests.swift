@@ -44,7 +44,7 @@ private func london() throws -> Calendar {
     @Test func pastDaysThatLeftCardsAreMarked() throws {
         // Oldest first; today (last) is in progress and never marked.
         let days = try activity([1, 1, 5, 5, 0, 3, 1], cardsLeft: [4, 0, 9, nil, 7, 0, 30])
-        #expect((0..<7).map { days.mark(daysAgo: $0) } == [nil, nil, nil, nil, .unfinished, nil, .oneCard])
+        #expect((0..<7).map { days.mark(daysAgo: $0) } == [nil, nil, nil, nil, .unfinished(completion: 5.0 / 14), nil, .oneCard])
         #expect(days.mark(daysAgo: 7) == nil)
         #expect(throws: ReviewActivity.Failure.misalignedCardsLeft(reviews: 2, cardsLeft: 1)) {
             try activity([1, 2], cardsLeft: [0])
@@ -57,7 +57,7 @@ private func london() throws -> Calendar {
         let snapshot = try activity([1, 2, 3], cardsLeft: [5, 0, 2], todayStart: todayStart)
         let later = try snapshot.asOf(todayStart + 86_400 + 60, in: calendar)
         #expect(later.dailyCardsLeft == [0, 2, nil])
-        #expect(later.mark(daysAgo: 1) == .unfinished)
+        #expect(later.mark(daysAgo: 1) == .unfinished(completion: 0.6))
     }
 
     @Test func snapshotsFromBeforeCardsLeftDecodeAsUnknown() throws {
