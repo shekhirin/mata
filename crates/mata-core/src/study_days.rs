@@ -97,6 +97,28 @@ impl StudyDays {
     }
 }
 
+/// Whether a sync server keeps study days, as its last answer showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerSupport {
+    Supported,
+    /// AnkiWeb and upstream's sync server: devices have nowhere to share study days, so
+    /// they record none.
+    Unsupported,
+}
+
+/// The sync server this device's study days belong to. Devices record only while it is
+/// `Supported`: a day recorded with no server to share it would show a count only this
+/// device saw, as if it were every device's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyDaysServer {
+    /// The sync base URL that answered, after any redirect.
+    pub endpoint: String,
+    pub support: ServerSupport,
+    /// Why the last exchange with a supporting server failed; `None` after one succeeds.
+    pub last_error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +164,38 @@ mod tests {
                 records: vec![record(7, 0, 300), record(10, 5, 1_500)],
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn days_belong_to_one_server() -> MataResult<()> {
+        let store = SidecarStore::open_in_memory()?;
+        let server = |endpoint: &str, support| StudyDaysServer {
+            endpoint: endpoint.to_string(),
+            support,
+            last_error: None,
+        };
+        assert!(!store.records_study_days()?);
+        store.set_study_days_server(&server("http://a/", ServerSupport::Supported))?;
+        assert!(store.records_study_days()?);
+        store.merge_study_days(&StudyDays::observed(record(10, 3, 1))?)?;
+        // The same server again, or a failed exchange with it, keeps its days.
+        store.set_study_days_server(&StudyDaysServer {
+            last_error: Some("offline".to_string()),
+            ..server("http://a/", ServerSupport::Supported)
+        })?;
+        assert!(store.study_days()?.is_some());
+        // Another server's days are not these.
+        store.set_study_days_server(&server("http://b/", ServerSupport::Supported))?;
+        assert_eq!(store.study_days()?, None);
+        store.merge_study_days(&StudyDays::observed(record(11, 0, 2))?)?;
+        store.set_study_days_server(&server("http://b/", ServerSupport::Unsupported))?;
+        assert_eq!(store.study_days()?, None);
+        assert!(!store.records_study_days()?);
+        store.set_study_days_server(&server("http://b/", ServerSupport::Supported))?;
+        store.merge_study_days(&StudyDays::observed(record(12, 0, 3))?)?;
+        store.forget_study_days()?;
+        assert_eq!((store.study_days()?, store.study_days_server()?), (None, None));
         Ok(())
     }
 

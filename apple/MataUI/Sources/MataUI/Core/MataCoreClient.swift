@@ -64,4 +64,8 @@ public protocol MataCoreClient: Sendable {
     // Sync (`mata-sync` client). The stream finishes after `.finished` or throws.
     func sync() -> AsyncThrowingStream<SyncProgress, Error>
     func fullSync(_ direction: FullSyncDirection) -> AsyncThrowingStream<SyncProgress, Error>
+    /// What the sync server offers beyond Anki's protocol, as the last sync found.
+    func serverFeatures() async throws -> ServerFeatures
+    /// On logout: drops the account's study days and stops recording them.
+    func forgetStudyDays() async throws
 }

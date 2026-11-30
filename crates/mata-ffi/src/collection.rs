@@ -643,6 +643,24 @@ impl MataCollection {
 
     // ---- sync --------------------------------------------------------------------------
 
+    /// What the sync server offers beyond Anki's protocol, as the last sync found.
+    pub async fn server_features(&self) -> FfiResult<sync::ServerFeatures> {
+        self.worker.call(|state| sync::server_features(state)).await
+    }
+
+    /// Per study day, the fewest cards left; `None` while this device records none.
+    pub async fn study_days(&self) -> FfiResult<Option<sync::StudyDaysInfo>> {
+        self.worker.call(|state| sync::study_days(state)).await
+    }
+
+    /// Call on logout: drops the study days held for the account and stops recording
+    /// them until a sync reaches a Mata server again.
+    pub async fn forget_study_days(&self) -> FfiResult<()> {
+        self.worker
+            .call(|state| Ok(state.col.sidecar().forget_study_days()?))
+            .await
+    }
+
     /// Incremental Anki Sync v11, then media if `settings.sync_media`. When the server
     /// demands a full sync the result says so and nothing changes locally: ask the user,
     /// then call [`Self::full_sync`]. Other collection calls wait while a sync runs; on any

@@ -34,6 +34,8 @@ final class AppModel {
     /// Bumped after imports, sync and edits so deck lists reload.
     private(set) var collectionVersion = 0
     private(set) var sync: SyncCoordinator?
+    /// What the sync server offers beyond Anki's protocol; `nil` until read.
+    private(set) var serverFeatures: MataUI.ServerFeatures?
     /// Per-card-type rendering choices; set once the collection is open.
     private(set) var rendering: RenderingSettings?
 
@@ -84,6 +86,7 @@ final class AppModel {
             }
             sync = SyncCoordinator(client: client, background: .application) { [weak self] in
                 await self?.adoptMovedSyncEndpoint()
+                await self?.refreshServerFeatures()
                 // A sync can bring notetypes another device chose a rendering for.
                 await self?.rendering?.load()
                 self?.collectionChanged()
@@ -225,6 +228,12 @@ final class AppModel {
         Task { await sync.sync(.automatic) }
     }
 
+    func refreshServerFeatures() async {
+        guard let client else { return }
+        // Unreadable features show as not checked; the next sync rewrites them.
+        serverFeatures = try? await client.serverFeatures()
+    }
+
     // MARK: Sync account
 
     /// Signs in with the shared account once its host key is here. iCloud Keychain and
@@ -264,8 +273,14 @@ final class AppModel {
         if let previous = syncAccount, previous.username != username {
             try? keychain.delete(account: previous.username)
         }
-        try keychain.write(key, account: username)
         let account = SyncAccount(endpoint: endpoint, username: username)
+        if syncAccount != account {
+            // Days recorded for another account are not this one's; the core tells servers
+            // apart by URL but not accounts on one server.
+            try await client.forgetStudyDays()
+            await refreshServerFeatures()
+        }
+        try keychain.write(key, account: username)
         try shared.setSyncAccount(.signedIn(account))
         syncAccount = account
         accountProblem = nil
@@ -294,7 +309,12 @@ final class AppModel {
         try? shared.setSyncAccount(.signedOut)
         syncAccount = nil
         isLoggedIn = false
+        serverFeatures = nil
         // The client keeps the key in memory until relaunch; reopening is not worth it
         // because sync is only reachable from the UI while logged in.
+        Task {
+            // On failure the days stay until the next login to another account drops them.
+            try? await client?.forgetStudyDays()
+        }
     }
 }

@@ -15,8 +15,9 @@ use crate::collection::MataCollection;
 use crate::error::MataFfiError;
 use crate::scheduling::{QueueCounts, QueueKind, QueuedCard, Rating, StudyScope};
 use crate::sync::{
-    CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
-    SyncHttpTransport, SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
+    CollectionSyncOutcome, FeatureSupport, FullSyncDirection, HttpHeader, HttpResponse,
+    ServerFeatures, StudyDaysInfo, StudyDaysSync, SyncCancellation, SyncHttpTransport,
+    SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
 };
 use crate::types::{CardFlag, CardKind, CardQueue, NewNoteInput};
 
@@ -1419,6 +1420,99 @@ async fn templates_render_special_fields() -> Result<(), MataFfiError> {
         rendered.answer_html,
         "n5 noun|Mining|日本語::Mining|Mining|Recognition|flag0"
     );
+    Ok(())
+}
+
+// ---- study days ------------------------------------------------------------------------
+
+/// Upstream's servers route only `/sync` and `/msync`.
+struct AnkiOnlyHttp(MemoryHttp);
+
+impl SyncHttpTransport for AnkiOnlyHttp {
+    fn post(&self, url: String, headers: Vec<HttpHeader>, body: Vec<u8>) -> Result<HttpResponse, MataFfiError> {
+        if url.contains("/mata/") {
+            return Ok(HttpResponse { status: 404, headers: Vec::new(), body: b"Not Found".to_vec() });
+        }
+        self.0.post(url, headers, body)
+    }
+}
+
+async fn logged_in(http: &Arc<dyn SyncHttpTransport>) -> Result<SyncSettings, MataFfiError> {
+    let host_key = crate::sync_login(ENDPOINT.into(), "alice".into(), "secret".into(), Some(http.clone())).await?;
+    Ok(SyncSettings { endpoint: ENDPOINT.to_string(), host_key, sync_media: false })
+}
+
+/// Two devices with three due reviews: both record only after a sync shows the server
+/// shares study days, and each then holds the fewest left either saw.
+#[tokio::test]
+async fn study_days_record_and_meet_through_a_mata_server() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("study-days");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let a = open_at(dir.path("a"), &clock)?;
+    clock.advance_ms(1_000);
+    let b = open_at(dir.path("b"), &clock)?;
+    let http: Arc<dyn SyncHttpTransport> = Arc::new(MemoryHttp::new(&clock)?);
+    let settings = logged_in(&http).await?;
+    without_repeat_spacing(&a).await?;
+    let basic_id = notetype_id(&a, "Basic").await?;
+    let a_session = a.review_session(1).await?;
+    for i in 0..3 {
+        let id = a.add_note(basic(1, basic_id, &format!("q{i}"), "a")).await?.card_ids[0];
+        a_session.answer(id, Rating::Easy, 1_000).await?;
+    }
+    clock.advance_ms(3 * 365 * DAY_MS);
+    a.prepare_scheduler(None).await?;
+    let collection = a.study_session(StudyScope::Collection).await?;
+    assert_eq!(collection.counts().await?.review_count, 3);
+    assert_eq!(a.study_days().await?, None, "no server known to share them yet");
+    assert_eq!(a.server_features().await?.study_days, FeatureSupport::Unknown);
+
+    a.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    let up = a.full_sync(settings.clone(), FullSyncDirection::Upload, Some(http.clone()), None, None).await?;
+    assert_eq!(up.study_days, StudyDaysSync::Exchanged);
+    assert_eq!(a.server_features().await?, ServerFeatures { study_days: FeatureSupport::Supported, study_days_error: None });
+    b.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    b.full_sync(settings.clone(), FullSyncDirection::Download, Some(http.clone()), None, None).await?;
+    b.prepare_scheduler(None).await?;
+
+    // a sees all three left; b studies one away (an answer re-ranks every review, so the
+    // others may leave the queue with it).
+    assert_eq!(collection.counts().await?.review_count, 3);
+    let b_session = b.study_session(StudyScope::Collection).await?;
+    let card = b_session.queue(1).await?[0].card_id;
+    b_session.answer(card, Rating::Good, 1_000).await?;
+    let b_left = b_session.counts().await?.review_count;
+    assert!(b_left < 3);
+    let left = |days: Option<StudyDaysInfo>| days.map(|d| d.records.iter().map(|r| r.cards_left).collect::<Vec<_>>());
+    assert_eq!(left(a.study_days().await?), Some(vec![3]));
+    assert_eq!(left(b.study_days().await?), Some(vec![b_left]));
+    let b_sync = b.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    assert_eq!(b_sync.study_days, StudyDaysSync::Exchanged);
+    a.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    assert_eq!(a.study_days().await?, b.study_days().await?);
+    assert_eq!(left(a.study_days().await?), Some(vec![b_left]));
+
+    a.forget_study_days().await?;
+    assert_eq!((a.study_days().await?, a.server_features().await?.study_days), (None, FeatureSupport::Unknown));
+    Ok(())
+}
+
+#[tokio::test]
+async fn anki_servers_turn_study_days_off() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("study-days-anki");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let col = open_at(dir.path("a"), &clock)?;
+    clock.advance_ms(1_000);
+    let http: Arc<dyn SyncHttpTransport> = Arc::new(AnkiOnlyHttp(MemoryHttp::new(&clock)?));
+    let settings = logged_in(&http).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    col.add_note(basic(1, basic_id, "海", "sea")).await?;
+    col.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    let up = col.full_sync(settings.clone(), FullSyncDirection::Upload, Some(http.clone()), None, None).await?;
+    assert_eq!(up.study_days, StudyDaysSync::Unsupported);
+    assert_eq!(col.server_features().await?.study_days, FeatureSupport::Unsupported);
+    col.study_session(StudyScope::Collection).await?.counts().await?;
+    assert_eq!(col.study_days().await?, None);
     Ok(())
 }
 

@@ -413,6 +413,20 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     // MARK: Sync
 
+    public func serverFeatures() async throws -> MataUI.ServerFeatures {
+        let features = try await mapped { try await collection.serverFeatures() }
+        let studyDays: MataUI.FeatureSupport = switch features.studyDays {
+        case .unknown: .unknown
+        case .supported: .supported
+        case .unsupported: .unsupported
+        }
+        return MataUI.ServerFeatures(studyDays: studyDays, studyDaysError: features.studyDaysError)
+    }
+
+    public func forgetStudyDays() async throws {
+        try await mapped { try await collection.forgetStudyDays() }
+    }
+
     public nonisolated func sync() -> AsyncThrowingStream<MataUI.SyncProgress, Error> {
         stream { client, settings, listener, cancel in
             try await client.collection.sync(

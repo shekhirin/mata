@@ -57,6 +57,14 @@ struct SyncSettingsView: View {
                     Text("When Mata opens or quits, and after studying.")
                 }
                 Button("Log Out") { model.logOut() }
+                Section {
+                    ServerFeaturesList(features: model.serverFeatures)
+                } header: {
+                    Text("Server Features")
+                } footer: {
+                    Text("Every Anki sync server syncs your collection and media. Features marked red need a Mata sync server.")
+                }
+                .task { await model.refreshServerFeatures() }
             } else {
                 if let account = model.syncAccount {
                     Text("Signed in as \(account.username) on another device; waiting for iCloud Keychain to bring the key, or log in again.")

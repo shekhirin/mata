@@ -1016,7 +1016,43 @@ pub(crate) fn build_queue(
         ))
     })?;
     state.col.unbury_if_day_rolled_over(today, state.clock.as_ref())?;
-    queue_at(state, scope, now_ms, timing)
+    let queue = queue_at(state, scope, now_ms, timing)?;
+    if scope == StudyScope::Collection && queue.reviews_ranked {
+        record_study_day(state, now_ms, &queue.cards)?;
+    }
+    Ok(queue.cards)
+}
+
+/// A queue build, and whether RWKV-Instant ranked its reviews.
+struct Queue {
+    cards: Vec<QueuedCard>,
+    /// `false` while the model replays history and reviews come in calendar order.
+    reviews_ranked: bool,
+}
+
+/// Keeps the fewest cards this study day's collection study has shown, when the sync
+/// server shares them. Only queues the model ranked count: the calendar order shown while
+/// it catches up holds other cards, possibly fewer, and the fewest would stick for the day.
+fn record_study_day(state: &State, now_ms: i64, queue: &[QueuedCard]) -> FfiResult<()> {
+    let sidecar = state.col.sidecar();
+    if !sidecar.records_study_days()? {
+        return Ok(());
+    }
+    // The day is named by the local date it starts on: until the rollover hour, local
+    // time still belongs to the previous date's study day.
+    let local_secs = now_ms.div_euclid(1000) + i64::from(state.utc_offset_secs);
+    let since_rollover = local_secs - i64::from(rollover_hour(&state.col)?) * 3600;
+    let day = i32::try_from(since_rollover.div_euclid(86_400))
+        .map_err(|_| MataFfiError::invalid(format!("study day at {local_secs}s local is out of range")))?;
+    // New cards are optional, so they never count against a day.
+    let left = queue.iter().filter(|q| q.kind != QueueKind::New).count();
+    let record = mata_core::StudyDayRecord {
+        day: mata_core::StudyDay(day),
+        cards_left: u32::try_from(left).map_err(|_| MataFfiError::invalid(format!("{left} queued cards exceed u32")))?,
+        observed_at_ms: now_ms,
+    };
+    sidecar.merge_study_days(&mata_core::StudyDays::observed(record)?)?;
+    Ok(())
 }
 
 /// What `scope` will hold when the next study day starts, if nothing is studied before
@@ -1034,7 +1070,7 @@ pub(crate) fn forecast_next_day(
     let cached = state.instant_ranking.take();
     let queue = queue_at(state, scope, at_ms, next);
     state.instant_ranking = cached;
-    QueueCounts::of(&queue?)
+    QueueCounts::of(&queue?.cards)
 }
 
 /// Upstream's "Allow same day review for (re)learning steps" (on by default). Off, a review
@@ -1139,7 +1175,7 @@ fn queue_at(
     scope: StudyScope,
     now_ms: i64,
     timing: SchedTiming,
-) -> FfiResult<Vec<QueuedCard>> {
+) -> FfiResult<Queue> {
     let learn_ahead = config_i64(&state.col, "collapseTime", DEFAULT_LEARN_AHEAD_SECS)?;
     let tree = DeckTree::new(&state.col, scope)?;
     let mut configs = DeckConfigs::default();
@@ -1336,7 +1372,7 @@ fn queue_at(
         }
         out.extend(ahead.iter().map(learning));
     }
-    Ok(out)
+    Ok(Queue { cards: out, reviews_ranked: model_ready })
 }
 
 pub(crate) fn model_info(state: &State) -> ModelInfo {

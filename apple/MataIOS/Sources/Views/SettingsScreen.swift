@@ -38,6 +38,17 @@ struct SettingsScreen: View {
                 SyncAccountView()
             }
 
+            if app.isLoggedIn {
+                Section {
+                    ServerFeaturesList(features: app.serverFeatures)
+                } header: {
+                    Text("Server Features")
+                } footer: {
+                    Text("Every Anki sync server syncs your collection and media. Features marked red need a Mata sync server.")
+                }
+                .task { await app.refreshServerFeatures() }
+            }
+
             if let client = app.client, let rendering = app.rendering {
                 Section {
                     VocabDisplaySettings(options: $vocabDisplay)

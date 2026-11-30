@@ -13,12 +13,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mata_core::{MataError, MediaStamp};
+use mata_core::{MataError, MediaStamp, ServerSupport, StudyDaysServer};
 use mata_sync::client::{ClientError, ClientMediaState, ClientVersion, ScannedMedia};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::{
-    SYNC_DB_BYTES_MAX, SyncClient, SyncEndpoint, SyncOutcome, SyncRequest, SyncResponse,
-    SyncTransport, TransportError,
+    SYNC_DB_BYTES_MAX, StudyDaysOutcome, SyncClient, SyncEndpoint, SyncOutcome, SyncRequest,
+    SyncResponse, SyncTransport, TransportError,
 };
 
 use crate::error::{FfiResult, MataFfiError};
@@ -134,10 +134,67 @@ pub enum CollectionSyncOutcome {
 pub struct SyncReport {
     pub collection: CollectionSyncOutcome,
     pub media_synced: bool,
+    /// The exchange of study days (cards left per day) that follows the collection.
+    pub study_days: StudyDaysSync,
     /// The server moved this account to another sync host (AnkiWeb answers `meta` with 308
     /// Permanent Redirect). Persist it as the endpoint, together with the host key, and use
     /// it for every later sync, including the full sync a `FullSyncRequired` asks for.
     pub new_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum StudyDaysSync {
+    /// The collection still needs a full sync, which comes first.
+    NotAttempted,
+    Exchanged,
+    /// Not a Mata sync server: this device stops recording study days.
+    Unsupported,
+    /// The collection synced but the study days did not; the next sync retries. Not an
+    /// error of the whole sync, whose collection changes are already committed on both
+    /// sides.
+    Failed { message: String },
+}
+
+/// What the sync server offers beyond Anki's protocol, as its last answers showed.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ServerFeatures {
+    pub study_days: FeatureSupport,
+    /// Why the last study-days exchange failed, while the next sync has yet to retry it.
+    pub study_days_error: Option<String>,
+}
+
+/// The study days this device holds (`mata_core::study_days`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StudyDaysInfo {
+    /// First tracked day, as days since 1970-01-01 of its local date.
+    pub since: i32,
+    pub records: Vec<StudyDayInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct StudyDayInfo {
+    pub day: i32,
+    /// Fewest reviews and learning cards any device saw left that day.
+    pub cards_left: u32,
+}
+
+pub(crate) fn study_days(state: &State) -> FfiResult<Option<StudyDaysInfo>> {
+    Ok(state.col.sidecar().study_days()?.map(|days| StudyDaysInfo {
+        since: days.since.0,
+        records: days
+            .records
+            .iter()
+            .map(|r| StudyDayInfo { day: r.day.0, cards_left: r.cards_left })
+            .collect(),
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FeatureSupport {
+    /// No sync has reached the server since login.
+    Unknown,
+    Supported,
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -623,6 +680,51 @@ pub(crate) fn sync_media_detached(
     Ok(())
 }
 
+/// Shares study days once the collection is in sync. Only a 404 says the server lacks
+/// them; any other failure leaves the device recording, to retry on the next sync.
+fn exchange_study_days(
+    state: &State,
+    client: &SyncClient,
+    t: &mut Transport<'_>,
+    cancel: Option<&SyncCancellation>,
+) -> FfiResult<StudyDaysSync> {
+    let sidecar = state.col.sidecar();
+    let (support, result) = match client.sync_study_days(t, &state.col) {
+        Ok(StudyDaysOutcome::Exchanged { .. }) => (ServerSupport::Supported, StudyDaysSync::Exchanged),
+        Ok(StudyDaysOutcome::Unsupported) => (ServerSupport::Unsupported, StudyDaysSync::Unsupported),
+        Err(err) => {
+            let message = map_client_error(err, cancel, t.failure.take()).to_string();
+            let Some(held) = sidecar.study_days_server()? else {
+                // Nothing known about this server yet: the next sync asks again.
+                return Ok(StudyDaysSync::Failed { message });
+            };
+            sidecar.set_study_days_server(&StudyDaysServer {
+                last_error: Some(message.clone()),
+                ..held
+            })?;
+            return Ok(StudyDaysSync::Failed { message });
+        }
+    };
+    sidecar.set_study_days_server(&StudyDaysServer {
+        endpoint: t.base.clone(),
+        support,
+        last_error: None,
+    })?;
+    Ok(result)
+}
+
+pub(crate) fn server_features(state: &State) -> FfiResult<ServerFeatures> {
+    let server = state.col.sidecar().study_days_server()?;
+    Ok(ServerFeatures {
+        study_days: match server.as_ref().map(|s| s.support) {
+            None => FeatureSupport::Unknown,
+            Some(ServerSupport::Supported) => FeatureSupport::Supported,
+            Some(ServerSupport::Unsupported) => FeatureSupport::Unsupported,
+        },
+        study_days_error: server.and_then(|s| s.last_error),
+    })
+}
+
 pub(crate) fn sync(
     state: &mut State,
     settings: &SyncSettings,
@@ -659,6 +761,7 @@ pub(crate) fn sync(
                         download_ok: !server_empty,
                     },
                     media_synced: false,
+                    study_days: StudyDaysSync::NotAttempted,
                     new_endpoint: t.new_endpoint(),
                 },
                 media: None,
@@ -666,6 +769,7 @@ pub(crate) fn sync(
         }
         Err(err) => return Err(map_client_error(err, cancel, t.failure.take())),
     };
+    let study_days = exchange_study_days(state, &client, &mut t, cancel)?;
     let media = media_plan(state, settings, &t)?;
     if media.is_none() {
         t.report(SyncStage::Finished);
@@ -674,6 +778,7 @@ pub(crate) fn sync(
         report: SyncReport {
             collection,
             media_synced: false,
+            study_days,
             new_endpoint: t.new_endpoint(),
         },
         media,
@@ -698,6 +803,7 @@ pub(crate) fn full_sync(
     };
     result.map_err(|err| map_client_error(err, cancel, t.failure.take()))?;
     after_collection_change(state)?;
+    let study_days = exchange_study_days(state, &client, &mut t, cancel)?;
     let media = media_plan(state, settings, &t)?;
     if media.is_none() {
         t.report(SyncStage::Finished);
@@ -706,6 +812,7 @@ pub(crate) fn full_sync(
         report: SyncReport {
             collection: CollectionSyncOutcome::FullSynced { direction },
             media_synced: false,
+            study_days,
             new_endpoint: t.new_endpoint(),
         },
         media,

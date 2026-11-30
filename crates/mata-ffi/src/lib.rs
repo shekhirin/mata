@@ -26,8 +26,9 @@ pub use scheduling::{
     SchedulerPrepareListener, StudyScope,
 };
 pub use sync::{
-    CollectionSyncOutcome, FullSyncDirection, HttpHeader, HttpResponse, SyncCancellation,
-    SyncHttpTransport, SyncProgress, SyncProgressListener, SyncReport, SyncSettings, SyncStage,
+    CollectionSyncOutcome, FeatureSupport, FullSyncDirection, HttpHeader, HttpResponse,
+    ServerFeatures, StudyDayInfo, StudyDaysInfo, StudyDaysSync, SyncCancellation, SyncHttpTransport, SyncProgress,
+    SyncProgressListener, SyncReport, SyncSettings, SyncStage,
 };
 pub use types::{
     CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, FieldValue,

@@ -66,6 +66,8 @@ final class AppModel {
     // Services.
     private(set) var ankiConnectStatus: AnkiConnectStatus = .disabled
     private(set) var syncPhase: SyncPhase = .idle
+    /// What the sync server offers beyond Anki's protocol; `nil` until read.
+    private(set) var serverFeatures: MataUI.ServerFeatures?
     private(set) var isLoggedIn = false
     /// The shared sync account, also when its host key has not reached this Mac yet.
     private(set) var syncAccount: SyncAccount?
@@ -333,8 +335,14 @@ final class AppModel {
         if let previous = syncAccount, previous.username != username {
             try? keychain.delete(account: previous.username)
         }
-        try keychain.write(key, account: username)
         let account = SyncAccount(endpoint: url, username: username)
+        if syncAccount != account {
+            // Days recorded for another account are not this one's; the core tells servers
+            // apart by URL but not accounts on one server.
+            try await client.forgetStudyDays()
+            await refreshServerFeatures()
+        }
+        try keychain.write(key, account: username)
         try shared.setSyncAccount(.signedIn(account))
         syncAccount = account
         accountProblem = nil
@@ -356,6 +364,17 @@ final class AppModel {
         try? shared?.setSyncAccount(.signedOut)
         syncAccount = nil
         isLoggedIn = false
+        serverFeatures = nil
+        Task {
+            // On failure the days stay until the next login to another account drops them.
+            try? await client?.forgetStudyDays()
+        }
+    }
+
+    func refreshServerFeatures() async {
+        guard let client else { return }
+        // Unreadable features show as not checked; the next sync rewrites them.
+        serverFeatures = try? await client.serverFeatures()
     }
 
     func sync(_ trigger: SyncTrigger = .user) async {
@@ -396,6 +415,7 @@ final class AppModel {
             syncPhase = .failed(Self.describe(error))
         }
         await adoptMovedSyncEndpoint()
+        await refreshServerFeatures()
         // A sync can bring notetypes another device chose a rendering for.
         await rendering?.load()
         await refresh()

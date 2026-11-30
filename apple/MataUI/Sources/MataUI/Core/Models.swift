@@ -463,6 +463,27 @@ public enum FullSyncDirection: Sendable, Hashable {
     case download
 }
 
+/// Whether the sync server has something beyond Anki's protocol, as the last sync found.
+public enum FeatureSupport: Sendable, Hashable {
+    /// No sync has reached the server since login.
+    case unknown
+    case supported
+    case unsupported
+}
+
+/// What the sync server offers beyond Anki's own protocol, which every server speaks.
+public struct ServerFeatures: Sendable, Hashable {
+    /// Sharing each day's cards left between devices (Mata sync server only).
+    public var studyDays: FeatureSupport
+    /// Why the last exchange of study days failed; the next sync retries.
+    public var studyDaysError: String?
+
+    public init(studyDays: FeatureSupport, studyDaysError: String? = nil) {
+        self.studyDays = studyDays
+        self.studyDaysError = studyDaysError
+    }
+}
+
 /// Who started a sync. Automatic syncs (on open, on close, after study, as in Anki) must
 /// not take over the screen or the system's progress UI the way a tapped Sync may.
 public enum SyncTrigger: Sendable, Hashable {

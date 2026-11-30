@@ -22,6 +22,9 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
         return play(fullSyncScript, error: nil)
     }
 
+    func serverFeatures() async throws -> ServerFeatures { ServerFeatures(studyDays: .unknown) }
+    func forgetStudyDays() async throws {}
+
     private func play(_ steps: [SyncProgress], error: MataCoreError?) -> AsyncThrowingStream<SyncProgress, Error> {
         AsyncThrowingStream { continuation in
             for step in steps { continuation.yield(step) }

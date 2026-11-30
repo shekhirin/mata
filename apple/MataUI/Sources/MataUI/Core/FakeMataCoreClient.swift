@@ -287,6 +287,9 @@ public actor FakeMataCoreClient: MataCoreClient {
         sync()
     }
 
+    public func serverFeatures() async throws -> ServerFeatures { ServerFeatures(studyDays: .supported) }
+    public func forgetStudyDays() async throws {}
+
     private var allCards: [StudyCard] {
         queues.values.flatMap { $0 } + answered.map(\.card) + hidden.values.map(\.card)
     }

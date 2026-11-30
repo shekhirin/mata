@@ -4,9 +4,10 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MataError, MataResult};
-use crate::study_days::{StudyDay, StudyDayRecord, StudyDays};
+use crate::study_days::{ServerSupport, StudyDay, StudyDayRecord, StudyDays, StudyDaysServer};
 
 const STUDY_DAYS_SINCE_KEY: &str = "study_days.since";
+const STUDY_DAYS_SERVER_KEY: &str = "study_days.server";
 
 /// Upper bound on a single serialized RWKV recurrent state blob (1 MiB).
 pub const RWKV_STATE_BYTES_MAX: usize = 1024 * 1024;
@@ -335,6 +336,52 @@ impl SidecarStore {
         Ok(changed)
     }
 
+    /// The server this device's study days belong to; `None` before any sync reached one
+    /// or after [`Self::forget_study_days`].
+    pub fn study_days_server(&self) -> MataResult<Option<StudyDaysServer>> {
+        self.get_meta(STUDY_DAYS_SERVER_KEY)?
+            .map(|raw| serde_json::from_str(&raw).map_err(MataError::from))
+            .transpose()
+    }
+
+    /// Whether this device records study days: only while its server keeps them.
+    pub fn records_study_days(&self) -> MataResult<bool> {
+        Ok(self
+            .study_days_server()?
+            .is_some_and(|server| server.support == ServerSupport::Supported))
+    }
+
+    /// Records what the sync server's last answer showed. Days held for another server,
+    /// or for one that turned out not to keep them, are dropped: they would otherwise be
+    /// shown, and later sent, as this account's.
+    pub fn set_study_days_server(&self, server: &StudyDaysServer) -> MataResult<()> {
+        let keeps_days = server.support == ServerSupport::Supported
+            && self
+                .study_days_server()?
+                .is_some_and(|held| held.endpoint == server.endpoint && held.support == ServerSupport::Supported);
+        let tx = self.conn.unchecked_transaction()?;
+        if !keeps_days {
+            clear_study_days_on(&tx)?;
+        }
+        tx.execute(
+            "INSERT INTO mata_meta (key, val) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+            (STUDY_DAYS_SERVER_KEY, serde_json::to_string(server)?),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Logging out: the days and the server they belong to go, so the next account starts
+    /// from nothing.
+    pub fn forget_study_days(&self) -> MataResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        clear_study_days_on(&tx)?;
+        tx.execute("DELETE FROM mata_meta WHERE key = ?1", [STUDY_DAYS_SERVER_KEY])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// `None` until some device has tracked a day.
     pub fn study_days(&self) -> MataResult<Option<StudyDays>> {
         let Some(since) = self.get_meta(STUDY_DAYS_SINCE_KEY)? else {
@@ -546,6 +593,12 @@ impl RwkvStateBatch<'_> {
         self.tx.commit()?;
         Ok(())
     }
+}
+
+fn clear_study_days_on(conn: &Connection) -> MataResult<()> {
+    conn.execute("DELETE FROM study_days", [])?;
+    conn.execute("DELETE FROM mata_meta WHERE key = ?1", [STUDY_DAYS_SINCE_KEY])?;
+    Ok(())
 }
 
 fn parse_study_day(val: &str) -> MataResult<StudyDay> {

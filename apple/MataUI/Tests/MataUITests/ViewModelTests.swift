@@ -397,6 +397,8 @@ private actor PhaseProbeClient: MataCoreClient {
     nonisolated func fullSync(_ direction: FullSyncDirection) -> AsyncThrowingStream<SyncProgress, Error> {
         inner.fullSync(direction)
     }
+    func serverFeatures() async throws -> ServerFeatures { try await inner.serverFeatures() }
+    func forgetStudyDays() async throws { try await inner.forgetStudyDays() }
 }
 
 @MainActor
