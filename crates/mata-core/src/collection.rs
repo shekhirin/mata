@@ -29,6 +29,7 @@ mod media_index;
 mod noop_writes;
 mod schema_ops;
 mod search_index;
+mod upstream;
 
 pub use card_states::CardFlag;
 pub use decks::RemoveDecksReport;

@@ -144,7 +144,7 @@ fn tag_key(tag: &str) -> UniCase<&str> {
     UniCase::new(tag)
 }
 
-fn tags_equal(a: &[String], b: &[String]) -> bool {
+pub(crate) fn tags_equal(a: &[String], b: &[String]) -> bool {
     let a: BTreeMap<_, _> = a.iter().map(|t| (tag_key(t), ())).collect();
     let b: BTreeMap<_, _> = b.iter().map(|t| (tag_key(t), ())).collect();
     a.len() == b.len() && a.keys().zip(b.keys()).all(|(x, y)| x == y)

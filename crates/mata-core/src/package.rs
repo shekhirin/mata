@@ -9,7 +9,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 use crate::collection::{
-    ANKI_FIELD_SEPARATOR, CardRecord, Collection, derive_note_keys, parse_anki_tags,
+    CardRecord, Collection,
     read_sort_field, validate_card_state,
 };
 use crate::error::{MataError, MataResult};
@@ -19,6 +19,10 @@ use crate::schema::sanity_check_conn;
 use crate::schema11::{
     NotetypeRows, deck_config_from_schema11, deck_config_to_schema11, deck_from_schema11,
     deck_to_schema11, notetype_from_schema11, notetype_to_schema11,
+};
+use crate::format::upstream::{
+    IncomingNote, PackageFields, UpstreamCollision, UpstreamFieldReport, UpstreamImport,
+    import_note, package_source,
 };
 use crate::import_merge::merge_package_objects;
 use crate::sync_support::extract_changes_since_usn;
@@ -48,6 +52,17 @@ pub struct ImportReport {
     pub decks_imported: usize,
     pub notetypes_imported: usize,
     pub media_imported: usize,
+    /// Notes merged with the package version they were last imported at (included in
+    /// `notes_imported`); see [`crate::format::upstream`].
+    pub notes_merged: usize,
+    /// Fields of merged notes that did not merge cleanly.
+    pub upstream_conflicts: Vec<UpstreamFieldReport>,
+}
+
+/// Caller policy for an import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    pub upstream_collision: UpstreamCollision,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -79,6 +94,16 @@ pub fn import_apkg_bytes(
     dst: &mut Collection,
     media: &mut dyn MediaStore,
     clock: &dyn Clock,
+) -> MataResult<ImportReport> {
+    import_apkg_bytes_with_options(bytes, dst, media, clock, ImportOptions::default())
+}
+
+pub fn import_apkg_bytes_with_options(
+    bytes: &[u8],
+    dst: &mut Collection,
+    media: &mut dyn MediaStore,
+    clock: &dyn Clock,
+    options: ImportOptions,
 ) -> MataResult<ImportReport> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| MataError::InvalidInput(format!("invalid apkg zip archive: {err}")))?;
@@ -135,7 +160,7 @@ pub fn import_apkg_bytes(
     };
 
     let mut report =
-        merge_source_database(&src_conn, dst, format, clock, &validated_media, media)?;
+        merge_source_database(&src_conn, dst, format, clock, options, &validated_media, media)?;
     report.media_imported = validated_media.len();
     crate::format::convert(dst.anki_connection())?;
 
@@ -495,6 +520,7 @@ fn merge_source_database(
     dst: &mut Collection,
     format: PackageFormat,
     clock: &dyn Clock,
+    options: ImportOptions,
     validated_media: &[(String, Vec<u8>)],
     media: &mut dyn MediaStore,
 ) -> MataResult<ImportReport> {
@@ -516,9 +542,9 @@ fn merge_source_database(
             now_secs,
         )?);
     if has_v18_tables > 0 && col_ver >= 18 {
-        merge_v18_database(src, dst, format, clock, due_shift, validated_media, media)
+        merge_v18_database(src, dst, format, clock, options, due_shift, validated_media, media)
     } else {
-        merge_v11_database(src, dst, format, clock, due_shift, validated_media, media)
+        merge_v11_database(src, dst, format, clock, options, due_shift, validated_media, media)
     }
 }
 
@@ -535,11 +561,13 @@ fn shift_collection_relative_dates(card: &mut CardRecord, delta: i64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_v18_database(
     src: &Connection,
     dst: &mut Collection,
     format: PackageFormat,
     clock: &dyn Clock,
+    options: ImportOptions,
     due_shift: i64,
     validated_media: &[(String, Vec<u8>)],
     media: &mut dyn MediaStore,
@@ -549,11 +577,12 @@ fn merge_v18_database(
     let mut notes_imported = 0usize;
     let mut cards_imported = 0usize;
     let mut revlog_imported = 0usize;
+    let mut upstream = UpstreamImport::default();
 
     let mod_ms = clock.now_epoch_ms();
     let tx = dst.anki_connection_mut().unchecked_transaction()?;
 
-    let (remap, merged) = {
+    let (remap, merged, package_fields) = {
         let deck_configs = src
             .prepare("SELECT id, name, mtime_secs, usn, config FROM deck_config")?
             .query_map([], |r| {
@@ -631,8 +660,10 @@ fn merge_v18_database(
                 templates: templates.remove(&notetype.id).unwrap_or_default(),
                 notetype,
             })
-            .collect();
-        merge_package_objects(&tx, &deck_configs, decks, notetypes, clock)?
+            .collect::<Vec<_>>();
+        let package_fields = PackageFields::of(&notetypes)?;
+        let (remap, merged) = merge_package_objects(&tx, &deck_configs, decks, notetypes, clock)?;
+        (remap, merged, package_fields)
     };
     decks_imported += merged.decks;
     notetypes_imported += merged.notetypes;
@@ -694,34 +725,19 @@ fn merge_v18_database(
         })?;
         for row in rows {
             let (id, guid, mid, mod_secs, tags, flds, _sfld, _csum, flags, data) = row?;
-            // Recomputed rather than trusted: the source may predate a sort-field change.
-            let mid = remap.notetype(mid);
-            let fields: Vec<&str> = flds.split(ANKI_FIELD_SEPARATOR).collect();
-            let keys = derive_note_keys(&tx, mid, &fields)?;
-            let (normalized_sfld, normalized_csum) = (keys.sort_field, keys.checksum);
-            tx.execute(
-                "INSERT OR REPLACE INTO notes
-                 (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
-                 VALUES (?1, ?2, ?3, ?4, -1, ?5, ?6, ?7, ?8, ?9, ?10)",
-                (
-                    id,
-                    guid,
-                    mid,
-                    mod_secs,
-                    &tags,
-                    &flds,
-                    &normalized_sfld,
-                    normalized_csum,
-                    flags,
-                    data,
-                ),
-            )?;
-            for tag in parse_anki_tags(&tags) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 1, NULL)",
-                    [tag],
-                )?;
-            }
+            let note = IncomingNote {
+                id,
+                guid: &guid,
+                notetype_id: remap.notetype(mid),
+                field_keys: package_fields.of_notetype(&tx, mid, remap.notetype(mid))?,
+                source: package_source(src, &tx, &remap, id, mid)?,
+                mod_secs,
+                tags: &tags,
+                flds: &flds,
+                flags,
+                data: &data,
+            };
+            import_note(&tx, &note, options.upstream_collision, clock, &mut upstream)?;
             notes_imported += 1;
         }
     }
@@ -758,6 +774,9 @@ fn merge_v18_database(
             card.deck_id = remap.deck(card.deck_id);
             if card.odid != 0 {
                 card.odid = remap.deck(card.odid);
+            }
+            if !upstream.accepts_card(&tx, card.id, card.note_id, card.ord)? {
+                continue;
             }
             shift_collection_relative_dates(&mut card, due_shift);
             validate_card_state(&card)?;
@@ -831,14 +850,18 @@ fn merge_v18_database(
         decks_imported,
         notetypes_imported,
         media_imported: 0,
+        notes_merged: upstream.notes_merged(),
+        upstream_conflicts: upstream.reports,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_v11_database(
     src: &Connection,
     dst: &mut Collection,
     format: PackageFormat,
     clock: &dyn Clock,
+    options: ImportOptions,
     due_shift: i64,
     validated_media: &[(String, Vec<u8>)],
     media: &mut dyn MediaStore,
@@ -865,6 +888,7 @@ fn merge_v11_database(
     let mut notes_imported = 0usize;
     let mut cards_imported = 0usize;
     let mut revlog_imported = 0usize;
+    let mut upstream = UpstreamImport::default();
 
     let mod_ms = clock.now_epoch_ms();
     let tx = dst.anki_connection_mut().unchecked_transaction()?;
@@ -881,6 +905,7 @@ fn merge_v11_database(
         .values()
         .map(notetype_from_schema11)
         .collect::<MataResult<Vec<_>>>()?;
+    let package_fields = PackageFields::of(&notetypes)?;
     let (remap, merged) = merge_package_objects(&tx, &deck_configs, decks, notetypes, clock)?;
     decks_imported += merged.decks;
     notetypes_imported += merged.notetypes;
@@ -914,22 +939,19 @@ fn merge_v11_database(
         })?;
         for row in rows {
             let (id, guid, mid, mod_secs, tags, flds, _raw_sfld, flags, data) = row?;
-            let mid = remap.notetype(mid);
-            let fields: Vec<&str> = flds.split(ANKI_FIELD_SEPARATOR).collect();
-            let keys = derive_note_keys(&tx, mid, &fields)?;
-            let (sfld, csum) = (keys.sort_field, keys.checksum);
-            tx.execute(
-                "INSERT OR REPLACE INTO notes
-                 (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
-                 VALUES (?1, ?2, ?3, ?4, -1, ?5, ?6, ?7, ?8, ?9, ?10)",
-                (id, guid, mid, mod_secs, &tags, &flds, &sfld, csum, flags, data),
-            )?;
-            for tag in parse_anki_tags(&tags) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO tags (tag, usn, collapsed, config) VALUES (?1, -1, 1, NULL)",
-                    [tag],
-                )?;
-            }
+            let note = IncomingNote {
+                id,
+                guid: &guid,
+                notetype_id: remap.notetype(mid),
+                field_keys: package_fields.of_notetype(&tx, mid, remap.notetype(mid))?,
+                source: package_source(src, &tx, &remap, id, mid)?,
+                mod_secs,
+                tags: &tags,
+                flds: &flds,
+                flags,
+                data: &data,
+            };
+            import_note(&tx, &note, options.upstream_collision, clock, &mut upstream)?;
             notes_imported += 1;
         }
     }
@@ -966,6 +988,9 @@ fn merge_v11_database(
             card.deck_id = remap.deck(card.deck_id);
             if card.odid != 0 {
                 card.odid = remap.deck(card.odid);
+            }
+            if !upstream.accepts_card(&tx, card.id, card.note_id, card.ord)? {
+                continue;
             }
             shift_collection_relative_dates(&mut card, due_shift);
             validate_card_state(&card)?;
@@ -1039,6 +1064,8 @@ fn merge_v11_database(
         decks_imported,
         notetypes_imported,
         media_imported: 0,
+        notes_merged: upstream.notes_merged(),
+        upstream_conflicts: upstream.reports,
     })
 }
 
@@ -1958,6 +1985,10 @@ mod tests {
             one_note_package(&mut clock, "Vocab", &["Word", "Meaning"], "Default", "犬")?;
         let mut dst = Collection::open_in_memory(&clock)?;
         import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
+        // As if Anki had imported it: with a recorded package version the note would
+        // keep its local notetype and merge (format::upstream tests).
+        let imported = dst.find_notes("犬", &clock)?;
+        dst.forget_note_upstream(&imported, &clock)?;
 
         // The local copy's schema diverges (a field replaced: new name, no shared field
         // id; a mere rename keeps the id and the schema, as upstream), so the same
@@ -1984,7 +2015,10 @@ mod tests {
         let note = dst
             .get_note(dst.find_notes("犬", &clock)?[0])?
             .ok_or_else(|| MataError::NotFound("note".to_string()))?;
-        assert_eq!(note.notetype_id, dup.id, "incoming notes follow the duplicate");
+        // Upstream skips a note whose notetype changed since it was imported
+        // ("conflicting") rather than moving it to the duplicate.
+        assert_eq!(note.notetype_id, src_ntid, "the existing note keeps its notetype");
+        assert_eq!(note.fields, vec!["犬", ""]);
 
         // A third import of the same original reuses the duplicate instead of adding
         // "Vocab++".

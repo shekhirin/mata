@@ -33,15 +33,19 @@ pub use format::media::{
     MediaCollisionGroup, MediaDuplicate, MediaIndexEntry, MediaIndexError, MediaNameCollision,
     MediaRecorded, MediaReconcileReport, MediaSha1,
 };
+pub use format::upstream::{
+    NoteUpstream, UpstreamCollision, UpstreamFieldOutcome, UpstreamFieldReport, UpstreamSource,
+};
 pub use format::{MATA_DB_EXTENSION, MATA_FORMAT_VERSION, mata_db_path};
 pub use media::{
     FsMediaStore, InMemoryMediaStore, MEDIA_FILE_BYTES_MAX, MEDIA_FILENAME_BYTES_MAX, MediaStamp, MediaStore,
     validate_media_filename,
 };
 pub use package::{
-    ImportReport, MediaEntries, MediaEntry, PACKAGE_MEDIA_ENTRIES_MAX,
+    ImportOptions, ImportReport, MediaEntries, MediaEntry, PACKAGE_MEDIA_ENTRIES_MAX,
     PACKAGE_MEDIA_FILE_BYTES_MAX, PACKAGE_PROTO_BYTES_MAX, PACKAGE_SQLITE_BYTES_MAX, PackageFormat,
     PackageMetadata, ZSTD_MAGIC, export_apkg_bytes, import_apkg_bytes,
+    import_apkg_bytes_with_options,
 };
 pub use platform::{Clock, DeterministicClock, DeterministicRng, IdGenerator, Rng};
 pub use revlog::{ReviewKind, RevlogInterval, current_step_delay_secs};

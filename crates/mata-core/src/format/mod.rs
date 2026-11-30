@@ -21,6 +21,7 @@ pub mod merge;
 pub mod replicate;
 pub mod schema;
 pub mod search;
+pub mod upstream;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +66,7 @@ pub const COMPONENTS: &[&Component] = &[
     &schema::COMPONENT,
     &search::COMPONENT,
     &media::COMPONENT,
+    &upstream::COMPONENT,
 ];
 
 /// Sum of all component versions: changes whenever any component's schema does, for
