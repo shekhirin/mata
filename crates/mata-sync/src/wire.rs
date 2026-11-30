@@ -437,11 +437,13 @@ pub fn rows_to_chunk(rows: &SyncChunkData, usn_override: Option<i64>) -> Chunk {
 /// `{models, decks: [decks, dconf], tags, conf?, crt?}`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct UnchunkedChanges {
-    #[serde(rename = "models", default)]
+    // Required, as upstream's `UnchunkedChanges`: a body without them is not a
+    // set of changes (a misframed one, like `[{"changes": ...}]`, would otherwise
+    // read as "nothing changed"), and upstream answers it with 400.
+    #[serde(rename = "models")]
     pub notetypes: Vec<Value>,
-    #[serde(rename = "decks", default)]
+    #[serde(rename = "decks")]
     pub decks_and_config: DecksAndConfig,
-    #[serde(default)]
     pub tags: Vec<String>,
     /// Only sent by the side whose collection is newer.
     #[serde(rename = "conf", default, skip_serializing_if = "Option::is_none")]
@@ -705,6 +707,21 @@ pub struct SanityCheckResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_changes_requires_models_decks_and_tags_like_upstream() -> SyncResult<()> {
+        let whole: UnchunkedChanges = serde_json::from_str(r#"{"models":[],"decks":[[],[]],"tags":[]}"#)?;
+        assert_eq!(whole, UnchunkedChanges::default());
+        for partial in [
+            r#"{}"#,
+            r#"{"decks":[[],[]],"tags":[]}"#,
+            r#"{"models":[],"tags":[]}"#,
+            r#"{"models":[],"decks":[[],[]]}"#,
+        ] {
+            assert!(serde_json::from_str::<UnchunkedChanges>(partial).is_err(), "{partial}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn chunk_rows_are_positional_like_upstream() -> SyncResult<()> {

@@ -193,6 +193,11 @@ impl UserSyncState {
                 // that omits it has no position to resume from.
                 let last_usn = integer_field(&req, &["lastUsn", "last_usn"])?
                     .ok_or_else(|| SyncError::BadRequest("missing lastUsn".to_string()))?;
+                // Upstream's media USNs are `i32` on the wire; one past that range
+                // names no position it could have handed out, and it answers 400.
+                let last_usn = i32::try_from(last_usn)
+                    .map(i64::from)
+                    .map_err(|_| SyncError::BadRequest(format!("lastUsn {last_usn} is not an i32")))?;
                 self.media_index.reconcile(ctx.media)?;
                 let changes = self.media_index.changes_since(last_usn)?;
                 SyncResponse::ok_json(&MediaChangesResponse {
@@ -219,11 +224,12 @@ impl UserSyncState {
                 let mut files = Vec::with_capacity(req.files.len());
                 let mut bytes = 0;
                 for fname in req.files {
-                    validate_sync_media_filename(&fname)?;
-                    let data = ctx
-                        .media
-                        .get_media(&fname)?
-                        .ok_or_else(|| SyncError::NotFound(format!("media file {fname}")))?;
+                    // Upstream answers a file it has no entry for with 409, which its
+                    // client reads as "media changed under me, resync". A name that
+                    // fails validation can have no entry either.
+                    let missing = || SyncError::Conflict(format!("missing/empty file entry: {fname}"));
+                    validate_sync_media_filename(&fname).map_err(|_| missing())?;
+                    let data = ctx.media.get_media(&fname)?.ok_or_else(missing)?;
                     bytes += data.len();
                     files.push((fname, data));
                     // As upstream: the file that crosses the target is still included.
@@ -260,8 +266,12 @@ impl UserSyncState {
                 let req = parse_object(&body)?;
                 let local = integer_field(&req, &["local", "count", "local_count"])?
                     .ok_or_else(|| SyncError::BadRequest("missing local file count".to_string()))?;
+                // Upstream reads the count as `u32` and answers 400 outside it,
+                // rather than reporting a mismatch for a count no client can hold.
+                let local = u32::try_from(local)
+                    .map_err(|_| SyncError::BadRequest(format!("local file count {local} is not a u32")))?;
                 self.media_index.reconcile(ctx.media)?;
-                let ok = u64::try_from(local).ok() == Some(self.media_index.nonempty_count()?);
+                let ok = u64::from(local) == self.media_index.nonempty_count()?;
                 SyncResponse::ok_json(&MediaSanityResponse {
                     data: if ok {
                         MEDIA_SANITY_OK
@@ -350,6 +360,33 @@ mod tests {
 
     fn graves(col: &Collection) -> SyncResult<i64> {
         Ok(col.anki_connection().query_row("SELECT COUNT(*) FROM graves", [], |r| r.get(0))?)
+    }
+
+    #[test]
+    fn media_requests_out_of_upstream_range_answer_as_upstream_does() -> SyncResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut col = Collection::open_in_memory(&clock)?;
+        let mut state = UserSyncState::new(MediaIndex::open_in_memory()?);
+        let mut rng = DeterministicRng::from_seed(5);
+        let mut media = InMemoryMediaStore::new();
+        let header = SyncHeader::parse(r#"{"v":11,"k":"key","c":"test","s":"s"}"#)?;
+        let cases = [
+            (SyncEndpoint::MediaChanges, r#"{"lastUsn":-5}"#, 200),
+            (SyncEndpoint::MediaChanges, r#"{"lastUsn":2147483648}"#, 400),
+            (SyncEndpoint::MediaChanges, r#"{"lastUsn":9223372036854775807}"#, 400),
+            (SyncEndpoint::MediaSanity, r#"{"local":4294967295}"#, 200),
+            (SyncEndpoint::MediaSanity, r#"{"local":4294967296}"#, 400),
+            (SyncEndpoint::MediaSanity, r#"{"local":-1}"#, 400),
+            (SyncEndpoint::MediaDownloadFiles, r#"{"files":[]}"#, 200),
+            (SyncEndpoint::MediaDownloadFiles, r#"{"files":["nope.png"]}"#, 409),
+            (SyncEndpoint::MediaDownloadFiles, r#"{"files":[""]}"#, 409),
+        ];
+        for (endpoint, body, status) in cases {
+            let ctx = UserContext { col: &mut col, media: &mut media, clock: &clock, rng: &mut rng };
+            let resp = state.handle(ctx, endpoint, &header, &encode_body(body.as_bytes())?);
+            assert_eq!(resp.status, status, "{endpoint:?} {body}");
+        }
+        Ok(())
     }
 
     #[test]

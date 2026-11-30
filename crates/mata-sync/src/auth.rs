@@ -187,10 +187,16 @@ impl AccountRegistry {
     }
 
     /// Decides how to check a login (cheap; safe to call under a lock).
+    ///
+    /// A name or password no account could have is rejected like a wrong one (403
+    /// after the same hash), as upstream does: `hostKey` answers only whether the
+    /// credentials match, and a 400 would tell a client which half was malformed.
     pub fn plan_login(&self, raw_username: &str, password: &str) -> SyncResult<LoginPlan> {
-        validate_password(password)?;
-        let username = normalize_username(raw_username)?;
-        Ok(match self.accounts.get(&username) {
+        let account = validate_password(password)
+            .and_then(|()| normalize_username(raw_username))
+            .ok()
+            .and_then(|username| self.accounts.get(&username));
+        Ok(match account {
             Some(account) => LoginPlan::Verify {
                 account: account.clone(),
             },
@@ -320,6 +326,20 @@ mod tests {
         for bad in ["", "../x", ".hidden", "a/b"] {
             assert!(normalize_username(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn malformed_credentials_are_rejected_like_wrong_ones() -> SyncResult<()> {
+        let mut rng = DeterministicRng::from_seed(3);
+        let mut reg = AccountRegistry::new();
+        reg.add_user("carol", "pw", &mut rng, TEST_ITERATIONS)?;
+        for (user, pass) in [("", "pw"), ("../x", "pw"), (".hidden", "pw"), ("carol", "")] {
+            assert!(
+                matches!(login(&reg, user, pass, &mut rng, TEST_ITERATIONS), Err(SyncError::Forbidden)),
+                "{user:?} {pass:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

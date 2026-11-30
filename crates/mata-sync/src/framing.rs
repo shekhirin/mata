@@ -21,15 +21,19 @@ const HEADER_VERSION: u8 = {
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 /// The `anki-sync` request header: `{"v": version, "k": host key, "c": client, "s": session}`.
+///
+/// Every field is required, as in upstream's `SyncHeader`: its server answers a header
+/// missing one with 400 before any route runs, and every client sends all four (empty
+/// strings where it has nothing, as `hostKey` before login).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncHeader {
     #[serde(rename = "v")]
     pub version: u8,
-    #[serde(rename = "k", default)]
+    #[serde(rename = "k")]
     pub host_key: String,
-    #[serde(rename = "c", default)]
+    #[serde(rename = "c")]
     pub client_version: String,
-    #[serde(rename = "s", default)]
+    #[serde(rename = "s")]
     pub session_key: String,
 }
 
@@ -421,6 +425,17 @@ mod tests {
         assert!(SyncHeader::parse(r#"{"v":11,"k":"a","c":"x","s":""}"#).is_ok());
         assert!(SyncHeader::parse(r#"{"v":10,"k":"a","c":"x","s":""}"#).is_err());
         assert!(SyncHeader::parse("{not json").is_err());
+    }
+
+    #[test]
+    fn header_requires_every_field_like_upstream() {
+        for missing in [
+            r#"{"v":11,"c":"x","s":""}"#,
+            r#"{"v":11,"k":"a","s":""}"#,
+            r#"{"v":11,"k":"a","c":"x"}"#,
+        ] {
+            assert!(SyncHeader::parse(missing).is_err(), "{missing}");
+        }
     }
 
     #[test]

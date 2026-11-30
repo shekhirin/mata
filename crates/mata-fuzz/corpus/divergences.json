@@ -75,8 +75,22 @@
       "suites": [
         "diff/sync"
       ],
-      "pattern": "seed * lockstep #* client /sync/download: collection graves[*]: mata <absent> upstream *",
-      "why": "Upstream serves its collection file as stored, graves included; mata-server strips graves from a full download (CollectionSync::download). A full download replaces the receiver wholesale and graves at usn >= 0 are never sent again, so no client reads them."
+      "pattern": "seed * lockstep #* /sync/download: collection graves[*]: mata <absent> upstream *",
+      "why": "Upstream serves its collection file as stored, graves included; mata-server strips graves from a full download (CollectionSync::download). A full download replaces the receiver wholesale and graves at usn >= 0 are never sent again, so no client reads them. The same holds for a download the tee injects (a retry, or another request redirected to /sync/download)."
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
+      "pattern": "seed * lockstep #* injected /*: status: mata 400 upstream * (mata \"bad request: decoding zstd body: incomplete frame\" upstream *",
+      "why": "Upstream's zstd body decoder (async-compression) finishes at end of input without checking that the frame ended, so it serves a truncated body as whatever prefix decoded, and a cut that still parses (a shortened string, `{}` from a longer object, a SQLite file missing its last block) is acted on. mata-sync's decode_body rejects an incomplete frame with 400: a real client's body arrives whole under Content-Length, so a short frame is corruption, and acting on part of an upload or a chunk would silently lose data."
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
+      "pattern": "seed * lockstep #* injected /*: status: mata 400 upstream * (mata \"bad request: decoding zstd body: Unknown frame descriptor\" upstream *",
+      "why": "Upstream's zstd body decoder reads one frame and ignores whatever follows it; mata-sync's decode_body reads every frame to the end of the body and rejects trailing bytes that are not one with 400. No client appends bytes after its frame, so they are corruption, and accepting them would hide it."
     },
     {
       "suites": [
