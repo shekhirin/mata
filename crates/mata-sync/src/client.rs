@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mata_core::format::exchange::{self, LayerResponse};
 use mata_core::{
     ChunkCursor, Clock, Collection, MataError, MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX,
     SYNC_DB_BYTES_MAX, CollectionSnapshot, StudyDays, apply_changes, apply_chunk_merging_pending, apply_graves,
@@ -99,6 +100,19 @@ pub enum StudyDaysOutcome {
     Unsupported,
     /// Both sides now hold the merge of what each held; `changed` says whether ours did.
     Exchanged { changed: bool },
+}
+
+/// What [`SyncClient::sync_layer`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerOutcome {
+    /// Not a Mata server: the collection syncs in Anki's format only.
+    Unsupported,
+    Exchanged {
+        ops_replayed: usize,
+        rows_changed: usize,
+        /// Both sides have the same schema; when false a full sync is still needed.
+        schema_in_sync: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,6 +610,41 @@ impl SyncClient {
         Ok(StudyDaysOutcome::Exchanged { changed })
     }
 
+    /// Runs the Mata layer exchange (`mata_core::format::exchange`) with a Mata server
+    /// until neither side has rows left for the other. `server` names the server for
+    /// this device's record of what it already received (its endpoint URL).
+    ///
+    /// Run it before [`Self::sync`], so schema changes made on either side are replayed
+    /// and the Anki sync is an ordinary one, and after it, so history recorded while
+    /// merging reaches the server.
+    pub fn sync_layer(
+        &self,
+        transport: &mut dyn SyncTransport,
+        col: &Collection,
+        server: &str,
+        clock: &dyn Clock,
+    ) -> ClientResult<LayerOutcome> {
+        let mut total = LayerOutcome::Exchanged { ops_replayed: 0, rows_changed: 0, schema_in_sync: false };
+        loop {
+            let conn = col.anki_connection();
+            let (req, unsent) = exchange::request(conn, server, SYNC_CHUNK_BYTES_MAX)?;
+            let resp: LayerResponse = match self.call_json(transport, SyncEndpoint::Layer, "", &req) {
+                // As for study days: only a non-Mata server answers this 404.
+                Err(ClientError::Http { status: 404, .. }) => return Ok(LayerOutcome::Unsupported),
+                other => other?,
+            };
+            let applied = exchange::apply(conn, server, &req, unsent, &resp, clock.now_epoch_ms())?;
+            if let LayerOutcome::Exchanged { ops_replayed, rows_changed, schema_in_sync } = &mut total {
+                *ops_replayed += applied.ops_replayed;
+                *rows_changed += applied.rows_changed;
+                *schema_in_sync = applied.schema_in_sync;
+            }
+            if !applied.more {
+                return Ok(total);
+            }
+        }
+    }
+
     /// Replaces the server collection with ours.
     pub fn full_upload(
         &self,
@@ -614,6 +663,8 @@ impl SyncClient {
                 message: String::from_utf8_lossy(&reply).into_owned(),
             });
         }
+        // The server's collection is ours now, schema changes included.
+        exchange::forget_pending_ops(col.anki_connection())?;
         Ok(())
     }
 
@@ -625,6 +676,8 @@ impl SyncClient {
     ) -> ClientResult<()> {
         let bytes = self.call(transport, SyncEndpoint::Download, "", b"{}")?;
         replace_from_sqlite_bytes(col, &bytes)?;
+        // Schema changes made here were discarded with the rest of our collection.
+        exchange::forget_pending_ops(col.anki_connection())?;
         Ok(())
     }
 

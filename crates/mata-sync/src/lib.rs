@@ -31,7 +31,7 @@ pub use mata_core::{SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX};
 
 pub use auth::AccountRegistry;
 pub use client::{
-    ClientVersion, MediaProgress, MirrorMediaState, StudyDaysOutcome, SyncClient, SyncOutcome,
+    ClientVersion, LayerOutcome, MediaProgress, MirrorMediaState, StudyDaysOutcome, SyncClient, SyncOutcome,
     SyncTransport, TransportError,
 };
 pub use collection::CollectionSyncServer;

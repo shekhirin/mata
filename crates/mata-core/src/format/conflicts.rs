@@ -19,6 +19,7 @@ pub const COMPONENT: Component = Component {
     name: "conflicts",
     migrations: &[MIGRATION_1],
     triggers: "",
+    synced: &[],
     adopt: |_| Ok(()),
 };
 

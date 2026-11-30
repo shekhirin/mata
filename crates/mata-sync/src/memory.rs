@@ -135,7 +135,7 @@ mod tests {
     use super::*;
     use mata_core::{MataError, StudyDay, StudyDayRecord, StudyDays};
 
-    use crate::client::{ClientError, ClientMediaState, StudyDaysOutcome, SyncClient, SyncOutcome};
+    use crate::client::{ClientError, ClientMediaState, LayerOutcome, StudyDaysOutcome, SyncClient, SyncOutcome};
     use crate::collection::read_markers;
 
     fn note(
@@ -512,7 +512,7 @@ mod tests {
 
     impl SyncTransport for AnkiServer {
         fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
-            if request.endpoint == SyncEndpoint::StudyDays {
+            if matches!(request.endpoint, SyncEndpoint::StudyDays | SyncEndpoint::Layer) {
                 return Ok(SyncResponse::error(&SyncError::NotFound("route".to_string())));
             }
             self.0.send(request)
@@ -528,6 +528,71 @@ mod tests {
         col.sidecar().merge_study_days(&sighting(19_670, 0)?)?;
         let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
         assert_eq!(client.sync_study_days(&mut server, &col)?, StudyDaysOutcome::Unsupported);
+        Ok(())
+    }
+
+    #[test]
+    fn anki_servers_do_not_take_the_layer() -> Result<(), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = AnkiServer(InMemorySyncServer::new(clock.clone(), 9, 1));
+        server.0.add_user("alice", "pw")?;
+        let col = Collection::open_in_memory(&clock)?;
+        let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
+        assert_eq!(client.sync_layer(&mut server, &col, "anki", &clock)?, LayerOutcome::Unsupported);
+        Ok(())
+    }
+
+    /// Where Anki demands a full sync after a field is added, Mata devices replay the
+    /// change through the server and keep syncing normally, edits on both sides intact.
+    #[test]
+    fn field_added_on_one_device_syncs_without_a_full_sync() -> Result<(), ClientError> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
+        let mut rng = DeterministicRng::from_seed(5);
+        let mut a = Collection::open_in_memory(&clock)?;
+        let nt = a.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec { name: "Card 1".to_string(), qfmt: "{{Front}}".to_string(), afmt: "{{Back}}".to_string() }],
+            &clock,
+        )?;
+        let shared = note(&mut a, nt.id, "one", &clock, &mut rng);
+        let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
+        let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
+        ca.full_upload(&mut server, &mut a)?;
+        let mut b = Collection::open_in_memory(&clock)?;
+        cb.full_download(&mut server, &mut b)?;
+
+        clock.advance_ms(1_000);
+        server.clock = clock.clone();
+        a.add_field(nt.id, "Notes", 2, &clock, &mut rng)?;
+        // Meanwhile b edits the note in the old layout.
+        b.update_note_fields(shared, &["one".to_string(), "back (b)".to_string()], &clock)?;
+
+        let srv = "mem";
+        assert!(matches!(ca.sync_layer(&mut server, &a, srv, &clock)?, LayerOutcome::Exchanged { schema_in_sync: true, .. }));
+        assert!(matches!(ca.sync(&mut server, &mut a, &clock, &mut rng)?, SyncOutcome::Normal { .. } | SyncOutcome::NoChanges));
+
+        // Without the layer, b would be told to full-sync.
+        assert!(matches!(cb.sync(&mut server, &mut b, &clock, &mut rng), Err(ClientError::FullSyncRequired { .. })));
+        assert!(matches!(
+            cb.sync_layer(&mut server, &b, srv, &clock)?,
+            LayerOutcome::Exchanged { ops_replayed: 1, schema_in_sync: true, .. }
+        ));
+        assert!(matches!(cb.sync(&mut server, &mut b, &clock, &mut rng)?, SyncOutcome::Normal { .. }));
+        ca.sync(&mut server, &mut a, &clock, &mut rng)?;
+        cb.sync_layer(&mut server, &b, srv, &clock)?;
+        ca.sync_layer(&mut server, &a, srv, &clock)?;
+
+        for col in [&a, &b] {
+            let n = col.get_note(shared)?.ok_or_else(|| MataError::NotFound("note".to_string()))?;
+            assert_eq!(n.fields, vec!["one".to_string(), "back (b)".to_string(), String::new()]);
+            assert_eq!(col.get_notetype(nt.id)?.map(|t| t.fields.len()), Some(3));
+        }
+        assert!(compute_sanity_counts(&a, &clock)?.matches_remote(&compute_sanity_counts(&b, &clock)?));
+        // b's edit replaced the version a had: a now holds it in history too.
+        assert!(a.note_history(shared)?.iter().any(|r| r.fields[1] == "back"));
         Ok(())
     }
 }

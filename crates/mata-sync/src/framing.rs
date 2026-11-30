@@ -87,6 +87,10 @@ pub enum SyncEndpoint {
     /// Mata's own extension, beside the Anki protocol: exchanges the study days devices
     /// recorded (`mata_core::study_days`). Anki servers answer it 404.
     StudyDays,
+    /// Mata's own: the Mata layer exchange (`mata_core::format::exchange`): schema changes
+    /// replayed instead of full syncs, and the layer's synced tables. Anki servers answer
+    /// it 404.
+    Layer,
     /// Mata's own: where the server's backup of this account stands (`backup::BackupStatus`).
     BackupStatus,
     /// Mata's own: a decision on a backup snapshot waiting for approval.
@@ -94,7 +98,7 @@ pub enum SyncEndpoint {
 }
 
 impl SyncEndpoint {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::HostKey,
         Self::Meta,
         Self::Start,
@@ -113,6 +117,7 @@ impl SyncEndpoint {
         Self::MediaDownloadFiles,
         Self::MediaSanity,
         Self::StudyDays,
+        Self::Layer,
         Self::BackupStatus,
         Self::BackupResolve,
     ];
@@ -138,6 +143,7 @@ impl SyncEndpoint {
             Self::MediaDownloadFiles => "msync/downloadFiles",
             Self::MediaSanity => "msync/mediaSanity",
             Self::StudyDays => "mata/v1/study-days",
+            Self::Layer => "mata/v1/layer",
             Self::BackupStatus => "mata/v1/backup-status",
             Self::BackupResolve => "mata/v1/backup-resolve",
         }

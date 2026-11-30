@@ -13,9 +13,12 @@
 //! AnkiConnect) without each call site having to remember them.
 
 pub mod conflicts;
+pub mod exchange;
 pub mod history;
 pub mod identity;
 pub mod merge;
+pub mod replicate;
+pub mod schema;
 
 #[cfg(test)]
 mod tests;
@@ -43,6 +46,9 @@ pub struct Component {
     pub migrations: &'static [&'static str],
     /// TEMP triggers (re)installed on every open; empty if none.
     pub triggers: &'static str,
+    /// Tables that sync between Mata devices ([`replicate`]); device-local ones are not
+    /// listed.
+    pub synced: &'static [replicate::SyncedTable],
     /// Brings rows that entered `collection.anki2` without passing through Mata (a
     /// fresh collection, an Anki import, a full download) into this component. Must be
     /// idempotent: it runs on every conversion.
@@ -51,7 +57,7 @@ pub struct Component {
 
 /// Every component, in dependency order.
 pub const COMPONENTS: &[&Component] =
-    &[&identity::COMPONENT, &history::COMPONENT, &conflicts::COMPONENT];
+    &[&identity::COMPONENT, &history::COMPONENT, &conflicts::COMPONENT, &schema::COMPONENT];
 
 /// Sum of all component versions: changes whenever any component's schema does, for
 /// peers to tell whether they read the same layer.
@@ -87,6 +93,7 @@ pub fn attach(conn: &Connection, location: MataDbLocation<'_>) -> MataResult<()>
     };
     conn.execute("ATTACH DATABASE ?1 AS mata", [&target])?;
     pin_rollback_journal(conn)?;
+    history::register_functions(conn)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS mata.components (
              name TEXT NOT NULL PRIMARY KEY,

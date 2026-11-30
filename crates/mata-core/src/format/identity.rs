@@ -21,6 +21,7 @@ pub const COMPONENT: Component = Component {
     name: "identity",
     migrations: &[],
     triggers: "",
+    synced: &[],
     adopt,
 };
 

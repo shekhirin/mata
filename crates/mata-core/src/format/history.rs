@@ -7,21 +7,74 @@ use serde::{Deserialize, Serialize};
 use crate::collection::{ANKI_FIELD_SEPARATOR, CardRecord, card_from_row, parse_anki_tags};
 use crate::error::MataResult;
 use crate::format::Component;
+use crate::format::replicate::{MergePolicy, SyncedTable};
 
 pub const COMPONENT: Component = Component {
     name: "history",
     migrations: &[MIGRATION_1],
     triggers: CAPTURE_TRIGGERS,
+    synced: &[SyncedTable {
+        table: "note_revisions",
+        key: &["key"],
+        columns: &["key", "note_id", "guid", "mid", "mod", "usn", "tags", "flds", "deleted"],
+        policy: MergePolicy::AppendOnly,
+    }],
     adopt: |_| Ok(()),
 };
 
+/// Registers the SQL functions the capture triggers call; once per connection.
+pub(crate) fn register_functions(conn: &Connection) -> MataResult<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "mata_revision_key",
+        6,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(revision_key(
+                ctx.get(0)?,
+                ctx.get(1)?,
+                ctx.get(2)?,
+                &ctx.get::<String>(3)?,
+                &ctx.get::<String>(4)?,
+                ctx.get::<i64>(5)? == 1,
+            ))
+        },
+    )?;
+    Ok(())
+}
+
+/// Names a note version by its content. Length prefixes keep the encoding unambiguous.
+pub fn revision_key(
+    note_id: i64,
+    notetype_id: i64,
+    mod_secs: i64,
+    tags: &str,
+    flds: &str,
+    deleted: bool,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&note_id.to_le_bytes());
+    hasher.update(&notetype_id.to_le_bytes());
+    hasher.update(&mod_secs.to_le_bytes());
+    for text in [tags, flds] {
+        hasher.update(&(text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    hasher.update(&[u8::from(deleted)]);
+    hasher.finalize().to_hex().to_string()
+}
+
 // 1: note revisions and card sync bases.
 const MIGRATION_1: &str = r#"
-    -- Every version of a note that a write replaced or deleted, oldest first. A row whose
-    -- usn is not -1 was the synced version when it was replaced: the base a three-way
-    -- merge compares both sides against.
+    -- Every version of a note that a write replaced or deleted. A row whose usn is not
+    -- -1 was the synced version when it was replaced: the base a three-way merge compares
+    -- both sides against. `key` names the version's content, so devices that recorded
+    -- the same version (both edited from one synced state) hold it once after a layer
+    -- sync; `lusn` is the layer sync's (see [`super::replicate`]).
     CREATE TABLE mata.note_revisions (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        key         TEXT NOT NULL UNIQUE,
+        lusn        INTEGER NOT NULL DEFAULT -1,
         note_id     INTEGER NOT NULL,
         guid        TEXT NOT NULL,
         mid         INTEGER NOT NULL,
@@ -33,6 +86,7 @@ const MIGRATION_1: &str = r#"
     ) STRICT;
     CREATE INDEX mata.ix_note_revisions_note ON note_revisions (note_id, id);
     CREATE INDEX mata.ix_note_revisions_deleted ON note_revisions (deleted, id) WHERE deleted = 1;
+    CREATE INDEX mata.ix_note_revisions_lusn ON note_revisions (lusn);
 
     -- The last synced version of each card that has local changes since: the base for
     -- merging a card both sides changed.
@@ -65,31 +119,39 @@ const MIGRATION_1: &str = r#"
 /// triggers instead. SQLite forbids qualified names as trigger write targets; the
 /// Mata tables exist only in `mata`, so unqualified names resolve there.
 const CAPTURE_TRIGGERS: &str = r#"
+-- Rows here pause note capture for the connection: a schema change rewrites every note
+-- of a notetype into its new layout, which is not an edit (see [`super::schema`]).
+CREATE TEMP TABLE IF NOT EXISTS mata_capture_paused (one INTEGER PRIMARY KEY CHECK (one = 1));
 CREATE TEMP TRIGGER IF NOT EXISTS mata_note_replaced_by_update
 BEFORE UPDATE OF mid, flds, tags ON main.notes
-WHEN OLD.mid IS NOT NEW.mid OR OLD.flds IS NOT NEW.flds OR OLD.tags IS NOT NEW.tags
+WHEN (OLD.mid IS NOT NEW.mid OR OLD.flds IS NOT NEW.flds OR OLD.tags IS NOT NEW.tags)
+ AND NOT EXISTS (SELECT 1 FROM temp.mata_capture_paused)
 BEGIN
-    INSERT INTO note_revisions (note_id, guid, mid, mod, usn, tags, flds, deleted)
-    VALUES (OLD.id, OLD.guid, OLD.mid, OLD.mod, OLD.usn, OLD.tags, OLD.flds, 0);
+    INSERT OR IGNORE INTO note_revisions (key, note_id, guid, mid, mod, usn, tags, flds, deleted)
+    VALUES (mata_revision_key(OLD.id, OLD.mid, OLD.mod, OLD.tags, OLD.flds, 0),
+            OLD.id, OLD.guid, OLD.mid, OLD.mod, OLD.usn, OLD.tags, OLD.flds, 0);
 END;
 
 CREATE TEMP TRIGGER IF NOT EXISTS mata_note_replaced_by_insert
 BEFORE INSERT ON main.notes
-WHEN EXISTS (
+WHEN NOT EXISTS (SELECT 1 FROM temp.mata_capture_paused) AND EXISTS (
     SELECT 1 FROM main.notes AS cur
     WHERE cur.id = NEW.id
       AND (cur.mid IS NOT NEW.mid OR cur.flds IS NOT NEW.flds OR cur.tags IS NOT NEW.tags)
 )
 BEGIN
-    INSERT INTO note_revisions (note_id, guid, mid, mod, usn, tags, flds, deleted)
-    SELECT id, guid, mid, mod, usn, tags, flds, 0 FROM main.notes WHERE id = NEW.id;
+    INSERT OR IGNORE INTO note_revisions (key, note_id, guid, mid, mod, usn, tags, flds, deleted)
+    SELECT mata_revision_key(id, mid, mod, tags, flds, 0), id, guid, mid, mod, usn, tags, flds, 0
+    FROM main.notes WHERE id = NEW.id;
 END;
 
 CREATE TEMP TRIGGER IF NOT EXISTS mata_note_deleted
 BEFORE DELETE ON main.notes
+WHEN NOT EXISTS (SELECT 1 FROM temp.mata_capture_paused)
 BEGIN
-    INSERT INTO note_revisions (note_id, guid, mid, mod, usn, tags, flds, deleted)
-    VALUES (OLD.id, OLD.guid, OLD.mid, OLD.mod, OLD.usn, OLD.tags, OLD.flds, 1);
+    INSERT OR IGNORE INTO note_revisions (key, note_id, guid, mid, mod, usn, tags, flds, deleted)
+    VALUES (mata_revision_key(OLD.id, OLD.mid, OLD.mod, OLD.tags, OLD.flds, 1),
+            OLD.id, OLD.guid, OLD.mid, OLD.mod, OLD.usn, OLD.tags, OLD.flds, 1);
 END;
 
 CREATE TEMP TRIGGER IF NOT EXISTS mata_card_base_by_update
@@ -170,7 +232,7 @@ fn revision_from_row(row: &Row<'_>) -> rusqlite::Result<NoteRevision> {
 /// not among them: it is the note itself.
 pub fn note_revisions(conn: &Connection, note_id: i64) -> MataResult<Vec<NoteRevision>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {REVISION_COLUMNS} FROM mata.note_revisions WHERE note_id = ?1 ORDER BY id"
+        "SELECT {REVISION_COLUMNS} FROM mata.note_revisions WHERE note_id = ?1 ORDER BY mod, id"
     ))?;
     let rows = stmt.query_map([note_id], revision_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -192,7 +254,8 @@ pub fn deleted_notes(conn: &Connection) -> MataResult<Vec<NoteRevision>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {REVISION_COLUMNS} FROM mata.note_revisions AS r
          WHERE r.deleted = 1
-           AND r.id = (SELECT MAX(id) FROM mata.note_revisions WHERE note_id = r.note_id)
+           AND r.id = (SELECT id FROM mata.note_revisions WHERE note_id = r.note_id
+                       ORDER BY mod DESC, deleted DESC, id DESC LIMIT 1)
            AND NOT EXISTS (SELECT 1 FROM main.notes WHERE id = r.note_id)
          ORDER BY r.id DESC"
     ))?;
@@ -203,15 +266,17 @@ pub fn deleted_notes(conn: &Connection) -> MataResult<Vec<NoteRevision>> {
 /// The synced version a pending note was edited from, if the note is pending and that
 /// version was recorded. A note added locally since the last sync has none.
 pub fn note_base(conn: &Connection, note_id: i64) -> MataResult<Option<NoteRevision>> {
-    // The first edit after a sync replaces a row whose usn is not -1, so the newest such
-    // revision is the version both sides last agreed on.
+    // The first edit after a sync replaces a row whose usn is not -1, so the synced
+    // revision with the highest usn is the version both sides last agreed on. Ordering
+    // by usn, not by arrival, matters once other devices' revisions arrive by layer
+    // sync: an older synced version recorded elsewhere may arrive after ours.
     Ok(conn
         .query_row(
             &format!(
                 "SELECT {REVISION_COLUMNS} FROM mata.note_revisions
                  WHERE note_id = ?1 AND usn != -1 AND deleted = 0
                    AND EXISTS (SELECT 1 FROM main.notes WHERE id = ?1 AND usn = -1)
-                 ORDER BY id DESC LIMIT 1"
+                 ORDER BY usn DESC, mod DESC, id DESC LIMIT 1"
             ),
             [note_id],
             revision_from_row,
@@ -241,10 +306,10 @@ pub fn prune_note_revisions(conn: &Connection, before_mod_secs: i64) -> MataResu
         "DELETE FROM mata.note_revisions
          WHERE mod < ?1
            AND id NOT IN (
-               SELECT MAX(r.id) FROM mata.note_revisions AS r
-               JOIN main.notes AS n ON n.id = r.note_id
-               WHERE n.usn = -1 AND r.usn != -1 AND r.deleted = 0
-               GROUP BY r.note_id
+               SELECT (SELECT r.id FROM mata.note_revisions AS r
+                       WHERE r.note_id = n.id AND r.usn != -1 AND r.deleted = 0
+                       ORDER BY r.usn DESC, r.mod DESC, r.id DESC LIMIT 1)
+               FROM main.notes AS n WHERE n.usn = -1
            )",
         [before_mod_secs],
     )?)

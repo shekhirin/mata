@@ -25,6 +25,7 @@ use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
 
 mod card_states;
 mod decks;
+mod schema_ops;
 
 pub use card_states::CardFlag;
 pub use decks::RemoveDecksReport;

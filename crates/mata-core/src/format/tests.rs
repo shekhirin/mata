@@ -299,3 +299,175 @@ fn conversion_gives_every_field_and_template_a_unique_id() -> MataResult<()> {
     assert!(crate::schema_proto::decode_template_config("", &template_blob)?.0.id.is_some());
     Ok(())
 }
+
+fn twin(f: &Fixture) -> MataResult<Collection> {
+    let mut other = Collection::open_in_memory(&f.clock)?;
+    let bytes = crate::sync_support::export_sqlite_bytes(&f.col)?;
+    crate::sync_support::replace_from_sqlite_bytes(&mut other, &bytes)?;
+    Ok(other)
+}
+
+fn notes_and_schema(col: &Collection) -> MataResult<(i64, Vec<(i64, String, String, i64, i64)>, Vec<(String, Vec<u8>)>)> {
+    let conn = col.anki_connection();
+    let scm = crate::format::schema::current_scm(conn)?;
+    let mut stmt = conn.prepare("SELECT id, flds, sfld, mod, usn FROM notes ORDER BY id")?;
+    let notes = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut stmt = conn.prepare("SELECT name, config FROM fields ORDER BY ntid, ord")?;
+    let fields = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    Ok((scm, notes, fields))
+}
+
+#[test]
+fn schema_ops_replay_to_identical_collections() -> MataResult<()> {
+    let mut f = fixture()?;
+    let (note, _) = f.add(&["front", "back"], &[])?;
+    f.sync_at(4)?;
+    let peer = twin(&f)?;
+    let ids = f.col.get_notetype(f.notetype)?.expect("nt").field_ids;
+    let back_id = ids[1].expect("id");
+
+    f.tick();
+    f.col.add_field(f.notetype, "Notes", 1, &f.clock, &mut f.rng)?;
+    f.tick();
+    f.col.move_field(f.notetype, back_id, 0, &f.clock, &mut f.rng)?;
+    let nt = f.col.get_notetype(f.notetype)?.expect("nt");
+    assert_eq!(nt.fields, strings(&["Back", "Front", "Notes"]));
+    let moved = f.col.get_note(note)?.expect("note");
+    assert_eq!(moved.fields, strings(&["back", "front", ""]));
+    assert_eq!(moved.usn, 4, "a re-layout is not an edit");
+    assert!(f.col.note_history(note)?.is_empty());
+
+    let ops = f.col.pending_schema_ops()?;
+    assert_eq!(ops.len(), 2);
+    for op in &ops {
+        crate::format::schema::replay(peer.anki_connection(), op, crate::format::schema::NotetypeUsn::Keep, 7, f.clock.now_epoch_ms())?;
+    }
+    let (scm_a, notes_a, fields_a) = notes_and_schema(&f.col)?;
+    let (scm_b, notes_b, fields_b) = notes_and_schema(&peer)?;
+    assert_eq!((scm_a, &notes_a, &fields_a), (scm_b, &notes_b, &fields_b));
+
+    // Out of order, the op does not apply.
+    let stale = twin(&f)?;
+    let err = crate::format::schema::replay(stale.anki_connection(), &ops[0], crate::format::schema::NotetypeUsn::Keep, 7, 0);
+    assert!(err.is_err());
+    let chain = crate::format::schema::chain_from(f.col.anki_connection(), ops[0].before_scm)?.expect("chain");
+    assert_eq!(chain, ops);
+    f.col.sanity_check()?;
+    peer.sanity_check()?;
+    Ok(())
+}
+
+#[test]
+fn removing_a_used_field_is_refused_and_rename_rewrites_templates() -> MataResult<()> {
+    let mut f = fixture()?;
+    let ids = f.col.get_notetype(f.notetype)?.expect("nt").field_ids;
+    let back = ids[1].expect("id");
+    assert!(f.col.remove_field(f.notetype, back, &f.clock, &mut f.rng).is_err());
+    f.col.rename_field(f.notetype, back, "Answer", &f.clock)?;
+    let nt = f.col.get_notetype(f.notetype)?.expect("nt");
+    assert_eq!(nt.fields, strings(&["Front", "Answer"]));
+    assert_eq!(nt.templates[0].afmt, "{{Answer}}");
+    assert!(f.col.rename_field(f.notetype, back, "a:b", &f.clock).is_err());
+    let added = f.col.add_field(f.notetype, "Extra", 2, &f.clock, &mut f.rng)?;
+    let extra = added.field_ids[2].expect("id");
+    let removed = f.col.remove_field(f.notetype, extra, &f.clock, &mut f.rng)?;
+    assert_eq!(removed.fields, strings(&["Front", "Answer"]));
+    Ok(())
+}
+
+fn exchange_page(device: &Collection, server: &Collection, budget: usize, now_ms: i64) -> MataResult<crate::format::exchange::Applied> {
+    use crate::format::exchange;
+    let (req, unsent) = exchange::request(device.anki_connection(), "test-server", budget)?;
+    // Through JSON, as on the wire.
+    let req: exchange::LayerRequest = serde_json::from_str(&serde_json::to_string(&req)?)?;
+    let (resp, _) = exchange::serve(server.anki_connection(), &req, budget, now_ms)?;
+    let resp: exchange::LayerResponse = serde_json::from_str(&serde_json::to_string(&resp)?)?;
+    exchange::apply(device.anki_connection(), "test-server", &req, unsent, &resp, now_ms)
+}
+
+fn exchange(device: &Collection, server: &Collection, now_ms: i64) -> MataResult<crate::format::exchange::Applied> {
+    exchange_page(device, server, usize::MAX / 2, now_ms)
+}
+
+#[test]
+fn layer_exchange_carries_schema_ops_and_history_between_devices() -> MataResult<()> {
+    let mut f = fixture()?;
+    let (note, _) = f.add(&["front", "back"], &[])?;
+    f.sync_at(4)?;
+    let server = twin(&f)?;
+    let other = twin(&f)?;
+    let now = f.clock.now_epoch_ms();
+
+    f.tick();
+    f.col.update_note_fields(note, &strings(&["front v2", "back"]), &f.clock)?;
+    f.col.add_field(f.notetype, "Notes", 2, &f.clock, &mut f.rng)?;
+    let applied = exchange(&f.col, &server, now)?;
+    assert!(applied.schema_in_sync);
+    assert!(f.col.pending_schema_ops()?.is_empty());
+
+    let applied = exchange(&other, &server, now)?;
+    assert_eq!(applied.ops_replayed, 1);
+    assert!(applied.schema_in_sync);
+    assert_eq!(notes_and_schema(&other)?.2, notes_and_schema(&f.col)?.2);
+    // The other device now holds the first device's history of the note.
+    let history = other.note_history(note)?;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].fields, strings(&["front", "back"]));
+    // Exchanging again moves nothing.
+    let again = exchange(&other, &server, now)?;
+    assert_eq!((again.ops_replayed, again.rows_changed), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn concurrent_schema_changes_still_need_a_full_sync() -> MataResult<()> {
+    let mut f = fixture()?;
+    f.sync_at(4)?;
+    let server = twin(&f)?;
+    let mut other = twin(&f)?;
+    let now = f.clock.now_epoch_ms();
+    f.tick();
+    f.col.add_field(f.notetype, "A", 2, &f.clock, &mut f.rng)?;
+    other.add_field(f.notetype, "B", 2, &f.clock, &mut f.rng)?;
+    assert!(exchange(&f.col, &server, now)?.schema_in_sync);
+    let applied = exchange(&other, &server, now)?;
+    assert!(!applied.schema_in_sync);
+    assert_eq!(other.pending_schema_ops()?.len(), 1, "a refused op stays pending");
+    Ok(())
+}
+
+#[test]
+fn small_budgets_page_rows_without_losing_any() -> MataResult<()> {
+    let mut f = fixture()?;
+    let mut notes = Vec::new();
+    for i in 0..6 {
+        notes.push(f.add(&[&format!("n{i}"), "b"], &[])?.0);
+    }
+    f.sync_at(4)?;
+    let server = twin(&f)?;
+    let other = twin(&f)?;
+    let now = f.clock.now_epoch_ms();
+    for (i, note) in notes.iter().enumerate() {
+        f.tick();
+        f.col.update_note_fields(*note, &strings(&[&format!("n{i} v2"), "b"]), &f.clock)?;
+    }
+    // Room for about one revision per message besides the envelope.
+    let budget = 520;
+    let mut rounds = 0;
+    while exchange_page(&f.col, &server, budget, now)?.more {
+        rounds += 1;
+        assert!(rounds < 50);
+    }
+    assert!(rounds >= 2, "the budget must have forced paging, took {rounds}");
+    let mut rounds = 0;
+    while exchange_page(&other, &server, budget, now)?.more {
+        rounds += 1;
+        assert!(rounds < 50);
+    }
+    for note in notes {
+        assert_eq!(other.note_history(note)?.len(), 1, "note {note}");
+    }
+    Ok(())
+}

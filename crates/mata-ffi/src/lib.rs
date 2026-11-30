@@ -32,7 +32,7 @@ pub use scheduling::{
 };
 pub use sync::{
     CollectionSyncOutcome, FeatureSupport, FullSyncDirection, HttpHeader, HttpResponse,
-    ServerFeatures, StudyDayInfo, StudyDaysInfo, StudyDaysSync, SyncCancellation, SyncHttpTransport, SyncProgress,
+    LayerSync, ServerFeatures, StudyDayInfo, StudyDaysInfo, StudyDaysSync, SyncCancellation, SyncHttpTransport, SyncProgress,
     SyncProgressListener, SyncReport, SyncSettings, SyncStage,
 };
 pub use types::{

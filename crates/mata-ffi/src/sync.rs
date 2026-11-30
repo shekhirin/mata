@@ -17,7 +17,7 @@ use mata_core::{MataError, MediaStamp, ServerSupport, StudyDaysServer};
 use mata_sync::client::{ClientError, ClientMediaState, ClientVersion, ScannedMedia};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::{
-    SYNC_DB_BYTES_MAX, StudyDaysOutcome, SyncClient, SyncEndpoint, SyncOutcome, SyncRequest,
+    LayerOutcome, SYNC_DB_BYTES_MAX, StudyDaysOutcome, SyncClient, SyncEndpoint, SyncOutcome, SyncRequest,
     SyncResponse, SyncTransport, TransportError,
 };
 
@@ -136,10 +136,25 @@ pub struct SyncReport {
     pub media_synced: bool,
     /// The exchange of study days (cards left per day) that follows the collection.
     pub study_days: StudyDaysSync,
+    pub layer: LayerSync,
     /// The server moved this account to another sync host (AnkiWeb answers `meta` with 308
     /// Permanent Redirect). Persist it as the endpoint, together with the host key, and use
     /// it for every later sync, including the full sync a `FullSyncRequired` asks for.
     pub new_endpoint: Option<String>,
+}
+
+/// The Mata layer exchange (history, schema changes) with a Mata server.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum LayerSync {
+    /// The collection still needs a full sync, which comes first.
+    NotAttempted,
+    /// Not a Mata server: the collection syncs in Anki's format only.
+    Unsupported,
+    Exchanged { schema_changes_applied: u64, rows_received: u64, schema_in_sync: bool },
+    /// The exchange failed; the Anki sync went ahead on its own, and the next sync
+    /// retries the exchange. A schema change the server lacks then still needs a full
+    /// sync, which the collection outcome reports.
+    Failed { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -713,6 +728,32 @@ fn exchange_study_days(
     Ok(result)
 }
 
+fn exchange_layer(
+    state: &mut State,
+    client: &SyncClient,
+    t: &mut Transport<'_>,
+    server: &str,
+    cancel: Option<&SyncCancellation>,
+) -> FfiResult<LayerSync> {
+    Ok(match client.sync_layer(t, &state.col, server, state.clock.as_ref()) {
+        Ok(LayerOutcome::Unsupported) => LayerSync::Unsupported,
+        Ok(LayerOutcome::Exchanged { ops_replayed, rows_changed, schema_in_sync }) => {
+            if ops_replayed > 0 {
+                // Notes were re-laid out under the app's caches.
+                after_collection_change(state)?;
+            }
+            LayerSync::Exchanged {
+                schema_changes_applied: ops_replayed as u64,
+                rows_received: rows_changed as u64,
+                schema_in_sync,
+            }
+        }
+        Err(err) => LayerSync::Failed {
+            message: map_client_error(err, cancel, t.failure.take()).to_string(),
+        },
+    })
+}
+
 pub(crate) fn server_features(state: &State) -> FfiResult<ServerFeatures> {
     let server = state.col.sidecar().study_days_server()?;
     Ok(ServerFeatures {
@@ -736,12 +777,20 @@ pub(crate) fn sync(
     let mut t = Transport::new(&http, &settings.endpoint, cancel, listener)?;
     t.report(SyncStage::Connecting);
     let client = SyncClient::from_host_key(&settings.host_key, client_version());
-    let outcome = client.sync(
-        &mut t,
-        &mut state.col,
-        state.clock.as_ref(),
-        state.rng.as_mut(),
-    );
+    let mut outcome = client.sync(&mut t, &mut state.col, state.clock.as_ref(), state.rng.as_mut());
+    // Anki answers a schema change on either side with a full sync. A Mata server can
+    // replay the change instead: exchange the layer and, if that brought both schemas
+    // together, sync again. Only on this path, so Anki servers see exactly Anki's
+    // request sequence.
+    let mut layer = None;
+    if let Err(ClientError::FullSyncRequired { server_empty: false, local_empty: false }) = outcome {
+        let exchanged = exchange_layer(state, &client, &mut t, &settings.endpoint, cancel)?;
+        if matches!(exchanged, LayerSync::Exchanged { schema_in_sync: true, .. }) {
+            outcome = client.sync(&mut t, &mut state.col, state.clock.as_ref(), state.rng.as_mut());
+        }
+        layer = Some(exchanged);
+    }
+    let mut layer = layer.unwrap_or(LayerSync::NotAttempted);
     let collection = match outcome {
         Ok(SyncOutcome::NoChanges) => CollectionSyncOutcome::NoChanges,
         Ok(SyncOutcome::Normal { usn }) => {
@@ -762,6 +811,7 @@ pub(crate) fn sync(
                     },
                     media_synced: false,
                     study_days: StudyDaysSync::NotAttempted,
+                    layer,
                     new_endpoint: t.new_endpoint(),
                 },
                 media: None,
@@ -770,6 +820,22 @@ pub(crate) fn sync(
         Err(err) => return Err(map_client_error(err, cancel, t.failure.take())),
     };
     let study_days = exchange_study_days(state, &client, &mut t, cancel)?;
+    // After the Anki sync, so history recorded while merging it reaches the server. A
+    // server already found not to be Mata's is not asked twice.
+    if !matches!(layer, LayerSync::Unsupported) {
+        let (ops_before, rows_before) = match layer {
+            LayerSync::Exchanged { schema_changes_applied, rows_received, .. } => (schema_changes_applied, rows_received),
+            _ => (0, 0),
+        };
+        layer = match exchange_layer(state, &client, &mut t, &settings.endpoint, cancel)? {
+            LayerSync::Exchanged { schema_changes_applied, rows_received, schema_in_sync } => LayerSync::Exchanged {
+                schema_changes_applied: ops_before + schema_changes_applied,
+                rows_received: rows_before + rows_received,
+                schema_in_sync,
+            },
+            other => other,
+        };
+    }
     let media = media_plan(state, settings, &t)?;
     if media.is_none() {
         t.report(SyncStage::Finished);
@@ -779,6 +845,7 @@ pub(crate) fn sync(
             collection,
             media_synced: false,
             study_days,
+            layer,
             new_endpoint: t.new_endpoint(),
         },
         media,
@@ -804,6 +871,8 @@ pub(crate) fn full_sync(
     result.map_err(|err| map_client_error(err, cancel, t.failure.take()))?;
     after_collection_change(state)?;
     let study_days = exchange_study_days(state, &client, &mut t, cancel)?;
+    // Both sides hold the same collection now; the layer catches up on history.
+    let layer = exchange_layer(state, &client, &mut t, &settings.endpoint, cancel)?;
     let media = media_plan(state, settings, &t)?;
     if media.is_none() {
         t.report(SyncStage::Finished);
@@ -813,6 +882,7 @@ pub(crate) fn full_sync(
             collection: CollectionSyncOutcome::FullSynced { direction },
             media_synced: false,
             study_days,
+            layer,
             new_endpoint: t.new_endpoint(),
         },
         media,

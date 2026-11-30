@@ -4,7 +4,8 @@
 //! host key, then hand the framed request to the user's [`UserSyncState`] on
 //! the worker that owns that user's collection and media folder.
 
-use mata_core::{Clock, Collection, MediaStore, Rng, StudyDay, StudyDays, mark_modified};
+use mata_core::format::exchange::{self, LayerRequest};
+use mata_core::{Clock, Collection, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX, StudyDay, StudyDays, mark_modified};
 use serde_json::Value;
 
 use crate::collection::{CollectionSyncServer, UploadOutcome, change_counter};
@@ -204,6 +205,16 @@ impl UserSyncState {
                     col.sidecar().merge_study_days(&theirs)?;
                 }
                 SyncResponse::ok_json(&col.sidecar().study_days()?)
+            }
+            SyncEndpoint::Layer => {
+                let req: LayerRequest = parse_json(&body)?;
+                let (resp, changed) =
+                    exchange::serve(col.anki_connection(), &req, SYNC_CHUNK_BYTES_MAX, ctx.clock.now_epoch_ms())?;
+                if changed {
+                    // A replayed schema change rewrote notes under any session in flight.
+                    self.collection.abort();
+                }
+                SyncResponse::ok_json(&resp)
             }
             SyncEndpoint::BackupStatus | SyncEndpoint::BackupResolve => {
                 // Backups belong to the server process, not to the per-user sync state;

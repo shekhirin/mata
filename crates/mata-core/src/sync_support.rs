@@ -869,8 +869,8 @@ pub fn apply_chunk_merging_pending(col: &mut Collection, chunk: &SyncChunkData) 
         }
         // The server now holds the incoming row: that is what both sides agree on.
         tx.execute(
-            "INSERT INTO mata.note_revisions (note_id, guid, mid, mod, usn, tags, flds, deleted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            "INSERT OR IGNORE INTO mata.note_revisions (key, note_id, guid, mid, mod, usn, tags, flds, deleted)
+             VALUES (mata_revision_key(?1, ?3, ?4, ?6, ?7, 0), ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
             (remote.id, &remote.guid, remote.mid, remote.mod_secs, remote.usn, &remote.tags, &remote.flds),
         )?;
     }
