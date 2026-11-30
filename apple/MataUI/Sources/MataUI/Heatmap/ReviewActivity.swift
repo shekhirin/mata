@@ -45,6 +45,14 @@ public struct StudyCalendar: Sendable {
     }
 }
 
+/// One study day of a heatmap.
+public struct ReviewDay: Sendable, Equatable {
+    public var start: Date
+    public var reviews: Int
+    /// Reviews and learning cards left at the end of the day; `nil` when nobody knows.
+    public var cardsLeft: Int?
+}
+
 /// How a past study day that had answers fell short; finished days have no mark.
 public enum DayMark: Sendable, Equatable {
     /// A single answer while cards were left: the streak kept, nothing more.
@@ -113,6 +121,19 @@ public struct ReviewActivity: Codable, Sendable, Equatable {
         let reviews = dailyReviews[index]
         guard reviews > 0, let left = dailyCardsLeft[index], left > 0 else { return nil }
         return reviews == 1 ? .oneCard : .unfinished(completion: Double(reviews) / Double(reviews + left))
+    }
+
+    /// What the heatmap knows about the day `daysAgo` before today; `nil` outside the
+    /// history.
+    public func day(daysAgo: Int, in calendar: Calendar) throws -> ReviewDay? {
+        guard daysAgo >= 0, daysAgo < dailyReviews.count else { return nil }
+        let index = dailyReviews.count - 1 - daysAgo
+        let study = StudyCalendar(calendar: calendar, rolloverHour: rolloverHour)
+        return ReviewDay(
+            start: try study.dayStart(todayStart, offsetBy: -daysAgo),
+            reviews: dailyReviews[index],
+            cardsLeft: dailyCardsLeft[index]
+        )
     }
 
     public var today: Int { dailyReviews.last ?? 0 }

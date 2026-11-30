@@ -8,10 +8,13 @@ public enum ReviewActivityLoad: Sendable, Equatable {
 }
 
 /// The review heatmap with today's answers, the streak, and what its colours mean, for a
-/// deck or the whole collection.
+/// deck or the whole collection. Hovering or tapping a day shows its numbers instead.
 public struct ReviewActivityView: View {
     public var load: ReviewActivityLoad
     public var height: CGFloat
+
+    @State private var picked: Int?
+    @Environment(\.calendar) private var calendar
 
     public init(load: ReviewActivityLoad, height: CGFloat = 112) {
         self.load = load
@@ -29,10 +32,10 @@ public struct ReviewActivityView: View {
                 .foregroundStyle(.secondary)
         case .loaded(let activity):
             VStack(alignment: .leading, spacing: 8) {
-                ReviewHeatmap(activity: activity)
+                ReviewHeatmap(activity: activity, selection: $picked)
                     .frame(height: height)
                 HStack(alignment: .firstTextBaseline) {
-                    Text("\(activity.today) today · \(activity.currentStreak)-day streak")
+                    caption(activity)
                         .monospacedDigit()
                     Spacer(minLength: 8)
                     legend
@@ -46,19 +49,36 @@ public struct ReviewActivityView: View {
         }
     }
 
-    private var legend: some View {
-        HStack(spacing: 8) {
-            swatch(ReviewHeatmap.progress(1).color, "Done")
-            swatch(ReviewHeatmap.progress(0.5).color, "Partly")
-            swatch(ReviewHeatmap.progress(0).color, "One card")
+    private func caption(_ activity: ReviewActivity) -> Text {
+        guard let picked, let day = try? activity.day(daysAgo: picked, in: calendar) else {
+            return Text("\(activity.today) today · \(activity.currentStreak)-day streak")
         }
+        let date = Text(day.start, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated).year())
+        let reviews = Text(day.reviews == 1 ? "1 review" : "\(day.reviews) reviews")
+        let detail: Text? = switch (picked, day.cardsLeft) {
+        // Today is still going: the queue, not this count, says what is left.
+        case (0, _), (_, nil): nil
+        case (_, 0?): Text("all done")
+        case (_, let left?): Text("\(left) left")
+        }
+        return detail.map { Text("\(date): \(reviews) · \($0)") } ?? Text("\(date): \(reviews)")
     }
 
-    private func swatch(_ color: Color, _ label: String) -> some View {
-        HStack(spacing: 3) {
-            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8)
-            Text(label)
+    /// The fill runs from red (little of the day done) through orange to green (done).
+    private var legend: some View {
+        HStack(spacing: 4) {
+            Text("Behind")
+            LinearGradient(
+                colors: stride(from: 0, through: 1, by: 0.25).map { ReviewHeatmap.progress($0).color },
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 36, height: 8)
+            .clipShape(RoundedRectangle(cornerRadius: 2))
+            Text("Done")
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Colour runs from red, behind, through orange to green, done")
     }
 }
 

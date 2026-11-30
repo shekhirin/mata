@@ -8,47 +8,57 @@ import SwiftUI
 public struct ReviewHeatmap: View {
     public var activity: ReviewActivity
     public var cellSpacing: CGFloat
+    /// The day picked by hovering or tapping, as days before today; `nil` leaves the
+    /// grid inert (widgets take no input).
+    public var selection: Binding<Int?>?
 
     @Environment(\.calendar) private var calendar
 
-    public init(activity: ReviewActivity, cellSpacing: CGFloat = 3) {
+    public init(activity: ReviewActivity, cellSpacing: CGFloat = 3, selection: Binding<Int?>? = nil) {
         self.activity = activity
         self.cellSpacing = cellSpacing
+        self.selection = selection
     }
 
     public var body: some View {
-        Canvas { context, size in
-            let spacing = cellSpacing
-            let cell = (size.height - spacing * CGFloat(HeatmapLayout.rows - 1)) / CGFloat(HeatmapLayout.rows)
-            guard cell > 0 else { return }
-            let layout = HeatmapLayout(
-                weeks: max(1, Int((size.width + spacing) / (cell + spacing))),
-                todayRow: HeatmapLayout.row(of: activity.todayStart, in: calendar)
-            )
+        GeometryReader { proxy in
+            let todayRow = HeatmapLayout.row(of: activity.todayStart, in: calendar)
+            let geometry = HeatmapGeometry(size: proxy.size, spacing: cellSpacing, todayRow: todayRow)
+            canvas(geometry)
+                .modifier(PickDay(geometry: geometry, selection: selection))
+        }
+        .accessibilityElement()
+        .accessibilityLabel(Text("Reviews: \(activity.today) today, \(activity.currentStreak)-day streak"))
+    }
+
+    private func canvas(_ geometry: HeatmapGeometry?) -> some View {
+        let picked = selection?.wrappedValue
+        return Canvas { context, _ in
+            guard let geometry else { return }
+            let layout = geometry.layout
             let counts = activity.dailyReviews
-            let visible = counts.suffix(layout.visibleDays)
-            let levels = HeatmapLevels(counts: visible)
-            let gridWidth = CGFloat(layout.weeks) * (cell + spacing) - spacing
-            let originX = (size.width - gridWidth) / 2
+            let levels = HeatmapLevels(counts: counts.suffix(layout.visibleDays))
+            let radius = geometry.cell * 0.22
             for column in 0..<layout.weeks {
                 for row in 0..<HeatmapLayout.rows {
                     guard let ago = layout.daysAgo(column: column, row: row) else { continue }
                     let count = ago < counts.count ? counts[counts.count - 1 - ago] : 0
-                    let rect = CGRect(
-                        x: originX + CGFloat(column) * (cell + spacing),
-                        y: CGFloat(row) * (cell + spacing),
-                        width: cell,
-                        height: cell
-                    )
+                    let rect = geometry.rect(column: column, row: row)
                     context.fill(
-                        Path(roundedRect: rect, cornerRadius: cell * 0.22),
+                        Path(roundedRect: rect, cornerRadius: radius),
                         with: .color(Self.color(level: levels.level(count), mark: activity.mark(daysAgo: ago)))
                     )
+                    if ago == picked {
+                        let width = max(1, geometry.cell * 0.12)
+                        context.stroke(
+                            Path(roundedRect: rect.insetBy(dx: -width, dy: -width), cornerRadius: radius + width),
+                            with: .color(.primary),
+                            lineWidth: width
+                        )
+                    }
                 }
             }
         }
-        .accessibilityElement()
-        .accessibilityLabel(Text("Reviews: \(activity.today) today, \(activity.currentStreak)-day streak"))
     }
 
     /// One hue at rising opacity, so the system's tinted and monochrome widget modes keep
@@ -95,6 +105,73 @@ struct HSB: Equatable {
     }
 
     var color: Color { Color(hue: hue, saturation: saturation, brightness: brightness) }
+}
+
+/// Hover (pointer) and tap (touch) both pick a day; a tap on the picked day or off the
+/// grid clears it. Taps, not drags, so a heatmap inside a list still scrolls.
+private struct PickDay: ViewModifier {
+    var geometry: HeatmapGeometry?
+    var selection: Binding<Int?>?
+
+    func body(content: Content) -> some View {
+        if let selection, let geometry {
+            content
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let point): selection.wrappedValue = geometry.daysAgo(at: point)
+                    case .ended: selection.wrappedValue = nil
+                    }
+                }
+                .gesture(SpatialTapGesture().onEnded { tap in
+                    let day = geometry.daysAgo(at: tap.location)
+                    selection.wrappedValue = day == selection.wrappedValue ? nil : day
+                })
+        } else {
+            content
+        }
+    }
+}
+
+/// Where the cells sit in a given size: as many whole weeks of square cells as fit,
+/// centred horizontally.
+struct HeatmapGeometry: Equatable {
+    var cell: CGFloat
+    var spacing: CGFloat
+    var originX: CGFloat
+    var layout: HeatmapLayout
+
+    /// `nil` when the size has no room for a cell.
+    init?(size: CGSize, spacing: CGFloat, todayRow: Int) {
+        let cell = (size.height - spacing * CGFloat(HeatmapLayout.rows - 1)) / CGFloat(HeatmapLayout.rows)
+        guard cell > 0 else { return nil }
+        let weeks = max(1, Int((size.width + spacing) / (cell + spacing)))
+        self.cell = cell
+        self.spacing = spacing
+        self.layout = HeatmapLayout(weeks: weeks, todayRow: todayRow)
+        self.originX = (size.width - (CGFloat(weeks) * (cell + spacing) - spacing)) / 2
+    }
+
+    func rect(column: Int, row: Int) -> CGRect {
+        CGRect(
+            x: originX + CGFloat(column) * (cell + spacing),
+            y: CGFloat(row) * (cell + spacing),
+            width: cell,
+            height: cell
+        )
+    }
+
+    /// The day under `point`; the gap after a cell belongs to it, so the pick never
+    /// flickers off between cells.
+    func daysAgo(at point: CGPoint) -> Int? {
+        let pitch = cell + spacing
+        let x = point.x - originX
+        guard x >= 0, point.y >= 0 else { return nil }
+        let column = Int(x / pitch)
+        let row = Int(point.y / pitch)
+        guard column < layout.weeks, row < HeatmapLayout.rows else { return nil }
+        return layout.daysAgo(column: column, row: row)
+    }
 }
 
 /// Grid geometry: which day each cell shows.

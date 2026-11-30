@@ -41,6 +41,31 @@ private func london() throws -> Calendar {
         )
     }
 
+    @Test func aPickedDayCarriesItsDateAndCounts() throws {
+        let calendar = try london()
+        let todayStart = try StudyCalendar(calendar: calendar, rolloverHour: 7).dayStart(containing: start)
+        let days = try activity([4, 9, 2], cardsLeft: [0, 3, nil], todayStart: todayStart)
+        let yesterday = try #require(try days.day(daysAgo: 1, in: calendar))
+        #expect(yesterday == ReviewDay(start: todayStart - 86_400, reviews: 9, cardsLeft: 3))
+        #expect(try days.day(daysAgo: 0, in: calendar)?.cardsLeft == nil)
+        #expect(try days.day(daysAgo: 3, in: calendar) == nil)
+    }
+
+    @Test func pointsPickTheDayUnderThem() throws {
+        // 7 rows of 10pt cells with 2pt gaps fill 82pt; 3 weeks (34pt) fit 40pt, centred.
+        let geometry = try #require(HeatmapGeometry(size: CGSize(width: 40, height: 82), spacing: 2, todayRow: 2))
+        #expect(geometry.layout.weeks == 3)
+        #expect(geometry.originX == 3)
+        // Rightmost column, today's row: today. One row up: yesterday.
+        #expect(geometry.daysAgo(at: CGPoint(x: 30, y: 29)) == 0)
+        #expect(geometry.daysAgo(at: CGPoint(x: 30, y: 17)) == 1)
+        // The rest of this week is not drawn, and nothing lies outside the grid.
+        #expect(geometry.daysAgo(at: CGPoint(x: 30, y: 41)) == nil)
+        #expect(geometry.daysAgo(at: CGPoint(x: 1, y: 5)) == nil)
+        #expect(geometry.daysAgo(at: CGPoint(x: 5, y: 5)) == 2 * 7 + 2)
+        #expect(HeatmapGeometry(size: CGSize(width: 40, height: 5), spacing: 2, todayRow: 0) == nil)
+    }
+
     @Test func pastDaysThatLeftCardsAreMarked() throws {
         // Oldest first; today (last) is in progress and never marked.
         let days = try activity([1, 1, 5, 5, 0, 3, 1], cardsLeft: [4, 0, 9, nil, 7, 0, 30])
