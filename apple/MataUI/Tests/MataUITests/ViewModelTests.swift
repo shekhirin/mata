@@ -349,6 +349,22 @@ import Testing
         let client = FakeMataCoreClient.preview()
         await #expect(throws: MataCoreError.self) { try await client.mediaData(named: "../x") }
     }
+
+    /// Answering stops audio; a play still fetching its media then must not start (or
+    /// report) anything over the next card.
+    @Test func stoppedAudioDropsAPlayStillFetching() async {
+        let audio = AudioPlaybackController(client: FakeMataCoreClient.preview())
+        let playing = Task { await audio.play("missing.mp3") }
+        // Lets `play` run up to its hop to the client actor before stopping.
+        await Task.yield()
+        audio.stop()
+        await playing.value
+        #expect(audio.lastError == nil)
+        #expect(audio.playingFilename == nil)
+
+        await audio.play("missing.mp3")
+        #expect(audio.lastError != nil, "a play after stop still runs")
+    }
 }
 
 /// Delegates to a fake and, whenever the next card is fetched, records what the study

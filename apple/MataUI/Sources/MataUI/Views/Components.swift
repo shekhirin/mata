@@ -436,6 +436,9 @@ public struct PitchAccentView: View {
 public final class AudioPlaybackController {
     private let client: any MataCoreClient
     private var player: AVAudioPlayer?
+    /// Bumped by `stop()`, so a `play` still fetching its media when the card moves on
+    /// does not start over the next card.
+    private var generation = 0
     public private(set) var playingFilename: String?
     public var lastError: String?
 
@@ -445,8 +448,11 @@ public final class AudioPlaybackController {
 
     public func play(_ filename: String) async {
         lastError = nil
+        let requested = generation
         do {
-            guard let data = try await client.mediaData(named: filename) else {
+            let data = try await client.mediaData(named: filename)
+            guard requested == generation else { return }
+            guard let data else {
                 // Usually media sync has not fetched it yet.
                 lastError = "Audio \(filename) is not downloaded yet"
                 return
@@ -475,8 +481,20 @@ public final class AudioPlaybackController {
     }
 
     public func stop() {
+        generation += 1
         player?.stop()
+        player = nil
         playingFilename = nil
+    }
+}
+
+extension View {
+    /// Like Anki, a card's audio ends once the card leaves the screen (answered, undone,
+    /// buried, or study closed), so it never plays over the next card. Revealing the
+    /// answer keeps the same card, so question audio may run on into it.
+    public func stopsAudio(_ audio: AudioPlaybackController?, when phase: StudyPhase) -> some View {
+        onChange(of: phase.card?.id) { audio?.stop() }
+            .onDisappear { audio?.stop() }
     }
 }
 

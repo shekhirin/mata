@@ -16,6 +16,7 @@ struct MacStudyView: View {
             if let session, let audio, let client = model.client {
                 screen(session: session, client: client)
                     .environment(audio)
+                    .stopsAudio(audio, when: session.phase)
             } else {
                 ProgressView()
             }

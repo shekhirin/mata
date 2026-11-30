@@ -208,6 +208,7 @@ public struct StudyView: View {
         }
         .background(studyBackground)
         .environment(audio)
+        .stopsAudio(audio, when: model.phase)
         .toolbar {
             #if os(iOS)
             if #available(iOS 26, *) {
