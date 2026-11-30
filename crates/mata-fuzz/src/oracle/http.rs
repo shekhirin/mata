@@ -95,7 +95,7 @@ fn parse(raw: &[u8]) -> Result<Response, String> {
     })
 }
 
-fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let end = rest

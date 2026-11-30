@@ -61,6 +61,7 @@ pub fn canaries() -> SuiteResult {
     let mut up = env.pylib(&work)?;
     core::canary_collection(&mut up, &work)?;
     sync::canary_sync(&env)?;
+    sync::canary_lockstep(&env)?;
     ankiconnect::canary_normalizer()?;
     if verdict(
         "diff/canaries",

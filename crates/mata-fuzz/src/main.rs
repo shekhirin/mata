@@ -6,6 +6,9 @@
 //! AnkiConnect installed by `scripts/fetch-oracles` (offline; a missing install fails).
 //! `--record` refreshes `corpus/ankiconnect_upstream.json` from the real AnkiConnect.
 //! `--check-*` replays one input file from disk through the matching harness.
+//! `--differential --suite NAME --seeds A..B` runs a seeded differential suite on other
+//! seeds than the release gate's (what `scripts/fuzz` does on random ones), printing one
+//! `FAIL scenario=… seed=…` line with its replay command per failing seed.
 
 mod ankiconnect;
 mod core;
@@ -22,6 +25,7 @@ use harness::{SuiteResult, Verdict, guard, install_panic_capture};
 use mata_core::DeterministicClock;
 
 const USAGE: &str = "usage: mata-fuzz [--replay] [--differential] [--suite NAME]... | --list | --record
+       mata-fuzz --differential --suite NAME --seeds A..B
        mata-fuzz [--replay] --check-apkg FILE | --check-ankiconnect FILE | --check-sync FILE | --check-rwkv PATH";
 
 type Suite = (&'static str, fn() -> SuiteResult);
@@ -62,6 +66,10 @@ const DIFF_SUITES: [Suite; 7] = [
     ("diff/canaries", diff::canaries),
 ];
 
+/// Differential suites that take arbitrary seeds.
+const SEEDED_DIFF_SUITES: [(&str, fn(u64) -> Result<(), String>); 1] =
+    [("diff/sync", diff::sync::fuzz_seed)];
+
 enum Check {
     Apkg(PathBuf),
     AnkiConnect(PathBuf),
@@ -75,6 +83,7 @@ struct Args {
     record: bool,
     list: bool,
     suites: Vec<String>,
+    seeds: Option<std::ops::Range<u64>>,
     checks: Vec<Check>,
 }
 
@@ -85,6 +94,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         record: false,
         list: false,
         suites: Vec::new(),
+        seeds: None,
         checks: Vec::new(),
     };
     while let Some(flag) = argv.next() {
@@ -101,6 +111,10 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--suite" => args
                 .suites
                 .push(path("--suite")?.to_string_lossy().into_owned()),
+            "--seeds" => {
+                let raw = path("--seeds")?.to_string_lossy().into_owned();
+                args.seeds = Some(parse_seeds(&raw)?);
+            }
             "--check-apkg" => args.checks.push(Check::Apkg(path("--check-apkg")?)),
             "--check-ankiconnect" => args
                 .checks
@@ -115,6 +129,57 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         return Err("nothing to do".to_string());
     }
     Ok(args)
+}
+
+fn parse_seeds(raw: &str) -> Result<std::ops::Range<u64>, String> {
+    let bad = || format!("invalid --seeds value: {raw} (want A..B)");
+    let (start, end) = raw.split_once("..").ok_or_else(bad)?;
+    let range = start.parse().map_err(|_| bad())?..end.parse().map_err(|_| bad())?;
+    if range.is_empty() {
+        return Err(bad());
+    }
+    Ok(range)
+}
+
+/// Every seed in `seeds` through each named seeded suite, past failures, so one run
+/// reports every failing seed (the `mata-sim` sweep's output shape).
+fn sweep_seeds(suites: &[String], seeds: std::ops::Range<u64>) -> ExitCode {
+    let mut selected = Vec::new();
+    for wanted in suites {
+        match SEEDED_DIFF_SUITES.iter().find(|(name, _)| name == wanted) {
+            Some(suite) => selected.push(suite),
+            None => {
+                eprintln!("mata-fuzz: --seeds needs a seeded differential suite, not {wanted}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if selected.is_empty() {
+        eprintln!("mata-fuzz: --seeds needs --suite NAME");
+        return ExitCode::from(2);
+    }
+    let (mut passed, mut failed) = (0u64, 0u64);
+    for seed in seeds {
+        for (name, run) in &selected {
+            match guard(name, || run(seed)).and_then(|r| r) {
+                Ok(()) => passed += 1,
+                Err(err) => {
+                    failed += 1;
+                    let next = seed + 1;
+                    println!(
+                        "FAIL scenario={name} seed={seed} :: replay: mata-fuzz --differential --suite {name} --seeds {seed}..{next}"
+                    );
+                    eprintln!("{name} seed {seed}: {err}");
+                }
+            }
+        }
+    }
+    println!("RESULT passed={passed} failed={failed}");
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn all_suites() -> impl Iterator<Item = &'static Suite> {
@@ -199,6 +264,13 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Some(seeds) = args.seeds.clone() {
+        if !args.differential {
+            eprintln!("mata-fuzz: --seeds runs differential suites; add --differential");
+            return ExitCode::from(2);
+        }
+        return sweep_seeds(&args.suites, seeds);
+    }
     for wanted in &args.suites {
         if !all_suites().any(|(name, _)| name == wanted || name.starts_with(&format!("{wanted}/")))
         {

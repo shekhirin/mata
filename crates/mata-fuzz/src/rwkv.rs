@@ -11,8 +11,8 @@ use mata_metal::{METAL_CPU_TOLERANCE, MetalBackend, max_abs_diff};
 use mata_scheduler::synthetic::{SyntheticBundle, synthetic_bundle};
 use mata_scheduler::{
     ComputeBackend, CpuBackend, ModelBundle, ModuleState, PROB_CLAMP, QueryOutput, QueryRow,
-    Rating, RwkvEngine, SchedTiming, SchedulerConfig, SrsModel, StreamStates,
-    WEIGHT_FILE_NAME, canonical_history, query_card, rank_instant, review_card,
+    Rating, RwkvEngine, SchedTiming, SchedulerConfig, SrsModel, StreamStates, WEIGHT_FILE_NAME,
+    canonical_history, query_card, rank_instant, review_card,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -85,16 +85,8 @@ fn studied_collection(
         };
         let rating = Rating::ALL[pick(&mut rng, 4)];
         let duration = 2_000 + (rng.next_u64() % 20_000) as i64;
-        review_card(
-            &mut col,
-            &mut engine,
-            card,
-            rating,
-            now,
-            duration,
-            &config,
-        )
-        .map_err(e("review"))?;
+        review_card(&mut col, &mut engine, card, rating, now, duration, &config)
+            .map_err(e("review"))?;
     }
     Ok((col, engine, now + HOUR_MS))
 }

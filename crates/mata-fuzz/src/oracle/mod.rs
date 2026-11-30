@@ -5,6 +5,7 @@
 
 pub mod canon;
 pub mod http;
+pub mod tee;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;

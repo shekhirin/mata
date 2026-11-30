@@ -2,7 +2,9 @@
 //! upstream Anki must leave identical canonical collections and accept/reject the same
 //! operations.
 
-use mata_core::{CardFlag, Collection, DeterministicClock, DeterministicRng, NewNote, TemplateSpec};
+use mata_core::{
+    CardFlag, Collection, DeterministicClock, DeterministicRng, NewNote, TemplateSpec,
+};
 use serde_json::{Value, json};
 
 use crate::harness::{SuiteResult, pick};
@@ -266,7 +268,10 @@ impl Pair<'_> {
             let Some(id) = self.mata.notes.get(note).copied().flatten() else {
                 continue;
             };
-            let found = self.col.list_cards_for_note(id).map_err(|e| e.to_string())?;
+            let found = self
+                .col
+                .list_cards_for_note(id)
+                .map_err(|e| e.to_string())?;
             out.extend(found.iter().filter(|c| c.ord == ord).map(|c| c.id));
         }
         Ok(out)
@@ -526,7 +531,10 @@ impl Pair<'_> {
         // still resolve if the note is deleted later.
         if let Op::UpdateNote { note, .. } = op {
             if let Some(id) = self.mata.notes.get(*note).copied().flatten() {
-                let cards = self.col.list_cards_for_note(id).map_err(|e| e.to_string())?;
+                let cards = self
+                    .col
+                    .list_cards_for_note(id)
+                    .map_err(|e| e.to_string())?;
                 for card in cards {
                     if self.msyms.get(Kind::Card, card.id).is_none() {
                         let symbol = format!("note#{note}/c{}", card.ord);
@@ -539,7 +547,8 @@ impl Pair<'_> {
                     if let (Some(id), Some(ord)) = (card[0].as_i64(), card[1].as_i64())
                         && self.usyms.get(Kind::Card, id).is_none()
                     {
-                        self.usyms.insert(Kind::Card, id, format!("note#{note}/c{ord}"));
+                        self.usyms
+                            .insert(Kind::Card, id, format!("note#{note}/c{ord}"));
                     }
                 }
             }
@@ -1084,7 +1093,10 @@ pub fn canary_collection(up: &mut Pylib, work: &std::path::Path) -> Result<(), S
         .map_err(|e| format!("canary flag: {e}"))?;
     let mata = canon::dump(pair.col.anki_connection(), &mut msyms, Guids::Symbolic)?;
     let upstream = upstream_dump(pair.up, work, &mut usyms, Guids::Symbolic)?;
-    if !canon::diff(&mata, &upstream).iter().any(|d| d.contains(".flags")) {
+    if !canon::diff(&mata, &upstream)
+        .iter()
+        .any(|d| d.contains(".flags"))
+    {
         return Err("corrupted Mata card flag went unnoticed".to_string());
     }
     Ok(())

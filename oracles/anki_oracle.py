@@ -137,6 +137,9 @@ def apply_one(op):
         return c.set_user_flag_for_cards(op['flag'], cids).count
     if kind == 'put_media':
         return c.media.write_data(op['name'], base64.b64decode(op['data']))
+    if kind == 'trash_media':
+        c.media.trash_files([op['name']])
+        return None
     raise ValueError('unknown apply op ' + kind)
 
 
@@ -194,6 +197,15 @@ def op_find(req):
     if req['op'] == 'find_notes':
         return list(col().find_notes(req['query']))
     return list(col().find_cards(req['query']))
+
+
+def op_notes_info(req):
+    # Every note with its field count and (card id, ordinal) pairs: what a seeded edit
+    # needs to pick a target without guessing at notetypes.
+    c = col()
+    return [[nid, len(c.get_note(nid).fields),
+             c.db.all('select id, ord from cards where nid = ? order by ord', nid)]
+            for nid in c.find_notes('')]
 
 
 def joined(nodes, front_side=None):
@@ -293,6 +305,7 @@ OPS = {
     'find_notes': op_find,
     'default_deck_hidden': op_default_deck_hidden,
     'find_cards': op_find,
+    'notes_info': op_notes_info,
     'render': op_render,
     'import_apkg': op_import_apkg,
     'export_apkg': op_export_apkg,
