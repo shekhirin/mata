@@ -71,6 +71,14 @@ loser in `conflicts`.
   at once still need a full sync.
 - After every sync the layer exchange runs again and carries the synced component tables
   (`format::replicate`), paged to fit the transport's message limit.
+- That exchange also checks the Anki rows (`format::entropy`). Anki Sync v11 cannot tell a
+  repeated `/sync/chunk` from the next one, so a transport that delivers one twice makes the
+  client skip rows, and nothing ever sends them again. The device sends bucketed hashes of its
+  synced rows (key, `mod`, content; never usn), the server lists the rows of buckets that
+  differ, and the device settles each as Anki would: the newer `mod` wins, the server a tie.
+  It marks its own winners pending and has the server re-stamp the server's, deletions
+  included, then syncs once more. Rows changed on either side since the sync are left to the
+  next ordinary sync.
 
 **`mata-server` syncing with Anki clients** uses Anki's format. Revisions that Anki clients'
 uploads replace are recorded on the server like on any other replica, and they reach Mata

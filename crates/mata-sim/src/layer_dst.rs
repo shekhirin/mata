@@ -125,6 +125,18 @@ enum Link {
     Faithful,
     /// Delivers layer exchanges without their rows: history never spreads.
     SwallowLayerRows,
+    /// Under faults, delivers every `/sync/chunk` twice and every other request once,
+    /// so the client receives the chunk after the one it asked for and silently skips
+    /// rows (issue 43).
+    DuplicateChunks,
+}
+
+/// Whether devices check their Anki rows against the server's after each sync.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Repair {
+    Enabled,
+    /// Canary: the check is skipped, so a skipped chunk stays skipped.
+    Disabled,
 }
 
 struct LossyLink<'a> {
@@ -141,7 +153,13 @@ impl SyncTransport for LossyLink<'_> {
             // that merely lacks rows rather than refusing garbage.
             request.body = swallow_rows(&request.body).map_err(TransportError::Disconnected)?;
         }
-        let fault = if self.faults { self.rng.next_range_u64(10) } else { 9 };
+        let fault = match (self.faults, self.link, request.endpoint) {
+            (false, _, _) => 9,
+            (true, Link::DuplicateChunks, SyncEndpoint::Chunk) => 2,
+            // Every other request delivered, so syncs get as far as their chunks.
+            (true, Link::DuplicateChunks, _) => 9,
+            (true, Link::Faithful | Link::SwallowLayerRows, _) => self.rng.next_range_u64(10),
+        };
         match fault {
             0 => Err(TransportError::Disconnected("request lost".into())),
             1 => {
@@ -187,6 +205,7 @@ fn sync_device(
     transport: &mut LossyLink<'_>,
     clock: &DeterministicClock,
     rng: &mut DeterministicRng,
+    repair: Repair,
 ) -> Result<(), String> {
     let faults = transport.faults;
     let mut outcome = client.sync(transport, col, clock, rng);
@@ -202,7 +221,17 @@ fn sync_device(
     if tolerate(outcome, "sync", faults)?.is_none() {
         return Ok(());
     }
-    tolerate(client.sync_layer(transport, col, SERVER_NAME, clock), "layer after sync", faults)?;
+    let after = match repair {
+        Repair::Enabled => client.sync_layer_after_sync(transport, col, SERVER_NAME, clock),
+        Repair::Disabled => client.sync_layer(transport, col, SERVER_NAME, clock),
+    };
+    // As the apps: one more sync carries the repairs, and its own layer exchange the
+    // history it records. No check after it, so a sync ends in a bounded number of rounds.
+    if let Some(LayerOutcome::Exchanged { rows_repaired: 1.., .. }) = tolerate(after, "layer after sync", faults)?
+        && tolerate(client.sync(transport, col, clock, rng), "sync after repair", faults)?.is_some()
+    {
+        tolerate(client.sync_layer(transport, col, SERVER_NAME, clock), "layer after repair", faults)?;
+    }
     Ok(())
 }
 
@@ -210,23 +239,29 @@ pub fn run_layer_sync(seed: u64) -> Result<(), String> {
     let clock = DeterministicClock::new(START_MS);
     let mut server = InMemorySyncServer::new(clock.clone(), seed, 1);
     server.add_user(USER, PASSWORD).map_err(s)?;
-    simulate(seed, Link::Faithful, Hostility::None, &mut server)
+    simulate(seed, Link::Faithful, Hostility::None, Repair::Enabled, &mut server)
 }
 
 pub fn run_layer_sync_http(seed: u64) -> Result<(), String> {
     let mut server = HttpServer::start("layer_sync_http", seed, START_MS, &[(USER, PASSWORD)])?;
-    simulate(seed, Link::Faithful, Hostility::None, &mut server)
+    simulate(seed, Link::Faithful, Hostility::None, Repair::Enabled, &mut server)
 }
 
 pub fn run_layer_hostile_http(seed: u64) -> Result<(), String> {
     let mut server = HttpServer::start("layer_hostile_http", seed, START_MS, &[(USER, PASSWORD)])?;
-    simulate(seed, Link::Faithful, Hostility::Mutate, &mut server)
+    simulate(seed, Link::Faithful, Hostility::Mutate, Repair::Enabled, &mut server)
 }
 
 const START_MS: i64 = 1_790_000_000_000;
 const MS_PER_SECOND: i64 = 1_000;
 
-fn simulate(seed: u64, link: Link, hostility: Hostility, server: &mut dyn SimServer) -> Result<(), String> {
+fn simulate(
+    seed: u64,
+    link: Link,
+    hostility: Hostility,
+    repair: Repair,
+    server: &mut dyn SimServer,
+) -> Result<(), String> {
     let mut rng = DeterministicRng::from_seed(seed ^ 0x1A7E_5000_0000_0001);
     let mut clock = DeterministicClock::new(START_MS);
     let clients: Vec<SyncClient> = (0..DEVICES)
@@ -348,7 +383,7 @@ fn simulate(seed: u64, link: Link, hostility: Hostility, server: &mut dyn SimSer
                 // Session keys come from this: every sync draws its own.
                 let mut sync_rng = DeterministicRng::from_seed(rng.next_u64());
                 let mut t = LossyLink { server: &mut *server, rng: &mut rng, faults: true, link };
-                sync_device(&clients[device], &mut devices[device], &mut t, &clock, &mut sync_rng)
+                sync_device(&clients[device], &mut devices[device], &mut t, &clock, &mut sync_rng, repair)
                     .map_err(|e| format!("{label}: device {device}: {e}"))?;
             }
         }
@@ -361,7 +396,7 @@ fn simulate(seed: u64, link: Link, hostility: Hostility, server: &mut dyn SimSer
             server.set_now(&clock);
             let mut sync_rng = DeterministicRng::from_seed(rng.next_u64());
             let mut t = LossyLink { server: &mut *server, rng: &mut rng, faults: false, link };
-            sync_device(&clients[device], &mut devices[device], &mut t, &clock, &mut sync_rng)
+            sync_device(&clients[device], &mut devices[device], &mut t, &clock, &mut sync_rng, repair)
                 .map_err(|e| format!("seed {seed} heal: device {device}: {e}"))?;
         }
     }
@@ -443,7 +478,7 @@ pub fn canary_layer_swallowed_rows_detected() -> Result<(), String> {
         let clock = DeterministicClock::new(START_MS);
         let mut server = InMemorySyncServer::new(clock, seed, 1);
         server.add_user(USER, PASSWORD).map_err(s)?;
-        Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, &mut server))
+        Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, Repair::Enabled, &mut server))
     })
 }
 
@@ -452,7 +487,7 @@ pub fn canary_layer_swallowed_rows_detected() -> Result<(), String> {
 pub fn canary_layer_http_swallowed_rows_detected() -> Result<(), String> {
     canary("layer_http_swallowed_rows_detected", "swallowed layer rows", |seed| {
         let mut server = HttpServer::start("layer_http_canary", seed, START_MS, &[(USER, PASSWORD)])?;
-        Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, &mut server))
+        Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, Repair::Enabled, &mut server))
     })
 }
 
@@ -461,7 +496,18 @@ pub fn canary_layer_http_swallowed_rows_detected() -> Result<(), String> {
 pub fn canary_layer_hostile_unmutated_detected() -> Result<(), String> {
     canary("layer_hostile_unmutated_detected", "unmutated hostile requests", |seed| {
         let mut server = HttpServer::start("layer_hostile_canary", seed, START_MS, &[(USER, PASSWORD)])?;
-        Ok(simulate(seed, Link::Faithful, Hostility::Unmutated, &mut server))
+        Ok(simulate(seed, Link::Faithful, Hostility::Unmutated, Repair::Enabled, &mut server))
+    })
+}
+
+/// With the check after each sync skipped, the rows a duplicated `/sync/chunk` made a
+/// device skip must be caught.
+pub fn canary_layer_unrepaired_chunks_detected() -> Result<(), String> {
+    canary("layer_unrepaired_chunks_detected", "rows skipped by duplicated chunks", |seed| {
+        let clock = DeterministicClock::new(START_MS);
+        let mut server = InMemorySyncServer::new(clock, seed, 1);
+        server.add_user(USER, PASSWORD).map_err(s)?;
+        Ok(simulate(seed, Link::DuplicateChunks, Hostility::None, Repair::Disabled, &mut server))
     })
 }
 
@@ -502,9 +548,34 @@ mod tests {
     fn swallowed_rows_are_caught_as_divergence() -> Result<(), String> {
         let failure = first_failure(|seed| {
             let mut server = HttpServer::start("layer_http_canary_test", seed, START_MS, &[(USER, PASSWORD)])?;
-            Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, &mut server))
+            Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, Repair::Enabled, &mut server))
         })?;
         assert!(failure.contains("disagrees with the server") || failure.contains("was destroyed"), "{failure}");
+        Ok(())
+    }
+
+    /// What the canary breaks, the check repairs: every duplicated chunk's skipped rows
+    /// reach the device, over every canary seed.
+    #[test]
+    fn duplicated_chunks_are_repaired() -> Result<(), String> {
+        for seed in 0..CANARY_SEEDS {
+            let clock = DeterministicClock::new(START_MS);
+            let mut server = InMemorySyncServer::new(clock, seed, 1);
+            server.add_user(USER, PASSWORD).map_err(s)?;
+            simulate(seed, Link::DuplicateChunks, Hostility::None, Repair::Enabled, &mut server)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unrepaired_chunks_are_caught_as_divergence() -> Result<(), String> {
+        let failure = first_failure(|seed| {
+            let clock = DeterministicClock::new(START_MS);
+            let mut server = InMemorySyncServer::new(clock, seed, 1);
+            server.add_user(USER, PASSWORD).map_err(s)?;
+            Ok(simulate(seed, Link::DuplicateChunks, Hostility::None, Repair::Disabled, &mut server))
+        })?;
+        assert!(failure.contains("disagrees with the server"), "{failure}");
         Ok(())
     }
 
@@ -512,7 +583,7 @@ mod tests {
     fn unmutated_hostile_requests_are_caught_by_their_expectations() -> Result<(), String> {
         let failure = first_failure(|seed| {
             let mut server = HttpServer::start("layer_hostile_canary_test", seed, START_MS, &[(USER, PASSWORD)])?;
-            Ok(simulate(seed, Link::Faithful, Hostility::Unmutated, &mut server))
+            Ok(simulate(seed, Link::Faithful, Hostility::Unmutated, Repair::Enabled, &mut server))
         })?;
         assert!(failure.contains("hostile request") && failure.contains("expected"), "{failure}");
         Ok(())

@@ -13,6 +13,7 @@
 //! AnkiConnect) without each call site having to remember them.
 
 pub mod conflicts;
+pub mod entropy;
 pub mod exchange;
 pub mod field_types;
 pub mod history;

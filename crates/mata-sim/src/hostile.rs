@@ -92,7 +92,7 @@ pub fn attack(
     rng: &mut DeterministicRng,
 ) -> Result<(), String> {
     let mutation = MUTATIONS[rng.next_range_u64(MUTATIONS.len() as u64) as usize];
-    let (genuine, _) = exchange::request(device.anki_connection(), server_name, SYNC_CHUNK_BYTES_MAX)
+    let (genuine, _) = exchange::request(device.anki_connection(), server_name, SYNC_CHUNK_BYTES_MAX, &mut exchange::Outbox::none())
         .map_err(|e| format!("build request: {e}"))?;
     let before = server_scm(server, client)?;
     let unmutated = layer_request(client.host_key(), &json(&genuine)?)?;
@@ -238,6 +238,8 @@ fn server_scm(server: &mut dyn SimServer, client: &SyncClient) -> Result<i64, St
         after: Cursor { lusn: i64::MAX, table: usize::MAX, rowid: i64::MAX },
         ops: Vec::new(),
         rows: Default::default(),
+        digest: None,
+        restamp: Vec::new(),
     };
     let resp = server.handle(layer_request(client.host_key(), &json(&probe)?)?);
     if resp.status != OK {

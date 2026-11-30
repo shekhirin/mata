@@ -40,7 +40,10 @@ edit, rename and move fields and type them against the in-memory server;
 (malformed or oversized bodies, unknown tables, rows of the wrong width, a stranger's host
 key, duplicated or reordered ops, stale or future cursors, ops on a stale schema or that do
 not advance it) and asserts the typed 4xx, or the declined ops, each one calls for, with
-the server's schema untouched and every device still converging.
+the server's schema untouched and every device still converging. Their lossy link also
+delivers requests twice, which skips Anki sync chunks; the check after each sync must repair
+that, and the `layer_unrepaired_chunks_detected` canary, duplicating every chunk with the
+check off, proves the convergence check sees it.
 
 Every hour, `scripts/fuzz --differential` runs each scenario, and the seeded differential
 suites below, on random 62-bit seeds. Each new failure signature becomes a GitHub issue

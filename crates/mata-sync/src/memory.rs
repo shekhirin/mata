@@ -592,4 +592,73 @@ mod tests {
         assert!(a.note_history(shared)?.iter().any(|r| r.fields[1] == "back"));
         Ok(())
     }
+
+    /// Delivers every `/sync/chunk` twice and answers the second: the client gets the
+    /// chunk after the one it asked for, as through a proxy that retried (issue 43).
+    struct DuplicatesChunks<'a>(&'a mut InMemorySyncServer);
+
+    impl SyncTransport for DuplicatesChunks<'_> {
+        fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+            if request.endpoint == SyncEndpoint::Chunk {
+                self.0.handle(SyncRequest {
+                    endpoint: request.endpoint,
+                    header: request.header.clone(),
+                    body: request.body.clone(),
+                });
+            }
+            self.0.send(request)
+        }
+    }
+
+    /// Anki Sync v11 cannot notice a duplicated chunk; the check after the sync finds
+    /// the rows it skipped and one more sync brings them.
+    #[test]
+    fn rows_a_duplicated_chunk_skipped_are_repaired() -> Result<(), ClientError> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
+        let mut rng = DeterministicRng::from_seed(5);
+        let mut a = Collection::open_in_memory(&clock)?;
+        let nt = a.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec { name: "Card 1".to_string(), qfmt: "{{Front}}".to_string(), afmt: "{{Back}}".to_string() }],
+            &clock,
+        )?;
+        let shared = note(&mut a, nt.id, "one", &clock, &mut rng);
+        let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
+        let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
+        ca.full_upload(&mut server, &mut a)?;
+        let mut b = Collection::open_in_memory(&clock)?;
+        cb.full_download(&mut server, &mut b)?;
+
+        clock.advance_ms(1_000);
+        server.clock = clock.clone();
+        let edited = vec!["one".to_string(), "back (a)".to_string()];
+        a.update_note_fields(shared, &edited, &clock)?;
+        ca.sync(&mut server, &mut a, &clock, &mut rng)?;
+        let fields = |col: &Collection| -> Result<Vec<String>, ClientError> {
+            Ok(col.get_note(shared)?.ok_or_else(|| MataError::NotFound("note".to_string()))?.fields)
+        };
+
+        assert!(matches!(cb.sync(&mut DuplicatesChunks(&mut server), &mut b, &clock, &mut rng)?, SyncOutcome::Normal { .. }));
+        assert_ne!(fields(&b)?, edited, "the duplicated chunk went unnoticed");
+        let LayerOutcome::Exchanged { rows_repaired, .. } = cb.sync_layer_after_sync(&mut server, &b, "mem", &clock)?
+        else {
+            return Err(ClientError::Refused("not a Mata server".to_string()));
+        };
+        assert!(rows_repaired > 0);
+        assert!(matches!(cb.sync(&mut server, &mut b, &clock, &mut rng)?, SyncOutcome::Normal { .. }));
+        assert_eq!(fields(&b)?, edited);
+        // Both sides agree again: the next check repairs nothing.
+        assert!(matches!(
+            cb.sync_layer_after_sync(&mut server, &b, "mem", &clock)?,
+            LayerOutcome::Exchanged { rows_repaired: 0, .. }
+        ));
+        assert!(matches!(
+            ca.sync_layer_after_sync(&mut server, &a, "mem", &clock)?,
+            LayerOutcome::Exchanged { rows_repaired: 0, .. }
+        ));
+        Ok(())
+    }
 }

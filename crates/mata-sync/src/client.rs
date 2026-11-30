@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mata_core::format::exchange::{self, LayerResponse};
+use mata_core::format::exchange::{self, LayerResponse, Outbox};
 use mata_core::{
     ChunkCursor, Clock, Collection, CollectionSnapshot, DiskFile, MataError, MediaApplied, MediaStamp,
     MediaStore, Rng, media_sha1_from_hex, media_sha1_hex,
@@ -112,6 +112,9 @@ pub enum LayerOutcome {
     Exchanged {
         ops_replayed: usize,
         rows_changed: usize,
+        /// Anki rows the check after a sync found differing (`mata_core::format::entropy`):
+        /// the next Anki sync carries them, so the caller syncs once more when nonzero.
+        rows_repaired: usize,
         /// Both sides have the same schema; when false a full sync is still needed.
         schema_in_sync: bool,
     },
@@ -638,8 +641,9 @@ impl SyncClient {
     /// this device's record of what it already received (its endpoint URL).
     ///
     /// Run it before [`Self::sync`], so schema changes made on either side are replayed
-    /// and the Anki sync is an ordinary one, and after it, so history recorded while
-    /// merging reaches the server.
+    /// and the Anki sync is an ordinary one, and after it, with
+    /// [`Self::sync_layer_after_sync`], so history recorded while merging reaches the
+    /// server.
     pub fn sync_layer(
         &self,
         transport: &mut dyn SyncTransport,
@@ -647,19 +651,48 @@ impl SyncClient {
         server: &str,
         clock: &dyn Clock,
     ) -> ClientResult<LayerOutcome> {
-        let mut total = LayerOutcome::Exchanged { ops_replayed: 0, rows_changed: 0, schema_in_sync: false };
+        self.exchange_layer(transport, col, server, clock, Outbox::none())
+    }
+
+    /// [`Self::sync_layer`] right after a successful [`Self::sync`], checking that both
+    /// sides' Anki rows agree and repairing those that do not: Anki Sync v11 cannot tell
+    /// a repeated `/sync/chunk` from the next one, so a transport that duplicates one
+    /// makes the client skip rows without either side noticing. When the outcome's
+    /// `rows_repaired` is nonzero, sync once more to carry them.
+    pub fn sync_layer_after_sync(
+        &self,
+        transport: &mut dyn SyncTransport,
+        col: &Collection,
+        server: &str,
+        clock: &dyn Clock,
+    ) -> ClientResult<LayerOutcome> {
+        let outbox = Outbox::check(col.anki_connection())?;
+        self.exchange_layer(transport, col, server, clock, outbox)
+    }
+
+    fn exchange_layer(
+        &self,
+        transport: &mut dyn SyncTransport,
+        col: &Collection,
+        server: &str,
+        clock: &dyn Clock,
+        mut outbox: Outbox,
+    ) -> ClientResult<LayerOutcome> {
+        let mut total =
+            LayerOutcome::Exchanged { ops_replayed: 0, rows_changed: 0, rows_repaired: 0, schema_in_sync: false };
         loop {
             let conn = col.anki_connection();
-            let (req, unsent) = exchange::request(conn, server, SYNC_CHUNK_BYTES_MAX)?;
+            let (req, unsent) = exchange::request(conn, server, SYNC_CHUNK_BYTES_MAX, &mut outbox)?;
             let resp: LayerResponse = match self.call_json(transport, SyncEndpoint::Layer, "", &req) {
                 // As for study days: only a non-Mata server answers this 404.
                 Err(ClientError::Http { status: 404, .. }) => return Ok(LayerOutcome::Unsupported),
                 other => other?,
             };
-            let applied = exchange::apply(conn, server, &req, unsent, &resp, clock.now_epoch_ms())?;
-            if let LayerOutcome::Exchanged { ops_replayed, rows_changed, schema_in_sync } = &mut total {
+            let applied = exchange::apply(conn, server, &req, unsent, &resp, clock.now_epoch_ms(), &mut outbox)?;
+            if let LayerOutcome::Exchanged { ops_replayed, rows_changed, rows_repaired, schema_in_sync } = &mut total {
                 *ops_replayed += applied.ops_replayed;
                 *rows_changed += applied.rows_changed;
+                *rows_repaired += applied.rows_repaired;
                 *schema_in_sync = applied.schema_in_sync;
             }
             if !applied.more {

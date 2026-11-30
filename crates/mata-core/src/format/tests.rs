@@ -439,12 +439,12 @@ fn removing_a_used_field_is_refused_and_rename_rewrites_templates() -> MataResul
 
 fn exchange_page(device: &Collection, server: &Collection, budget: usize, now_ms: i64) -> MataResult<crate::format::exchange::Applied> {
     use crate::format::exchange;
-    let (req, unsent) = exchange::request(device.anki_connection(), "test-server", budget)?;
+    let (req, unsent) = exchange::request(device.anki_connection(), "test-server", budget, &mut exchange::Outbox::none())?;
     // Through JSON, as on the wire.
     let req: exchange::LayerRequest = serde_json::from_str(&serde_json::to_string(&req)?)?;
     let (resp, _) = exchange::serve(server.anki_connection(), &req, budget, now_ms)?;
     let resp: exchange::LayerResponse = serde_json::from_str(&serde_json::to_string(&resp)?)?;
-    exchange::apply(device.anki_connection(), "test-server", &req, unsent, &resp, now_ms)
+    exchange::apply(device.anki_connection(), "test-server", &req, unsent, &resp, now_ms, &mut exchange::Outbox::none())
 }
 
 fn exchange(device: &Collection, server: &Collection, now_ms: i64) -> MataResult<crate::format::exchange::Applied> {
@@ -563,4 +563,241 @@ fn field_types_and_links_replicate_last_writer_wins() -> MataResult<()> {
     assert_eq!(f.col.field_kinds(f.notetype)?, other.field_kinds(f.notetype)?);
     assert!(format!("{:?}", f.col.field_kinds(f.notetype)?).contains("Image"));
     Ok(())
+}
+
+mod entropy {
+    use super::*;
+    use crate::format::entropy::{self, AnkiTable, Divergence, RowKey, RowRef};
+    use crate::format::exchange::{self, Outbox};
+
+    /// As after a real sync: rows stamped with the session's usn, both sides' `col.usn`
+    /// one past it.
+    fn synced_pair(f: &mut Fixture) -> MataResult<Collection> {
+        f.sync_at(4)?;
+        f.col.anki_connection().execute("UPDATE col SET usn = 5", [])?;
+        twin(f)
+    }
+
+    fn check(device: &Collection, server: &Collection, budget: usize) -> MataResult<Divergence> {
+        let digest = entropy::digest(device.anki_connection())?;
+        // Through JSON, as on the wire.
+        let digest: entropy::Digest = serde_json::from_str(&serde_json::to_string(&digest)?)?;
+        let divergence = entropy::diverging(server.anki_connection(), &digest, budget)?;
+        Ok(serde_json::from_str(&serde_json::to_string(&divergence)?)?)
+    }
+
+    fn usn(col: &Collection, sql: &str, id: i64) -> MataResult<i64> {
+        Ok(col.anki_connection().query_row(sql, [id], |r| r.get(0))?)
+    }
+
+    fn note_ref(id: i64) -> RowRef {
+        RowRef { table: AnkiTable::Notes, key: RowKey::Id(id), grave: false }
+    }
+
+    /// The whole check through the layer exchange, as the client runs it after a sync.
+    fn exchange_checked(device: &Collection, server: &Collection, now_ms: i64) -> MataResult<(usize, usize)> {
+        let mut outbox = Outbox::check(device.anki_connection())?;
+        let mut repaired = 0;
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            let (req, unsent) = exchange::request(device.anki_connection(), "test-server", usize::MAX / 2, &mut outbox)?;
+            let req: exchange::LayerRequest = serde_json::from_str(&serde_json::to_string(&req)?)?;
+            let (resp, _) = exchange::serve(server.anki_connection(), &req, usize::MAX / 2, now_ms)?;
+            let resp: exchange::LayerResponse = serde_json::from_str(&serde_json::to_string(&resp)?)?;
+            let applied =
+                exchange::apply(device.anki_connection(), "test-server", &req, unsent, &resp, now_ms, &mut outbox)?;
+            repaired += applied.rows_repaired;
+            if !applied.more {
+                return Ok((repaired, rounds));
+            }
+        }
+    }
+
+    #[test]
+    fn agreeing_sides_cost_only_the_digest() -> MataResult<()> {
+        let mut f = fixture()?;
+        for i in 0..20 {
+            f.add(&[&format!("n{i}"), "b"], &["t"])?;
+        }
+        let server = synced_pair(&mut f)?;
+        assert_eq!(entropy::digest(f.col.anki_connection())?, entropy::digest(server.anki_connection())?);
+        let divergence = check(&f.col, &server, usize::MAX / 2)?;
+        assert!(divergence.complete);
+        assert!(divergence.tables.is_empty(), "{divergence:?}");
+        assert_eq!(exchange_checked(&f.col, &server, f.clock.now_epoch_ms())?, (0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn usn_alone_does_not_diverge() -> MataResult<()> {
+        let mut f = fixture()?;
+        f.add(&["a", "b"], &[])?;
+        let server = synced_pair(&mut f)?;
+        server.anki_connection().execute("UPDATE notes SET usn = 2", [])?;
+        assert!(check(&f.col, &server, usize::MAX / 2)?.tables.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_server_copy_is_restamped_for_download() -> MataResult<()> {
+        let mut f = fixture()?;
+        let (note, _) = f.add(&["a", "b"], &[])?;
+        let server = synced_pair(&mut f)?;
+        server.anki_connection().execute("UPDATE notes SET flds = 'x', mod = mod + 10, usn = 3 WHERE id = ?1", [note])?;
+        let divergence = check(&f.col, &server, usize::MAX / 2)?;
+        let reconciled = entropy::reconcile(f.col.anki_connection(), &divergence, 0)?;
+        assert_eq!(reconciled.marked_pending, 0);
+        assert_eq!(reconciled.restamp, vec![note_ref(note)]);
+        assert_eq!(entropy::restamp(server.anki_connection(), &reconciled.restamp, 0)?, 1);
+        // The usn the next session stamps with, which the device's next sync asks after.
+        assert_eq!(usn(&server, "SELECT usn FROM notes WHERE id = ?1", note)?, 5);
+        // Re-stamping again changes nothing.
+        assert_eq!(entropy::restamp(server.anki_connection(), &reconciled.restamp, 0)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_device_copy_is_marked_for_upload() -> MataResult<()> {
+        let mut f = fixture()?;
+        let (note, _) = f.add(&["a", "b"], &[])?;
+        let server = synced_pair(&mut f)?;
+        f.col.anki_connection().execute("UPDATE notes SET flds = 'x', mod = mod + 10 WHERE id = ?1", [note])?;
+        let mod_before: i64 = f.col.anki_connection().query_row("SELECT mod FROM col", [], |r| r.get(0))?;
+        let divergence = check(&f.col, &server, usize::MAX / 2)?;
+        let reconciled = entropy::reconcile(f.col.anki_connection(), &divergence, 0)?;
+        assert_eq!((reconciled.marked_pending, reconciled.restamp.len()), (1, 0));
+        assert_eq!(usn(&f.col, "SELECT usn FROM notes WHERE id = ?1", note)?, -1);
+        let mod_after: i64 = f.col.anki_connection().query_row("SELECT mod FROM col", [], |r| r.get(0))?;
+        assert!(mod_after > mod_before, "a pending row is a change the next sync must see");
+        // Now pending, the row is out of the digest and no longer repaired.
+        let reconciled = entropy::reconcile(f.col.anki_connection(), &check(&f.col, &server, usize::MAX / 2)?, 0)?;
+        assert_eq!((reconciled.marked_pending, reconciled.restamp.len()), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_server() -> MataResult<()> {
+        let mut f = fixture()?;
+        let (note, card) = f.add(&["a", "b"], &[])?;
+        let server = synced_pair(&mut f)?;
+        server.anki_connection().execute("UPDATE notes SET flds = 'x' WHERE id = ?1", [note])?;
+        f.col.anki_connection().execute("UPDATE cards SET ivl = 9 WHERE id = ?1", [card])?;
+        let reconciled = entropy::reconcile(f.col.anki_connection(), &check(&f.col, &server, usize::MAX / 2)?, 0)?;
+        assert_eq!(reconciled.marked_pending, 0);
+        assert_eq!(
+            reconciled.restamp,
+            vec![note_ref(note), RowRef { table: AnkiTable::Cards, key: RowKey::Id(card), grave: false }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_rows_are_found_on_either_side() -> MataResult<()> {
+        let mut f = fixture()?;
+        let (kept_by_device, _) = f.add(&["a", "b"], &[])?;
+        let (kept_by_server, _) = f.add(&["c", "d"], &[])?;
+        let server = synced_pair(&mut f)?;
+        server.anki_connection().execute("DELETE FROM notes WHERE id = ?1", [kept_by_device])?;
+        f.col.anki_connection().execute("DELETE FROM notes WHERE id = ?1", [kept_by_server])?;
+        let reconciled = entropy::reconcile(f.col.anki_connection(), &check(&f.col, &server, usize::MAX / 2)?, 0)?;
+        assert_eq!(reconciled.marked_pending, 1);
+        assert_eq!(usn(&f.col, "SELECT usn FROM notes WHERE id = ?1", kept_by_device)?, -1);
+        assert_eq!(reconciled.restamp, vec![note_ref(kept_by_server)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_deletion_the_device_missed_is_restamped() -> MataResult<()> {
+        let mut f = fixture()?;
+        let (note, _) = f.add(&["a", "b"], &[])?;
+        let mut server = synced_pair(&mut f)?;
+        server.delete_notes(&[note], &f.clock)?;
+        server.anki_connection().execute("UPDATE graves SET usn = 3", [])?;
+        server.anki_connection().execute("UPDATE cards SET usn = 3 WHERE usn = -1", [])?;
+        let reconciled = entropy::reconcile(f.col.anki_connection(), &check(&f.col, &server, usize::MAX / 2)?, 0)?;
+        assert!(reconciled.restamp.contains(&RowRef { table: AnkiTable::Notes, key: RowKey::Id(note), grave: true }));
+        assert!(reconciled.restamp.iter().all(|r| r.grave), "{:?}", reconciled.restamp);
+        assert_eq!(reconciled.marked_pending, 0);
+        let restamped = entropy::restamp(server.anki_connection(), &reconciled.restamp, 0)?;
+        assert_eq!(restamped, reconciled.restamp.len());
+        assert_eq!(usn(&server, "SELECT usn FROM graves WHERE oid = ?1 AND type = 1", note)?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn rows_changed_since_the_sync_are_left_alone() -> MataResult<()> {
+        let mut f = fixture()?;
+        let (pending, _) = f.add(&["a", "b"], &[])?;
+        let (stamped_later, _) = f.add(&["c", "d"], &[])?;
+        let (unstamped, _) = f.add(&["e", "f"], &[])?;
+        let server = synced_pair(&mut f)?;
+        f.tick();
+        f.col.update_note_fields(pending, &strings(&["a2", "b"]), &f.clock)?;
+        let conn = server.anki_connection();
+        // Another device's sync, after this one's.
+        conn.execute("UPDATE notes SET flds = 'x', mod = mod + 10, usn = 5 WHERE id = ?1", [stamped_later])?;
+        conn.execute("UPDATE notes SET flds = 'y', mod = mod + 10, usn = -1 WHERE id = ?1", [unstamped])?;
+        let divergence = check(&f.col, &server, usize::MAX / 2)?;
+        assert!(!divergence.tables.is_empty());
+        let reconciled = entropy::reconcile(f.col.anki_connection(), &divergence, 0)?;
+        assert_eq!((reconciled.marked_pending, reconciled.restamp.len()), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn the_layer_exchange_repairs_in_a_second_round() -> MataResult<()> {
+        let mut f = fixture()?;
+        let (note, _) = f.add(&["a", "b"], &[])?;
+        let server = synced_pair(&mut f)?;
+        server.anki_connection().execute("UPDATE notes SET flds = 'x', mod = mod + 10, usn = 3 WHERE id = ?1", [note])?;
+        let mod_before: i64 = server.anki_connection().query_row("SELECT mod FROM col", [], |r| r.get(0))?;
+        let now = f.clock.now_epoch_ms();
+        assert_eq!(exchange_checked(&f.col, &server, now)?, (1, 2));
+        assert_eq!(usn(&server, "SELECT usn FROM notes WHERE id = ?1", note)?, 5);
+        let mod_after: i64 = server.anki_connection().query_row("SELECT mod FROM col", [], |r| r.get(0))?;
+        assert!(mod_after > mod_before, "the device's next sync must not be a no-change one");
+        Ok(())
+    }
+
+    #[test]
+    fn small_budgets_list_what_fits_and_say_so() -> MataResult<()> {
+        let mut f = fixture()?;
+        let mut notes = Vec::new();
+        for i in 0..30 {
+            notes.push(f.add(&[&format!("n{i}"), "b"], &[])?.0);
+        }
+        let server = synced_pair(&mut f)?;
+        for note in &notes {
+            server.anki_connection().execute("UPDATE notes SET flds = 'x' WHERE id = ?1", [note])?;
+        }
+        let full = check(&f.col, &server, usize::MAX / 2)?;
+        assert!(full.complete);
+        let first = full.tables.first().must("a listing")?.listed.first().must("a bucket")?;
+        let one_bucket = serde_json::to_vec(&Divergence {
+            tables: vec![entropy::TableListing { table: AnkiTable::Notes, buckets: 0, listed: vec![first.clone()] }],
+            complete: false,
+        })?
+        .len()
+            + 64;
+        let part = check(&f.col, &server, one_bucket)?;
+        assert!(!part.complete);
+        assert!(serde_json::to_vec(&part)?.len() <= one_bucket);
+        assert!(!part.tables.is_empty());
+        assert!(check(&f.col, &server, 16).is_err(), "a bucket that fits no message is an error");
+        Ok(())
+    }
+
+    #[test]
+    fn duplicated_tables_and_bucketless_digests_are_refused() -> MataResult<()> {
+        let mut f = fixture()?;
+        let server = synced_pair(&mut f)?;
+        let mut digest = entropy::digest(f.col.anki_connection())?;
+        let mut twice = digest.clone();
+        twice.tables.push(twice.tables[0].clone());
+        assert!(entropy::diverging(server.anki_connection(), &twice, usize::MAX / 2).is_err());
+        digest.tables[0].buckets.clear();
+        assert!(entropy::diverging(server.anki_connection(), &digest, usize::MAX / 2).is_err());
+        Ok(())
+    }
 }
