@@ -484,6 +484,128 @@ public struct ServerFeatures: Sendable, Hashable {
     }
 }
 
+/// What a backup compares (`mata_sync::backup::Counts`).
+public struct BackupCounts: Sendable, Hashable {
+    public var notes: Int
+    public var cards: Int
+    public var reviews: Int
+
+    public init(notes: Int, cards: Int, reviews: Int) {
+        self.notes = notes
+        self.cards = cards
+        self.reviews = reviews
+    }
+}
+
+/// Why the server holds a snapshot back instead of replacing the backup with it.
+public enum BackupFinding: Sendable, Hashable {
+    /// The snapshot is empty and the backup is not.
+    case emptiesCollection
+    case reviewsLost(before: Int, after: Int)
+    case notesShrank(before: Int, after: Int)
+    case cardsShrank(before: Int, after: Int)
+}
+
+public struct BackupDeckShrink: Sendable, Hashable {
+    public var deck: String
+    public var before: Int
+    /// 0 for a deck that is gone.
+    public var after: Int
+
+    public init(deck: String, before: Int, after: Int) {
+        self.deck = deck
+        self.before = before
+        self.after = after
+    }
+}
+
+/// A snapshot the server holds until someone decides whether it replaces the backup.
+public struct BlockedBackup: Sendable, Hashable, Identifiable {
+    /// Names exactly this snapshot: a decision applies to it and nothing newer.
+    public var snapshotID: String
+    public var snapshot: BackupCounts
+    public var findings: [BackupFinding]
+    public var shrunkDecks: [BackupDeckShrink]
+    public var blockedAt: Date
+
+    public var id: String { snapshotID }
+
+    public init(
+        snapshotID: String,
+        snapshot: BackupCounts,
+        findings: [BackupFinding],
+        shrunkDecks: [BackupDeckShrink],
+        blockedAt: Date
+    ) {
+        self.snapshotID = snapshotID
+        self.snapshot = snapshot
+        self.findings = findings
+        self.shrunkDecks = shrunkDecks
+        self.blockedAt = blockedAt
+    }
+}
+
+public enum BackupPhase: Sendable, Hashable {
+    /// The server backs this account up nowhere.
+    case notConfigured
+    case idle
+    /// Uploads nothing until someone decides.
+    case needsReview(BlockedBackup)
+    /// Approved; the server's next run uploads it.
+    case approved(BlockedBackup)
+}
+
+/// The sync server's backup of this account (Mata sync server only).
+public struct BackupStatus: Sendable, Hashable {
+    public var phase: BackupPhase
+    /// The account the backup goes to (an AnkiWeb login).
+    public var backupUser: String?
+    /// What the backup holds, as of the last verified upload.
+    public var backup: BackupCounts?
+    public var lastSuccess: Date?
+    public var lastFailure: String?
+    public var nextRun: Date?
+    public var running: Bool
+
+    public init(
+        phase: BackupPhase,
+        backupUser: String? = nil,
+        backup: BackupCounts? = nil,
+        lastSuccess: Date? = nil,
+        lastFailure: String? = nil,
+        nextRun: Date? = nil,
+        running: Bool = false
+    ) {
+        self.phase = phase
+        self.backupUser = backupUser
+        self.backup = backup
+        self.lastSuccess = lastSuccess
+        self.lastFailure = lastFailure
+        self.nextRun = nextRun
+        self.running = running
+    }
+
+    /// The snapshot waiting for a decision, if any.
+    public var needsReview: BlockedBackup? {
+        if case .needsReview(let blocked) = phase { return blocked }
+        return nil
+    }
+}
+
+public enum BackupResolution: Sendable, Hashable {
+    /// Replace the backup with the snapshot anyway.
+    case upload
+    /// Leave the backup as it is.
+    case keep
+}
+
+public enum BackupDecision: Sendable, Hashable {
+    case accepted(BackupStatus)
+    /// The snapshot is no longer the one waiting (a newer one replaced it, or another
+    /// device decided first); nothing changed.
+    case superseded
+}
+
 /// Who started a sync. Automatic syncs (on open, on close, after study, as in Anki) must
 /// not take over the screen or the system's progress UI the way a tapped Sync may.
 public enum SyncTrigger: Sendable, Hashable {

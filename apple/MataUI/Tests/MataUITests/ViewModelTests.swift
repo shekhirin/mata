@@ -399,6 +399,10 @@ private actor PhaseProbeClient: MataCoreClient {
     }
     func serverFeatures() async throws -> ServerFeatures { try await inner.serverFeatures() }
     func forgetStudyDays() async throws { try await inner.forgetStudyDays() }
+    func backupStatus() async throws -> BackupStatus? { try await inner.backupStatus() }
+    func resolveBackup(snapshotID: String, resolution: BackupResolution) async throws -> BackupDecision {
+        try await inner.resolveBackup(snapshotID: snapshotID, resolution: resolution)
+    }
 }
 
 @MainActor

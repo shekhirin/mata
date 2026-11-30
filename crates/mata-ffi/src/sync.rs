@@ -207,7 +207,7 @@ pub enum FullSyncDirection {
 
 /// Plain-HTTP client for tests and LAN servers. HTTPS is left to the app's transport:
 /// the workspace deliberately ships no TLS stack.
-struct PlainHttp {
+pub(crate) struct PlainHttp {
     runtime: tokio::runtime::Runtime,
 }
 
@@ -281,13 +281,13 @@ impl PlainHttp {
     }
 }
 
-enum Http {
+pub(crate) enum Http {
     App(Arc<dyn SyncHttpTransport>),
     Plain(PlainHttp),
 }
 
 impl Http {
-    fn new(app: Option<Arc<dyn SyncHttpTransport>>) -> FfiResult<Self> {
+    pub(crate) fn new(app: Option<Arc<dyn SyncHttpTransport>>) -> FfiResult<Self> {
         Ok(match app {
             Some(app) => Http::App(app),
             None => Http::Plain(PlainHttp::new()?),
@@ -305,7 +305,7 @@ impl Http {
 /// Identifies as an upstream-compatible client so AnkiWeb accepts it (it rejects
 /// unknown client names and malformed version strings with HTTP 400), with Mata's own
 /// name and version in the free-form build-hash slot so it stays recognizable.
-fn client_version() -> ClientVersion {
+pub(crate) fn client_version() -> ClientVersion {
     ClientVersion::upstream(
         "anki",
         mata_sync::UPSTREAM_ANKI_VERSION,
@@ -340,7 +340,7 @@ fn stage_of(endpoint: SyncEndpoint) -> SyncStage {
 
 /// Adapts an HTTP transport to `mata-sync`'s framed requests, reporting progress and
 /// honouring cancellation between requests.
-struct Transport<'a> {
+pub(crate) struct Transport<'a> {
     http: &'a Http,
     base: String,
     /// The endpoint the caller configured; `base` differs after a followed redirect.
@@ -353,11 +353,11 @@ struct Transport<'a> {
     chunks_received: u64,
     /// The transport error behind the last `Disconnected`, so callers see e.g. `Unsupported`
     /// rather than a generic network failure.
-    failure: Option<MataFfiError>,
+    pub(crate) failure: Option<MataFfiError>,
 }
 
 impl<'a> Transport<'a> {
-    fn new(
+    pub(crate) fn new(
         http: &'a Http,
         endpoint: &str,
         cancel: Option<&'a SyncCancellation>,
@@ -470,7 +470,7 @@ impl SyncTransport for Transport<'_> {
 
 // ---- errors ----------------------------------------------------------------------------
 
-fn map_client_error(
+pub(crate) fn map_client_error(
     err: ClientError,
     cancel: Option<&SyncCancellation>,
     transport_failure: Option<MataFfiError>,

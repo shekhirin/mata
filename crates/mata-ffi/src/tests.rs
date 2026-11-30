@@ -1002,6 +1002,22 @@ async fn sync_cancellation_and_transport_errors() -> Result<(), MataFfiError> {
     Ok(())
 }
 
+/// Anki's own servers (here the in-memory one, which answers `/mata/v1/backup-*` 404 as
+/// they do) have no backup to report.
+#[tokio::test]
+async fn backup_status_is_unsupported_without_a_mata_server() -> Result<(), MataFfiError> {
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let http: Arc<dyn SyncHttpTransport> = Arc::new(MemoryHttp::new(&clock)?);
+    let host_key =
+        crate::sync_login(ENDPOINT.into(), "alice".into(), "secret".into(), Some(http.clone())).await?;
+    let settings = SyncSettings { endpoint: ENDPOINT.to_string(), host_key, sync_media: false };
+    assert_eq!(
+        crate::sync_backup_status(settings.clone(), Some(http.clone())).await?,
+        crate::BackupReport::Unsupported
+    );
+    Ok(())
+}
+
 /// The workspace's `mata-server` binary (`MATA_SERVER_BIN`, else `target/{debug,fast}`).
 fn mata_server_bin() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("MATA_SERVER_BIN") {
@@ -1081,6 +1097,16 @@ async fn sync_over_http_with_mata_server() -> Result<(), MataFfiError> {
         host_key,
         sync_media: true,
     };
+    // A Mata server answers for accounts without a backup too, and turns away a decision
+    // on a snapshot it does not hold.
+    match crate::sync_backup_status(settings.clone(), None).await? {
+        crate::BackupReport::Status { info } => assert_eq!(info.phase, crate::BackupPhase::NotConfigured),
+        other => panic!("backup status from mata-server: {other:?}"),
+    }
+    assert_eq!(
+        crate::sync_resolve_backup(settings.clone(), "0".repeat(64), crate::BackupResolution::Keep, None).await?,
+        crate::BackupDecision::Superseded
+    );
     let basic_id = notetype_id(&a, "Basic").await?;
     a.add_note(basic(1, basic_id, "川", "river")).await?;
     a.store_media("river.png".to_string(), vec![9, 9]).await?;

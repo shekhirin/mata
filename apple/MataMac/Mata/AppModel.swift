@@ -84,8 +84,26 @@ final class AppModel {
     /// Note whose fields seed the Add window (`guiAddCards` with a note id).
     var addNoteTemplateID: NoteID?
 
+    /// The sync server's backup of this account (Mata sync servers only).
+    let backup: BackupModel
+    /// Set to show the backup review sheet in the main window.
+    var reviewingBackup = false
+
     init(preferences: Preferences = Preferences()) {
         self.preferences = preferences
+        self.backup = BackupModel(defaults: preferences.defaults)
+        backup.onReviewNeeded = BackupNotifier.notify
+    }
+
+    /// After each sync and when Settings opens: the server may have held a backup back.
+    func refreshBackup() async {
+        guard isLoggedIn, let client else { return }
+        await backup.refresh(client)
+    }
+
+    func reviewBackup() {
+        reviewingBackup = true
+        windowRequest = WindowRequest(target: .main)
     }
 
     // MARK: Launch
@@ -341,6 +359,7 @@ final class AppModel {
             // apart by URL but not accounts on one server.
             try await client.forgetStudyDays()
             await refreshServerFeatures()
+            backup.reset()
         }
         try keychain.write(key, account: username)
         try shared.setSyncAccount(.signedIn(account))
@@ -365,6 +384,7 @@ final class AppModel {
         syncAccount = nil
         isLoggedIn = false
         serverFeatures = nil
+        backup.reset()
         Task {
             // On failure the days stay until the next login to another account drops them.
             try? await client?.forgetStudyDays()
@@ -416,6 +436,7 @@ final class AppModel {
         }
         await adoptMovedSyncEndpoint()
         await refreshServerFeatures()
+        await refreshBackup()
         // A sync can bring notetypes another device chose a rendering for.
         await rendering?.load()
         await refresh()

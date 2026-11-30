@@ -24,6 +24,8 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
 
     func serverFeatures() async throws -> ServerFeatures { ServerFeatures(studyDays: .unknown) }
     func forgetStudyDays() async throws {}
+    func backupStatus() async throws -> BackupStatus? { nil }
+    func resolveBackup(snapshotID: String, resolution: BackupResolution) async throws -> BackupDecision { .superseded }
 
     private func play(_ steps: [SyncProgress], error: MataCoreError?) -> AsyncThrowingStream<SyncProgress, Error> {
         AsyncThrowingStream { continuation in

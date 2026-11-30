@@ -38,6 +38,8 @@ final class AppModel {
     private(set) var serverFeatures: MataUI.ServerFeatures?
     /// Per-card-type rendering choices; set once the collection is open.
     private(set) var rendering: RenderingSettings?
+    /// The sync server's backup of this account (Mata sync servers only).
+    let backup: BackupModel
 
     let configuration: LaunchConfiguration
     /// Settings that follow the user to their other devices.
@@ -58,6 +60,8 @@ final class AppModel {
         self.configuration = configuration
         self.shared = SharedSettings(store: configuration.sharedStore, scope: configuration.sharing)
         self.keychain = keychain ?? KeychainStore(scope: configuration.sharing)
+        self.backup = BackupModel(defaults: configuration.defaults)
+        backup.onReviewNeeded = BackupNotifier.notify
     }
 
     var syncEndpoint: URL? { syncAccount?.endpoint }
@@ -87,6 +91,7 @@ final class AppModel {
             sync = SyncCoordinator(client: client, background: .application) { [weak self] in
                 await self?.adoptMovedSyncEndpoint()
                 await self?.refreshServerFeatures()
+                await self?.refreshBackup()
                 // A sync can bring notetypes another device chose a rendering for.
                 await self?.rendering?.load()
                 self?.collectionChanged()
@@ -234,6 +239,12 @@ final class AppModel {
         serverFeatures = try? await client.serverFeatures()
     }
 
+    /// After each sync and when Settings opens: the server may have held a backup back.
+    func refreshBackup() async {
+        guard isLoggedIn, let client else { return }
+        await backup.refresh(client)
+    }
+
     // MARK: Sync account
 
     /// Signs in with the shared account once its host key is here. iCloud Keychain and
@@ -279,6 +290,7 @@ final class AppModel {
             // apart by URL but not accounts on one server.
             try await client.forgetStudyDays()
             await refreshServerFeatures()
+            backup.reset()
         }
         try keychain.write(key, account: username)
         try shared.setSyncAccount(.signedIn(account))
@@ -310,6 +322,7 @@ final class AppModel {
         syncAccount = nil
         isLoggedIn = false
         serverFeatures = nil
+        backup.reset()
         // The client keeps the key in memory until relaunch; reopening is not worth it
         // because sync is only reachable from the UI while logged in.
         Task {

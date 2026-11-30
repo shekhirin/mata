@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 mod ankiconnect;
+mod backup;
 mod clock;
 mod collection;
 mod error;
@@ -18,6 +19,10 @@ mod types;
 mod worker;
 
 pub use ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
+pub use backup::{
+    BackupCounts, BackupDeckShrink, BackupDecision, BackupFinding, BackupInfo, BackupPhase, BackupReport,
+    BackupResolution, BlockedBackup,
+};
 pub use collection::{MataCollection, StudyOverview};
 pub use error::MataFfiError;
 pub use review::{IntervalPreview, NextCard, ReviewResult, ReviewSession, UndoInfo};
@@ -65,6 +70,30 @@ pub async fn sync_login(
 ) -> Result<String, MataFfiError> {
     sync::on_thread("mata-sync-login", move || {
         sync::login(&endpoint, &username, &password, transport)
+    })
+    .await
+}
+
+/// Where the sync server's backup of this account stands. Mata servers only; others
+/// answer [`BackupReport::Unsupported`]. Touches no collection.
+#[uniffi::export]
+pub async fn sync_backup_status(
+    settings: SyncSettings,
+    transport: Option<Arc<dyn SyncHttpTransport>>,
+) -> Result<BackupReport, MataFfiError> {
+    sync::on_thread("mata-backup-status", move || backup::status(&settings, transport)).await
+}
+
+/// Decides on the snapshot `snapshot_id` that the server holds for review.
+#[uniffi::export]
+pub async fn sync_resolve_backup(
+    settings: SyncSettings,
+    snapshot_id: String,
+    resolution: BackupResolution,
+    transport: Option<Arc<dyn SyncHttpTransport>>,
+) -> Result<BackupDecision, MataFfiError> {
+    sync::on_thread("mata-backup-resolve", move || {
+        backup::resolve(&settings, &snapshot_id, resolution, transport)
     })
     .await
 }

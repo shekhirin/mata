@@ -445,6 +445,74 @@ public actor MataCoreFFIClient: MataCoreClient {
         try await mapped { try await collection.forgetStudyDays() }
     }
 
+    public func backupStatus() async throws -> MataUI.BackupStatus? {
+        guard let settings = syncSettings else { return nil }
+        let report = try await mapped { try await syncBackupStatus(settings: settings, transport: transport) }
+        guard case .status(let info) = report else { return nil }
+        return Self.backup(info)
+    }
+
+    public func resolveBackup(
+        snapshotID: String, resolution: MataUI.BackupResolution
+    ) async throws -> MataUI.BackupDecision {
+        guard let settings = syncSettings else { throw MataCoreError.sync("not logged in") }
+        let ffiResolution: MataCore.BackupResolution = resolution == .upload ? .upload : .keep
+        let decision = try await mapped {
+            try await syncResolveBackup(
+                settings: settings, snapshotId: snapshotID, resolution: ffiResolution, transport: transport
+            )
+        }
+        switch decision {
+        case .accepted(let info): return .accepted(Self.backup(info))
+        case .superseded: return .superseded
+        }
+    }
+
+    private static func date(_ ms: Int64?) -> Date? {
+        ms.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+    }
+
+    private static func counts(_ c: MataCore.BackupCounts) -> MataUI.BackupCounts {
+        MataUI.BackupCounts(notes: Int(clamping: c.notes), cards: Int(clamping: c.cards), reviews: Int(clamping: c.reviews))
+    }
+
+    private static func blocked(_ b: MataCore.BlockedBackup) -> MataUI.BlockedBackup {
+        MataUI.BlockedBackup(
+            snapshotID: b.snapshotId,
+            snapshot: counts(b.snapshot),
+            findings: b.findings.map { finding in
+                switch finding {
+                case .emptiesCollection: .emptiesCollection
+                case .reviewsLost(let before, let after): .reviewsLost(before: Int(clamping: before), after: Int(clamping: after))
+                case .notesShrank(let before, let after): .notesShrank(before: Int(clamping: before), after: Int(clamping: after))
+                case .cardsShrank(let before, let after): .cardsShrank(before: Int(clamping: before), after: Int(clamping: after))
+                }
+            },
+            shrunkDecks: b.shrunkDecks.map {
+                MataUI.BackupDeckShrink(deck: $0.deck, before: Int(clamping: $0.before), after: Int(clamping: $0.after))
+            },
+            blockedAt: Date(timeIntervalSince1970: Double(b.blockedAtMs) / 1000)
+        )
+    }
+
+    private static func backup(_ info: MataCore.BackupInfo) -> MataUI.BackupStatus {
+        let phase: MataUI.BackupPhase = switch info.phase {
+        case .notConfigured: .notConfigured
+        case .idle: .idle
+        case .needsReview(let b): .needsReview(blocked(b))
+        case .approved(let b): .approved(blocked(b))
+        }
+        return MataUI.BackupStatus(
+            phase: phase,
+            backupUser: info.backupUser,
+            backup: info.backup.map(counts),
+            lastSuccess: date(info.lastSuccessMs),
+            lastFailure: info.lastFailure,
+            nextRun: date(info.nextRunMs),
+            running: info.running
+        )
+    }
+
     public nonisolated func sync() -> AsyncThrowingStream<MataUI.SyncProgress, Error> {
         stream { client, settings, listener, cancel in
             try await client.collection.sync(

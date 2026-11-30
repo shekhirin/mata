@@ -55,7 +55,7 @@ struct MenuBarLabel: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            Image(systemName: "rectangle.stack")
+            Image(systemName: model.backup.needsReview == nil ? "rectangle.stack" : "exclamationmark.icloud")
             if model.dueCount > 0 { Text("\(model.dueCount)") }
         }
         .onChange(of: model.windowRequest) { _, request in
@@ -95,6 +95,12 @@ struct MenuBarContent: View {
         }
         Button("Sync Now") { Task { await model.sync() } }
             .disabled(!model.isLoggedIn || model.syncPhase.isRunning)
+        if model.backup.needsReview != nil {
+            Button("Backup Needs Review…") {
+                model.reviewBackup()
+                NSApplication.shared.activate()
+            }
+        }
         Divider()
         SettingsLink { Text("Settings…") }
         Button("Quit Mata") { NSApplication.shared.terminate(nil) }

@@ -68,4 +68,9 @@ public protocol MataCoreClient: Sendable {
     func serverFeatures() async throws -> ServerFeatures
     /// On logout: drops the account's study days and stops recording them.
     func forgetStudyDays() async throws
+    /// The sync server's backup of this account; `nil` when the server has no backups
+    /// (AnkiWeb, upstream's server) or no account is configured.
+    func backupStatus() async throws -> BackupStatus?
+    /// Decides on the snapshot the server holds for review.
+    func resolveBackup(snapshotID: String, resolution: BackupResolution) async throws -> BackupDecision
 }

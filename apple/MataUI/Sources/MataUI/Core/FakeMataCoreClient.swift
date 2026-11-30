@@ -290,6 +290,22 @@ public actor FakeMataCoreClient: MataCoreClient {
     public func serverFeatures() async throws -> ServerFeatures { ServerFeatures(studyDays: .supported) }
     public func forgetStudyDays() async throws {}
 
+    /// What `backupStatus()` answers; `nil` acts as a server without backups.
+    public var backup: BackupStatus?
+
+    public func setBackup(_ status: BackupStatus?) { backup = status }
+
+    public func backupStatus() async throws -> BackupStatus? { backup }
+
+    public func resolveBackup(snapshotID: String, resolution: BackupResolution) async throws -> BackupDecision {
+        guard var status = backup, let blocked = status.needsReview, blocked.snapshotID == snapshotID else {
+            return .superseded
+        }
+        status.phase = resolution == .upload ? .approved(blocked) : .idle
+        backup = status
+        return .accepted(status)
+    }
+
     private var allCards: [StudyCard] {
         queues.values.flatMap { $0 } + answered.map(\.card) + hidden.values.map(\.card)
     }

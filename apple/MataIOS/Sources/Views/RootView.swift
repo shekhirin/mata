@@ -19,6 +19,7 @@ struct RootView: View {
                     .tabItem { Label("Browse", systemImage: "magnifyingglass") }
                 NavigationStack { SettingsScreen() }
                     .tabItem { Label("Settings", systemImage: "gearshape") }
+                    .badge(app.backup.needsReview == nil ? 0 : 1)
             }
             .alert(
                 app.lastImport?.succeeded == true ? "Import complete" : "Import failed",

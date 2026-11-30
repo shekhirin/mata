@@ -65,6 +65,16 @@ struct SyncSettingsView: View {
                     Text("Every Anki sync server syncs your collection and media. Features marked red need a Mata sync server.")
                 }
                 .task { await model.refreshServerFeatures() }
+                if model.backup.status != nil || model.backup.problem != nil {
+                    Section {
+                        BackupStatusRows(model: model.backup) { model.reviewBackup() }
+                    } header: {
+                        Text("Backup")
+                    } footer: {
+                        Text("Your Mata server copies your collection to another sync server, such as AnkiWeb. It never removes anything there without asking.")
+                    }
+                    .task { await model.refreshBackup() }
+                }
             } else {
                 if let account = model.syncAccount {
                     Text("Signed in as \(account.username) on another device; waiting for iCloud Keychain to bring the key, or log in again.")

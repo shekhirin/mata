@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
+    @State private var reviewingBackup = false
     @AppStorage("theme") private var theme: Appearance = .system
     @AppStorage("answerButtons") private var answerButtons: AnswerButtons = .two
     @AppStorage("studyButtons") private var showsStudyButtons = true
@@ -47,6 +48,16 @@ struct SettingsScreen: View {
                     Text("Every Anki sync server syncs your collection and media. Features marked red need a Mata sync server.")
                 }
                 .task { await app.refreshServerFeatures() }
+
+                if app.backup.status != nil || app.backup.problem != nil {
+                    Section {
+                        BackupStatusRows(model: app.backup) { reviewingBackup = true }
+                    } header: {
+                        Text("Backup")
+                    } footer: {
+                        Text("Your Mata server copies your collection to another sync server, such as AnkiWeb. It never removes anything there without asking.")
+                    }
+                }
             }
 
             if let client = app.client, let rendering = app.rendering {
@@ -70,6 +81,12 @@ struct SettingsScreen: View {
             }
         }
         .navigationTitle("Settings")
+        .task(id: app.isLoggedIn) { await app.refreshBackup() }
+        .sheet(isPresented: $reviewingBackup) {
+            if let client = app.client {
+                NavigationStack { BackupReviewView(model: app.backup, client: client) }
+            }
+        }
     }
 }
 

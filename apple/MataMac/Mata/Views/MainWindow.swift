@@ -43,6 +43,12 @@ struct MainWindow: View {
             }
         }
         .sheet(isPresented: syncSheetBinding) { SyncSheet().environment(model) }
+        .sheet(isPresented: $model.reviewingBackup) {
+            if let client = model.client {
+                NavigationStack { BackupReviewView(model: model.backup, client: client) }
+                    .frame(minWidth: 460, minHeight: 420)
+            }
+        }
         .dropDestination(for: URL.self) { urls, _ in
             let packages = urls.filter { PackageTypes.extensions.contains($0.pathExtension.lowercased()) }
             guard !packages.isEmpty else { return false }
@@ -230,6 +236,13 @@ struct SyncToolbarButton: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
+        if model.backup.needsReview != nil {
+            Button { model.reviewBackup() } label: {
+                Label("Backup Needs Review", systemImage: "exclamationmark.icloud")
+            }
+            .help("The server held a backup back; review it")
+            .accessibilityIdentifier("backup.toolbar")
+        }
         Button {
             Task { await model.sync() }
         } label: {
