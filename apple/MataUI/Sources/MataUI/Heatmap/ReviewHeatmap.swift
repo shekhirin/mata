@@ -2,7 +2,7 @@ import SwiftUI
 
 /// GitHub-style contribution grid of answers per study day: one column per week (the
 /// current week rightmost), one row per weekday starting at the calendar's first weekday.
-/// A past day that left cards is painted by how far it got: red after a single answer,
+/// A day that left cards (today: so far) is painted by how far it got: red after a single answer,
 /// otherwise from red (little done) through orange to green (nearly done).
 /// Fits as many whole weeks of square cells as the proposed size allows.
 public struct ReviewHeatmap: View {

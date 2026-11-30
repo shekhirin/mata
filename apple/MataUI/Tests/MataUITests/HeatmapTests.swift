@@ -71,10 +71,13 @@ private func london() throws -> Calendar {
         #expect(HeatmapGeometry(size: CGSize(width: 40, height: 9), spacing: 2, todayRow: 0) == nil)
     }
 
-    @Test func pastDaysThatLeftCardsAreMarked() throws {
-        // Oldest first; today (last) is in progress and never marked.
-        let days = try activity([1, 1, 5, 5, 0, 3, 1], cardsLeft: [4, 0, 9, nil, 7, 0, 30])
-        #expect((0..<7).map { days.mark(daysAgo: $0) } == [nil, nil, nil, nil, .unfinished(completion: 5.0 / 14), nil, .oneCard])
+    @Test func daysThatLeftCardsAreMarked() throws {
+        // Oldest first; today (last) is marked by what it has left so far.
+        let days = try activity([1, 1, 5, 5, 0, 3, 2], cardsLeft: [4, 0, 9, nil, 7, 0, 6])
+        #expect((0..<7).map { days.mark(daysAgo: $0) } == [.unfinished(completion: 0.25), nil, nil, nil, .unfinished(completion: 5.0 / 14), nil, .oneCard])
+        #expect(try activity([3], cardsLeft: [0]).mark(daysAgo: 0) == nil)
+        #expect(try activity([1], cardsLeft: [5]).mark(daysAgo: 0) == .oneCard)
+        #expect(try activity([3], cardsLeft: [nil]).mark(daysAgo: 0) == nil)
         #expect(days.mark(daysAgo: 7) == nil)
         #expect(throws: ReviewActivity.Failure.misalignedCardsLeft(reviews: 2, cardsLeft: 1)) {
             try activity([1, 2], cardsLeft: [0])

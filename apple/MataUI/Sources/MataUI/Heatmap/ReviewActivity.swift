@@ -53,7 +53,8 @@ public struct ReviewDay: Sendable, Equatable {
     public var cardsLeft: Int?
 }
 
-/// How a past study day that had answers fell short; finished days have no mark.
+/// How a study day that had answers fell short (today: so far); finished days have no
+/// mark.
 public enum DayMark: Sendable, Equatable {
     /// A single answer while cards were left: the streak kept, nothing more.
     case oneCard
@@ -112,11 +113,12 @@ public struct ReviewActivity: Codable, Sendable, Equatable {
         )
     }
 
-    /// The mark of the day `daysAgo` before today. Today is still in progress (the
-    /// widget's due count covers it), and days without answers or whose count is unknown
-    /// stay unmarked: a missing count never reads as falling short.
+    /// The mark of the day `daysAgo` before today. Today's count is what is left so far,
+    /// so its mark follows the study through the day instead of reading as finished from
+    /// the first answer. Days without answers or whose count is unknown stay unmarked: a
+    /// missing count never reads as falling short.
     public func mark(daysAgo: Int) -> DayMark? {
-        guard daysAgo > 0, daysAgo < dailyReviews.count else { return nil }
+        guard daysAgo >= 0, daysAgo < dailyReviews.count else { return nil }
         let index = dailyReviews.count - 1 - daysAgo
         let reviews = dailyReviews[index]
         guard reviews > 0, let left = dailyCardsLeft[index], left > 0 else { return nil }
