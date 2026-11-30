@@ -11,6 +11,7 @@ mod backup;
 mod clock;
 mod collection;
 mod error;
+mod layer;
 pub mod estimate;
 mod review;
 mod scheduling;
@@ -25,6 +26,10 @@ pub use backup::{
 };
 pub use collection::{MataCollection, StudyOverview};
 pub use error::MataFfiError;
+pub use layer::{
+    CardHiddenState, ConflictSubject, ConflictValue, FieldKindInfo, GroupFieldInfo, NoteLinkInfo, NoteLinkKind,
+    NoteRevisionInfo, NotetypeFieldInfo, ScalarKindInfo, SyncConflictInfo,
+};
 pub use review::{IntervalPreview, NextCard, ReviewResult, ReviewSession, UndoInfo};
 pub use scheduling::{
     ModelInfo, QueueCounts, QueueKind, QueuedCard, Rating,
@@ -100,3 +105,5 @@ pub async fn sync_resolve_backup(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod layer_tests;

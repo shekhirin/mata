@@ -814,7 +814,7 @@ impl MataCollection {
     }
 }
 
-fn note_info(col: &Collection, note_id: i64) -> FfiResult<Option<NoteInfo>> {
+pub(crate) fn note_info(col: &Collection, note_id: i64) -> FfiResult<Option<NoteInfo>> {
     let Some(note) = col.get_note(note_id)? else {
         return Ok(None);
     };
