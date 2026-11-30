@@ -88,6 +88,9 @@ enum Command {
         layer: PathBuf,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Answered once the worker has opened (or failed to): its directory exists and
+    /// stale spools are gone, so an upload may start spooling there.
+    Opened { reply: oneshot::Sender<()> },
 }
 
 /// Spooled uploads and downloads in a user's directory end in this; a worker removes
@@ -161,6 +164,12 @@ impl UserHandle {
     /// on the blocking pool, so a slow uplink never holds the worker, then has the
     /// worker validate it and copy it in. `limit` bounds the decoded collection.
     pub async fn upload(&self, chunks: mpsc::Receiver<SyncResult<Bytes>>, limit: usize) -> SyncResponse {
+        // A worker that is still opening creates the user's directory and removes every
+        // spool in it, this one included; a new user's first request can be an upload.
+        let (opened, rx) = oneshot::channel();
+        if self.tx.send(Command::Opened { reply: opened }).await.is_err() || rx.await.is_err() {
+            return unavailable();
+        }
         let n = self.uploads.fetch_add(1, Ordering::Relaxed);
         let path = self.dir.join(format!("upload-{n}{SPOOL_SUFFIX}"));
         let spool_path = path.clone();
@@ -392,6 +401,9 @@ impl Worker {
                         .map_err(|err| err.to_string());
                     let _ = reply.send(written);
                 }
+                Command::Opened { reply } => {
+                    let _ = reply.send(());
+                }
             }
         }
     }
@@ -434,6 +446,9 @@ fn run_failed(reason: String, mut rx: mpsc::Receiver<Command>) {
             }
             Command::Snapshot { reply, .. } => {
                 let _ = reply.send(Err(reason.clone()));
+            }
+            Command::Opened { reply } => {
+                let _ = reply.send(());
             }
         }
     }
