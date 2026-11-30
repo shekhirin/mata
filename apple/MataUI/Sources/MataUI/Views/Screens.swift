@@ -175,6 +175,16 @@ public struct StudyView: View {
         self.client = client
     }
 
+    /// On iOS the deck screens are stock grouped lists, so study takes their background
+    /// too: opening a card must not jump from the system's grey to the theme's warm white.
+    private var studyBackground: Color {
+        #if os(iOS)
+        Color(uiColor: .systemGroupedBackground)
+        #else
+        theme.palette.background
+        #endif
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             content
@@ -196,7 +206,7 @@ public struct StudyView: View {
                     .padding(Spacing.m)
             }
         }
-        .background(theme.palette.background)
+        .background(studyBackground)
         .environment(audio)
         .toolbar {
             #if os(iOS)
