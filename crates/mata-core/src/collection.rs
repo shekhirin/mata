@@ -25,6 +25,7 @@ use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
 
 mod card_states;
 mod decks;
+mod media_index;
 mod noop_writes;
 mod schema_ops;
 mod search_index;

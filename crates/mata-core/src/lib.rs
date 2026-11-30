@@ -29,6 +29,10 @@ pub use collection::{
 pub use cardgen::cloze_numbers_in_fields;
 pub use error::{MataError, MataResult};
 pub use format::history::NoteRevision;
+pub use format::media::{
+    MediaCollisionGroup, MediaDuplicate, MediaIndexEntry, MediaIndexError, MediaNameCollision,
+    MediaRecorded, MediaReconcileReport, MediaSha1,
+};
 pub use format::{MATA_DB_EXTENSION, MATA_FORMAT_VERSION, mata_db_path};
 pub use media::{
     FsMediaStore, InMemoryMediaStore, MEDIA_FILE_BYTES_MAX, MEDIA_FILENAME_BYTES_MAX, MediaStamp, MediaStore,

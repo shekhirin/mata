@@ -16,6 +16,7 @@ pub mod conflicts;
 pub mod exchange;
 pub mod history;
 pub mod identity;
+pub mod media;
 pub mod merge;
 pub mod replicate;
 pub mod schema;
@@ -63,6 +64,7 @@ pub const COMPONENTS: &[&Component] = &[
     &conflicts::COMPONENT,
     &schema::COMPONENT,
     &search::COMPONENT,
+    &media::COMPONENT,
 ];
 
 /// Sum of all component versions: changes whenever any component's schema does, for
