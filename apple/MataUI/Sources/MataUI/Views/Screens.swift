@@ -106,6 +106,11 @@ public struct StudyCountsView: View {
         Text(verbatim: String(value))
             .font(TypeScale.caption.monospacedDigit())
             .foregroundStyle(value == 0 ? Color.secondary.opacity(0.4) : color)
+            // The iOS 26 toolbar subtitle animates content changes; a plain Text would
+            // crossfade old and new numbers on top of each other mid-transition, while a
+            // numeric transition rolls only the digits that changed.
+            .contentTransition(.numericText(value: Double(value)))
+            .animation(.snappy, value: value)
     }
 }
 
