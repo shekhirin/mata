@@ -19,6 +19,7 @@ pub mod identity;
 pub mod merge;
 pub mod replicate;
 pub mod schema;
+pub mod search;
 
 #[cfg(test)]
 mod tests;
@@ -56,8 +57,13 @@ pub struct Component {
 }
 
 /// Every component, in dependency order.
-pub const COMPONENTS: &[&Component] =
-    &[&identity::COMPONENT, &history::COMPONENT, &conflicts::COMPONENT, &schema::COMPONENT];
+pub const COMPONENTS: &[&Component] = &[
+    &identity::COMPONENT,
+    &history::COMPONENT,
+    &conflicts::COMPONENT,
+    &schema::COMPONENT,
+    &search::COMPONENT,
+];
 
 /// Sum of all component versions: changes whenever any component's schema does, for
 /// peers to tell whether they read the same layer.
@@ -100,6 +106,8 @@ pub fn attach(conn: &Connection, location: MataDbLocation<'_>) -> MataResult<()>
              version INTEGER NOT NULL
          ) STRICT",
     )?;
+    // The search index triggers call Rust functions, which SQLite keeps per connection.
+    search::register_functions(conn)?;
     for component in COMPONENTS {
         migrate(conn, component)?;
         if !component.triggers.is_empty() {

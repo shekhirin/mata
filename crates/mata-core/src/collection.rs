@@ -27,6 +27,7 @@ mod card_states;
 mod decks;
 mod noop_writes;
 mod schema_ops;
+mod search_index;
 
 pub use card_states::CardFlag;
 pub use decks::RemoveDecksReport;
