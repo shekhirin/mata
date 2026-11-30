@@ -515,9 +515,14 @@ fn truncate(s: &str) -> String {
 /// Known differences from upstream: a `pattern` over whole failure lines (`*` matches any
 /// run of characters) for the listed `suites`, with a `why`. Loaded from
 /// `corpus/divergences.json`; every entry must still match something in each suite it
-/// lists, so a fixed difference cannot linger.
+/// lists, so a fixed difference cannot linger. An entry marked `"gate": false` is
+/// exempt: it covers a difference only some random fuzz seeds reach (whether a mutated
+/// body still parses depends on bytes that vary between runs), so the release gate's
+/// fixed seeds cannot be relied on to hit it. Such an entry needs a deterministic test
+/// of the behaviour elsewhere, named in its `why`.
 pub struct Divergences {
     entries: Vec<(String, String, String)>,
+    off_gate: std::collections::BTreeSet<usize>,
     used: std::cell::RefCell<std::collections::BTreeSet<usize>>,
 }
 
@@ -528,6 +533,7 @@ impl Divergences {
         let doc: Value =
             serde_json::from_str(DIVERGENCES).map_err(|e| format!("divergences.json: {e}"))?;
         let mut entries = Vec::new();
+        let mut off_gate = std::collections::BTreeSet::new();
         for entry in doc["divergences"]
             .as_array()
             .ok_or("divergences.json: no list")?
@@ -540,11 +546,15 @@ impl Divergences {
                 return Err(format!("divergences.json: incomplete entry {entry}"));
             };
             if suites.iter().any(|s| s.as_str() == Some(suite)) {
+                if entry["gate"] == Value::Bool(false) {
+                    off_gate.insert(entries.len());
+                }
                 entries.push((suite.to_string(), p.to_string(), why.to_string()));
             }
         }
         Ok(Self {
             entries,
+            off_gate,
             used: Default::default(),
         })
     }
@@ -575,7 +585,7 @@ impl Divergences {
         self.entries
             .iter()
             .enumerate()
-            .filter(|(i, _)| !used.contains(i))
+            .filter(|(i, _)| !used.contains(i) && !self.off_gate.contains(i))
             .map(|(_, (s, p, _))| format!("{s}: {p}"))
             .collect()
     }
@@ -769,6 +779,7 @@ impl Divergences {
                 "never-matches".to_string(),
                 "canary".to_string(),
             )],
+            off_gate: Default::default(),
             used: Default::default(),
         }
     }

@@ -242,16 +242,24 @@ impl State {
     }
 
     /// The client's header with every key the primary minted replaced by the shadow's.
+    /// Swaps the session key in the raw header text. Re-encoding through `Value` would
+    /// normalize the mutated header (dropping a duplicated key, reordering), so upstream
+    /// would answer a cleaner request than Mata received.
     fn shadow_header(&self, raw: &str) -> String {
-        let Ok(Value::Object(mut header)) = serde_json::from_str::<Value>(raw) else {
+        let Ok(Value::Object(header)) = serde_json::from_str::<Value>(raw) else {
             return raw.to_string();
         };
-        if let Some(Value::String(key)) = header.get("k")
-            && let Some(shadow) = self.keys.get(key)
-        {
-            header.insert("k".to_string(), Value::String(shadow.clone()));
+        let Some(Value::String(key)) = header.get("k") else {
+            return raw.to_string();
+        };
+        let Some(shadow) = self.keys.get(key) else {
+            return raw.to_string();
+        };
+        match (serde_json::to_string(key), serde_json::to_string(shadow)) {
+            // Session keys are random hex, so their quoted form appears only as values.
+            (Ok(from), Ok(to)) => raw.replace(&from, &to),
+            _ => raw.to_string(),
         }
-        Value::Object(header).to_string()
     }
 
     fn learn_keys(

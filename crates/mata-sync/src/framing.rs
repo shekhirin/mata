@@ -420,6 +420,27 @@ mod tests {
         Ok(())
     }
 
+    /// The deliberate divergences from upstream in divergences.json (`gate: false`):
+    /// upstream serves the decodable prefix of a cut frame and ignores bytes after the
+    /// frame; Mata refuses both.
+    #[test]
+    fn zstd_cut_frames_and_trailing_bytes_are_refused() -> SyncResult<()> {
+        let framed = encode_body(&[7u8; 2048])?;
+        for cut in [framed.len() - 1, framed.len() / 2] {
+            match decode_body(&framed[..cut], 4096) {
+                Err(SyncError::BadRequest(m)) => assert!(m.contains("incomplete frame"), "{m}"),
+                other => panic!("cut at {cut}: {other:?}"),
+            }
+        }
+        let mut trailing = framed.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(matches!(decode_body(&trailing, 4096), Err(SyncError::BadRequest(_))));
+        let mut two = framed.clone();
+        two.extend_from_slice(&encode_body(b"x")?);
+        assert_eq!(decode_body(&two, 4096)?.len(), 2049, "concatenated frames are one body");
+        Ok(())
+    }
+
     #[test]
     fn header_rejects_legacy_versions() {
         assert!(SyncHeader::parse(r#"{"v":11,"k":"a","c":"x","s":""}"#).is_ok());
