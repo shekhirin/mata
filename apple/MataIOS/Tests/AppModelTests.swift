@@ -38,11 +38,10 @@ import Testing
         return (model, dir)
     }
 
-    @Test func builtInModelIsSM98() async throws {
+    @Test func launchOpensCollection() async throws {
         let (app, dir) = try Self.makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }
         await app.launch()
-        #expect(app.model?.label == "sm98-inst-e35st-st-dec1ep32k")
         #expect(try await app.client?.decks() != nil)
     }
 

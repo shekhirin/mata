@@ -12,10 +12,6 @@ struct SettingsScreen: View {
     var body: some View {
         Form {
             Section {
-                if let model = app.model {
-                    LabeledContent("Model", value: "\(model.label) · \(model.backend == "metal" ? "GPU" : "CPU")")
-                        .accessibilityIdentifier("settings.model")
-                }
                 Picker("Answer buttons", selection: $answerButtons) {
                     ForEach(AnswerButtons.allCases, id: \.self) { Text($0.label).tag($0) }
                 }

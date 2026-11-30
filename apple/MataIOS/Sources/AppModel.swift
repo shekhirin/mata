@@ -23,8 +23,6 @@ final class AppModel {
     }
 
     private(set) var state: State = .launching
-    /// The built-in RWKV model, once the collection is open.
-    private(set) var model: ModelInfo?
     /// The shared sync account, also when its host key has not reached this device yet.
     private(set) var syncAccount: SyncAccount?
     private(set) var isLoggedIn = false
@@ -79,7 +77,6 @@ final class AppModel {
         guard case .launching = state else { return }
         do {
             let client = try await MataCoreFFIClient.open(directory: configuration.collectionDirectory)
-            model = try await client.model()
             state = .ready(client)
             dropLegacyCredentials()
             shared.mirrorPreferences(into: configuration.defaults)
