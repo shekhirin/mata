@@ -15,19 +15,35 @@
 //! Some seeds also inject seeded mutations of real requests (bad bodies, headers,
 //! endpoints, retries) that only the servers see; there the clients may fail and only the
 //! two servers must agree.
+//!
+//! Mata's devices also exchange the Mata layer as the apps do (`mata-ffi` `sync`): on
+//! `FullSyncRequired` first, retrying the Anki sync if that brought the schemas
+//! together, and after every sync. Those requests reach `mata-server` only
+//! (`oracle::tee`), which must answer a device's own with 200 and an injected mutation
+//! with no 5xx; afterwards every Mata device and `mata-server` hold the same layer.
+//!
+//! *Schema seeds* run two Mata devices that also add, move, rename and remove fields.
+//! `mata-server` replays those changes from the layer while upstream's server never
+//! sees them, so from the first change on the two servers legitimately disagree
+//! (`divergences.json`). There `mata-server` is primary, and what is checked is
+//! convergence: every Mata device, a fresh download from `mata-server` and upstream's
+//! client (after the full sync Anki needs for a schema change) end up alike.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
 
 use base64::Engine as _;
+use mata_core::format::replicate;
 use mata_core::{
-    CardFlag, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MediaStore, Rng,
+    CardFlag, Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MataError,
+    MediaStore, Rng,
 };
 use mata_sync::client::{ClientError, ClientMediaState};
 use mata_sync::framing::decode_body;
 use mata_sync::{
-    SyncClient, SyncEndpoint, SyncRequest, SyncResponse, SyncTransport, TransportError,
+    LayerOutcome, SyncClient, SyncEndpoint, SyncRequest, SyncResponse, SyncTransport,
+    TransportError,
 };
 use serde_json::{Value, json};
 
@@ -50,6 +66,17 @@ const EDITS_MAX: usize = 5;
 /// client requests.
 const INJECTING_SEEDS: u64 = 4;
 const INJECT_ONE_IN: u64 = 4;
+/// Seeds `n` with `n % SCHEMA_SEEDS == SCHEMA_SEED` are schema seeds. Odd, so they
+/// are seeds whose primary is `mata-server` anyway, and never injecting seeds.
+const SCHEMA_SEEDS: u64 = 4;
+const SCHEMA_SEED: u64 = 1;
+/// Mata devices in a schema seed: two, so schema changes race each other.
+const SCHEMA_SEED_DEVICES: usize = 2;
+/// In a schema seed, one Mata edit in this many is a schema change.
+const SCHEMA_EDIT_ONE_IN: usize = 3;
+/// The notetype schema seeds change. Upstream's client adds notes of `Basic` with
+/// exactly two fields, so its fields stay put.
+const SCHEMA_NOTETYPE: &str = "Cloze";
 /// Mata's device clock steps at least this far per edit, so its edits land in distinct
 /// seconds (Anki's `mod` resolution), and never falls behind the wall clock upstream
 /// stamps with.
@@ -100,6 +127,17 @@ struct MataDevice {
     client: SyncClient,
     clock: DeterministicClock,
     rng: DeterministicRng,
+    /// The name the layer cursor is kept under, as the apps use their endpoint.
+    server: String,
+    fault: Fault,
+}
+
+/// A fault a canary injects into Mata's devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    None,
+    /// Devices skip every layer exchange but the one a schema change needs.
+    SkipLayerAfterSync,
 }
 
 impl MataDevice {
@@ -121,6 +159,8 @@ impl MataDevice {
             client,
             clock,
             rng: DeterministicRng::from_seed(seed ^ 0x5717),
+            server: format!("http://{}/", t.addr),
+            fault: Fault::None,
         })
     }
 
@@ -132,10 +172,22 @@ impl MataDevice {
 
     fn sync(&mut self, t: &mut HttpTransport) -> Result<(), String> {
         self.tick()?;
-        match self
+        let mut outcome = self
             .client
-            .sync(t, &mut self.col, &self.clock, &mut self.rng)
+            .sync(t, &mut self.col, &self.clock, &mut self.rng);
+        // As the apps: a schema change is first offered to a Mata server as layer ops,
+        // and the Anki sync retried once that brought both schemas together.
+        if let Err(ClientError::FullSyncRequired {
+            server_empty: false,
+            local_empty: false,
+        }) = outcome
+            && self.layer(t)?
         {
+            outcome = self
+                .client
+                .sync(t, &mut self.col, &self.clock, &mut self.rng);
+        }
+        match outcome {
             Ok(_) => {}
             Err(ClientError::FullSyncRequired {
                 server_empty: true, ..
@@ -149,9 +201,85 @@ impl MataDevice {
                 .map_err(|e| format!("mata full download: {e}"))?,
             Err(e) => return Err(format!("mata sync: {e}")),
         }
-        self.client
+        // After the Anki sync, so history recorded while merging it reaches the server;
+        // a failed exchange does not stop the media sync, as in the apps.
+        let layer = self.layer_after_sync(t);
+        let media = self
+            .client
             .sync_media(t, &mut self.media, &mut self.media_state)
-            .map_err(|e| format!("mata media sync: {e}"))
+            .map_err(|e| format!("mata media sync: {e}"));
+        layer.and(media)
+    }
+
+    /// The exchange that follows a sync, which pushes the layer rows the device made.
+    fn layer_after_sync(&mut self, t: &mut HttpTransport) -> Result<(), String> {
+        match self.fault {
+            Fault::None => self.layer(t).map(|_| ()),
+            Fault::SkipLayerAfterSync => Ok(()),
+        }
+    }
+
+    /// One layer exchange; whether both sides now have the same schema.
+    fn layer(&mut self, t: &mut HttpTransport) -> Result<bool, String> {
+        match self
+            .client
+            .sync_layer(t, &self.col, &self.server, &self.clock)
+        {
+            Ok(LayerOutcome::Exchanged { schema_in_sync, .. }) => Ok(schema_in_sync),
+            // As in the apps, against upstream's server (the sync canary); through the
+            // tee, lockstep flags a mata-server that answers so.
+            Ok(LayerOutcome::Unsupported) => Ok(false),
+            Err(e) => Err(format!("mata layer exchange: {e}")),
+        }
+    }
+
+    /// One seeded change to the fields of [`SCHEMA_NOTETYPE`]; whether it was made.
+    fn schema_edit(&mut self, rng: &mut DeterministicRng, tag: &str) -> Result<(String, bool), String> {
+        self.tick()?;
+        let nt = self
+            .col
+            .get_notetype_by_name(SCHEMA_NOTETYPE)
+            .map_err(|e| format!("mata notetype: {e}"))?
+            .ok_or("no schema notetype")?;
+        let ids: Vec<i64> = nt.field_ids.iter().flatten().copied().collect();
+        let field = (!ids.is_empty()).then(|| ids[pick(rng, ids.len())]);
+        // Field names may not hold template syntax; a tag's dots are fine, kept simple.
+        let name = format!("M{}", tag.replace('.', "x"));
+        let len = nt.fields.len();
+        let (what, result) = match (pick(rng, 4), field) {
+            (1, Some(id)) => (
+                format!("rename field {id}"),
+                self.col.rename_field(nt.id, id, &name, &self.clock),
+            ),
+            (2, Some(id)) => {
+                let ord = u32::try_from(pick(rng, len)).map_err(|e| e.to_string())?;
+                (
+                    format!("move field {id} to {ord}"),
+                    self.col
+                        .move_field(nt.id, id, ord, &self.clock, &mut self.rng),
+                )
+            }
+            (3, Some(id)) => (
+                format!("remove field {id}"),
+                self.col
+                    .remove_field(nt.id, id, &self.clock, &mut self.rng),
+            ),
+            _ => {
+                let ord = u32::try_from(pick(rng, len + 1)).map_err(|e| e.to_string())?;
+                (
+                    format!("add field {name} at {ord}"),
+                    self.col
+                        .add_field(nt.id, &name, ord, &self.clock, &mut self.rng),
+                )
+            }
+        };
+        match result {
+            Ok(_) => Ok((what, true)),
+            // A field its templates use, or a notetype's last: refused before anything
+            // changed, which is what a user would see too.
+            Err(MataError::InvalidInput(why)) => Ok((format!("{what} refused: {why}"), false)),
+            Err(e) => Err(format!("mata {what}: {e}")),
+        }
     }
 
     fn row_ids(&self) -> Result<BTreeSet<i64>, String> {
@@ -285,13 +413,6 @@ impl MataDevice {
 /// they can mint the same id in the same millisecond, after which each keeps its own
 /// row under it (upstream and Mata alike) and the clients cannot converge.
 const ROW_IDS_SQL: &str = "SELECT id FROM notes UNION SELECT id FROM cards UNION SELECT id FROM decks";
-
-/// Ids each device created locally, to tell an id collision from a merge bug.
-#[derive(Default)]
-struct Minted {
-    mata: BTreeSet<i64>,
-    upstream: BTreeSet<i64>,
-}
 
 /// Upstream's client in `anki_oracle.py`.
 struct UpstreamDevice<'a> {
@@ -481,6 +602,10 @@ struct Lockstep {
     /// consequence; only the first disagreement is the finding.
     first_only: bool,
     diverged: bool,
+    /// A Mata device changed fields, which Anki does only with a full sync and Mata
+    /// without (renames as notetype edits, the rest as layer ops upstream's server never
+    /// sees); later differences are labelled as following one (`divergences.json`).
+    schema_moved: bool,
     /// One line per exchange, written next to the seed's scratch files for replay.
     trace: Vec<String>,
 }
@@ -492,14 +617,17 @@ impl Lockstep {
             scratch,
             first_only,
             diverged: false,
+            schema_moved: false,
             trace: Vec::new(),
         }
     }
 
     fn compare(&mut self, ex: &Exchange, out: &mut Vec<String>) {
-        let status = |r: &Result<http::Response, String>| {
-            r.as_ref()
-                .map_or_else(|e| format!("error {e}"), |r| r.status.to_string())
+        let status = |r: Option<&Result<http::Response, String>>| match r {
+            None => "not sent".to_string(),
+            Some(r) => r
+                .as_ref()
+                .map_or_else(|e| format!("error {e}"), |r| r.status.to_string()),
         };
         if self.first_only && self.diverged {
             self.trace.push(format!(
@@ -507,13 +635,16 @@ impl Lockstep {
                 ex.seq,
                 ex.origin,
                 ex.sent.path,
-                status(&ex.mata),
-                status(&ex.upstream)
+                status(Some(&ex.mata)),
+                status(ex.upstream.as_ref())
             ));
             return;
         }
         let before = out.len();
-        self.compare_inner(ex, out);
+        match &ex.upstream {
+            Some(upstream) => self.compare_inner(ex, upstream, out),
+            None => self.check_mata_only(ex, out),
+        }
         self.diverged |= out.len() > before;
         let device = match ex.sent.header.as_deref() {
             Some(h) if h.contains(CLIENT_VERSION) => "mata-client",
@@ -528,19 +659,48 @@ impl Lockstep {
             ex.seq,
             ex.origin,
             ex.sent.path,
-            status(&ex.mata),
-            status(&ex.upstream),
+            status(Some(&ex.mata)),
+            status(ex.upstream.as_ref()),
             if out.len() > before { " DIFFERS" } else { "" }
         ));
     }
 
-    fn compare_inner(&mut self, ex: &Exchange, out: &mut Vec<String>) {
-        let origin = match ex.origin {
-            Origin::Client => "client",
-            Origin::Injected => "injected",
+    /// A request only `mata-server` saw: a device's own must succeed, and no
+    /// mutation of one may make the server fail (5xx) or drop the connection.
+    fn check_mata_only(&mut self, ex: &Exchange, out: &mut Vec<String>) {
+        let label = format!("lockstep #{} {} mata-only {}", ex.seq, origin(ex.origin), ex.sent.path);
+        match (&ex.mata, ex.origin) {
+            (Ok(r), Origin::Client) if r.status == 200 => {}
+            (Ok(r), Origin::Injected) if r.status < 500 => {}
+            // As in `compare_inner`: a refusal from the head alone can surface as a reset.
+            (Err(e), Origin::Injected) if is_reset(e) => {}
+            (Ok(r), _) => out.push(format!(
+                "{label}: status {} ({:?})",
+                r.status,
+                snippet(&r.body)
+            )),
+            (Err(e), _) => out.push(format!("{label}: connection: {e}")),
+        }
+    }
+
+    fn compare_inner(
+        &mut self,
+        ex: &Exchange,
+        upstream: &Result<http::Response, String>,
+        out: &mut Vec<String>,
+    ) {
+        let after = if self.schema_moved {
+            "after mata schema op "
+        } else {
+            ""
         };
-        let label = format!("lockstep #{} {origin} {}", ex.seq, ex.sent.path);
-        let (up, mata) = match (&ex.upstream, &ex.mata) {
+        let label = format!(
+            "lockstep #{} {} {after}{}",
+            ex.seq,
+            origin(ex.origin),
+            ex.sent.path
+        );
+        let (up, mata) = match (upstream, &ex.mata) {
             (Ok(up), Ok(mata)) => (up, mata),
             (Err(_), Err(_)) => return,
             // A server that rejects a request from its head alone (a malformed
@@ -731,6 +891,13 @@ fn split_same_second_conflicts(diffs: Vec<String>) -> (Vec<String>, Vec<String>)
         .partition(|d| row(d).is_none_or(|r| mod_differs.contains(&r)))
 }
 
+fn origin(origin: Origin) -> &'static str {
+    match origin {
+        Origin::Client => "client",
+        Origin::Injected => "injected",
+    }
+}
+
 fn is_reset(err: &str) -> bool {
     err.contains("Connection reset by peer") || err.contains("Broken pipe")
 }
@@ -781,14 +948,17 @@ pub struct SeedReport {
     pub exchanges: u64,
 }
 
-/// One seed: servers, tee, devices, seeded rounds, then the three checks.
-pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
+/// One seed: servers, tee, devices, seeded rounds, then the checks.
+pub fn run_seed(env: &OracleEnv, seed: u64, fault: Fault) -> Result<SeedReport, String> {
     let work = env.scratch(&format!("diff-sync-{seed}"))?;
     let upstream_server = env.sync_server(&work, USER, PASSWORD)?;
     let mata = env.mata_server(&work, &[])?;
     mata.add_user(USER, PASSWORD)?;
     let mata_server = mata.start()?;
-    let primary = if seed & 1 == 0 {
+    let schema = seed % SCHEMA_SEEDS == SCHEMA_SEED;
+    // A schema seed's Mata devices must be answered by the server that has their
+    // schema; upstream's would send them back to a full sync every time.
+    let primary = if seed & 1 == 0 && !schema {
         Primary::Upstream
     } else {
         Primary::Mata
@@ -827,13 +997,13 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
     // The seeded collection's own clock is a base plus `seed` seconds; a 62-bit fuzz seed
     // would overflow it, and its content varies only through the seed's text.
     let (col, media, _) = crate::core::seeded_collection(seed & 0xffff)?;
-    let mut dev = MataDevice::login(&mut t, col, media, seed)?;
+    let mut devs = vec![MataDevice::login(&mut t, col, media, seed)?];
     let mut pylib = env.pylib(&work)?;
     pylib.open()?;
     let mut up = UpstreamDevice { pylib: &mut pylib };
     client(
         "mata initial sync",
-        dev.sync(&mut t),
+        devs[0].sync(&mut t),
         &mut failures,
         &mut log,
     );
@@ -843,32 +1013,74 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
         &mut failures,
         &mut log,
     );
+    if schema {
+        for i in 1..SCHEMA_SEED_DEVICES {
+            let clock = devs[0].clock.clone();
+            let col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
+            let mut dev = MataDevice::login(&mut t, col, InMemoryMediaStore::new(), seed ^ i as u64)?;
+            // A new device facing a non-empty server downloads it, then syncs as usual.
+            client(
+                &format!("mata device {i} initial sync"),
+                dev.sync(&mut t),
+                &mut failures,
+                &mut log,
+            );
+            devs.push(dev);
+        }
+    }
+    for dev in &mut devs {
+        dev.fault = fault;
+    }
     settle(&mut lockstep, &mut failures);
 
     let rounds = 1 + pick(&mut rng, ROUNDS_MAX);
-    let mut minted = Minted::default();
+    // Ids each device minted, Mata's devices first and upstream's client last.
+    let mut minted: Vec<BTreeSet<i64>> = vec![BTreeSet::new(); devs.len() + 1];
     for round in 0..rounds {
-        let before = dev.row_ids()?;
-        for i in 0..pick(&mut rng, EDITS_MAX) {
-            let did = dev.edit(&mut rng, &format!("{seed}.{round}.{i}"))?;
-            log.push(format!("round {round}: mata {did}"));
+        for (d, dev) in devs.iter_mut().enumerate() {
+            let before = dev.row_ids()?;
+            // Every schema seed changes the schema at least once, so the run covers it.
+            // Edits come before the syncs that carry them, so the flag is up before
+            // lockstep compares any exchange that follows one.
+            if schema && round == 0 && d == 0 {
+                let (did, made) = dev.schema_edit(&mut rng, &format!("{seed}.0.first"))?;
+                lockstep.schema_moved |= made;
+                log.push(format!("round 0: mata 0 {did}"));
+            }
+            for i in 0..pick(&mut rng, EDITS_MAX) {
+                let tag = format!("{seed}.{round}.{d}.{i}");
+                let did = if schema && pick(&mut rng, SCHEMA_EDIT_ONE_IN) == 0 {
+                    let (did, made) = dev.schema_edit(&mut rng, &tag)?;
+                    lockstep.schema_moved |= made;
+                    did
+                } else {
+                    dev.edit(&mut rng, &tag)?
+                };
+                log.push(format!("round {round}: mata {d} {did}"));
+            }
+            minted[d].extend(dev.row_ids()?.difference(&before));
         }
-        minted.mata.extend(dev.row_ids()?.difference(&before));
         let before = up.row_ids()?;
         for i in 0..pick(&mut rng, EDITS_MAX) {
             let did = up.edit(&mut rng, &format!("{seed}.{round}.{i}"))?;
             log.push(format!("round {round}: upstream {did}"));
         }
-        minted.upstream.extend(up.row_ids()?.difference(&before));
+        minted[devs.len()].extend(up.row_ids()?.difference(&before));
         // Who syncs first decides conflicts; sometimes one side sits a round out.
+        let mata_sync = |devs: &mut Vec<MataDevice>,
+                         t: &mut HttpTransport,
+                         failures: &mut Vec<String>,
+                         log: &mut Vec<String>| {
+            client(
+                &format!("round {round} mata sync"),
+                devs[0].sync(t),
+                failures,
+                log,
+            );
+        };
         match pick(&mut rng, 4) {
             0 => {
-                client(
-                    &format!("round {round} mata sync"),
-                    dev.sync(&mut t),
-                    &mut failures,
-                    &mut log,
-                );
+                mata_sync(&mut devs, &mut t, &mut failures, &mut log);
                 client(
                     &format!("round {round} upstream sync"),
                     up.sync(tee.addr),
@@ -883,19 +1095,9 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
                     &mut failures,
                     &mut log,
                 );
-                client(
-                    &format!("round {round} mata sync"),
-                    dev.sync(&mut t),
-                    &mut failures,
-                    &mut log,
-                );
+                mata_sync(&mut devs, &mut t, &mut failures, &mut log);
             }
-            2 => client(
-                &format!("round {round} mata sync"),
-                dev.sync(&mut t),
-                &mut failures,
-                &mut log,
-            ),
+            2 => mata_sync(&mut devs, &mut t, &mut failures, &mut log),
             _ => client(
                 &format!("round {round} upstream sync"),
                 up.sync(tee.addr),
@@ -903,27 +1105,67 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
                 &mut log,
             ),
         }
+        // Drawn only with more devices, so seeds with one replay as they always have.
+        for (d, dev) in devs.iter_mut().enumerate().skip(1) {
+            if pick(&mut rng, 2) == 0 {
+                client(
+                    &format!("round {round} mata {d} sync"),
+                    dev.sync(&mut t),
+                    &mut failures,
+                    &mut log,
+                );
+            }
+        }
         settle(&mut lockstep, &mut failures);
     }
-    // Mata pushes, upstream pulls everything and pushes its own, Mata pulls that.
-    client("final mata sync", dev.sync(&mut t), &mut failures, &mut log);
+    // Mata pushes, upstream pulls everything and pushes its own, Mata pulls that; then
+    // each Mata device picks up the layer rows the ones after it pushed.
+    for (d, dev) in devs.iter_mut().enumerate() {
+        client(&format!("final mata {d} sync"), dev.sync(&mut t), &mut failures, &mut log);
+    }
     client(
         "final upstream sync",
         up.sync(tee.addr),
         &mut failures,
         &mut log,
     );
-    client("final mata sync", dev.sync(&mut t), &mut failures, &mut log);
+    // After a field change upstream's client takes a full download; reopened, it adds
+    // its default config keys, which only its next sync sends.
+    if schema {
+        client(
+            "final upstream sync after full sync",
+            up.sync(tee.addr),
+            &mut failures,
+            &mut log,
+        );
+    }
+    for (d, dev) in devs.iter_mut().enumerate() {
+        client(&format!("final mata {d} sync"), dev.sync(&mut t), &mut failures, &mut log);
+    }
+    for (d, dev) in devs.iter_mut().enumerate() {
+        client(
+            &format!("final mata {d} layer exchange"),
+            dev.layer_after_sync(&mut t),
+            &mut failures,
+            &mut log,
+        );
+    }
     settle(&mut lockstep, &mut failures);
 
-    let collided: Vec<&i64> = minted.mata.intersection(&minted.upstream).collect();
+    let mut collided = BTreeSet::new();
+    for (i, a) in minted.iter().enumerate() {
+        for b in &minted[i + 1..] {
+            collided.extend(a.intersection(b).copied());
+        }
+    }
     if !collided.is_empty() {
         log.push(format!(
-            "both devices minted ids {collided:?}: convergence not checked"
+            "devices minted the same ids {collided:?}: convergence not checked"
         ));
     }
-    if !injecting && collided.is_empty() {
-        let (mdump, mmedia) = mata_state(&dev)?;
+    let converging = !injecting && collided.is_empty();
+    if converging {
+        let (mdump, mmedia) = mata_state(&devs[0])?;
         let (udump, umedia) = upstream_state(up.pylib, &work)?;
         let (diffs, ties) = split_same_second_conflicts(canon::diff(&mdump, &udump));
         log.extend(
@@ -936,13 +1178,23 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
                 .into_iter()
                 .map(|d| format!("converge media {d}")),
         );
+        for (d, dev) in devs.iter().enumerate().skip(1) {
+            let (dump, media) = mata_state(dev)?;
+            failures.extend(
+                canon::diff(&mdump, &dump)
+                    .into_iter()
+                    .chain(canon::diff(&mmedia, &media))
+                    .map(|diff| format!("converge mata 0 vs mata {d}: {diff}")),
+            );
+        }
     }
 
     // A new device downloads everything through the tee: lockstep then compares the two
-    // servers' whole collections and media folders.
+    // servers' whole collections and media folders, and its layer exchange what
+    // `mata-server` holds of the layer.
     let mut fresh = MataDevice::login(
         &mut t,
-        Collection::open_in_memory(&dev.clock).map_err(|e| e.to_string())?,
+        Collection::open_in_memory(&devs[0].clock).map_err(|e| e.to_string())?,
         InMemoryMediaStore::new(),
         seed ^ 1,
     )?;
@@ -965,23 +1217,62 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
         &mut failures,
         &mut log,
     );
+    client(
+        "fresh layer exchange",
+        fresh.layer(&mut t).map(|_| ()),
+        &mut failures,
+        &mut log,
+    );
+    // A new device infers field types from what its download holds, which can differ
+    // from what the others inferred earlier; those inferences tie on `mod` and the
+    // larger row wins everywhere, but the others learn of it only from one more
+    // exchange.
+    for (d, dev) in devs.iter_mut().enumerate() {
+        client(
+            &format!("mata {d} layer exchange after the fresh device's"),
+            dev.layer_after_sync(&mut t),
+            &mut failures,
+            &mut log,
+        );
+    }
     settle(&mut lockstep, &mut failures);
+    if converging {
+        // Lockstep stops covering mata-server's collection once a schema op moved it.
+        let (server, server_media) = mata_state(&fresh)?;
+        let server_layer = layer_rows(&fresh.col)?;
+        for (d, dev) in devs.iter().enumerate() {
+            let (dump, media) = mata_state(dev)?;
+            failures.extend(
+                canon::diff(&server, &dump)
+                    .into_iter()
+                    .chain(canon::diff(&server_media, &media))
+                    .map(|diff| format!("converge mata-server vs mata {d}: {diff}")),
+            );
+            failures.extend(
+                canon::diff(&server_layer, &layer_rows(&dev.col)?)
+                    .into_iter()
+                    .map(|diff| format!("converge layer mata-server vs mata {d}: {diff}")),
+            );
+        }
+    }
 
     let primary = match primary {
         Primary::Upstream => "upstream",
         Primary::Mata => "mata",
     };
+    let kind = if injecting {
+        ", injecting"
+    } else if schema {
+        ", schema"
+    } else {
+        ""
+    };
     let failures = failures
         .into_iter()
-        .map(|f| {
-            format!(
-                "seed {seed} (primary {primary}{}): {f}",
-                if injecting { ", injecting" } else { "" }
-            )
-        })
+        .map(|f| format!("seed {seed} (primary {primary}{kind}): {f}"))
         .collect();
     let _ = std::fs::write(work.join("script.log"), log.join("\n") + "\n");
-    if let Ok(bytes) = mata_core::export_sqlite_bytes(&dev.col) {
+    if let Ok(bytes) = mata_core::export_sqlite_bytes(&devs[0].col) {
         let _ = std::fs::write(work.join("mata-client.anki2"), bytes);
     }
     let _ = std::fs::write(work.join("exchanges.log"), lockstep.trace.join("\n") + "\n");
@@ -991,13 +1282,52 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
     })
 }
 
+/// Every synced Mata layer table's rows, by natural key; `lusn` and rowids are each
+/// side's own bookkeeping.
+fn layer_rows(col: &Collection) -> Result<Value, String> {
+    let conn = col.anki_connection();
+    let mut out = serde_json::Map::new();
+    for table in replicate::synced_tables() {
+        let sql = format!(
+            "SELECT {} FROM mata.{} ORDER BY {}",
+            table.columns.join(", "),
+            table.table,
+            table.key.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("{sql}: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                (0..table.columns.len())
+                    .map(|i| {
+                        Ok(match r.get_ref(i)? {
+                            rusqlite::types::ValueRef::Null => Value::Null,
+                            rusqlite::types::ValueRef::Integer(v) => Value::from(v),
+                            rusqlite::types::ValueRef::Real(v) => Value::from(v),
+                            rusqlite::types::ValueRef::Text(v) => {
+                                Value::from(String::from_utf8_lossy(v).into_owned())
+                            }
+                            rusqlite::types::ValueRef::Blob(v) => Value::from(
+                                base64::engine::general_purpose::STANDARD.encode(v),
+                            ),
+                        })
+                    })
+                    .collect::<Result<Vec<Value>, rusqlite::Error>>()
+            })
+            .map_err(|e| format!("{sql}: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{sql}: {e}"))?;
+        out.insert(table.table.to_string(), Value::from(rows.into_iter().map(Value::from).collect::<Vec<_>>()));
+    }
+    Ok(Value::Object(out))
+}
+
 pub fn sync() -> SuiteResult {
     let env = OracleEnv::locate()?;
     let divergences = Divergences::load(SUITE)?;
     let mut failures = Vec::new();
     let mut exchanges = 0;
     for seed in 0..GATE_SEEDS {
-        let report = run_seed(&env, seed)?;
+        let report = run_seed(&env, seed, Fault::None)?;
         exchanges += report.exchanges;
         failures.extend(report.failures);
     }
@@ -1042,7 +1372,7 @@ fn signature(failure: &str) -> String {
 pub fn fuzz_seed(seed: u64) -> Result<(), String> {
     let env = OracleEnv::locate()?;
     let divergences = Divergences::load(SUITE)?;
-    let report = run_seed(&env, seed)?;
+    let report = run_seed(&env, seed, Fault::None)?;
     let failures = divergences.filter(report.failures);
     if failures.is_empty() {
         return Ok(());
@@ -1138,4 +1468,52 @@ pub fn canary_lockstep(env: &OracleEnv) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Mata devices that skip the layer exchange after their syncs leave each other's layer
+/// rows behind: the schema seeds' convergence check must notice.
+pub fn canary_layer(env: &OracleEnv) -> Result<(), String> {
+    for n in 0..CANARY_SCHEMA_SEEDS {
+        let seed = n * SCHEMA_SEEDS + SCHEMA_SEED;
+        let report = run_seed(env, seed, Fault::SkipLayerAfterSync)?;
+        if report.failures.iter().any(|f| f.contains("converge layer")) {
+            return Ok(());
+        }
+    }
+    Err("Mata devices that skipped their layer exchanges went unnoticed".to_string())
+}
+
+/// Schema seeds the layer canary tries; each is a full oracle run.
+const CANARY_SCHEMA_SEEDS: u64 = 4;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oracle::tee::Sent;
+
+    fn exchange(path: &str, origin: Origin, status: u16) -> Exchange {
+        Exchange {
+            seq: 1,
+            origin,
+            sent: Sent { path: path.to_string(), header: None, body: Vec::new() },
+            upstream: None,
+            mata: Ok(http::Response { status, headers: Vec::new(), body: Vec::new() }),
+        }
+    }
+
+    fn failures(ex: &Exchange) -> Vec<String> {
+        let mut lockstep = Lockstep::new(std::env::temp_dir(), false);
+        let mut out = Vec::new();
+        lockstep.check_mata_only(ex, &mut out);
+        out
+    }
+
+    #[test]
+    fn mata_only_requests_are_checked_on_their_own() {
+        let path = SyncEndpoint::Layer.path();
+        assert!(failures(&exchange(path, Origin::Client, 200)).is_empty());
+        assert!(failures(&exchange(path, Origin::Injected, 400)).is_empty());
+        assert_eq!(failures(&exchange(path, Origin::Client, 400)).len(), 1, "a device's own request refused");
+        assert_eq!(failures(&exchange(path, Origin::Injected, 500)).len(), 1, "a mutation broke the server");
+    }
 }

@@ -32,6 +32,16 @@ deliberately broken variant of the code (a swallowed sync chunk, a USN that goes
 backwards, an off-by-one in repeat spacing, a backup that skips its guard) that the
 simulator has to catch. If a refactor quietly blinds a check, its canary goes red.
 
+The Mata layer (`/mata/v1/layer`) has three scenarios. `layer_sync` runs devices that
+edit, rename and move fields and type them against the in-memory server;
+`layer_sync_http` runs the same against the real `mata-server` HTTP stack in-process
+(router, account file, user workers, restarts as process restarts; no sockets).
+`layer_hostile_http` adds an attacker that replays a device's next layer request mutated
+(malformed or oversized bodies, unknown tables, rows of the wrong width, a stranger's host
+key, duplicated or reordered ops, stale or future cursors, ops on a stale schema or that do
+not advance it) and asserts the typed 4xx, or the declined ops, each one calls for, with
+the server's schema untouched and every device still converging.
+
 Every hour, `scripts/fuzz --differential` runs each scenario, and the seeded differential
 suites below, on random 62-bit seeds. Each new failure signature becomes a GitHub issue
 with its replay command.
@@ -49,7 +59,15 @@ and compares results:
 - Sync v11 and media sync against upstream's own server and `mata-server` in lockstep: a
   tee sends every request from Mata's client and upstream's client to both servers and
   compares the answers, some seeds inject mutated or replayed requests that only the
-  servers see, and the clients must converge. It takes arbitrary seeds
+  servers see, and the clients must converge. Mata's devices also run the layer exchange
+  as the apps do (on `FullSyncRequired`, then after every sync); those requests go to
+  `mata-server` only, which must answer them (and no mutation of them with a 5xx), and the
+  layer must end alike on every Mata device and `mata-server`. In *schema seeds* two Mata
+  devices also add, move, rename and remove fields, which `mata-server` replays and
+  upstream's server never sees: from the first such change the servers' answers are
+  expected to differ (a `divergences.json` entry), and what is checked is convergence of
+  every Mata device, a fresh download from `mata-server` and upstream's client after its
+  full sync. It takes arbitrary seeds
   (`mata-fuzz --differential --suite diff/sync --seeds A..B`)
 - AnkiConnect over HTTP against the real add-on, running inside offscreen Anki
 - RWKV predictions: Metal against CPU, and both against upstream's SM98 vectors, within

@@ -9,6 +9,10 @@
 //!
 //! It can also inject requests the client never sent: seeded mutations of the request it
 //! just forwarded, sent to both servers and never answered to the client.
+//!
+//! Mata-only endpoints (`/mata/v1/*`, such as the layer exchange) go to `mata-server`
+//! alone, which answers the client whichever server is primary: upstream has no such
+//! endpoint, and a Mata client asks it of any server only to learn it is not Mata's.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -61,9 +65,18 @@ pub struct Exchange {
     pub seq: u64,
     pub origin: Origin,
     pub sent: Sent,
-    pub upstream: Result<Response, String>,
+    /// `None` for a Mata-only endpoint, which upstream never saw.
+    pub upstream: Option<Result<Response, String>>,
     pub mata: Result<Response, String>,
 }
+
+/// Whether `path` is an endpoint only Mata servers have.
+pub fn mata_only(path: &str) -> bool {
+    SyncEndpoint::from_path(path).is_some_and(|e| e.path().starts_with(MATA_PREFIX))
+}
+
+/// Paths of every Mata-only endpoint start with this (`SyncEndpoint::path`).
+const MATA_PREFIX: &str = "mata/";
 
 /// How often, out of `per`, the tee injects a mutated copy after a client request.
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +84,17 @@ pub struct Injection {
     pub seed: u64,
     pub one_in: u64,
 }
+
+/// Mutations of Mata-only requests draw from a stream of their own, so adding such
+/// requests leaves every seed's mutations of Anki requests as they were.
+struct Injector {
+    anki: DeterministicRng,
+    mata_only: DeterministicRng,
+    one_in: u64,
+}
+
+/// Separates the Mata-only stream from the Anki one drawn from the same seed.
+const MATA_ONLY_STREAM: u64 = 0x4D41_5441_4C41_5952;
 
 pub struct Tee {
     pub addr: SocketAddr,
@@ -99,7 +123,11 @@ impl Tee {
             primary,
             keys: BTreeMap::new(),
             seq: 0,
-            injection: injection.map(|i| (DeterministicRng::from_seed(i.seed), i.one_in)),
+            injection: injection.map(|i| Injector {
+                anki: DeterministicRng::from_seed(i.seed),
+                mata_only: DeterministicRng::from_seed(i.seed ^ MATA_ONLY_STREAM),
+                one_in: i.one_in,
+            }),
             tx,
         };
         let worker = thread::spawn(move || {
@@ -145,7 +173,7 @@ struct State {
     /// Primary's key → shadow's key, for host keys and media session keys.
     keys: BTreeMap<String, String>,
     seq: u64,
-    injection: Option<(DeterministicRng, u64)>,
+    injection: Option<Injector>,
     tx: Sender<Exchange>,
 }
 
@@ -161,9 +189,9 @@ impl State {
             }
         };
         let (upstream, mata) = self.forward(&sent);
-        let primary = match self.primary {
-            Primary::Upstream => &upstream,
-            Primary::Mata => &mata,
+        let primary = match (self.primary, &upstream) {
+            (Primary::Upstream, Some(upstream)) => upstream,
+            _ => &mata,
         };
         // On an error the client sees a dropped connection, as it would from that server.
         if let Ok(resp) = primary {
@@ -185,7 +213,7 @@ impl State {
         self.inject(&sent);
     }
 
-    fn forward(&self, sent: &Sent) -> (Result<Response, String>, Result<Response, String>) {
+    fn forward(&self, sent: &Sent) -> (Option<Result<Response, String>>, Result<Response, String>) {
         let shadow_header = sent.header.as_deref().map(|h| self.shadow_header(h));
         let (primary_addr, shadow_addr) = match self.primary {
             Primary::Upstream => (self.upstream, self.mata),
@@ -198,11 +226,18 @@ impl State {
             }
             http::request(addr, "POST", &sent.path, &headers, &sent.body)
         };
+        if mata_only(&sent.path) {
+            let header = match self.primary {
+                Primary::Mata => sent.header.as_deref(),
+                Primary::Upstream => shadow_header.as_deref(),
+            };
+            return (None, send(self.mata, header));
+        }
         let primary = send(primary_addr, sent.header.as_deref());
         let shadow = send(shadow_addr, shadow_header.as_deref());
         match self.primary {
-            Primary::Upstream => (primary, shadow),
-            Primary::Mata => (shadow, primary),
+            Primary::Upstream => (Some(primary), shadow),
+            Primary::Mata => (Some(shadow), primary),
         }
     }
 
@@ -222,9 +257,10 @@ impl State {
     fn learn_keys(
         &mut self,
         sent: &Sent,
-        upstream: &Result<Response, String>,
+        upstream: &Option<Result<Response, String>>,
         mata: &Result<Response, String>,
     ) {
+        let Some(upstream) = upstream else { return };
         let pointer = match SyncEndpoint::from_path(&sent.path) {
             Some(SyncEndpoint::HostKey) => "/key",
             Some(SyncEndpoint::MediaBegin) => "/data/sk",
@@ -249,7 +285,7 @@ impl State {
         &mut self,
         origin: Origin,
         sent: Sent,
-        upstream: Result<Response, String>,
+        upstream: Option<Result<Response, String>>,
         mata: Result<Response, String>,
     ) {
         self.seq += 1;
@@ -263,10 +299,16 @@ impl State {
     }
 
     fn inject(&mut self, original: &Sent) {
-        let Some((rng, one_in)) = self.injection.as_mut() else {
+        let Some(injector) = self.injection.as_mut() else {
             return;
         };
-        if rng.next_range_u64(*one_in) != 0 {
+        let one_in = injector.one_in;
+        let rng = if mata_only(&original.path) {
+            &mut injector.mata_only
+        } else {
+            &mut injector.anki
+        };
+        if rng.next_range_u64(one_in) != 0 {
             return;
         }
         let mutated = mutate_request(rng, original);
@@ -310,7 +352,7 @@ fn mutate_request(rng: &mut DeterministicRng, original: &Sent) -> Sent {
             // Mata's own `/mata/v1/*` extensions are 404 on Anki servers by design.
             let endpoints: Vec<SyncEndpoint> = SyncEndpoint::ALL
                 .into_iter()
-                .filter(|e| !e.path().starts_with("mata/"))
+                .filter(|e| !e.path().starts_with(MATA_PREFIX))
                 .collect();
             out.path = format!("/{}", endpoints[pick(rng, endpoints.len())].path());
         }
@@ -426,5 +468,17 @@ fn reason(status: u16) -> &'static str {
         409 => "Conflict",
         413 => "Payload Too Large",
         _ => "Status",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_mata_endpoints_skip_upstream() {
+        assert!(mata_only(&format!("/{}", SyncEndpoint::Layer.path())));
+        assert!(!mata_only(&format!("/{}", SyncEndpoint::Meta.path())));
+        assert!(!mata_only("/no/such/endpoint"));
     }
 }

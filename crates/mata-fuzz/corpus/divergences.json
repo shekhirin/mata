@@ -98,6 +98,13 @@
       ],
       "pattern": "seed * lockstep #* injected /sync/start: status: mata 409 upstream 200 (mata \"conflict: session key already used*",
       "why": "Upstream's start_new_sync silently restarts a session under a key it already opened; a delayed or replayed start then discards what the client already pushed, and finish commits without it. mata-server rejects a reused session key with 409 (CollectionSync::start), so a real client, which mints a fresh key per sync, never sees it. Only the tee's retry mutation reuses one."
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
+      "pattern": "seed * (primary mata, schema): lockstep #* after mata schema op /*",
+      "why": "A Mata device sent mata-server a field change (add, move, rename, remove) as a /mata/v1/layer schema op, which mata-server replayed into its notetype, notes and scm; upstream's server has no layer endpoint and never sees it. From then on the two servers hold different schemas and answer differently (meta's scm, full downloads, the chunks of re-laid-out notes), so schema seeds check convergence instead: every Mata device, a fresh download from mata-server with its layer, and upstream's client after the full sync Anki takes for a schema change (docs/engineering.md, Differential fuzzing)."
     }
   ]
 }

@@ -62,6 +62,7 @@ pub fn canaries() -> SuiteResult {
     core::canary_collection(&mut up, &work)?;
     sync::canary_sync(&env)?;
     sync::canary_lockstep(&env)?;
+    sync::canary_layer(&env)?;
     ankiconnect::canary_normalizer()?;
     if verdict(
         "diff/canaries",
@@ -75,8 +76,8 @@ pub fn canaries() -> SuiteResult {
         return Err("a divergences.json entry that matched nothing was not reported".to_string());
     }
     Ok(Verdict::Pass {
-        cases: 5,
-        note: "corrupted note and card flag, drifted sync device, drifted sync server, wrong AnkiConnect id, stale divergence: all caught"
+        cases: 6,
+        note: "corrupted note and card flag, drifted sync device, drifted sync server, skipped layer exchange, wrong AnkiConnect id, stale divergence: all caught"
             .to_string(),
     })
 }
