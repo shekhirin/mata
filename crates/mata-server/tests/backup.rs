@@ -85,6 +85,11 @@ fn serve(data_dir: &Path, extra: &[&str]) -> Server {
 }
 
 fn admin(args: &[&str], data_dir: &Path, stdin: &str) {
+    let out = try_admin(args, data_dir, stdin);
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn try_admin(args: &[&str], data_dir: &Path, stdin: &str) -> std::process::Output {
     let mut child = Command::new(BIN)
         .args(args)
         .arg("--data-dir")
@@ -95,8 +100,7 @@ fn admin(args: &[&str], data_dir: &Path, stdin: &str) {
         .spawn()
         .unwrap_or_else(|e| panic!("spawn: {e}"));
     child.stdin.take().map(|mut s| s.write_all(stdin.as_bytes()));
-    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
-    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    child.wait_with_output().unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -223,15 +227,55 @@ fn backups_mirror_hold_shrinks_for_approval_and_follow_decisions() {
     assert_eq!(held_notes(&web), 1);
     assert!(web_dir.join("users/me/collection.media/word.mp3").is_file(), "media was deleted from the backup");
 
-    // Three collections were snapshotted today; rotation keeps a day's newest.
-    let snapshots: Vec<String> = std::fs::read_dir(mata_dir.join("users/alice/backups"))
+    // Three collections were snapshotted today; rotation keeps a day's newest, with
+    // its Mata layer beside it.
+    let mut snapshots: Vec<String> = std::fs::read_dir(mata_dir.join("users/alice/backups"))
         .unwrap_or_else(|e| panic!("{e}"))
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .collect();
-    assert_eq!(snapshots.len(), 1, "{snapshots:?}");
-    assert!(snapshots[0].ends_with(&format!("-{}.anki2.zst", &fresh.snapshot_id[..12])), "{snapshots:?}");
+    snapshots.sort();
+    let short = &fresh.snapshot_id[..12];
+    assert_eq!(snapshots.len(), 2, "{snapshots:?}");
+    assert!(snapshots[0].ends_with(&format!("-{short}.anki2.zst")), "{snapshots:?}");
+    assert!(snapshots[1].ends_with(&format!("-{short}.mata.zst")), "{snapshots:?}");
 
+    // A restore never rewrites a collection a running server has open.
+    let refused = try_admin(&["backup", "restore", "alice", short], &mata_dir, "");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("stop it first"), "{refused:?}");
     drop(mata);
+
+    // Damage both halves offline, then restore: both come back from the one snapshot.
+    let anki_db = mata_dir.join("users/alice/collection.anki2");
+    let state_db = mata_dir.join("users/alice/mata_state.db");
+    let before_scm = {
+        let server_col = Collection::open_files(&anki_db, &state_db, &clock).unwrap_or_else(|e| panic!("{e}"));
+        let conn = server_col.anki_connection();
+        conn.execute("DELETE FROM notes", []).unwrap_or_else(|e| panic!("{e}"));
+        conn.execute(
+            "INSERT OR REPLACE INTO mata.layer_servers (server, lusn, table_index, row) VALUES ('damage', 1, 0, 0)",
+            [],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        conn.query_row("SELECT scm FROM col", [], |r| r.get::<_, i64>(0)).unwrap_or_else(|e| panic!("{e}"))
+    };
+    admin(&["backup", "restore", "alice", short], &mata_dir, "");
+    let restored = Collection::open_files(&anki_db, &state_db, &clock).unwrap_or_else(|e| panic!("{e}"));
+    let conn = restored.anki_connection();
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(count("SELECT COUNT(*) FROM notes"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM mata.layer_servers WHERE server = 'damage'"), 0);
+    assert!(count("SELECT scm FROM col") > before_scm, "devices were not sent to a full sync");
+    restored.sanity_check().unwrap_or_else(|e| panic!("{e}"));
+    // The damaged collection was kept first, both halves.
+    let kept: Vec<String> = std::fs::read_dir(mata_dir.join("users/alice/backup"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("before-restore-"))
+        .collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(!mata_dir.join("users/alice/restore.anki2").exists(), "the staged restore was left behind");
+    drop(restored);
     drop(web);
     let _ = std::fs::remove_dir_all(&web_dir);
     let _ = std::fs::remove_dir_all(&mata_dir);

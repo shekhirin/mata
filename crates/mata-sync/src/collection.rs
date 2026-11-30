@@ -12,7 +12,8 @@ use mata_core::{
     SYNC_DB_BYTES_MAX, SyncChunkData, apply_changes, apply_chunk_from_peer, apply_graves,
     clear_config_usns, compute_sanity_counts, derive_note_keys, export_sqlite_bytes,
     extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced_as_server,
-    record_graves, replace_all_config, replace_from_sqlite_bytes,
+    record_graves, replace_all_config, replace_from_sqlite_bytes, replace_from_sqlite_file,
+    export_sqlite_file,
 };
 use rusqlite::OptionalExtension;
 
@@ -416,6 +417,31 @@ impl CollectionSyncServer {
         Ok(UploadOutcome::Accepted)
     }
 
+    /// [`Self::upload`] of a body already spooled to `path`, `len` bytes long, which is
+    /// validated and copied in place instead of being loaded. `limit` is the caller's
+    /// upload bound, which the spooled body was read against.
+    pub fn upload_file(&mut self, col: &mut Collection, path: &std::path::Path, len: u64, limit: usize) -> SyncResult<UploadOutcome> {
+        self.abort();
+        let limit = u64::try_from(limit).map_err(|e| SyncError::Internal(e.to_string()))?;
+        if len >= limit {
+            return Ok(UploadOutcome::Rejected(UPLOAD_TOO_LARGE_MESSAGE.to_string()));
+        }
+        if replace_from_sqlite_file(col, path).is_err() {
+            return Ok(UploadOutcome::Rejected(CORRUPT_UPLOAD_MESSAGE.to_string()));
+        }
+        Ok(UploadOutcome::Accepted)
+    }
+
+    /// [`Self::download`] into a new file at `path` instead of memory; returns its length.
+    pub fn download_file(&mut self, col: &mut Collection, clock: &dyn Clock, path: &std::path::Path) -> SyncResult<u64> {
+        self.begin_download(col, clock)?;
+        export_sqlite_file(col, path)?;
+        let conn = mata_core::schema::open_anki_file(path)?;
+        conn.execute("DELETE FROM graves", [])?;
+        drop(conn);
+        Ok(std::fs::metadata(path).map_err(|e| SyncError::Internal(format!("stat download: {e}")))?.len())
+    }
+
     /// Full download of the committed collection.
     ///
     /// Graves are omitted: a full download replaces the receiver entirely, so
@@ -426,6 +452,12 @@ impl CollectionSyncServer {
     /// answers them and the next session stamps its rows with that usn. A server
     /// that skipped it would stamp every later change one lower than AnkiWeb.
     pub fn download(&mut self, col: &mut Collection, clock: &dyn Clock) -> SyncResult<Vec<u8>> {
+        self.begin_download(col, clock)?;
+        let bytes = export_sqlite_bytes(col)?;
+        strip_graves(&bytes)
+    }
+
+    fn begin_download(&mut self, col: &mut Collection, clock: &dyn Clock) -> SyncResult<()> {
         self.abort();
         let markers = read_markers(col)?;
         let next_usn = markers
@@ -439,8 +471,7 @@ impl CollectionSyncServer {
             "UPDATE col SET usn = ?1, mod = ?2 WHERE id = 1",
             (next_usn, now_ms),
         )?;
-        let bytes = export_sqlite_bytes(col)?;
-        strip_graves(&bytes)
+        Ok(())
     }
 }
 

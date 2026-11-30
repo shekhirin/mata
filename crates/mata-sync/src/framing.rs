@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 
 use mata_core::{SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX};
 use serde::{Deserialize, Serialize};
@@ -205,6 +205,71 @@ pub fn decode_body(raw: &[u8], limit: usize) -> SyncResult<Vec<u8>> {
     Ok(out)
 }
 
+/// [`decode_body`] as a stream: copies the decoded body of `raw` into `out` and returns
+/// its length, holding no more than the decoder's window in memory. A full upload is
+/// spooled this way instead of being buffered whole.
+///
+/// A [`SyncError`] that `raw` reports through `std::io::Error::other` (the transport
+/// gave up, or the encoded body passed its own bound) is returned as is.
+pub fn spool_body(raw: impl Read, out: &mut impl Write, limit: usize) -> SyncResult<u64> {
+    let mut raw = raw;
+    let mut magic = [0u8; ZSTD_MAGIC.len()];
+    let mut seen = 0;
+    // A short read only says that much has arrived, so keep reading to tell a zstd
+    // frame from a raw body.
+    while seen < magic.len() {
+        let n = raw.read(&mut magic[seen..]).map_err(|err| spool_error("reading body", err))?;
+        if n == 0 {
+            break;
+        }
+        seen += n;
+    }
+    let read_cap = u64::try_from(limit)
+        .map_err(|_| SyncError::Internal(format!("body limit {limit} does not fit in u64")))?
+        .saturating_add(1);
+    let body = std::io::Cursor::new(&magic[..seen]).chain(raw);
+    let copied = if magic[..seen] == ZSTD_MAGIC {
+        let decoder = zstd::stream::read::Decoder::new(body)
+            .map_err(|err| SyncError::BadRequest(format!("decoding zstd body: {err}")))?;
+        copy_spooled(decoder.take(read_cap), out, "decoding zstd body")?
+    } else {
+        copy_spooled(body.take(read_cap), out, "reading body")?
+    };
+    if copied > read_cap.saturating_sub(1) {
+        return Err(SyncError::PayloadTooLarge { limit });
+    }
+    out.flush().map_err(|err| SyncError::Internal(format!("spooling body: {err}")))?;
+    Ok(copied)
+}
+
+/// Copies like `std::io::copy`, telling read failures (the peer's) from write failures
+/// (the spool's, a server fault).
+fn copy_spooled(mut from: impl Read, out: &mut impl Write, reading: &str) -> SyncResult<u64> {
+    let mut buf = vec![0u8; zstd::zstd_safe::DCtx::out_size()];
+    let mut total: u64 = 0;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(spool_error(reading, err)),
+        };
+        let chunk = buf.get(..n).ok_or_else(|| SyncError::Internal("reader overran its buffer".to_string()))?;
+        out.write_all(chunk).map_err(|err| SyncError::Internal(format!("spooling body: {err}")))?;
+        total = total.saturating_add(u64::try_from(n).map_err(|e| SyncError::Internal(e.to_string()))?);
+    }
+}
+
+fn spool_error(what: &str, err: std::io::Error) -> SyncError {
+    if err.get_ref().is_some_and(|inner| inner.is::<SyncError>()) {
+        return match err.into_inner().map(|inner| inner.downcast::<SyncError>()) {
+            Some(Ok(sync)) => *sync,
+            _ => SyncError::Internal(format!("{what}: lost the transport's error")),
+        };
+    }
+    SyncError::BadRequest(format!("{what}: {err}"))
+}
+
 pub fn encode_body(data: &[u8]) -> SyncResult<Vec<u8>> {
     zstd::stream::encode_all(data, zstd::DEFAULT_COMPRESSION_LEVEL)
         .map_err(|err| SyncError::Internal(format!("encoding zstd body: {err}")))
@@ -274,6 +339,64 @@ impl SyncResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hands out at most `step` bytes per read, then fails with `then` if given.
+    struct Trickle<'a> {
+        data: &'a [u8],
+        step: usize,
+        then: Option<SyncError>,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.data.is_empty() {
+                return match self.then.take() {
+                    Some(err) => Err(std::io::Error::other(err)),
+                    None => Ok(0),
+                };
+            }
+            let n = self.step.min(buf.len()).min(self.data.len());
+            let (head, rest) = self.data.split_at(n);
+            buf[..n].copy_from_slice(head);
+            self.data = rest;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn spooled_bodies_match_decoded_bodies_and_their_bounds() -> SyncResult<()> {
+        let payload: Vec<u8> = (0..100_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        let framed = encode_body(&payload)?;
+        for raw in [&framed[..], &payload[..]] {
+            // One byte per read splits the zstd magic, which must still be recognized.
+            for step in [1, 3, raw.len()] {
+                let mut out = Vec::new();
+                let len = spool_body(Trickle { data: raw, step, then: None }, &mut out, payload.len())?;
+                assert_eq!(len, u64::try_from(payload.len()).map_err(|e| SyncError::Internal(e.to_string()))?);
+                assert_eq!(out, decode_body(raw, payload.len())?);
+            }
+            let mut out = Vec::new();
+            assert!(matches!(
+                spool_body(raw, &mut out, payload.len() - 1),
+                Err(SyncError::PayloadTooLarge { limit }) if limit == payload.len() - 1
+            ));
+        }
+        let mut out = Vec::new();
+        assert_eq!(spool_body(&b""[..], &mut out, 1)?, 0);
+        assert!(matches!(spool_body(&ZSTD_MAGIC[..], &mut out, 1), Err(SyncError::BadRequest(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn spooling_passes_the_transports_error_through() -> SyncResult<()> {
+        let framed = encode_body(b"partial")?;
+        let mut out = Vec::new();
+        let raw = Trickle { data: &framed[..framed.len() / 2], step: 2, then: Some(SyncError::PayloadTooLarge { limit: 9 }) };
+        assert!(matches!(spool_body(raw, &mut out, 1024), Err(SyncError::PayloadTooLarge { limit: 9 })));
+        let raw = Trickle { data: b"raw body", step: 2, then: Some(SyncError::BadRequest("gone".to_string())) };
+        assert!(matches!(spool_body(raw, &mut out, 1024), Err(SyncError::BadRequest(m)) if m == "gone"));
+        Ok(())
+    }
 
     #[test]
     fn zstd_roundtrip_and_bomb_bound() -> SyncResult<()> {

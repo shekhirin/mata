@@ -75,9 +75,9 @@ pub use sync_support::{
     SyncFieldRow, SyncNoteRow, SyncNotetypeRow, SyncRevlogRow, SyncTagRow, SyncTemplateRow,
     CollectionSnapshot, apply_changes, apply_chunk, apply_chunk_from_peer,
     apply_chunk_merging_pending, apply_graves, clear_config_usns, compute_sanity_counts,
-    export_sqlite_bytes, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
+    export_layer_file, export_sqlite_bytes, export_sqlite_file, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
     mark_synced, mark_modified, mark_synced_as_server, prepare_full_upload, record_graves,
-    replace_all_config, replace_from_sqlite_bytes,
+    replace_all_config, replace_from_sqlite_bytes, replace_from_sqlite_file, restore_from_files,
 };
 pub use template::{
     RenderContext, SpecialFields, TEMPLATE_DEPTH_MAX, TEMPLATE_OUTPUT_BYTES_MAX, card_field_map, render_template,

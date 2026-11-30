@@ -6,7 +6,11 @@
 //!   `mata-server backup set`. Its password is never stored.
 //! - `backup/ledger.json`: [`Ledger`], what the backup holds and any snapshot waiting
 //!   for approval; `backup/pending.anki2` is that snapshot.
-//! - `backups/`: zstd-compressed local snapshots, rotated like Anki's own backups.
+//! - `backups/`: zstd-compressed local snapshots, rotated like Anki's own backups. Each
+//!   is a pair: `collection-STAMP-ID.anki2.zst`, the Anki database (`ID` is the AnkiWeb
+//!   snapshot id), and `collection-STAMP-ID.mata.zst`, its Mata layer, written first
+//!   so a snapshot whose Anki half exists is whole. `backup restore` puts back both,
+//!   keeping the collection it replaces as `backup/before-restore-STAMP.*.zst`.
 //!
 //! The server and the `backup` CLI both change the ledger, so every change is a
 //! read-modify-write under an exclusive lock on `backup/lock`. The scheduler never holds
@@ -22,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use mata_core::{Clock, FsMediaStore, SYNC_DB_BYTES_MAX};
+use mata_core::{Clock, Collection, FsMediaStore, SYNC_DB_BYTES_MAX, export_layer_file, export_sqlite_file, restore_from_files};
 use mata_sync::auth::normalize_username;
 use mata_sync::backup::{
     BackupStatus, Ledger, Plan, Resolution, ResolveError, ShrinkLimit, Snapshot, StatusPhase, remote_summary,
@@ -42,6 +46,20 @@ const PENDING_FILE: &str = "pending.anki2";
 const LOCK_FILE: &str = "lock";
 const SNAPSHOT_PREFIX: &str = "collection-";
 const SNAPSHOT_SUFFIX: &str = ".anki2.zst";
+/// The Mata layer beside a local snapshot: its name with this for [`SNAPSHOT_SUFFIX`].
+const LAYER_SUFFIX: &str = ".mata.zst";
+/// A run's uncompressed copy of the collection, in `backup/` while it is checked,
+/// uploaded and compressed; removed at the end of the run.
+const RUN_ANKI_FILE: &str = "run.anki2";
+const RUN_LAYER_FILE: &str = "run.mata";
+/// `backup restore` decompresses a snapshot here, in the user's directory, first.
+const RESTORE_ANKI_FILE: &str = "restore.anki2";
+const RESTORE_LAYER_FILE: &str = "restore.mata";
+/// What `backup restore` keeps of the collection it replaces, in `backup/`.
+const RESTORE_POINT_PREFIX: &str = "before-restore-";
+/// Held by a serving process for its lifetime, so `backup restore` never rewrites a
+/// collection a user's worker has open.
+const SERVER_LOCK_FILE: &str = "server.lock";
 /// Characters of the snapshot id in a local snapshot's name: enough to tell
 /// consecutive snapshots apart, which is all the name needs to do.
 const SNAPSHOT_NAME_ID_LEN: usize = 12;
@@ -533,9 +551,12 @@ impl Scheduler {
             Locked::open(&self.data_dir, user)?.clear_pending()?;
         }
 
-        let sqlite = self.users.get(user).export_blocking()?;
+        let run = RunFiles::new(&backup_dir(&self.data_dir, user))?;
+        self.users.get(user).snapshot_blocking(&run.anki, &run.layer)?;
+        let sqlite = fs::read(&run.anki).map_err(io("read", &run.anki))?;
         let snapshot = Snapshot::from_sqlite(sqlite, &clock).map_err(|err| format!("snapshot: {err}"))?;
-        self.keep_local(user, &snapshot)?;
+        keep_local(&user_dir(&self.data_dir, user), self.policy.retention, clock.now_epoch_ms(), &snapshot, &run)?;
+        run.remove()?;
         let plan = {
             let locked = Locked::open(&self.data_dir, user)?;
             let now = clock.now_epoch_ms();
@@ -581,30 +602,172 @@ impl Scheduler {
         println!("backup {user}: uploaded {} ({} notes, {} cards, {} reviews)", snapshot.summary().id(), c.notes, c.cards, c.reviews);
         Ok(())
     }
+}
 
-    /// Writes a local snapshot when the collection changed since the newest one, then
-    /// rotates. Local snapshots are what a bug that got past the guard can be undone from.
-    fn keep_local(&self, user: &str, snapshot: &Snapshot) -> Result<(), String> {
-        let retention = self.policy.retention;
-        if !retention.keeps_any() {
-            return Ok(());
-        }
-        let dir = user_dir(&self.data_dir, user).join("backups");
-        fs::create_dir_all(&dir).map_err(io("create", &dir))?;
-        let mut names = local_snapshots(&dir)?;
-        let id = snapshot.summary().id();
-        let short = &id[..SNAPSHOT_NAME_ID_LEN];
-        if !names.last().is_some_and(|newest| newest.id == short) {
-            let name = format!("{SNAPSHOT_PREFIX}{}-{short}{SNAPSHOT_SUFFIX}", format_utc(self.clock.now_epoch_ms()));
-            let compressed = zstd::stream::encode_all(snapshot.sqlite(), 0).map_err(|err| format!("compress snapshot: {err}"))?;
-            write_private(&dir.join(&name), &compressed)?;
-            names = local_snapshots(&dir)?;
-        }
-        for stale in rotate(&names, retention) {
-            remove_optional(&dir.join(&stale.file))?;
-        }
-        Ok(())
+/// A run's uncompressed copy of the collection (see [`RUN_ANKI_FILE`]).
+struct RunFiles {
+    anki: PathBuf,
+    layer: PathBuf,
+}
+
+impl RunFiles {
+    /// Clears what an interrupted run left: `VACUUM INTO` writes only new files.
+    fn new(dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(io("create", dir))?;
+        let run = Self { anki: dir.join(RUN_ANKI_FILE), layer: dir.join(RUN_LAYER_FILE) };
+        run.remove()?;
+        Ok(run)
     }
+
+    fn remove(&self) -> Result<(), String> {
+        remove_optional(&self.anki)?;
+        remove_optional(&self.layer)
+    }
+}
+
+/// Writes a local snapshot of `run` when the collection changed since the newest one,
+/// then rotates. Local snapshots are what a bug that got past the guard can be undone from.
+fn keep_local(user_dir: &Path, retention: Retention, now_ms: i64, snapshot: &Snapshot, run: &RunFiles) -> Result<(), String> {
+    if !retention.keeps_any() {
+        return Ok(());
+    }
+    let dir = write_local(user_dir, now_ms, snapshot, run)?;
+    for stale in rotate(&local_snapshots(&dir)?, retention) {
+        remove_optional(&dir.join(&stale.file))?;
+        remove_optional(&dir.join(layer_name(&stale.file)))?;
+    }
+    Ok(())
+}
+
+/// Writes a local snapshot of `run` unless the newest one already holds it; returns
+/// the snapshots' directory.
+fn write_local(user_dir: &Path, now_ms: i64, snapshot: &Snapshot, run: &RunFiles) -> Result<PathBuf, String> {
+    let dir = user_dir.join("backups");
+    fs::create_dir_all(&dir).map_err(io("create", &dir))?;
+    let names = local_snapshots(&dir)?;
+    let id = snapshot.summary().id();
+    let short = id.get(..SNAPSHOT_NAME_ID_LEN).ok_or_else(|| format!("snapshot id {id:?} is too short to name"))?;
+    if !names.last().is_some_and(|newest| newest.id == short) {
+        let name = format!("{SNAPSHOT_PREFIX}{}-{short}{SNAPSHOT_SUFFIX}", format_utc(now_ms));
+        // The layer first: an Anki half without its layer is a snapshot cut short.
+        compress_private(&run.layer, &dir.join(layer_name(&name)))?;
+        compress_private(&run.anki, &dir.join(&name))?;
+    }
+    Ok(dir)
+}
+
+/// The layer file of the local snapshot named `anki_file`.
+fn layer_name(anki_file: &str) -> String {
+    let stem = anki_file.strip_suffix(SNAPSHOT_SUFFIX).unwrap_or(anki_file);
+    format!("{stem}{LAYER_SUFFIX}")
+}
+
+/// [`write_private`] of `from` compressed, streamed rather than loaded.
+fn compress_private(from: &Path, to: &Path) -> Result<(), String> {
+    let tmp = to.with_extension("tmp");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(io("create", &tmp))?;
+    let source = File::open(from).map_err(io("open", from))?;
+    // Level 0 is zstd's default, as local snapshots were always written.
+    let mut encoder = zstd::stream::write::Encoder::new(file, 0).map_err(io("compress into", &tmp))?;
+    std::io::copy(&mut std::io::BufReader::new(source), &mut encoder).map_err(io("compress into", &tmp))?;
+    let file = encoder.finish().map_err(io("compress into", &tmp))?;
+    file.sync_all().map_err(io("sync", &tmp))?;
+    fs::rename(&tmp, to).map_err(io("rename to", to))
+}
+
+fn decompress(from: &Path, to: &Path) -> Result<(), String> {
+    let source = File::open(from).map_err(io("open", from))?;
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(to)
+        .map_err(io("create", to))?;
+    zstd::stream::copy_decode(source, file).map_err(io("decompress into", to))
+}
+
+/// Takes the data directory's server lock, failing at once when another process holds
+/// it. The lock lasts as long as the returned file is open.
+pub fn lock_server(data_dir: &Path) -> Result<File, String> {
+    fs::create_dir_all(data_dir).map_err(io("create", data_dir))?;
+    let path = data_dir.join(SERVER_LOCK_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(io("open", &path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => {
+            Err(format!("another mata-server holds {}; stop it first", path.display()))
+        }
+        Err(fs::TryLockError::Error(err)) => Err(format!("lock {}: {err}", path.display())),
+    }
+}
+
+/// Puts back the user's local snapshot `which` (its file name or snapshot id, the
+/// newest when several share an id): Anki database and Mata layer together, after
+/// keeping the collection as it was as a snapshot of its own. The caller holds
+/// [`lock_server`]. Returns the snapshot's file name.
+///
+/// The restored collection's schema stamp moves on, so every device is asked for a
+/// one-way sync instead of merging changes the server no longer has.
+fn restore_local(user_dir: &Path, which: &str, clock: &dyn Clock) -> Result<String, String> {
+    let dir = user_dir.join("backups");
+    let names = local_snapshots(&dir)?;
+    let chosen = names
+        .iter()
+        .rev()
+        .find(|s| s.file == which || s.id == which)
+        .ok_or_else(|| format!("no local snapshot {which:?} under {}", dir.display()))?;
+    let layer = dir.join(layer_name(&chosen.file));
+    if !layer.try_exists().map_err(io("stat", &layer))? {
+        return Err(format!(
+            "{} has no Mata layer ({} is missing): it predates layer snapshots, so restoring it would pair it with another state",
+            chosen.file,
+            layer.display()
+        ));
+    }
+    let staged = RunFiles { anki: user_dir.join(RESTORE_ANKI_FILE), layer: user_dir.join(RESTORE_LAYER_FILE) };
+    staged.remove()?;
+    let restored = (|| {
+        decompress(&dir.join(&chosen.file), &staged.anki)?;
+        decompress(&layer, &staged.layer)?;
+        let mut col = Collection::open_files(&user_dir.join("collection.anki2"), &user_dir.join("mata_state.db"), clock)
+            .map_err(|err| format!("open collection: {err}"))?;
+        keep_restore_point(user_dir, &col, clock)?;
+        restore_from_files(&mut col, &staged.anki, &staged.layer).map_err(|err| format!("restore {}: {err}", chosen.file))?;
+        let now = clock.now_epoch_ms();
+        col.anki_connection()
+            .execute("UPDATE col SET scm = max(scm + 1, ?1), mod = ?1 WHERE id = 1", [now])
+            .map_err(|err| format!("force a one-way sync: {err}"))?;
+        Ok(chosen.file.clone())
+    })();
+    staged.remove()?;
+    restored
+}
+
+/// The collection as it stands, kept before a restore replaces it, so a restore of the
+/// wrong snapshot can itself be undone. Kept as is, unchecked: a collection being
+/// restored over is often a broken one. Outside `backups/`, so rotation never drops it.
+fn keep_restore_point(user_dir: &Path, col: &Collection, clock: &dyn Clock) -> Result<(), String> {
+    let dir = user_dir.join("backup");
+    let run = RunFiles::new(&dir)?;
+    export_layer_file(col, &run.layer).map_err(|err| format!("export layer: {err}"))?;
+    export_sqlite_file(col, &run.anki).map_err(|err| format!("export collection: {err}"))?;
+    let name = format!("{RESTORE_POINT_PREFIX}{}{SNAPSHOT_SUFFIX}", format_utc(clock.now_epoch_ms()));
+    compress_private(&run.layer, &dir.join(layer_name(&name)))?;
+    compress_private(&run.anki, &dir.join(&name))?;
+    run.remove()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -780,6 +943,17 @@ pub fn admin(mut argv: impl Iterator<Item = String>, timeout: Duration) -> Resul
                 locked.clear_pending().map_err(failed)?;
             }
             println!("resolved {id}: {resolution:?}; a running server acts on it at its next device sync or scheduled run");
+        }
+        "restore" => {
+            let which = positional.next().ok_or_else(|| usage("missing SNAPSHOT (a file under backups/ or its id)"))?;
+            extra(positional)?;
+            let _server = lock_server(&data_dir).map_err(failed)?;
+            let file = restore_local(&user_dir(&data_dir, &user), &which, &SystemClock).map_err(failed)?;
+            println!(
+                "restored {user} from {file}; the collection before it was kept under {}. Every device \
+                 now needs a one-way sync: choose download there.",
+                user_dir(&data_dir, &user).join("backups").display()
+            );
         }
         "remove" => {
             extra(positional)?;

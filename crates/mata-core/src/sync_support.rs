@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::backup::Backup;
@@ -1237,6 +1239,8 @@ impl CollectionSnapshot {
     }
 }
 
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
 pub fn replace_from_sqlite_bytes(col: &mut Collection, sqlite_bytes: &[u8]) -> MataResult<()> {
     if sqlite_bytes.len() > SYNC_DB_BYTES_MAX {
         return Err(MataError::BoundExceeded {
@@ -1244,30 +1248,116 @@ pub fn replace_from_sqlite_bytes(col: &mut Collection, sqlite_bytes: &[u8]) -> M
             limit: SYNC_DB_BYTES_MAX,
         });
     }
-    if !sqlite_bytes.starts_with(b"SQLite format 3\0") {
-        return Err(MataError::InvalidInput(
-            "payload is not a valid SQLite 3 database".to_string(),
-        ));
+    if !sqlite_bytes.starts_with(SQLITE_MAGIC) {
+        return Err(not_sqlite());
     }
 
     // Upstream uploads WAL-mode images; see `open_anki_image`.
     let mem_src = crate::schema::open_anki_image(sqlite_bytes)?;
-    verify_schema_v18(&mem_src)?;
-    sanity_check_conn(&mem_src)?;
-    {
-        let mut stmt = mem_src.prepare(
-            "SELECT id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data
-             FROM cards",
-        )?;
-        let rows = stmt.query_map([], card_from_row)?;
-        for row in rows {
-            validate_card_state(&row?)?;
-        }
-    }
+    validate_replacement(&mem_src)?;
+    install_replacement(col, &mem_src)
+}
 
+/// [`replace_from_sqlite_bytes`] from a database file, which is read in place rather
+/// than loaded: the caller bounds its size (it is a full upload, spooled to disk).
+///
+/// The file is the caller's scratch copy: its journal mode is rewritten.
+pub fn replace_from_sqlite_file(col: &mut Collection, path: &Path) -> MataResult<()> {
+    let src = open_replacement_file(path)?;
+    validate_replacement(&src)?;
+    install_replacement(col, &src)
+}
+
+/// Writes the committed Anki database to a new file at `path`, never holding it in
+/// memory. `VACUUM INTO` compacts while it copies, so the file has the rows of
+/// [`export_sqlite_bytes`] but not necessarily its page layout.
+pub fn export_sqlite_file(col: &Collection, path: &Path) -> MataResult<()> {
+    vacuum_into(col.anki_connection(), "main", path)
+}
+
+/// The Mata layer as a new file: with [`export_sqlite_file`], a snapshot of the whole
+/// collection that [`restore_from_files`] puts back.
+pub fn export_layer_file(col: &Collection, path: &Path) -> MataResult<()> {
+    vacuum_into(col.anki_connection(), "mata", path)
+}
+
+/// Puts back a snapshot written by [`export_sqlite_file`] and [`export_layer_file`], as
+/// [`CollectionSnapshot::restore`] does from bytes. The Anki database is validated
+/// before either part is written, so a corrupt snapshot leaves the collection as it was.
+pub fn restore_from_files(col: &mut Collection, anki_path: &Path, layer_path: &Path) -> MataResult<()> {
+    let anki = open_replacement_file(anki_path)?;
+    validate_replacement(&anki)?;
+    let layer = open_sqlite_file(layer_path)?;
+    let integrity: String = layer.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        return Err(MataError::SchemaViolation(format!("Mata layer integrity check: {integrity}")));
+    }
+    // The layer first: installing the Anki database re-runs conversion, which must see
+    // the bases and history the snapshot had.
     {
-        let backup = Backup::new(&mem_src, col.anki_connection_mut())?;
-        backup.run_to_completion(1024, Duration::ZERO, None)?;
+        let backup =
+            Backup::new_with_names(&layer, rusqlite::MAIN_DB, col.anki_connection_mut(), c"mata")?;
+        backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None)?;
+    }
+    install_replacement(col, &anki)
+}
+
+/// Pages copied per backup step; the copy runs to completion either way, so this
+/// trades nothing but how often SQLite checks for concurrent writers.
+const BACKUP_PAGES_PER_STEP: std::os::raw::c_int = 1024;
+
+fn not_sqlite() -> MataError {
+    MataError::InvalidInput("payload is not a valid SQLite 3 database".to_string())
+}
+
+fn vacuum_into(conn: &Connection, schema: &str, path: &Path) -> MataResult<()> {
+    let target = path
+        .to_str()
+        .ok_or_else(|| MataError::InvalidInput(format!("export path is not UTF-8: {}", path.display())))?;
+    conn.execute(&format!("VACUUM {schema} INTO ?1"), [target])?;
+    Ok(())
+}
+
+fn open_sqlite_file(path: &Path) -> MataResult<Connection> {
+    // SQLite opens any file, and an empty one as an empty database; check the magic
+    // so garbage is reported as such rather than as a schema mismatch.
+    let mut magic = [0u8; SQLITE_MAGIC.len()];
+    let mut file = std::fs::File::open(path)?;
+    if file.read_exact(&mut magic).is_err() || &magic != SQLITE_MAGIC {
+        return Err(not_sqlite());
+    }
+    crate::schema::open_anki_file(path)
+}
+
+fn open_replacement_file(path: &Path) -> MataResult<Connection> {
+    let src = open_sqlite_file(path)?;
+    // Upstream uploads WAL-mode images (see `open_anki_image`). With no -wal file beside
+    // it the pages are complete; a rollback journal reads them without creating one.
+    let mode: String = src.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+    if mode != "delete" {
+        return Err(MataError::SchemaViolation(format!("upload refused journal_mode = DELETE (is {mode})")));
+    }
+    Ok(src)
+}
+
+fn validate_replacement(src: &Connection) -> MataResult<()> {
+    verify_schema_v18(src)?;
+    sanity_check_conn(src)?;
+    let mut stmt = src.prepare(
+        "SELECT id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data
+         FROM cards",
+    )?;
+    let rows = stmt.query_map([], card_from_row)?;
+    for row in rows {
+        validate_card_state(&row?)?;
+    }
+    Ok(())
+}
+
+fn install_replacement(col: &mut Collection, src: &Connection) -> MataResult<()> {
+    {
+        let backup = Backup::new(src, col.anki_connection_mut())?;
+        backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None)?;
     }
     // The copied header carries the uploader's journal mode; see `format::attach`.
     crate::format::pin_rollback_journal(col.anki_connection())?;
@@ -1503,6 +1593,137 @@ mod tests {
         assert!(dst.get_card(999999)?.is_none());
         assert_eq!(dst.sidecar().undo_checkpoint_count()?, 1);
         dst.sanity_check()?;
+        Ok(())
+    }
+
+    /// A directory of its own per test, so parallel tests never share files.
+    fn scratch(name: &str) -> MataResult<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("mata-core-{name}-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn basic_collection(clock: &DeterministicClock, front: &str) -> MataResult<(Collection, i64)> {
+        let mut rng = DeterministicRng::from_seed(23);
+        let mut col = Collection::open_in_memory(clock)?;
+        let nt = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            clock,
+        )?;
+        let fields = vec![front.to_string(), "back".to_string()];
+        let (note, _) = col.add_note(
+            &NewNote { deck_id: 1, notetype_id: nt.id, fields: &fields, tags: &[], allow_duplicate: false },
+            clock,
+            &mut rng,
+        )?;
+        Ok((col, note.id))
+    }
+
+    fn sort_field(col: &Collection, note_id: i64) -> MataResult<String> {
+        Ok(col
+            .get_note(note_id)?
+            .ok_or_else(|| MataError::NotFound("note".to_string()))?
+            .sort_field)
+    }
+
+    fn layer_marker(col: &Collection) -> MataResult<Option<i64>> {
+        Ok(col
+            .anki_connection()
+            .query_row("SELECT lusn FROM mata.layer_servers WHERE server = 'marker'", [], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn set_layer_marker(col: &Collection, lusn: i64) -> MataResult<()> {
+        col.anki_connection().execute(
+            "INSERT OR REPLACE INTO mata.layer_servers (server, lusn, table_index, row) VALUES ('marker', ?1, 0, 0)",
+            [lusn],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_file_export_and_replace_round_trip_without_loading_bytes() -> MataResult<()> {
+        let dir = scratch("file-round-trip")?;
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let (src, note) = basic_collection(&clock, "海")?;
+        let path = dir.join("export.anki2");
+        export_sqlite_file(&src, &path)?;
+
+        let (mut dst, _) = basic_collection(&clock, "other")?;
+        replace_from_sqlite_file(&mut dst, &path)?;
+        assert_eq!(sort_field(&dst, note)?, "海");
+        dst.sanity_check()?;
+        // Same rows as the in-memory export, which the sync path used before.
+        let mut via_bytes = Collection::open_in_memory(&clock)?;
+        replace_from_sqlite_bytes(&mut via_bytes, &export_sqlite_bytes(&src)?)?;
+        assert!(compute_sanity_counts(&dst, &clock)?.matches_remote(&compute_sanity_counts(&via_bytes, &clock)?));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_file_replace_accepts_wal_uploads_and_rejects_garbage_untouched() -> MataResult<()> {
+        let dir = scratch("file-wal-garbage")?;
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let (src, note) = basic_collection(&clock, "wal")?;
+        let path = dir.join("wal.anki2");
+        export_sqlite_file(&src, &path)?;
+        {
+            // Upstream clients upload WAL-mode files, checkpointed with no -wal beside them.
+            let conn = Connection::open(&path)?;
+            let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+            assert_eq!(mode, "wal");
+        }
+        assert_eq!(std::fs::read(&path)?.get(18..20), Some(&[2u8, 2][..]));
+        let (mut dst, _) = basic_collection(&clock, "kept")?;
+        replace_from_sqlite_file(&mut dst, &path)?;
+        assert_eq!(sort_field(&dst, note)?, "wal");
+        dst.sanity_check()?;
+
+        for (name, bytes) in [("garbage", &b"not-sqlite"[..]), ("empty", &b""[..])] {
+            let (mut dst, kept) = basic_collection(&clock, "kept")?;
+            let bad = dir.join(name);
+            std::fs::write(&bad, bytes)?;
+            assert!(matches!(replace_from_sqlite_file(&mut dst, &bad), Err(MataError::InvalidInput(_))));
+            assert_eq!(sort_field(&dst, kept)?, "kept");
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn file_snapshots_restore_the_layer_and_the_anki_database_together() -> MataResult<()> {
+        let dir = scratch("file-snapshot")?;
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let (mut col, note) = basic_collection(&clock, "then")?;
+        set_layer_marker(&col, 1)?;
+        let (anki, layer) = (dir.join("snap.anki2"), dir.join("snap.mata"));
+        export_sqlite_file(&col, &anki)?;
+        export_layer_file(&col, &layer)?;
+
+        col.anki_connection().execute("UPDATE notes SET sfld = 'now' WHERE id = ?1", [note])?;
+        set_layer_marker(&col, 2)?;
+        restore_from_files(&mut col, &anki, &layer)?;
+        assert_eq!(sort_field(&col, note)?, "then");
+        assert_eq!(layer_marker(&col)?, Some(1));
+
+        // A corrupt Anki half is refused before the layer is touched.
+        set_layer_marker(&col, 3)?;
+        let bad = dir.join("bad.anki2");
+        std::fs::write(&bad, b"not-sqlite")?;
+        assert!(restore_from_files(&mut col, &bad, &layer).is_err());
+        assert_eq!(layer_marker(&col)?, Some(3));
+        col.sanity_check()?;
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use mata_ankiconnect::AnkiConnectServerConfig;
 use mata_sync::auth::normalize_username;
+use mata_sync::SYNC_DB_BYTES_MAX;
 use mata_sync::backup::ShrinkLimit;
 use tokio::net::TcpListener;
 
@@ -21,6 +22,7 @@ struct Args {
     data_dir: PathBuf,
     ankiconnect: Option<AnkiConnectArgs>,
     backup: Policy,
+    upload_bytes_max: usize,
 }
 
 /// Backup defaults: daily, a tenth of the notes or cards before a backup waits for
@@ -40,7 +42,8 @@ const USAGE: &str = "usage:
   mata-server --bind ADDR --data-dir DIR \
 [--ankiconnect [--ankiconnect-bind ADDR] [--ankiconnect-user NAME] [--ankiconnect-api-key KEY]] \
 [--backup-interval SECS] [--backup-max-shrink PERCENT] [--backup-keep-daily N] \
-[--backup-keep-weekly N] [--backup-keep-monthly N] [--backup-request-timeout SECS]
+[--backup-keep-weekly N] [--backup-keep-monthly N] [--backup-request-timeout SECS] \
+[--upload-bytes-max BYTES]
   mata-server user add NAME --data-dir DIR      password read from stdin
   mata-server user passwd NAME --data-dir DIR   password read from stdin; logs out devices
   mata-server user remove NAME --data-dir DIR   keeps the user's collection on disk
@@ -49,6 +52,9 @@ const USAGE: &str = "usage:
                                                 AnkiWeb username and password read from stdin
   mata-server backup status NAME --data-dir DIR
   mata-server backup resolve NAME SNAPSHOT_ID upload|keep --data-dir DIR
+  mata-server backup restore NAME SNAPSHOT --data-dir DIR
+                                                SNAPSHOT: a file under users/NAME/backups or its id;
+                                                needs the server stopped
   mata-server backup remove NAME --data-dir DIR keeps local snapshots
 
   Sync accounts exist only once created with `user add`; /sync/hostKey never
@@ -61,7 +67,12 @@ const USAGE: &str = "usage:
   dated local snapshots under users/NAME/backups. A snapshot that empties the
   collection, loses reviews, or drops more than --backup-max-shrink percent
   (default 10) of its notes or cards waits for approval in the Mata apps or
-  `backup resolve`. Media is never deleted from the backup.";
+  `backup resolve`. Media is never deleted from the backup. `backup restore` puts
+  back a local snapshot (collection and Mata layer; media stays as it is), keeping
+  the current collection under users/NAME/backup first, and makes every device full sync.
+
+  A full upload may carry a collection of fewer than --upload-bytes-max bytes
+  (default: Anki's own limit, which Anki clients also apply to downloads).";
 
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut bind = None;
@@ -74,6 +85,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut shrink = BACKUP_MAX_SHRINK_PER_MILLE;
     let mut retention = Retention::ANKI;
     let mut request_timeout = Duration::from_secs(BACKUP_REQUEST_TIMEOUT_SECS);
+    let mut upload_bytes_max = SYNC_DB_BYTES_MAX;
 
     while let Some(flag) = argv.next() {
         let mut value = |name: &str| {
@@ -94,6 +106,12 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--backup-keep-monthly" => retention.monthly = parse_count("--backup-keep-monthly", &value("--backup-keep-monthly")?)?,
             "--backup-request-timeout" => {
                 request_timeout = parse_secs("--backup-request-timeout", &value("--backup-request-timeout")?)?;
+            }
+            "--upload-bytes-max" => {
+                upload_bytes_max = match value("--upload-bytes-max")?.parse::<usize>() {
+                    Ok(0) | Err(_) => return Err("--upload-bytes-max takes a positive number of bytes".to_string()),
+                    Ok(bytes) => bytes,
+                };
             }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
@@ -118,6 +136,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             retention,
             request_timeout,
         },
+        upload_bytes_max,
     })
 }
 
@@ -153,6 +172,8 @@ fn parse_addr(raw: &str) -> Result<SocketAddr, String> {
 async fn run(args: Args) -> Result<(), String> {
     std::fs::create_dir_all(args.data_dir.join("users"))
         .map_err(|err| format!("create {}: {err}", args.data_dir.display()))?;
+    // Held until the process exits: `backup restore` refuses while it is.
+    let _server_lock = backup::lock_server(&args.data_dir)?;
     let accounts = Arc::new(Accounts::load(&args.data_dir)?);
     let ankiconnect_user = match &args.ankiconnect {
         Some(ac) => Some(AnkiConnectUser {
@@ -179,6 +200,7 @@ async fn run(args: Args) -> Result<(), String> {
         accounts,
         users: Arc::clone(&users),
         backups,
+        upload_bytes_max: args.upload_bytes_max,
     });
     // The bound address, not `--bind`: with port 0 (tests, oracles) only this says where.
     let sync_addr = sync_listener

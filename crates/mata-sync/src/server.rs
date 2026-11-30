@@ -68,6 +68,34 @@ impl UserSyncState {
         Ok(out)
     }
 
+    /// `/sync/upload` of a body the worker spooled to `path` (see
+    /// [`crate::framing::spool_body`]) against its upload bound `limit`: what
+    /// [`Self::handle`] answers for the same body, without holding it in memory.
+    pub fn handle_spooled_upload(
+        &mut self,
+        col: &mut Collection,
+        spooled: SyncResult<u64>,
+        path: &std::path::Path,
+        limit: usize,
+    ) -> SyncResponse {
+        let outcome = spooled.and_then(|len| self.collection.upload_file(col, path, len, limit));
+        SyncResponse::from_result(outcome.map(|outcome| upload_response(&outcome)))
+    }
+
+    /// `/sync/download` into a new file at `path`, returning its length: what
+    /// [`Self::handle`] answers before compression, for the caller to stream.
+    pub fn handle_file_download(
+        &mut self,
+        col: &mut Collection,
+        clock: &dyn Clock,
+        raw_body: &[u8],
+        path: &std::path::Path,
+    ) -> SyncResult<u64> {
+        let body = decode_body(raw_body, SyncEndpoint::Download.body_bytes_max())?;
+        let _: EmptyInput = parse_json(&body)?;
+        self.collection.download_file(col, clock, path)
+    }
+
     /// Handles an authenticated request. `header.host_key` must already have
     /// been verified to belong to this user.
     pub fn handle(
@@ -139,11 +167,7 @@ impl UserSyncState {
                 self.collection.abort();
                 SyncResponse::ok_json(&null)
             }
-            SyncEndpoint::Upload => match self.collection.upload(col, &body)? {
-                // The legacy protocol expects this exact bare string.
-                UploadOutcome::Accepted => SyncResponse::ok(b"OK"),
-                UploadOutcome::Rejected(message) => SyncResponse::ok(message.as_bytes()),
-            },
+            SyncEndpoint::Upload => upload_response(&self.collection.upload(col, &body)?),
             SyncEndpoint::Download => {
                 let _: EmptyInput = parse_json(&body)?;
                 SyncResponse::ok(&self.collection.download(col, ctx.clock)?)
@@ -258,6 +282,14 @@ const DAY_MS: i64 = 86_400_000;
 /// ahead of UTC (UTC+14 is the furthest), so a day after UTC's tomorrow cannot have
 /// started anywhere: the device's clock or data is wrong, and storing it would win that
 /// day for good under the merge.
+fn upload_response(outcome: &UploadOutcome) -> SyncResponse {
+    match outcome {
+        // The legacy protocol expects this exact bare string.
+        UploadOutcome::Accepted => SyncResponse::ok(b"OK"),
+        UploadOutcome::Rejected(message) => SyncResponse::ok(message.as_bytes()),
+    }
+}
+
 fn reject_future_days(days: &StudyDays, clock: &dyn Clock) -> SyncResult<()> {
     let utc_today = clock.now_epoch_ms().div_euclid(DAY_MS);
     let tomorrow = i32::try_from(utc_today + 1)
@@ -272,4 +304,106 @@ fn reject_future_days(days: &StudyDays, clock: &dyn Clock) -> SyncResult<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use mata_core::{
+        DeterministicClock, DeterministicRng, GraveBatch, InMemoryMediaStore, NewNote, TemplateSpec,
+        compute_sanity_counts, export_sqlite_bytes, record_graves, replace_from_sqlite_bytes,
+    };
+
+    use super::*;
+    use crate::framing::{encode_body, spool_body};
+    use crate::{SYNC_DB_BYTES_MAX, collection::read_markers};
+
+    fn scratch(name: &str) -> SyncResult<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("mata-sync-{name}-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| SyncError::Internal(e.to_string()))?;
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| SyncError::Internal(e.to_string()))?;
+        Ok(dir)
+    }
+
+    fn uploaded(clock: &DeterministicClock) -> SyncResult<Collection> {
+        let mut rng = DeterministicRng::from_seed(3);
+        let mut col = Collection::open_in_memory(clock)?;
+        let nt = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec { name: "Card 1".to_string(), qfmt: "{{Front}}".to_string(), afmt: "{{Back}}".to_string() }],
+            clock,
+        )?;
+        for word in ["one", "two"] {
+            let fields = vec![word.to_string(), "back".to_string()];
+            col.add_note(
+                &NewNote { deck_id: 1, notetype_id: nt.id, fields: &fields, tags: &[], allow_duplicate: false },
+                clock,
+                &mut rng,
+            )?;
+        }
+        // A grave, which a full download must leave out.
+        record_graves(&mut col, &GraveBatch { cards: vec![], notes: vec![1], decks: vec![] })?;
+        Ok(col)
+    }
+
+    fn graves(col: &Collection) -> SyncResult<i64> {
+        Ok(col.anki_connection().query_row("SELECT COUNT(*) FROM graves", [], |r| r.get(0))?)
+    }
+
+    #[test]
+    fn spooled_upload_and_file_download_answer_as_the_in_memory_paths_do() -> SyncResult<()> {
+        let dir = scratch("spooled-full-sync")?;
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let source = uploaded(&clock)?;
+        let framed = encode_body(&export_sqlite_bytes(&source)?)?;
+        let (mut by_bytes, mut by_file) = (Collection::open_in_memory(&clock)?, Collection::open_in_memory(&clock)?);
+        let (mut bytes_state, mut file_state) =
+            (UserSyncState::new(MediaIndex::open_in_memory()?), UserSyncState::new(MediaIndex::open_in_memory()?));
+        let mut rng = DeterministicRng::from_seed(1);
+        let mut media = InMemoryMediaStore::new();
+        let header = SyncHeader::parse(r#"{"v":11,"k":"key","c":"test","s":"s"}"#)?;
+
+        let ctx = UserContext { col: &mut by_bytes, media: &mut media, clock: &clock, rng: &mut rng };
+        let expected = bytes_state.handle(ctx, SyncEndpoint::Upload, &header, &framed);
+        let spool = dir.join("upload");
+        let mut file = std::fs::File::create(&spool).map_err(|e| SyncError::Internal(e.to_string()))?;
+        let spooled = spool_body(&framed[..], &mut file, SYNC_DB_BYTES_MAX);
+        drop(file);
+        let got = file_state.handle_spooled_upload(&mut by_file, spooled, &spool, SYNC_DB_BYTES_MAX);
+        assert_eq!(got, expected);
+        assert_eq!(expected.payload(SYNC_DB_BYTES_MAX)?, b"OK");
+
+        // The bound is the caller's: at it, the upload is refused as upstream refuses it.
+        let len = u64::try_from(export_sqlite_bytes(&source)?.len()).map_err(|e| SyncError::Internal(e.to_string()))?;
+        let limit = usize::try_from(len).map_err(|e| SyncError::Internal(e.to_string()))?;
+        let refused = file_state.handle_spooled_upload(&mut by_file, Ok(len), &spool, limit);
+        assert_eq!(refused.payload(SYNC_DB_BYTES_MAX)?, crate::collection::UPLOAD_TOO_LARGE_MESSAGE.as_bytes());
+        std::fs::write(&spool, b"not sqlite").map_err(|e| SyncError::Internal(e.to_string()))?;
+        let corrupt = file_state.handle_spooled_upload(&mut by_file, Ok(10), &spool, SYNC_DB_BYTES_MAX);
+        assert_eq!(corrupt.payload(SYNC_DB_BYTES_MAX)?, crate::collection::CORRUPT_UPLOAD_MESSAGE.as_bytes());
+        let failed = file_state.handle_spooled_upload(&mut by_file, Err(SyncError::PayloadTooLarge { limit: 1 }), &spool, 1);
+        assert_eq!(failed.status, 413);
+
+        let empty = encode_body(b"{}")?;
+        let ctx = UserContext { col: &mut by_bytes, media: &mut media, clock: &clock, rng: &mut rng };
+        let in_memory = bytes_state.handle(ctx, SyncEndpoint::Download, &header, &empty);
+        let download = dir.join("download");
+        let len = file_state.handle_file_download(&mut by_file, &clock, &empty, &download)?;
+        let streamed = std::fs::read(&download).map_err(|e| SyncError::Internal(e.to_string()))?;
+        assert_eq!(u64::try_from(streamed.len()).map_err(|e| SyncError::Internal(e.to_string()))?, len);
+
+        let (mut from_memory, mut from_file) = (Collection::open_in_memory(&clock)?, Collection::open_in_memory(&clock)?);
+        replace_from_sqlite_bytes(&mut from_memory, &in_memory.payload(SYNC_DB_BYTES_MAX)?)?;
+        replace_from_sqlite_bytes(&mut from_file, &streamed)?;
+        assert_eq!(compute_sanity_counts(&from_file, &clock)?, compute_sanity_counts(&from_memory, &clock)?);
+        assert_eq!((graves(&from_file)?, graves(&from_memory)?), (0, 0));
+        // Both bumped the server's usn and stamp identically.
+        let (m, f) = (read_markers(&from_memory)?, read_markers(&from_file)?);
+        assert_eq!((m.usn, m.modified_ms), (f.usn, f.modified_ms));
+        assert_eq!(graves(&by_file)?, 1);
+        std::fs::remove_dir_all(&dir).map_err(|e| SyncError::Internal(e.to_string()))?;
+        Ok(())
+    }
 }

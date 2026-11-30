@@ -12,6 +12,8 @@ mata-ankiconnect.workspace = true
 mata-core.workspace = true
 mata-sync.workspace = true
 axum.workspace = true
+# Streams full downloads: a body fed from the blocking thread that compresses them.
+http-body-util = { workspace = true, features = ["channel"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

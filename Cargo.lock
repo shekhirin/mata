@@ -593,6 +593,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -823,6 +824,7 @@ name = "mata-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "http-body-util",
  "mata-ankiconnect",
  "mata-core",
  "mata-sync",
