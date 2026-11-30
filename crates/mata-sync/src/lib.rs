@@ -1,12 +1,13 @@
 //! Anki Sync v11 (`/sync/*`) and Media Sync (`/msync/*`), plus Mata's own `/mata/v1/*`
-//! extension: wire framing, the server-side session state machines, and a
-//! transport-agnostic client.
+//! extension: wire framing, the server-side session state machines, a
+//! transport-agnostic client, and one-way backup to another sync server.
 //!
 //! Everything here is deterministic and sans-IO: time and randomness are
 //! injected, and network I/O goes through [`SyncTransport`], so `mata-sim` can
 //! drive real client/server code over a fault-injecting in-memory transport.
 
 pub mod auth;
+pub mod backup;
 pub mod client;
 pub mod collection;
 pub mod error;
@@ -30,7 +31,8 @@ pub use mata_core::{SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX};
 
 pub use auth::AccountRegistry;
 pub use client::{
-    ClientVersion, MediaProgress, StudyDaysOutcome, SyncClient, SyncOutcome, SyncTransport, TransportError,
+    ClientVersion, MediaProgress, MirrorMediaState, StudyDaysOutcome, SyncClient, SyncOutcome,
+    SyncTransport, TransportError,
 };
 pub use collection::CollectionSyncServer;
 pub use error::{SyncError, SyncResult};

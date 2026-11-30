@@ -119,6 +119,23 @@ pub struct ClientMediaState {
     pub scanned: BTreeMap<String, ScannedMedia>,
 }
 
+/// What a one-way media mirror (`SyncClient::mirror_media`) knows of the server's folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MirrorMediaState {
+    pub last_usn: i64,
+    /// `fname -> sha1` of every file the server holds, from its change list and our uploads.
+    pub remote: BTreeMap<String, String>,
+    /// The local folder as last hashed, as in [`ClientMediaState::scanned`].
+    pub scanned: BTreeMap<String, ScannedMedia>,
+}
+
+impl MirrorMediaState {
+    fn forget_remote(&mut self) {
+        self.last_usn = 0;
+        self.remote.clear();
+    }
+}
+
 /// A local media file's SHA-1 as of the stamp it had when hashed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannedMedia {
@@ -127,7 +144,7 @@ pub struct ScannedMedia {
 }
 
 /// The local file's SHA-1 (`None` if absent), rehashing only when its stamp moved.
-fn local_sha1(
+pub(crate) fn local_sha1(
     media: &dyn MediaStore,
     scanned: &mut BTreeMap<String, ScannedMedia>,
     fname: &str,
@@ -243,7 +260,7 @@ pub struct MediaProgress {
 }
 
 impl MediaProgress {
-    fn advance(&mut self, by: u64) {
+    pub(crate) fn advance(&mut self, by: u64) {
         self.done += by;
         self.total = self.total.max(self.done);
     }
@@ -351,7 +368,7 @@ impl SyncClient {
         Ok(response.payload(limit)?)
     }
 
-    fn call_json<T: DeserializeOwned>(
+    pub(crate) fn call_json<T: DeserializeOwned>(
         &self,
         transport: &mut dyn SyncTransport,
         endpoint: SyncEndpoint,
@@ -655,6 +672,136 @@ impl SyncClient {
         }
     }
 
+    /// One-way media sync for backups: makes the server hold every local file as it is
+    /// now, reading the local folder only. Nothing is downloaded and nothing is deleted
+    /// on the server, so files removed locally (or by a bug that empties the folder)
+    /// stay in the backup.
+    ///
+    /// A file written while it is being read is uploaded as read, with the hash of the
+    /// bytes sent; its stamp then no longer matches, so the next mirror sends it again.
+    ///
+    /// When the server's file count disagrees with `state.remote`, the view of the
+    /// server is rebuilt from its full change list and the pass reruns once.
+    pub fn mirror_media(
+        &self,
+        transport: &mut dyn SyncTransport,
+        media: &dyn MediaStore,
+        state: &mut MirrorMediaState,
+        progress: &mut dyn FnMut(MediaProgress),
+    ) -> ClientResult<()> {
+        match self.mirror_pass(transport, media, state, progress) {
+            Err(ClientError::MediaSanityFailed) => {
+                state.forget_remote();
+                let rerun = self.mirror_pass(transport, media, state, progress);
+                if matches!(rerun, Err(ClientError::MediaSanityFailed)) {
+                    state.forget_remote();
+                }
+                rerun
+            }
+            other => other,
+        }
+    }
+
+    fn mirror_pass(
+        &self,
+        transport: &mut dyn SyncTransport,
+        media: &dyn MediaStore,
+        state: &mut MirrorMediaState,
+        progress: &mut dyn FnMut(MediaProgress),
+    ) -> ClientResult<()> {
+        let begin: MediaBeginResponse = self.call_json(
+            transport,
+            SyncEndpoint::MediaBegin,
+            "",
+            &serde_json::json!({ "v": self.client_version.long() }),
+        )?;
+        let server_usn = begin.data.usn;
+        while state.last_usn < server_usn {
+            let resp: MediaChangesResponse = self.call_json(
+                transport,
+                SyncEndpoint::MediaChanges,
+                "",
+                &serde_json::json!({ "lastUsn": state.last_usn }),
+            )?;
+            if resp.data.is_empty() {
+                break;
+            }
+            let mut batch_usn = state.last_usn;
+            for change in &resp.data {
+                if change.sha1().is_empty() {
+                    state.remote.remove(change.fname());
+                } else {
+                    state
+                        .remote
+                        .insert(change.fname().to_string(), change.sha1().to_string());
+                }
+                batch_usn = batch_usn.max(change.usn());
+            }
+            state.last_usn = batch_usn;
+        }
+
+        let mut uploads = Vec::new();
+        let listing = media.list_media_stamped()?;
+        let present: BTreeSet<&str> = listing.iter().map(|(fname, _)| fname.as_str()).collect();
+        for (fname, stamp) in &listing {
+            let sha1 = local_sha1(media, &mut state.scanned, fname, Some(*stamp))?;
+            if sha1.is_none() || sha1.as_ref() == state.remote.get(fname) {
+                continue;
+            }
+            if let Some(data) = media.get_media(fname)? {
+                uploads.push(UploadedChange::AddOrReplace {
+                    fname: fname.clone(),
+                    data,
+                });
+            }
+        }
+        state
+            .scanned
+            .retain(|fname, _| present.contains(fname.as_str()));
+        let mut tally = MediaProgress {
+            done: 0,
+            total: u64::try_from(uploads.len()).unwrap_or(0),
+        };
+        progress(tally);
+        let mut pending = uploads.as_slice();
+        while !pending.is_empty() {
+            let batch = &pending[..upload_batch_len(pending)];
+            let zip = zip_files_for_upload(batch)?;
+            let reply: MediaResult<MediaUploadData> =
+                self.call_json_raw(transport, SyncEndpoint::MediaUploadChanges, &zip)?;
+            let processed = usize::try_from(reply.data.0)
+                .ok()
+                .filter(|&n| n > 0 && n <= batch.len())
+                .ok_or_else(|| {
+                    ClientError::MediaReply(format!(
+                        "server processed {} of {} uploaded changes",
+                        reply.data.0,
+                        batch.len()
+                    ))
+                })?;
+            for change in &batch[..processed] {
+                if let UploadedChange::AddOrReplace { fname, data } = change {
+                    state.remote.insert(fname.clone(), sha1_hex(data));
+                }
+            }
+            pending = &pending[processed..];
+            tally.advance(u64::try_from(processed).unwrap_or(0));
+            progress(tally);
+        }
+
+        // The server counts what it holds, which is what `remote` claims it holds.
+        let sanity: MediaSanityResponse = self.call_json(
+            transport,
+            SyncEndpoint::MediaSanity,
+            "",
+            &serde_json::json!({ "local": state.remote.len() }),
+        )?;
+        if sanity.data != MEDIA_SANITY_OK {
+            return Err(ClientError::MediaSanityFailed);
+        }
+        Ok(())
+    }
+
     fn media_pass(
         &self,
         transport: &mut dyn SyncTransport,
@@ -830,7 +977,7 @@ impl SyncClient {
         Ok(())
     }
 
-    fn call_json_raw<T: DeserializeOwned>(
+    pub(crate) fn call_json_raw<T: DeserializeOwned>(
         &self,
         transport: &mut dyn SyncTransport,
         endpoint: SyncEndpoint,
@@ -843,7 +990,7 @@ impl SyncClient {
 
 /// How many leading changes go in one upload zip: upstream's file cap, and its byte
 /// target, which the change crossing it still joins. Always at least one.
-fn upload_batch_len(changes: &[UploadedChange]) -> usize {
+pub(crate) fn upload_batch_len(changes: &[UploadedChange]) -> usize {
     let mut bytes = 0;
     let mut len = 0;
     for change in changes.iter().take(MEDIA_FILES_PER_ZIP_MAX) {

@@ -71,6 +71,10 @@ pub const SCENARIOS: &[Scenario] = &[
         run: crate::study_days_dst::run_study_days_sync,
     },
     Scenario {
+        name: "ankiweb_backup",
+        run: crate::backup_dst::run_ankiweb_backup,
+    },
+    Scenario {
         name: "repeat_spacing",
         run: crate::spacing_dst::run_repeat_spacing,
     },
@@ -152,6 +156,18 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "study_days_swallowed_update_detected",
         run: crate::study_days_dst::canary_study_days_swallowed_update_detected,
+    },
+    Canary {
+        name: "backup_unguarded_detected",
+        run: crate::backup_dst::canary_backup_unguarded_detected,
+    },
+    Canary {
+        name: "backup_two_way_media_detected",
+        run: crate::backup_dst::canary_backup_two_way_media_detected,
+    },
+    Canary {
+        name: "backup_unverified_upload_detected",
+        run: crate::backup_dst::canary_backup_unverified_upload_detected,
     },
     Canary {
         name: "repeat_spacing_off_by_one_detected",
