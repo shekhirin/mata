@@ -38,7 +38,7 @@ struct SnapshotEntry: TimelineEntry {
 
 struct SnapshotProvider: TimelineProvider {
     func placeholder(in context: Context) -> SnapshotEntry {
-        SnapshotEntry(date: .now, content: .snapshot(.sample(endingAt: .now)))
+        SnapshotEntry.sample(at: .now)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (SnapshotEntry) -> Void) {
@@ -148,27 +148,40 @@ struct StudyWidgetView: View {
 
 extension WidgetSnapshot {
     /// A plausible-looking year for the widget gallery, before the app has written data.
-    static func sample(endingAt now: Date) -> WidgetSnapshot {
+    static func sample(endingAt now: Date) throws -> WidgetSnapshot {
         let days = 53 * 7
         let counts = (0..<days).map { day in
-            day % 9 == 4 || day % 13 == 7 ? 0 : (day * 37 + day / 7 * 11) % 60
+            day % 9 == 4 || day % 13 == 7 ? 0 : day % 17 == 3 ? 1 : (day * 37 + day / 7 * 11) % 60
         }
+        let left = (0..<days).map { day -> Int? in day % 5 == 1 || day % 17 == 3 ? 12 : 0 }
         return WidgetSnapshot(
-            activity: ReviewActivity(todayStart: now, rolloverHour: 4, dailyReviews: counts, streakBeforeToday: 0),
+            activity: try ReviewActivity(
+                todayStart: now, rolloverHour: 4, dailyReviews: counts, dailyCardsLeft: left, streakBeforeToday: 0
+            ),
             due: StudyCounts(newCount: 10, learnCount: 3, reviewCount: 29),
             dueNextDay: StudyCounts(newCount: 20, learnCount: 0, reviewCount: 41)
         )
     }
 }
 
+extension SnapshotEntry {
+    static func sample(at date: Date) -> SnapshotEntry {
+        do {
+            return SnapshotEntry(date: date, content: .snapshot(try .sample(endingAt: date)))
+        } catch {
+            return SnapshotEntry(date: date, content: .failed(error.localizedDescription))
+        }
+    }
+}
+
 #Preview(as: .systemSmall) {
     ReviewHeatmapWidget()
 } timeline: {
-    SnapshotEntry(date: .now, content: .snapshot(.sample(endingAt: .now)))
+    SnapshotEntry.sample(at: .now)
 }
 
 #Preview(as: .systemMedium) {
     ReviewHeatmapWidget()
 } timeline: {
-    SnapshotEntry(date: .now, content: .snapshot(.sample(endingAt: .now)))
+    SnapshotEntry.sample(at: .now)
 }

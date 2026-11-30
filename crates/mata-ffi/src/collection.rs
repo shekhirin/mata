@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -584,6 +584,31 @@ impl MataCollection {
             .await
     }
 
+    /// Reviews and learning cards left at the end of each study day bounded by
+    /// `day_starts` (as for `review_counts`), named by `civil_days` (days since 1970-01-01
+    /// of each day's local start date). Days a device recorded since tracking began use
+    /// the fewest it saw, and `None` when no Mata device studied; earlier days, or every
+    /// day when the sync server keeps none, are rebuilt from the review log.
+    pub async fn cards_left(&self, day_starts: Vec<i64>, civil_days: Vec<i32>) -> FfiResult<Vec<Option<u32>>> {
+        if civil_days.len() + 1 != day_starts.len() {
+            return Err(MataFfiError::invalid(format!(
+                "{} day starts bound {} days, but {} civil days name them",
+                day_starts.len(),
+                day_starts.len().saturating_sub(1),
+                civil_days.len()
+            )));
+        }
+        if let Some(pair) = civil_days.windows(2).find(|pair| pair[0] >= pair[1]) {
+            return Err(MataFfiError::invalid(format!(
+                "civil days must increase, but {} is followed by {}",
+                pair[0], pair[1]
+            )));
+        }
+        self.worker
+            .call(move |state| daily_cards_left(&state.col, &day_starts, &civil_days))
+            .await
+    }
+
     /// The built-in model (SM98) and the backend it runs on: Metal when the device has it,
     /// the CPU reference otherwise.
     pub async fn model(&self) -> FfiResult<ModelInfo> {
@@ -799,6 +824,44 @@ fn daily_review_counts(col: &Collection, day_starts: &[i64]) -> FfiResult<Vec<u3
                 .map_err(|_| MataFfiError::invalid(format!("{count} reviews on one day")))
         })
         .collect()
+}
+
+fn daily_cards_left(col: &Collection, day_starts: &[i64], civil_days: &[i32]) -> FfiResult<Vec<Option<u32>>> {
+    let conn = col.anki_connection();
+    let eligible = {
+        let mut stmt = conn.prepare("SELECT id FROM cards WHERE queue != -1").map_err(MataError::from)?;
+        let ids = stmt.query_map([], |row| row.get::<_, i64>(0)).map_err(MataError::from)?;
+        ids.collect::<Result<BTreeSet<i64>, _>>().map_err(MataError::from)?
+    };
+    let mut stmt = conn
+        .prepare("SELECT id, cid, type, ivl FROM revlog ORDER BY id")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(mata_core::LoggedReview {
+                id_ms: row.get(0)?,
+                card_id: row.get(1)?,
+                kind: row.get(2)?,
+                interval: row.get(3)?,
+            })
+        })
+        .map_err(MataError::from)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(MataError::from)?;
+    let replayed = mata_core::replay_cards_left(day_starts, rows, &eligible)?;
+    let tracked = col.sidecar().study_days()?;
+    Ok(civil_days
+        .iter()
+        .zip(replayed)
+        .map(|(&day, replayed)| match &tracked {
+            Some(tracked) if day >= tracked.since.0 => tracked
+                .records
+                .binary_search_by_key(&day, |record| record.day.0)
+                .ok()
+                .map(|at| tracked.records[at].cards_left),
+            _ => Some(replayed),
+        })
+        .collect())
 }
 
 /// Styling for `notetype_id`, loading every notetype config once per cache generation.

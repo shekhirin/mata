@@ -6,6 +6,8 @@
 //! associative and idempotent: replicas converge whatever order, duplication or loss the
 //! exchanges suffer, as long as every observation eventually reaches every replica.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MataError, MataResult};
@@ -119,6 +121,148 @@ pub struct StudyDaysServer {
     pub last_error: Option<String>,
 }
 
+/// A review-log row as [`replay_cards_left`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggedReview {
+    /// The row id: when it was logged, in Unix milliseconds.
+    pub id_ms: i64,
+    pub card_id: i64,
+    /// Anki's `revlog.type`: 0 learn, 1 review, 2 relearn, 3 filtered, 4 manual,
+    /// 5 rescheduled.
+    pub kind: i64,
+    /// Anki's `revlog.ivl`: days when positive, seconds of a learning step when negative.
+    pub interval: i64,
+}
+
+const DAY_SECS: i64 = 86_400;
+
+/// Reviews and learning cards left at the end of each study day, rebuilt from the review
+/// log for days no device recorded. `day_starts` bounds the days (one more start than
+/// days, increasing); history before or after them steps in whole days, which only shifts
+/// a due date across a DST change by the hour it gains or loses.
+///
+/// The log holds each answer's new interval, so replaying it gives every card's due day;
+/// a card still due at a day's end was left. It cannot see what the log never held:
+/// suspensions (cards suspended now are left out throughout, `card_eligible`), deck
+/// limits, and moves older Anki versions made without logging them.
+pub fn replay_cards_left(
+    day_starts: &[i64],
+    reviews: impl IntoIterator<Item = LoggedReview>,
+    card_eligible: &BTreeSet<i64>,
+) -> MataResult<Vec<u32>> {
+    let Some((&first, &last)) = day_starts.first().zip(day_starts.last()) else {
+        return Err(MataError::InvalidInput("cards left need at least one day start".into()));
+    };
+    if let Some(pair) = day_starts.windows(2).find(|pair| pair[0] >= pair[1]) {
+        return Err(MataError::InvalidInput(format!(
+            "day starts must increase, but {} is followed by {}",
+            pair[0], pair[1]
+        )));
+    }
+    let days = (day_starts.len() - 1) as i64;
+    let day_of = |ms: i64| -> i64 {
+        let secs = ms.div_euclid(1000);
+        if secs < first {
+            (secs - first).div_euclid(DAY_SECS)
+        } else if secs >= last {
+            days + (secs - last).div_euclid(DAY_SECS)
+        } else {
+            day_starts.partition_point(|&start| start <= secs) as i64 - 1
+        }
+    };
+    let mut owed = Owed::default();
+    let mut cards: BTreeMap<i64, CardDue> = BTreeMap::new();
+    let mut out = Vec::with_capacity(days as usize);
+    for review in reviews {
+        if !card_eligible.contains(&review.card_id) {
+            continue;
+        }
+        let day = day_of(review.id_ms);
+        while (out.len() as i64) < days.min(day) {
+            out.push(owed.at_end_of(out.len() as i64));
+        }
+        owed.advance_to(day);
+        let card = cards.entry(review.card_id).or_default();
+        let due = match (review.kind, review.interval) {
+            // Reset to new: new cards are optional, so it owes nothing.
+            (4, 0) => None,
+            // Rescheduled without an answer: the new interval counts from the last answer.
+            (5, ivl) => Some(card.last_answer.unwrap_or(day) + ivl),
+            (4, ivl) => Some(day + ivl),
+            // An answer that kept the schedule (a filtered-deck preview).
+            (_, 0) => card.due,
+            (_, ivl) if ivl < 0 => Some(day_of(review.id_ms.saturating_add(ivl.saturating_mul(-1000)))),
+            (_, ivl) => Some(day + ivl),
+        };
+        if !matches!(review.kind, 4 | 5) {
+            card.last_answer = Some(day);
+        }
+        owed.reschedule(card.due, due)?;
+        card.due = due;
+    }
+    while (out.len() as i64) < days {
+        out.push(owed.at_end_of(out.len() as i64));
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct CardDue {
+    due: Option<i64>,
+    last_answer: Option<i64>,
+}
+
+/// Cards due by the cursor day, and how many fall due on each later day.
+#[derive(Default)]
+struct Owed {
+    cursor: Option<i64>,
+    count: u32,
+    later: BTreeMap<i64, u32>,
+}
+
+impl Owed {
+    fn advance_to(&mut self, day: i64) {
+        if self.cursor.is_some_and(|cursor| cursor >= day) {
+            return;
+        }
+        self.cursor = Some(day);
+        let later = self.later.split_off(&(day + 1));
+        self.count += std::mem::replace(&mut self.later, later).values().sum::<u32>();
+    }
+
+    fn at_end_of(&mut self, day: i64) -> u32 {
+        self.advance_to(day);
+        self.count
+    }
+
+    fn is_owed(&self, due: i64) -> bool {
+        self.cursor.is_some_and(|cursor| due <= cursor)
+    }
+
+    fn reschedule(&mut self, from: Option<i64>, to: Option<i64>) -> MataResult<()> {
+        let broken = || MataError::InvalidInput("cards-left replay lost track of a card".into());
+        if let Some(from) = from {
+            if self.is_owed(from) {
+                self.count = self.count.checked_sub(1).ok_or_else(broken)?;
+            } else {
+                let slot = self.later.get_mut(&from).ok_or_else(broken)?;
+                *slot -= 1;
+                if *slot == 0 {
+                    self.later.remove(&from);
+                }
+            }
+        }
+        if let Some(to) = to {
+            if self.is_owed(to) {
+                self.count += 1;
+            } else {
+                *self.later.entry(to).or_default() += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +341,48 @@ mod tests {
         store.forget_study_days()?;
         assert_eq!((store.study_days()?, store.study_days_server()?), (None, None));
         Ok(())
+    }
+
+    fn logged(day: i64, card_id: i64, kind: i64, interval: i64) -> LoggedReview {
+        // Noon of the day, with days starting at 0, 86_400, ...
+        LoggedReview { id_ms: (day * DAY_SECS + 43_200) * 1000, card_id, kind, interval }
+    }
+
+    #[test]
+    fn replay_counts_what_was_still_due_at_each_days_end() -> MataResult<()> {
+        let starts: Vec<i64> = (10..=16).map(|d| d * DAY_SECS).collect();
+        let eligible: BTreeSet<i64> = [1, 2, 3, 4].into();
+        let log = [
+            // Before the window: 1 and 2 come due on day 11, 3 on day 13.
+            logged(5, 1, 1, 6),
+            logged(5, 2, 1, 6),
+            logged(6, 3, 0, 7),
+            // 9 is suspended now, so it never counts.
+            logged(6, 9, 1, 5),
+            // Day 11: 1 done for 10 days; 2 left. Day 12: 2 still left, overdue.
+            logged(11, 1, 1, 10),
+            // Day 13: 2 answered Again into a 10-minute step never finished, so still left;
+            // 3 done.
+            logged(13, 2, 2, -600),
+            logged(13, 3, 1, 4),
+            // Day 14: 2 graduates to tomorrow; 4 is learned from new into a one-day step.
+            logged(14, 2, 2, 1),
+            logged(14, 4, 0, -86_400),
+            // Day 15: FSRS reschedules 3 to 1 day after its last answer (day 13), so it is
+            // overdue; 2 is reset to new; 4 is left.
+            logged(15, 3, 5, 1),
+            logged(15, 2, 4, 0),
+        ];
+        assert_eq!(replay_cards_left(&starts, log, &eligible)?, vec![0, 1, 1, 1, 0, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_day_starts_that_do_not_increase() {
+        let none = BTreeSet::new();
+        assert!(replay_cards_left(&[], [], &none).is_err());
+        assert!(replay_cards_left(&[5, 5], [], &none).is_err());
+        assert_eq!(replay_cards_left(&[5], [], &none).ok(), Some(vec![]));
     }
 
     #[test]

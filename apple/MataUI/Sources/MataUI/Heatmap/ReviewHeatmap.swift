@@ -2,6 +2,7 @@ import SwiftUI
 
 /// GitHub-style contribution grid of answers per study day: one column per week (the
 /// current week rightmost), one row per weekday starting at the calendar's first weekday.
+/// A past day that left cards gets a border: red after a single answer, orange otherwise.
 /// Fits as many whole weeks of square cells as the proposed size allows.
 public struct ReviewHeatmap: View {
     public var activity: ReviewActivity
@@ -42,6 +43,16 @@ public struct ReviewHeatmap: View {
                         Path(roundedRect: rect, cornerRadius: cell * 0.22),
                         with: .color(Self.color(level: levels.level(count)))
                     )
+                    if let mark = activity.mark(daysAgo: ago) {
+                        // Inside the cell, so marks never bleed into the spacing.
+                        let width = max(1, cell * 0.14)
+                        let inset = rect.insetBy(dx: width / 2, dy: width / 2)
+                        context.stroke(
+                            Path(roundedRect: inset, cornerRadius: max(0, cell * 0.22 - width / 2)),
+                            with: .color(Self.color(mark: mark)),
+                            lineWidth: width
+                        )
+                    }
                 }
             }
         }
@@ -57,6 +68,13 @@ public struct ReviewHeatmap: View {
     }
 
     private static let green = Color(red: 0.16, green: 0.73, blue: 0.33)
+
+    private static func color(mark: DayMark) -> Color {
+        switch mark {
+        case .oneCard: .red
+        case .unfinished: .orange
+        }
+    }
 }
 
 /// Grid geometry: which day each cell shows.

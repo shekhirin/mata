@@ -53,7 +53,9 @@ pub use sidecar::{
     RWKV_STATE_BYTES_MAX, RwkvStateBatch, RwkvStateRecord, SidecarStore, UndoCheckpoint,
     VocabModelRecord,
 };
-pub use study_days::{ServerSupport, StudyDay, StudyDayRecord, StudyDays, StudyDaysServer};
+pub use study_days::{
+    LoggedReview, ServerSupport, StudyDay, StudyDayRecord, StudyDays, StudyDaysServer, replay_cards_left,
+};
 pub use sync_support::{
     ChunkCursor, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
     SanityCheckCounts, SyncCardRow, SyncChunkData, SyncConfigRow, SyncDeckConfigRow, SyncDeckRow,

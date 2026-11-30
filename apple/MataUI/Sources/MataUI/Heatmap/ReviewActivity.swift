@@ -45,21 +45,73 @@ public struct StudyCalendar: Sendable {
     }
 }
 
+/// How a past study day that had answers fell short; finished days have no mark.
+public enum DayMark: Sendable, Equatable {
+    /// A single answer while cards were left: the streak kept, nothing more.
+    case oneCard
+    /// Answers, but cards were still left at the end of the day.
+    case unfinished
+}
+
 /// Answers per study day, oldest first, for a review heatmap; the last entry is the study
 /// day that began at `todayStart` (the collection's rollover hour, not midnight).
 public struct ReviewActivity: Codable, Sendable, Equatable {
     public var todayStart: Date
     public var rolloverHour: Int
     public var dailyReviews: [Int]
+    /// Reviews and learning cards left at the end of each day of `dailyReviews`, aligned
+    /// with it; `nil` where nobody knows (no Mata device studied a tracked day).
+    public var dailyCardsLeft: [Int?]
     /// Consecutive studied days ending yesterday, over the whole history: the heatmap's
     /// window is only what fits on screen.
     public var streakBeforeToday: Int
 
-    public init(todayStart: Date, rolloverHour: Int, dailyReviews: [Int], streakBeforeToday: Int) {
+    public enum Failure: Error, Equatable {
+        case misalignedCardsLeft(reviews: Int, cardsLeft: Int)
+    }
+
+    /// `dailyCardsLeft` `nil` leaves every day unknown.
+    public init(
+        todayStart: Date, rolloverHour: Int, dailyReviews: [Int], dailyCardsLeft: [Int?]? = nil,
+        streakBeforeToday: Int
+    ) throws {
+        let cardsLeft = dailyCardsLeft ?? Array(repeating: nil, count: dailyReviews.count)
+        guard cardsLeft.count == dailyReviews.count else {
+            throw Failure.misalignedCardsLeft(reviews: dailyReviews.count, cardsLeft: cardsLeft.count)
+        }
         self.todayStart = todayStart
         self.rolloverHour = rolloverHour
         self.dailyReviews = dailyReviews
+        self.dailyCardsLeft = cardsLeft
         self.streakBeforeToday = streakBeforeToday
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case todayStart, rolloverHour, dailyReviews, dailyCardsLeft, streakBeforeToday
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Snapshots written before cards left existed lack them: every day is unknown
+        // until the app rewrites the snapshot.
+        try self.init(
+            todayStart: c.decode(Date.self, forKey: .todayStart),
+            rolloverHour: c.decode(Int.self, forKey: .rolloverHour),
+            dailyReviews: c.decode([Int].self, forKey: .dailyReviews),
+            dailyCardsLeft: c.decodeIfPresent([Int?].self, forKey: .dailyCardsLeft),
+            streakBeforeToday: c.decode(Int.self, forKey: .streakBeforeToday)
+        )
+    }
+
+    /// The mark of the day `daysAgo` before today. Today is still in progress (the
+    /// widget's due count covers it), and days without answers or whose count is unknown
+    /// stay unmarked: a missing count never reads as falling short.
+    public func mark(daysAgo: Int) -> DayMark? {
+        guard daysAgo > 0, daysAgo < dailyReviews.count else { return nil }
+        let index = dailyReviews.count - 1 - daysAgo
+        let reviews = dailyReviews[index]
+        guard reviews > 0, let left = dailyCardsLeft[index], left > 0 else { return nil }
+        return reviews == 1 ? .oneCard : .unfinished
     }
 
     public var today: Int { dailyReviews.last ?? 0 }
@@ -81,12 +133,12 @@ public struct ReviewActivity: Codable, Sendable, Equatable {
         let nowStart = try study.dayStart(containing: now)
         let elapsed = study.days(from: todayStart, to: nowStart)
         guard elapsed > 0 else { return self }
-        let kept = dailyReviews.dropFirst(min(elapsed, dailyReviews.count))
-        let padding = Array(repeating: 0, count: dailyReviews.count - kept.count)
-        return ReviewActivity(
+        let dropped = min(elapsed, dailyReviews.count)
+        return try ReviewActivity(
             todayStart: nowStart,
             rolloverHour: rolloverHour,
-            dailyReviews: kept + padding,
+            dailyReviews: dailyReviews.dropFirst(dropped) + Array(repeating: 0, count: dropped),
+            dailyCardsLeft: dailyCardsLeft.dropFirst(dropped) + Array(repeating: nil, count: dropped),
             // Only the snapshot's today can join the streak; every later day is unstudied.
             streakBeforeToday: elapsed == 1 && today > 0 ? currentStreak : 0
         )

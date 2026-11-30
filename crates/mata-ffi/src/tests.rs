@@ -1868,6 +1868,54 @@ async fn next_card_matches_the_separate_calls() -> Result<(), MataFfiError> {
     Ok(())
 }
 
+/// Days before tracking come from the review log; tracked days from what devices saw.
+#[tokio::test]
+async fn cards_left_prefer_recorded_days_and_rebuild_the_rest() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("cards-left");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let card = col.add_note(basic(1, basic_id, "一", "n")).await?.card_ids[0];
+    let session = col.review_session(1).await?;
+    // Again leaves it in a learning step, still owed at the day's end.
+    session.answer(card, Rating::Again, 1_000).await?;
+    clock.advance_days(1);
+    let start = START_MS / 1000;
+    let day = |n: i64| start - 3600 + n * DAY_SECS;
+    let starts: Vec<i64> = (0..=3).map(day).collect();
+    let civil = |n: i64| ((day(n) + 3600) / DAY_SECS) as i32;
+    let civil_days: Vec<i32> = (0..3).map(civil).collect();
+    let rebuilt = col.cards_left(starts.clone(), civil_days.clone()).await?;
+    assert_eq!(rebuilt[0], Some(1), "{rebuilt:?}");
+
+    // Tracking from the second day: its record wins, the third has none.
+    let tracked = mata_core::StudyDays {
+        since: mata_core::StudyDay(civil(1)),
+        records: vec![mata_core::StudyDayRecord {
+            day: mata_core::StudyDay(civil(1)),
+            cards_left: 7,
+            observed_at_ms: START_MS,
+        }],
+    };
+    col.worker
+        .call(move |state| {
+            let sidecar = state.col.sidecar();
+            sidecar.set_study_days_server(&mata_core::StudyDaysServer {
+                endpoint: ENDPOINT.to_string(),
+                support: mata_core::ServerSupport::Supported,
+                last_error: None,
+            })?;
+            sidecar.merge_study_days(&tracked)?;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(col.cards_left(starts.clone(), civil_days).await?, vec![rebuilt[0], Some(7), None]);
+    assert!(matches!(
+        col.cards_left(starts, vec![civil(0)]).await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn review_counts_follow_the_callers_day_starts() -> Result<(), MataFfiError> {
     let dir = TempDir::new("activity");

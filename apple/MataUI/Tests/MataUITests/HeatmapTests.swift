@@ -32,17 +32,46 @@ private func london() throws -> Calendar {
 @Suite struct ReviewActivityTests {
     let start = Date(timeIntervalSince1970: 1_700_000_000)
 
-    func activity(_ counts: [Int], streakBeforeToday: Int = 0, todayStart: Date? = nil) -> ReviewActivity {
-        ReviewActivity(
+    func activity(
+        _ counts: [Int], cardsLeft: [Int?]? = nil, streakBeforeToday: Int = 0, todayStart: Date? = nil
+    ) throws -> ReviewActivity {
+        try ReviewActivity(
             todayStart: todayStart ?? start, rolloverHour: 7,
-            dailyReviews: counts, streakBeforeToday: streakBeforeToday
+            dailyReviews: counts, dailyCardsLeft: cardsLeft, streakBeforeToday: streakBeforeToday
         )
+    }
+
+    @Test func pastDaysThatLeftCardsAreMarked() throws {
+        // Oldest first; today (last) is in progress and never marked.
+        let days = try activity([1, 1, 5, 5, 0, 3, 1], cardsLeft: [4, 0, 9, nil, 7, 0, 30])
+        #expect((0..<7).map { days.mark(daysAgo: $0) } == [nil, nil, nil, nil, .unfinished, nil, .oneCard])
+        #expect(days.mark(daysAgo: 7) == nil)
+        #expect(throws: ReviewActivity.Failure.misalignedCardsLeft(reviews: 2, cardsLeft: 1)) {
+            try activity([1, 2], cardsLeft: [0])
+        }
+    }
+
+    @Test func cardsLeftShiftWithTheDays() throws {
+        let calendar = try london()
+        let todayStart = try StudyCalendar(calendar: calendar, rolloverHour: 7).dayStart(containing: start)
+        let snapshot = try activity([1, 2, 3], cardsLeft: [5, 0, 2], todayStart: todayStart)
+        let later = try snapshot.asOf(todayStart + 86_400 + 60, in: calendar)
+        #expect(later.dailyCardsLeft == [0, 2, nil])
+        #expect(later.mark(daysAgo: 1) == .unfinished)
+    }
+
+    @Test func snapshotsFromBeforeCardsLeftDecodeAsUnknown() throws {
+        let old = #"{"todayStart":1700000000,"rolloverHour":7,"dailyReviews":[1,2],"streakBeforeToday":0}"#
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let decoded = try decoder.decode(ReviewActivity.self, from: Data(old.utf8))
+        #expect(decoded.dailyCardsLeft == [nil, nil])
     }
 
     @Test func laterDaysShiftHistoryAndStartEmpty() throws {
         let calendar = try london()
         let todayStart = try StudyCalendar(calendar: calendar, rolloverHour: 7).dayStart(containing: start)
-        let snapshot = activity([1, 2, 3, 4], streakBeforeToday: 3, todayStart: todayStart)
+        let snapshot = try activity([1, 2, 3, 4], streakBeforeToday: 3, todayStart: todayStart)
         #expect(try snapshot.asOf(todayStart + 3_600, in: calendar) == snapshot)
         let twoDaysLater = try snapshot.asOf(todayStart + 2 * 86_400 + 60, in: calendar)
         #expect(twoDaysLater.dailyReviews == [3, 4, 0, 0])
@@ -53,7 +82,7 @@ private func london() throws -> Calendar {
 
     @Test func aSnapshotCarriesItsStreakAcrossTheClocksGoingBack() throws {
         let calendar = try london()
-        let snapshot = activity([5, 2], streakBeforeToday: 700, todayStart: try utc("2026-10-24T06:00:00Z"))
+        let snapshot = try activity([5, 2], streakBeforeToday: 700, todayStart: try utc("2026-10-24T06:00:00Z"))
         // 06:30 GMT on the 25th is still the 24th's study day.
         #expect(try snapshot.asOf(utc("2026-10-25T06:30:00Z"), in: calendar) == snapshot)
         let nextDay = try snapshot.asOf(utc("2026-10-25T07:30:00Z"), in: calendar)
@@ -61,15 +90,15 @@ private func london() throws -> Calendar {
         #expect(nextDay.dailyReviews == [2, 0])
         #expect(nextDay.currentStreak == 701, "today unstudied so far keeps the streak")
         #expect(try snapshot.nextDayStart(in: calendar) == utc("2026-10-25T07:00:00Z"))
-        let unstudied = activity([5, 0], streakBeforeToday: 700, todayStart: try utc("2026-10-24T06:00:00Z"))
+        let unstudied = try activity([5, 0], streakBeforeToday: 700, todayStart: try utc("2026-10-24T06:00:00Z"))
         #expect(try unstudied.asOf(utc("2026-10-25T07:30:00Z"), in: calendar).currentStreak == 0)
     }
 
-    @Test func streakSurvivesAnUnstudiedToday() {
-        #expect(activity([5, 1], streakBeforeToday: 700).currentStreak == 701)
-        #expect(activity([5, 0], streakBeforeToday: 700).currentStreak == 700)
-        #expect(activity([0], streakBeforeToday: 0).currentStreak == 0)
-        #expect(activity([]).currentStreak == 0)
+    @Test func streakSurvivesAnUnstudiedToday() throws {
+        #expect(try activity([5, 1], streakBeforeToday: 700).currentStreak == 701)
+        #expect(try activity([5, 0], streakBeforeToday: 700).currentStreak == 700)
+        #expect(try activity([0], streakBeforeToday: 0).currentStreak == 0)
+        #expect(try activity([]).currentStreak == 0)
     }
 
 }
@@ -78,9 +107,9 @@ private func london() throws -> Calendar {
     let due = StudyCounts(newCount: 10, learnCount: 2, reviewCount: 30)
     let dueNextDay = StudyCounts(newCount: 20, learnCount: 1, reviewCount: 45)
 
-    func snapshot(todayStart: Date) -> WidgetSnapshot {
+    func snapshot(todayStart: Date) throws -> WidgetSnapshot {
         WidgetSnapshot(
-            activity: ReviewActivity(todayStart: todayStart, rolloverHour: 7, dailyReviews: [3, 4], streakBeforeToday: 1),
+            activity: try ReviewActivity(todayStart: todayStart, rolloverHour: 7, dailyReviews: [3, 4], streakBeforeToday: 1),
             due: due,
             dueNextDay: dueNextDay
         )
@@ -89,7 +118,7 @@ private func london() throws -> Calendar {
     @Test func dueCardsTurnOverOnceAndThenAreUnknown() throws {
         let calendar = try london()
         // The 25-hour day the clocks went back: 06:30 GMT on the 25th is still the 24th.
-        let snapshot = snapshot(todayStart: try utc("2026-10-24T06:00:00Z"))
+        let snapshot = try snapshot(todayStart: try utc("2026-10-24T06:00:00Z"))
         let sameDay = try snapshot.asOf(utc("2026-10-25T06:30:00Z"), in: calendar)
         #expect(sameDay == WidgetDay(activity: snapshot.activity, due: due))
         let nextDay = try snapshot.asOf(utc("2026-10-25T07:00:00Z"), in: calendar)
@@ -99,7 +128,7 @@ private func london() throws -> Calendar {
     }
 
     @Test func aClockBeforeTheSnapshotKeepsItsDay() throws {
-        let snapshot = snapshot(todayStart: try utc("2026-10-24T06:00:00Z"))
+        let snapshot = try snapshot(todayStart: try utc("2026-10-24T06:00:00Z"))
         #expect(try snapshot.asOf(utc("2026-10-20T12:00:00Z"), in: london()).due == due)
     }
 
@@ -108,7 +137,7 @@ private func london() throws -> Calendar {
         defer { try? FileManager.default.removeItem(at: url) }
         let store = WidgetSnapshotStore(url: url)
         #expect(try store.load() == nil)
-        let snapshot = snapshot(todayStart: Date(timeIntervalSince1970: 1_700_000_000))
+        let snapshot = try snapshot(todayStart: Date(timeIntervalSince1970: 1_700_000_000))
         try store.save(snapshot)
         #expect(try store.load() == snapshot)
     }

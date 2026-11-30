@@ -99,12 +99,30 @@ public actor MataCoreFFIClient: MataCoreClient {
             history = try await reviewCounts(study, days: days, endingWith: previous)[...]
             historyStart = try study.dayStart(historyStart, offsetBy: -days)
         }
-        return MataUI.ReviewActivity(
+        return try MataUI.ReviewActivity(
             todayStart: todayStart,
             rolloverHour: rolloverHour,
             dailyReviews: window,
+            dailyCardsLeft: try await cardsLeft(study, days: days, endingWith: todayStart),
             streakBeforeToday: streak
         )
+    }
+
+    /// Cards left at the end of the `days` study days ending with the one starting at
+    /// `lastStart`, each named by its start's local date as the core records days.
+    private func cardsLeft(_ study: StudyCalendar, days: Int, endingWith lastStart: Date) async throws -> [Int?] {
+        let starts = try (0...days).map { day in try study.dayStart(lastStart, offsetBy: day + 1 - days) }
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        let civilDays = try starts.dropLast().map { start in
+            let date = study.calendar.dateComponents([.year, .month, .day], from: start)
+            guard let midnight = utc.date(from: date) else { throw MataCoreError.invalidInput("no date for \(start)") }
+            return Int32(midnight.timeIntervalSince1970 / 86_400)
+        }
+        let left = try await mapped {
+            try await collection.cardsLeft(dayStarts: starts.map { Int64($0.timeIntervalSince1970) }, civilDays: civilDays)
+        }
+        return left.map { $0.map(Int.init) }
     }
 
     /// Answers on the `days` study days ending with the one starting at `lastStart`.
