@@ -66,9 +66,15 @@ pub fn parse(html: &str, field: &str, unparsed: &mut Vec<Unparsed>) -> Vec<Dicti
     let root = dom::fragment(html);
     let mut items = Vec::new();
     root.find_all(&|e| e.attr("data-dictionary").is_some(), &mut items);
-    let entries: Vec<DictionaryEntry> = items.into_iter().map(|item| entry(item, field, unparsed)).collect();
+    let entries: Vec<DictionaryEntry> = items
+        .into_iter()
+        .map(|item| entry(item, field, unparsed))
+        .collect();
     if entries.is_empty() && !root.text().is_empty() {
-        unparsed.push(Unparsed { field: field.into(), what: "glossary without dictionary entries".into() });
+        unparsed.push(Unparsed {
+            field: field.into(),
+            what: "glossary without dictionary entries".into(),
+        });
     }
     entries
 }
@@ -94,19 +100,31 @@ fn entry(item: &Element, field: &str, unparsed: &mut Vec<Unparsed>) -> Dictionar
     let mut roles = BTreeSet::new();
     collect_roles(item, &mut roles);
     for role in roles.iter().filter(|r| !KNOWN_ROLES.contains(&r.as_str())) {
-        unparsed.push(Unparsed { field: field.into(), what: format!("role {role}") });
+        unparsed.push(Unparsed {
+            field: field.into(),
+            what: format!("role {role}"),
+        });
     }
 
     let groups: Vec<SenseGroup> = group_elements(item).into_iter().map(group).collect();
-    if groups.iter().all(|g| g.senses.iter().all(|s| s.glosses.is_empty())) {
-        unparsed.push(Unparsed { field: field.into(), what: format!("{dictionary} entry without glosses") });
+    if groups
+        .iter()
+        .all(|g| g.senses.iter().all(|s| s.glosses.is_empty()))
+    {
+        unparsed.push(Unparsed {
+            field: field.into(),
+            what: format!("{dictionary} entry without glosses"),
+        });
     }
     DictionaryEntry {
         dictionary,
         tags,
         groups,
         forms: item.first_role("forms").map(forms).unwrap_or_default(),
-        attribution: item.first_role("attribution").map(links).unwrap_or_default(),
+        attribution: item
+            .first_role("attribution")
+            .map(links)
+            .unwrap_or_default(),
     }
 }
 
@@ -126,13 +144,20 @@ fn group_elements(item: &Element) -> Vec<&Element> {
         return explicit;
     }
     let mut lists = Vec::new();
-    item.find_all(&|e| e.tag == "ul" && e.attr("lang") == Some("ja") && e.role().is_none(), &mut lists);
+    item.find_all(
+        &|e| e.tag == "ul" && e.attr("lang") == Some("ja") && e.role().is_none(),
+        &mut lists,
+    );
     let groups: Vec<&Element> = lists
         .iter()
         .flat_map(|ul| ul.elements())
         .filter(|li| li.tag == "li" && li.role() != Some("forms"))
         .collect();
-    if groups.is_empty() { vec![item] } else { groups }
+    if groups.is_empty() {
+        vec![item]
+    } else {
+        groups
+    }
 }
 
 fn is_sense(e: &Element) -> bool {
@@ -141,7 +166,10 @@ fn is_sense(e: &Element) -> bool {
 
 /// Regions whose tags and text belong to something other than the sense they sit in.
 fn is_nested_content(e: &Element) -> bool {
-    matches!(e.role(), Some("glossary" | "extra-info" | "forms" | "attribution")) || e.tag == "i"
+    matches!(
+        e.role(),
+        Some("glossary" | "extra-info" | "forms" | "attribution")
+    ) || e.tag == "i"
 }
 
 fn group(element: &Element) -> SenseGroup {
@@ -152,9 +180,17 @@ fn group(element: &Element) -> SenseGroup {
     let restrictions = restrictions(element, &|e| is_sense(e) || is_nested_content(e));
     if senses.is_empty() {
         // One sense with no wrapper: its tags are the group's parts of speech.
-        return SenseGroup { parts_of_speech: pos, restrictions, senses: vec![sense(element, false)] };
+        return SenseGroup {
+            parts_of_speech: pos,
+            restrictions,
+            senses: vec![sense(element, false)],
+        };
     }
-    SenseGroup { parts_of_speech: pos, restrictions, senses: senses.into_iter().map(|s| sense(s, true)).collect() }
+    SenseGroup {
+        parts_of_speech: pos,
+        restrictions,
+        senses: senses.into_iter().map(|s| sense(s, true)).collect(),
+    }
 }
 
 /// Jitendex marks a group or sense valid for some forms only with this title (no role in
@@ -168,14 +204,27 @@ fn restrictions(element: &Element, skip: &dyn Fn(&Element) -> bool) -> Vec<Strin
         .into_iter()
         .map(|e| {
             let text = e.text();
-            let inner = text.trim().trim_start_matches('〔').trim_end_matches('〕').trim();
-            inner.strip_suffix(" only").unwrap_or(inner).trim().to_string()
+            let inner = text
+                .trim()
+                .trim_start_matches('〔')
+                .trim_end_matches('〕')
+                .trim();
+            inner
+                .strip_suffix(" only")
+                .unwrap_or(inner)
+                .trim()
+                .to_string()
         })
         .filter(|r| !r.is_empty())
         .collect()
 }
 
-fn collect_titled<'a>(element: &'a Element, title: &str, skip: &dyn Fn(&Element) -> bool, out: &mut Vec<&'a Element>) {
+fn collect_titled<'a>(
+    element: &'a Element,
+    title: &str,
+    skip: &dyn Fn(&Element) -> bool,
+    out: &mut Vec<&'a Element>,
+) {
     for child in element.elements() {
         if child.attr("title") == Some(title) {
             out.push(child);
@@ -205,13 +254,25 @@ fn sense(element: &Element, own_tags: bool) -> Sense {
     if own_tags {
         tags_outside(element, &is_nested_content, &mut tags);
     }
-    let restrictions = if own_tags { restrictions(element, &is_nested_content) } else { Vec::new() };
+    let restrictions = if own_tags {
+        restrictions(element, &is_nested_content)
+    } else {
+        Vec::new()
+    };
     let glosses = element
         .find_role("glossary")
         .into_iter()
         .flat_map(|g| {
-            let items: Vec<String> = g.elements().filter(|li| li.tag == "li").map(Element::text).collect();
-            if items.is_empty() { vec![g.text()] } else { items }
+            let items: Vec<String> = g
+                .elements()
+                .filter(|li| li.tag == "li")
+                .map(Element::text)
+                .collect();
+            if items.is_empty() {
+                vec![g.text()]
+            } else {
+                items
+            }
         })
         .filter(|g| !g.is_empty())
         .collect();
@@ -223,31 +284,64 @@ fn sense(element: &Element, own_tags: bool) -> Sense {
             info.extend(extra.find_role(role).into_iter().filter_map(labelled));
         }
         examples.extend(extra.find_role("example-sentence").into_iter().map(example));
-        references.extend(extra.find_role("xref").into_iter().map(|e| reference(e, ReferenceKind::SeeAlso)));
-        references.extend(extra.find_role("antonym").into_iter().map(|e| reference(e, ReferenceKind::Antonym)));
+        references.extend(
+            extra
+                .find_role("xref")
+                .into_iter()
+                .map(|e| reference(e, ReferenceKind::SeeAlso)),
+        );
+        references.extend(
+            extra
+                .find_role("antonym")
+                .into_iter()
+                .map(|e| reference(e, ReferenceKind::Antonym)),
+        );
     }
-    Sense { tags, restrictions, glosses, info, examples, references }
+    Sense {
+        tags,
+        restrictions,
+        glosses,
+        info,
+        examples,
+        references,
+    }
 }
 
 /// `<div>Label</div><div>Text</div>`; a role with only text keeps it unlabelled.
 fn labelled(e: &Element) -> Option<SenseInfo> {
-    let parts: Vec<String> = e.elements().map(Element::text).filter(|t| !t.is_empty()).collect();
+    let parts: Vec<String> = e
+        .elements()
+        .map(Element::text)
+        .filter(|t| !t.is_empty())
+        .collect();
     match parts.as_slice() {
-        [label, rest @ ..] if !rest.is_empty() => Some(SenseInfo { label: label.clone(), text: rest.join(" ") }),
+        [label, rest @ ..] if !rest.is_empty() => Some(SenseInfo {
+            label: label.clone(),
+            text: rest.join(" "),
+        }),
         _ => {
             let text = e.text();
-            (!text.is_empty()).then(|| SenseInfo { label: String::new(), text })
+            (!text.is_empty()).then(|| SenseInfo {
+                label: String::new(),
+                text,
+            })
         }
     }
 }
 
 fn example(e: &Element) -> Example {
-    let japanese = e.first_role("example-sentence-a").map(ruby::parse_element).unwrap_or_default();
+    let japanese = e
+        .first_role("example-sentence-a")
+        .map(ruby::parse_element)
+        .unwrap_or_default();
     let translation = e
         .first_role("example-sentence-b")
         .map(|b| text_without(b, "attribution-footnote"))
         .unwrap_or_default();
-    Example { japanese, translation }
+    Example {
+        japanese,
+        translation,
+    }
 }
 
 fn text_without(e: &Element, role: &str) -> String {
@@ -257,7 +351,8 @@ fn text_without(e: &Element, role: &str) -> String {
 }
 
 fn strip_role(e: &mut Element, role: &str) {
-    e.children.retain(|c| !matches!(c, dom::Node::Element(c) if c.role() == Some(role)));
+    e.children
+        .retain(|c| !matches!(c, dom::Node::Element(c) if c.role() == Some(role)));
     for child in &mut e.children {
         if let dom::Node::Element(c) = child {
             strip_role(c, role);
@@ -283,7 +378,10 @@ fn reference(e: &Element, kind: ReferenceKind) -> Reference {
         })
         .map(|w| ruby::plain(&ruby::parse_element(w)))
         .unwrap_or_default();
-    let gloss = e.first_role(gloss_role).map(Element::text).filter(|g| !g.is_empty());
+    let gloss = e
+        .first_role(gloss_role)
+        .map(Element::text)
+        .filter(|g| !g.is_empty());
     Reference { kind, word, gloss }
 }
 
@@ -292,19 +390,34 @@ fn reference(e: &Element, kind: ReferenceKind) -> Reference {
 fn forms(e: &Element) -> Vec<Form> {
     let mut rows = Vec::new();
     e.find_all(&|c| c.tag == "tr", &mut rows);
-    let cells = |row: &Element| row.elements().filter(|c| c.tag == "th" || c.tag == "td").cloned().collect::<Vec<_>>();
-    let Some((header, body)) = rows.split_first() else { return Vec::new() };
+    let cells = |row: &Element| {
+        row.elements()
+            .filter(|c| c.tag == "th" || c.tag == "td")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let Some((header, body)) = rows.split_first() else {
+        return Vec::new();
+    };
     let written: Vec<String> = cells(header).iter().map(Element::text).collect();
     let mut out = Vec::new();
     for row in body {
         let row_cells = cells(row);
-        let Some((reading_cell, statuses)) = row_cells.split_first() else { continue };
+        let Some((reading_cell, statuses)) = row_cells.split_first() else {
+            continue;
+        };
         let reading = reading_cell.text();
         for (column, cell) in statuses.iter().enumerate() {
-            let Some(text) = written.get(column + 1) else { continue };
+            let Some(text) = written.get(column + 1) else {
+                continue;
+            };
             let status = status_of(cell);
             if !status.is_empty() {
-                out.push(Form { text: text.clone(), reading: reading.clone(), status });
+                out.push(Form {
+                    text: text.clone(),
+                    reading: reading.clone(),
+                    status,
+                });
             }
         }
     }
@@ -330,14 +443,21 @@ fn links(e: &Element) -> Vec<Link> {
     collect_segments(&e.children, &mut segments);
     segments
         .into_iter()
-        .map(|(label, url)| Link { label: dom::collapse_whitespace(&label), url })
+        .map(|(label, url)| Link {
+            label: dom::collapse_whitespace(&label),
+            url,
+        })
         .filter(|l| !l.label.is_empty())
         .collect()
 }
 
 fn is_footnote(label: &str) -> bool {
     let label = label.trim();
-    label.starts_with('[') && label.ends_with(']') && label[1..label.len() - 1].chars().all(|c| c.is_ascii_digit())
+    label.starts_with('[')
+        && label.ends_with(']')
+        && label[1..label.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_digit())
 }
 
 fn collect_segments(nodes: &[dom::Node], segments: &mut Vec<(String, Option<String>)>) {
@@ -365,7 +485,8 @@ fn collect_segments(nodes: &[dom::Node], segments: &mut Vec<(String, Option<Stri
                     }
                 }
             }
-            dom::Node::Element(other) if other.role() == Some("attribution-footnote") || dom::is_invisible(other) => {}
+            dom::Node::Element(other)
+                if other.role() == Some("attribution-footnote") || dom::is_invisible(other) => {}
             dom::Node::Element(other) => collect_segments(&other.children, segments),
         }
     }
@@ -383,20 +504,59 @@ mod tests {
         let mut unparsed = Vec::new();
         let entries = parse(INLINE, "MainDefinition", &mut unparsed);
         assert!(unparsed.is_empty(), "{unparsed:?}");
-        let [entry] = entries.as_slice() else { panic!("one entry, got {entries:?}") };
+        let [entry] = entries.as_slice() else {
+            panic!("one entry, got {entries:?}")
+        };
         assert_eq!(entry.dictionary, "Jitendex.org [2025-03-31]");
         assert_eq!(entry.tags, vec!["priority form", "★"]);
-        let [group] = entry.groups.as_slice() else { panic!("one group") };
-        assert_eq!(group.parts_of_speech.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), vec!["noun"]);
+        let [group] = entry.groups.as_slice() else {
+            panic!("one group")
+        };
+        assert_eq!(
+            group
+                .parts_of_speech
+                .iter()
+                .map(|t| t.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["noun"]
+        );
         assert_eq!(group.senses.len(), 2);
         assert_eq!(group.senses[0].glosses, vec!["the number of people"]);
-        assert_eq!(group.senses[0].examples[0].translation, "The enemy had numbers.");
-        assert!(group.senses[0].examples[0].japanese.iter().any(|r| r.target && r.base == "人数"));
-        assert_eq!(group.senses[0].info, vec![SenseInfo { label: "Note".into(), text: "occ. written as X".into() }]);
+        assert_eq!(
+            group.senses[0].examples[0].translation,
+            "The enemy had numbers."
+        );
+        assert!(
+            group.senses[0].examples[0]
+                .japanese
+                .iter()
+                .any(|r| r.target && r.base == "人数")
+        );
+        assert_eq!(
+            group.senses[0].info,
+            vec![SenseInfo {
+                label: "Note".into(),
+                text: "occ. written as X".into()
+            }]
+        );
         assert_eq!(group.senses[1].tags[0].code.as_deref(), Some("uk"));
         assert_eq!(group.restrictions, vec!["人数"]);
-        assert_eq!(entry.forms, vec![Form { text: "人数".into(), reading: "にんずう".into(), status: "high priority form".into() }]);
-        assert_eq!(entry.attribution.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), vec!["JMdict", "Tatoeba"]);
+        assert_eq!(
+            entry.forms,
+            vec![Form {
+                text: "人数".into(),
+                reading: "にんずう".into(),
+                status: "high priority form".into()
+            }]
+        );
+        assert_eq!(
+            entry
+                .attribution
+                .iter()
+                .map(|l| l.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["JMdict", "Tatoeba"]
+        );
     }
 
     /// The class-based generation: explicit sense-group and sense roles.
@@ -411,7 +571,14 @@ mod tests {
         let sense = &group.senses[0];
         assert_eq!(sense.tags[0].label, "math");
         assert_eq!(sense.glosses, vec!["expansion"]);
-        assert_eq!(sense.references, vec![Reference { kind: ReferenceKind::SeeAlso, word: "楽しみ".into(), gloss: Some("pleasure".into()) }]);
+        assert_eq!(
+            sense.references,
+            vec![Reference {
+                kind: ReferenceKind::SeeAlso,
+                word: "楽しみ".into(),
+                gloss: Some("pleasure".into())
+            }]
+        );
     }
 
     #[test]
@@ -421,8 +588,14 @@ mod tests {
         assert_eq!(
             entries[0].attribution,
             vec![
-                Link { label: "JMdict".into(), url: Some("https://jm/1".into()) },
-                Link { label: "Tatoeba".into(), url: Some("https://t/1".into()) },
+                Link {
+                    label: "JMdict".into(),
+                    url: Some("https://jm/1".into())
+                },
+                Link {
+                    label: "Tatoeba".into(),
+                    url: Some("https://t/1".into())
+                },
             ]
         );
     }
@@ -432,6 +605,12 @@ mod tests {
         let html = r#"<li data-dictionary="D"><ul data-sc-content="glossary"><li>x</li></ul><div data-sc-content="mystery">?</div></li>"#;
         let mut unparsed = Vec::new();
         parse(html, "F", &mut unparsed);
-        assert_eq!(unparsed, vec![Unparsed { field: "F".into(), what: "role mystery".into() }]);
+        assert_eq!(
+            unparsed,
+            vec![Unparsed {
+                field: "F".into(),
+                what: "role mystery".into()
+            }]
+        );
     }
 }

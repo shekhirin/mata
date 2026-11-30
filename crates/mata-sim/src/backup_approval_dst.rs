@@ -12,7 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::{DeterministicRng, Rng};
-use mata_sync::backup::{Ledger, Phase, Plan, Resolution, ResolveError, ShrinkLimit, Summary, Verdict, guard};
+use mata_sync::backup::{
+    Ledger, Phase, Plan, Resolution, ResolveError, ShrinkLimit, Summary, Verdict, guard,
+};
 
 const DEVICES: usize = 3;
 const STEPS: usize = 200;
@@ -29,7 +31,12 @@ enum Resolve {
     KeepsBlocked,
 }
 
-fn resolve(ledger: &mut Ledger, id: &str, resolution: Resolution, how: Resolve) -> Result<(), ResolveError> {
+fn resolve(
+    ledger: &mut Ledger,
+    id: &str,
+    resolution: Resolution,
+    how: Resolve,
+) -> Result<(), ResolveError> {
     match how {
         Resolve::Faithful | Resolve::KeepsBlocked => ledger.resolve(id, resolution),
         Resolve::IgnoresId => match &ledger.phase {
@@ -48,7 +55,9 @@ fn resolve(ledger: &mut Ledger, id: &str, resolution: Resolution, how: Resolve) 
                 Some(snapshot) => {
                     ledger.phase = match resolution {
                         Resolution::Upload => Phase::Approved { snapshot },
-                        Resolution::Keep => Phase::Idle { declined: Some(snapshot.id()) },
+                        Resolution::Keep => Phase::Idle {
+                            declined: Some(snapshot.id()),
+                        },
                     };
                     Ok(())
                 }
@@ -95,7 +104,13 @@ fn simulate(seed: u64, how: Resolve) -> Result<(), String> {
     let limit = ShrinkLimit::from_per_mille(SHRINK_PER_MILLE).map_err(|e| e.to_string())?;
     let mut ledger = Ledger::default();
     let mut tag = 0u64;
-    let mut collection = Summary { notes: 0, cards: 0, reviews: 0, deck_cards: BTreeMap::new(), digest: [0; 32] };
+    let mut collection = Summary {
+        notes: 0,
+        cards: 0,
+        reviews: 0,
+        deck_cards: BTreeMap::new(),
+        digest: [0; 32],
+    };
     let mut views: [Option<String>; DEVICES] = Default::default();
     let mut decided: BTreeMap<String, Resolution> = BTreeMap::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -127,7 +142,9 @@ fn simulate(seed: u64, how: Resolve) -> Result<(), String> {
                     Plan::Block(snapshot) => ledger.block(snapshot),
                     Plan::Upload => {
                         if !cleared {
-                            return Err(format!("{label}: planned an upload the guard did not clear"));
+                            return Err(format!(
+                                "{label}: planned an upload the guard did not clear"
+                            ));
                         }
                         if how == Resolve::KeepsBlocked {
                             ledger.phase = before;
@@ -139,7 +156,9 @@ fn simulate(seed: u64, how: Resolve) -> Result<(), String> {
             // Uploads take several steps, so decisions land while they run.
             0..=1 => {}
             2..=3 => {
-                let Some(uploading) = inflight.take() else { continue };
+                let Some(uploading) = inflight.take() else {
+                    continue;
+                };
                 if rng.next_range_u64(4) == 0 {
                     ledger.failed("lost".into(), now);
                     continue;
@@ -147,14 +166,21 @@ fn simulate(seed: u64, how: Resolve) -> Result<(), String> {
                 let id = uploading.id();
                 let waiting = ledger.approved().map(|s| s.id());
                 if let Some(waiting) = waiting.filter(|w| *w != id) {
-                    return Err(format!("{label}: uploaded {id} while approved {waiting} still waited"));
+                    return Err(format!(
+                        "{label}: uploaded {id} while approved {waiting} still waited"
+                    ));
                 }
                 if decided.get(&id) == Some(&Resolution::Keep) {
                     return Err(format!("{label}: uploaded {id}, which someone kept out"));
                 }
-                let held = ledger.baseline.as_ref().map(|b| order.get(&b.id()).copied().unwrap_or(0));
+                let held = ledger
+                    .baseline
+                    .as_ref()
+                    .map(|b| order.get(&b.id()).copied().unwrap_or(0));
                 if held.is_some_and(|held| order.get(&id).copied().unwrap_or(0) < held) {
-                    return Err(format!("{label}: the backup went back to older content {id}"));
+                    return Err(format!(
+                        "{label}: the backup went back to older content {id}"
+                    ));
                 }
                 ledger.uploaded(&uploading, now);
             }
@@ -168,8 +194,14 @@ fn simulate(seed: u64, how: Resolve) -> Result<(), String> {
             }
             7..=10 => {
                 let device = rng.next_range_u64(DEVICES as u64) as usize;
-                let Some(id) = views[device].take() else { continue };
-                let resolution = if rng.next_range_u64(2) == 0 { Resolution::Upload } else { Resolution::Keep };
+                let Some(id) = views[device].take() else {
+                    continue;
+                };
+                let resolution = if rng.next_range_u64(2) == 0 {
+                    Resolution::Upload
+                } else {
+                    Resolution::Keep
+                };
                 let before = ledger.clone();
                 match resolve(&mut ledger, &id, resolution, how) {
                     Ok(()) => {
@@ -183,7 +215,9 @@ fn simulate(seed: u64, how: Resolve) -> Result<(), String> {
                             Phase::Blocked { .. } => None,
                         };
                         if waiting.as_deref() != Some(id.as_str()) {
-                            return Err(format!("{label}: deciding on {id} decided on {waiting:?}"));
+                            return Err(format!(
+                                "{label}: deciding on {id} decided on {waiting:?}"
+                            ));
                         }
                     }
                     Err(ResolveError::Superseded(_)) => {
@@ -205,7 +239,9 @@ fn simulate(seed: u64, how: Resolve) -> Result<(), String> {
         if let Some(baseline) = &ledger.baseline {
             let id = baseline.id();
             if decided.get(&id) == Some(&Resolution::Keep) {
-                return Err(format!("{label}: the backup holds {id}, which someone kept out"));
+                return Err(format!(
+                    "{label}: the backup holds {id}, which someone kept out"
+                ));
             }
         }
         for id in decided.keys() {
@@ -234,7 +270,10 @@ pub fn canary_backup_stale_approval_detected() -> Result<(), String> {
 
 /// Leaving an outgrown blocked snapshot open to approval must be caught.
 pub fn canary_backup_outgrown_block_detected() -> Result<(), String> {
-    caught(Resolve::KeepsBlocked, "canary_backup_outgrown_block_detected")
+    caught(
+        Resolve::KeepsBlocked,
+        "canary_backup_outgrown_block_detected",
+    )
 }
 
 /// Taking a second decision on an already decided snapshot must be caught.

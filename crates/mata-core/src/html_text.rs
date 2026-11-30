@@ -101,7 +101,10 @@ mod tests {
 
     #[test]
     fn preserves_media_filenames_with_padding() {
-        assert_eq!(strip_html_preserving_media_filenames("<img src=foo.jpg>"), " foo.jpg ");
+        assert_eq!(
+            strip_html_preserving_media_filenames("<img src=foo.jpg>"),
+            " foo.jpg "
+        );
         assert_eq!(
             strip_html_preserving_media_filenames("<img src='foo.jpg'><html>"),
             " foo.jpg "
@@ -123,7 +126,10 @@ mod tests {
             " a&b.mp3 "
         );
         // Not a media element: removed like any other tag.
-        assert_eq!(strip_html_preserving_media_filenames(r#"<a href="x.png">l</a>"#), "l");
+        assert_eq!(
+            strip_html_preserving_media_filenames(r#"<a href="x.png">l</a>"#),
+            "l"
+        );
     }
 
     #[test]
@@ -142,18 +148,30 @@ mod tests {
     fn decodes_entities_like_upstream() {
         assert_eq!(strip_html_preserving_media_filenames("a&amp;b"), "a&b");
         assert_eq!(strip_html_preserving_media_filenames("a&nbsp;b"), "a b");
-        assert_eq!(strip_html_preserving_media_filenames("&eacute;&#x41;&#66;"), "éAB");
+        assert_eq!(
+            strip_html_preserving_media_filenames("&eacute;&#x41;&#66;"),
+            "éAB"
+        );
         assert_eq!(strip_html_preserving_media_filenames("&lt;b&gt;"), "<b>");
         // A raw no-break space without any entity is not touched.
-        assert_eq!(strip_html_preserving_media_filenames("a\u{a0}b"), "a\u{a0}b");
+        assert_eq!(
+            strip_html_preserving_media_filenames("a\u{a0}b"),
+            "a\u{a0}b"
+        );
         // One malformed entity leaves the whole text undecoded.
-        assert_eq!(strip_html_preserving_media_filenames("&amp; &bogus;"), "&amp; &bogus;");
+        assert_eq!(
+            strip_html_preserving_media_filenames("&amp; &bogus;"),
+            "&amp; &bogus;"
+        );
         assert_eq!(strip_html_preserving_media_filenames("R&D"), "R&D");
     }
 
     #[test]
     fn does_not_trim_or_collapse_whitespace() {
-        assert_eq!(strip_html_preserving_media_filenames("  a <br> b  "), "  a  b  ");
+        assert_eq!(
+            strip_html_preserving_media_filenames("  a <br> b  "),
+            "  a  b  "
+        );
         assert_eq!(strip_html_preserving_media_filenames("a\nb"), "a\nb");
     }
 }

@@ -23,9 +23,15 @@ pub trait AudioHttpFetch: Send + Sync {
 pub enum AudioSourceConfig {
     JapanesePod101,
     /// Answers with audio; `{term}` and `{reading}` are filled in.
-    Url { name: String, template: String },
+    Url {
+        name: String,
+        template: String,
+    },
     /// Answers with Yomitan's `audioSourceList` JSON (Local Audio Server, Mata server).
-    Json { name: String, template: String },
+    Json {
+        name: String,
+        template: String,
+    },
 }
 
 /// A field that can take the word's pronunciation; `term` is None while the note has no
@@ -74,7 +80,11 @@ pub async fn find_word_audio(
 impl MataCollection {
     /// Where word audio goes in a note of `notetype_id` with these (possibly unsaved)
     /// field values; empty when the notetype has no audio field.
-    pub async fn word_audio_targets(&self, notetype_id: i64, fields: Vec<String>) -> FfiResult<Vec<WordAudioTarget>> {
+    pub async fn word_audio_targets(
+        &self,
+        notetype_id: i64,
+        fields: Vec<String>,
+    ) -> FfiResult<Vec<WordAudioTarget>> {
         self.worker
             .call(move |state| {
                 let targets = state.col.word_audio_targets(notetype_id, &fields)?;
@@ -82,8 +92,9 @@ impl MataCollection {
                     .into_iter()
                     .map(|t| {
                         Ok(WordAudioTarget {
-                            field_ord: u32::try_from(t.field)
-                                .map_err(|_| MataFfiError::invalid(format!("field ord {}", t.field)))?,
+                            field_ord: u32::try_from(t.field).map_err(|_| {
+                                MataFfiError::invalid(format!("field ord {}", t.field))
+                            })?,
                             reading: t.query.as_ref().and_then(|q| q.reading.clone()),
                             term: t.query.map(|q| q.term),
                         })
@@ -104,7 +115,11 @@ impl AudioFetch for Fetch {
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case("content-type"))
             .map(|h| h.value.clone());
-        Ok(AudioResponse { status: response.status, content_type, body: response.body })
+        Ok(AudioResponse {
+            status: response.status,
+            content_type,
+            body: response.body,
+        })
     }
 }
 
@@ -122,12 +137,21 @@ fn result(found: audio::SourceAudio) -> AudioSourceResult {
         Ok(clips) => AudioSourceResult {
             candidates: clips
                 .into_iter()
-                .map(|c| AudioCandidate { source: source.clone(), label: c.label, filename: c.filename, data: c.data })
+                .map(|c| AudioCandidate {
+                    source: source.clone(),
+                    label: c.label,
+                    filename: c.filename,
+                    data: c.data,
+                })
                 .collect(),
             source,
             error: None,
         },
-        Err(error) => AudioSourceResult { source, candidates: Vec::new(), error: Some(error) },
+        Err(error) => AudioSourceResult {
+            source,
+            candidates: Vec::new(),
+            error: Some(error),
+        },
     }
 }
 
@@ -141,11 +165,16 @@ mod tests {
     impl AudioHttpFetch for Canned {
         fn get(&self, url: String) -> Result<HttpResponse, MataFfiError> {
             if url.contains("offline") {
-                return Err(MataFfiError::Network { message: "offline".into() });
+                return Err(MataFfiError::Network {
+                    message: "offline".into(),
+                });
             }
             Ok(HttpResponse {
                 status: 200,
-                headers: vec![HttpHeader { name: "Content-Type".into(), value: "audio/mpeg".into() }],
+                headers: vec![HttpHeader {
+                    name: "Content-Type".into(),
+                    value: "audio/mpeg".into(),
+                }],
                 body: b"ID3 clip".to_vec(),
             })
         }
@@ -155,15 +184,27 @@ mod tests {
     async fn lookup_runs_every_source_off_the_caller() -> FfiResult<()> {
         let sources = vec![
             AudioSourceConfig::JapanesePod101,
-            AudioSourceConfig::Url { name: "Down".into(), template: "https://offline.example/{term}".into() },
+            AudioSourceConfig::Url {
+                name: "Down".into(),
+                template: "https://offline.example/{term}".into(),
+            },
         ];
-        let found = find_word_audio(sources, "犬".into(), Some("いぬ".into()), Arc::new(Canned)).await?;
+        let found =
+            find_word_audio(sources, "犬".into(), Some("いぬ".into()), Arc::new(Canned)).await?;
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].candidates.len(), 1);
         assert!(found[0].candidates[0].filename.ends_with(".mp3"));
         assert_eq!(found[0].candidates[0].source, "JapanesePod101");
-        assert_eq!((found[1].source.as_str(), found[1].candidates.len()), ("Down", 0));
-        assert!(found[1].error.as_deref().is_some_and(|e| e.contains("offline")));
+        assert_eq!(
+            (found[1].source.as_str(), found[1].candidates.len()),
+            ("Down", 0)
+        );
+        assert!(
+            found[1]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("offline"))
+        );
         Ok(())
     }
 }

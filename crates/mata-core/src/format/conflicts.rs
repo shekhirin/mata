@@ -70,7 +70,14 @@ fn side_name(side: Side) -> &'static str {
 }
 
 fn conflict_from_row(row: &Row<'_>) -> rusqlite::Result<(i64, i64, String, String, String, i64)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
 }
 
 /// Every recorded conflict, newest first.
@@ -103,7 +110,11 @@ pub fn list(conn: &Connection) -> MataResult<Vec<SyncConflict>> {
 }
 
 pub fn dismiss(conn: &Connection, conflict_id: i64) -> MataResult<()> {
-    if conn.execute("DELETE FROM mata.sync_conflicts WHERE id = ?1", [conflict_id])? == 0 {
+    if conn.execute(
+        "DELETE FROM mata.sync_conflicts WHERE id = ?1",
+        [conflict_id],
+    )? == 0
+    {
         return Err(MataError::NotFound(format!("sync conflict {conflict_id}")));
     }
     Ok(())
@@ -133,10 +144,18 @@ fn record(
     Ok(())
 }
 
-pub(crate) fn note_content_from_raw(mid: i64, flds: &str, tags: &str, mod_secs: i64) -> NoteContent {
+pub(crate) fn note_content_from_raw(
+    mid: i64,
+    flds: &str,
+    tags: &str,
+    mod_secs: i64,
+) -> NoteContent {
     NoteContent {
         notetype_id: mid,
-        fields: flds.split(ANKI_FIELD_SEPARATOR).map(str::to_string).collect(),
+        fields: flds
+            .split(ANKI_FIELD_SEPARATOR)
+            .map(str::to_string)
+            .collect(),
         tags: parse_anki_tags(tags),
         mod_secs,
     }

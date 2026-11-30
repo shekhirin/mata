@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use mata_core::schema_proto::{NotetypeConfig, decode_notetype_config};
 use mata_core::{
-    Clock, Collection, DeterministicRng, FsMediaStore, MataError, MediaStore, NewNote, RenderContext,
-    SpecialFields, card_field_map, extract_changes_since_usn, import_apkg_bytes, render_template,
+    Clock, Collection, DeterministicRng, FsMediaStore, MataError, MediaStore, NewNote,
+    RenderContext, SpecialFields, card_field_map, extract_changes_since_usn, import_apkg_bytes,
+    render_template,
 };
 
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
@@ -19,8 +20,8 @@ use crate::sync::{
     SyncSettings,
 };
 use crate::types::{
-    CardFlag, CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput, NoteInfo,
-    NotetypeInfo, RemoveDecksSummary, RenderedCard, VocabRefreshInfo,
+    CardFlag, CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput,
+    NoteInfo, NotetypeInfo, RemoveDecksSummary, RenderedCard, VocabRefreshInfo,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
 
@@ -254,7 +255,9 @@ impl MataCollection {
     pub async fn rename_deck(&self, deck_id: i64, name: String) -> FfiResult<()> {
         self.worker
             .call(move |state| {
-                state.col.rename_deck(deck_id, &name, state.clock.as_ref())?;
+                state
+                    .col
+                    .rename_deck(deck_id, &name, state.clock.as_ref())?;
                 Ok(())
             })
             .await
@@ -262,12 +265,17 @@ impl MataCollection {
 
     /// Moves the decks (with their subdecks) under `new_parent`, or to the top level for
     /// `None`; returns how many moved. Moves into a deck's own subtree are skipped.
-    pub async fn reparent_decks(&self, deck_ids: Vec<i64>, new_parent: Option<i64>) -> FfiResult<u64> {
+    pub async fn reparent_decks(
+        &self,
+        deck_ids: Vec<i64>,
+        new_parent: Option<i64>,
+    ) -> FfiResult<u64> {
         self.worker
             .call(move |state| {
-                let moved = state
-                    .col
-                    .reparent_decks(&deck_ids, new_parent, state.clock.as_ref())?;
+                let moved =
+                    state
+                        .col
+                        .reparent_decks(&deck_ids, new_parent, state.clock.as_ref())?;
                 Ok(moved as u64)
             })
             .await
@@ -308,9 +316,11 @@ impl MataCollection {
     pub async fn refresh_vocab_models(&self, max_parsed: u32) -> FfiResult<VocabRefreshInfo> {
         self.worker
             .call(move |state| {
-                let max = usize::try_from(max_parsed).map_err(|_| MataFfiError::invalid("batch size"))?;
+                let max =
+                    usize::try_from(max_parsed).map_err(|_| MataFfiError::invalid("batch size"))?;
                 let report = state.col.refresh_vocab_models(max)?;
-                let count = |n: usize| u32::try_from(n).map_err(|_| MataFfiError::invalid("refresh count"));
+                let count =
+                    |n: usize| u32::try_from(n).map_err(|_| MataFfiError::invalid("refresh count"));
                 Ok(VocabRefreshInfo {
                     parsed: count(report.parsed)?,
                     pruned: count(report.pruned)?,
@@ -491,7 +501,8 @@ impl MataCollection {
             .call(move |state| {
                 Ok(state
                     .col
-                    .set_card_flag(&card_ids, flag.into(), state.clock.as_ref())? as u64)
+                    .set_card_flag(&card_ids, flag.into(), state.clock.as_ref())?
+                    as u64)
             })
             .await
     }
@@ -589,7 +600,11 @@ impl MataCollection {
     /// of each day's local start date). Days a device recorded since tracking began use
     /// the fewest it saw, and `None` when no Mata device studied; earlier days, or every
     /// day when the sync server keeps none, are rebuilt from the review log.
-    pub async fn cards_left(&self, day_starts: Vec<i64>, civil_days: Vec<i32>) -> FfiResult<Vec<Option<u32>>> {
+    pub async fn cards_left(
+        &self,
+        day_starts: Vec<i64>,
+        civil_days: Vec<i32>,
+    ) -> FfiResult<Vec<Option<u32>>> {
         if civil_days.len() + 1 != day_starts.len() {
             return Err(MataFfiError::invalid(format!(
                 "{} day starts bound {} days, but {} civil days name them",
@@ -612,7 +627,11 @@ impl MataCollection {
     /// As `review_counts`, for one deck and its subdecks: answers on cards that live there
     /// now (a filtered deck's cards count in their home deck). Deleted cards' answers are
     /// gone from every deck.
-    pub async fn deck_review_counts(&self, deck_id: i64, day_starts: Vec<i64>) -> FfiResult<Vec<u32>> {
+    pub async fn deck_review_counts(
+        &self,
+        deck_id: i64,
+        day_starts: Vec<i64>,
+    ) -> FfiResult<Vec<u32>> {
         validate_day_starts(&day_starts)?;
         self.worker
             .call(move |state| {
@@ -629,7 +648,11 @@ impl MataCollection {
         self.worker
             .call(move |state| {
                 let cards = deck_cards(&state.col, deck_id, true)?;
-                Ok(mata_core::replay_cards_left(&day_starts, logged_reviews(&state.col)?, &cards)?)
+                Ok(mata_core::replay_cards_left(
+                    &day_starts,
+                    logged_reviews(&state.col)?,
+                    &cards,
+                )?)
             })
             .await
     }
@@ -649,7 +672,9 @@ impl MataCollection {
     pub async fn store_media(&self, filename: String, data: Vec<u8>) -> FfiResult<()> {
         self.worker
             .call(move |state| {
-                let State { col, media, clock, .. } = state;
+                let State {
+                    col, media, clock, ..
+                } = state;
                 col.store_media(media, &filename, &data, clock.as_ref())
                     .map_err(mata_core::MataError::from)?;
                 Ok(())
@@ -736,8 +761,12 @@ impl MataCollection {
         cancellation: Option<Arc<SyncCancellation>>,
     ) -> FfiResult<SyncReport> {
         let phase = {
-            let (settings, transport, listener, cancellation) =
-                (settings.clone(), transport.clone(), listener.clone(), cancellation.clone());
+            let (settings, transport, listener, cancellation) = (
+                settings.clone(),
+                transport.clone(),
+                listener.clone(),
+                cancellation.clone(),
+            );
             self.worker
                 .call(move |state| {
                     sync::sync(
@@ -765,8 +794,12 @@ impl MataCollection {
         cancellation: Option<Arc<SyncCancellation>>,
     ) -> FfiResult<SyncReport> {
         let phase = {
-            let (settings, transport, listener, cancellation) =
-                (settings.clone(), transport.clone(), listener.clone(), cancellation.clone());
+            let (settings, transport, listener, cancellation) = (
+                settings.clone(),
+                transport.clone(),
+                listener.clone(),
+                cancellation.clone(),
+            );
             self.worker
                 .call(move |state| {
                     sync::full_sync(
@@ -816,7 +849,11 @@ impl MataCollection {
         .await?;
         // Persist progress even on failure: the client only advances past completed
         // batches, and the folder holds whatever those batches wrote.
-        let sync::MediaPlan { state: media_state, index, .. } = plan;
+        let sync::MediaPlan {
+            state: media_state,
+            index,
+            ..
+        } = plan;
         self.worker
             .call(move |state| {
                 sync::record_media_index(state, &index)?;
@@ -866,12 +903,21 @@ fn daily_review_counts(col: &Collection, day_starts: &[i64]) -> FfiResult<Vec<u3
         .collect()
 }
 
-fn daily_cards_left(col: &Collection, day_starts: &[i64], civil_days: &[i32]) -> FfiResult<Vec<Option<u32>>> {
+fn daily_cards_left(
+    col: &Collection,
+    day_starts: &[i64],
+    civil_days: &[i32],
+) -> FfiResult<Vec<Option<u32>>> {
     let conn = col.anki_connection();
     let eligible = {
-        let mut stmt = conn.prepare("SELECT id FROM cards WHERE queue != -1").map_err(MataError::from)?;
-        let ids = stmt.query_map([], |row| row.get::<_, i64>(0)).map_err(MataError::from)?;
-        ids.collect::<Result<BTreeSet<i64>, _>>().map_err(MataError::from)?
+        let mut stmt = conn
+            .prepare("SELECT id FROM cards WHERE queue != -1")
+            .map_err(MataError::from)?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(MataError::from)?;
+        ids.collect::<Result<BTreeSet<i64>, _>>()
+            .map_err(MataError::from)?
     };
     let replayed = mata_core::replay_cards_left(day_starts, logged_reviews(col)?, &eligible)?;
     let tracked = col.sidecar().study_days()?;
@@ -891,7 +937,9 @@ fn daily_cards_left(col: &Collection, day_starts: &[i64], civil_days: &[i32]) ->
 
 fn validate_day_starts(day_starts: &[i64]) -> FfiResult<()> {
     if day_starts.len() < 2 {
-        return Err(MataFfiError::invalid("daily statistics need the start and end of at least one day"));
+        return Err(MataFfiError::invalid(
+            "daily statistics need the start and end of at least one day",
+        ));
     }
     if let Some(pair) = day_starts.windows(2).find(|pair| pair[0] >= pair[1]) {
         return Err(MataFfiError::invalid(format!(
@@ -917,7 +965,9 @@ fn logged_reviews(col: &Collection) -> FfiResult<Vec<mata_core::LoggedReview>> {
             })
         })
         .map_err(MataError::from)?;
-    Ok(rows.collect::<Result<Vec<_>, _>>().map_err(MataError::from)?)
+    Ok(rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(MataError::from)?)
 }
 
 /// The cards whose home deck is `deck_id` or one of its subdecks; a card in a filtered
@@ -940,7 +990,13 @@ fn deck_cards(col: &Collection, deck_id: i64, unsuspended_only: bool) -> FfiResu
         .prepare("SELECT id, CASE WHEN odid != 0 THEN odid ELSE did END, queue FROM cards")
         .map_err(MataError::from)?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
         .map_err(MataError::from)?;
     let mut cards = BTreeSet::new();
     for row in rows {
@@ -952,18 +1008,27 @@ fn deck_cards(col: &Collection, deck_id: i64, unsuspended_only: bool) -> FfiResu
     Ok(cards)
 }
 
-fn deck_daily_review_counts(col: &Collection, cards: &BTreeSet<i64>, day_starts: &[i64]) -> FfiResult<Vec<u32>> {
+fn deck_daily_review_counts(
+    col: &Collection,
+    cards: &BTreeSet<i64>,
+    day_starts: &[i64],
+) -> FfiResult<Vec<u32>> {
     let to_id = |secs: i64| {
         secs.checked_mul(1000)
             .ok_or_else(|| MataFfiError::invalid(format!("day start {secs} is out of range")))
     };
-    let (first, last) = (to_id(day_starts[0])?, to_id(day_starts[day_starts.len() - 1])?);
+    let (first, last) = (
+        to_id(day_starts[0])?,
+        to_id(day_starts[day_starts.len() - 1])?,
+    );
     let mut stmt = col
         .anki_connection()
         .prepare("SELECT id, cid FROM revlog WHERE id >= ?1 AND id < ?2 AND ease > 0")
         .map_err(MataError::from)?;
     let rows = stmt
-        .query_map([first, last], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .query_map([first, last], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
         .map_err(MataError::from)?;
     let mut counts = vec![0u32; day_starts.len() - 1];
     for row in rows {
@@ -1038,7 +1103,11 @@ pub(crate) fn render_card(state: &mut State, card_id: i64) -> FfiResult<Rendered
         None
     };
 
-    let deck_id = if card.odid != 0 { card.odid } else { card.deck_id };
+    let deck_id = if card.odid != 0 {
+        card.odid
+    } else {
+        card.deck_id
+    };
     let deck_name = state.col.get_deck(deck_id)?.map(|deck| deck.name);
     let fields = card_field_map(
         &notetype.fields,
@@ -1078,7 +1147,9 @@ pub(crate) fn render_card(state: &mut State, card_id: i64) -> FfiResult<Rendered
     // nothing to show without the HTML.
     let (question, answer, template_error) = match rendered {
         Ok((question, answer)) => (question, answer, None),
-        Err(error) if vocab_json.is_some() => (String::new(), String::new(), Some(error.to_string())),
+        Err(error) if vocab_json.is_some() => {
+            (String::new(), String::new(), Some(error.to_string()))
+        }
         Err(error) => return Err(error.into()),
     };
 

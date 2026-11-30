@@ -93,8 +93,10 @@ impl ModuleState {
         let mut out = Vec::with_capacity(layers);
         for _ in 0..layers {
             let has_channel = take_flag(&mut rest).ok_or_else(|| invalid("bad layer flag"))?;
-            let x_shift = take(&mut rest, D_MODEL).ok_or_else(|| invalid("truncated or non-finite"))?;
-            let matrix = take(&mut rest, MATRIX_LEN).ok_or_else(|| invalid("truncated or non-finite"))?;
+            let x_shift =
+                take(&mut rest, D_MODEL).ok_or_else(|| invalid("truncated or non-finite"))?;
+            let matrix =
+                take(&mut rest, MATRIX_LEN).ok_or_else(|| invalid("truncated or non-finite"))?;
             let channel_shift = if has_channel {
                 Some(take(&mut rest, D_MODEL).ok_or_else(|| invalid("truncated or non-finite"))?)
             } else {
@@ -141,7 +143,13 @@ impl LoraSimple {
     fn load(weights: &WeightMap, prefix: &str, rank: usize) -> MataResult<Self> {
         Ok(Self {
             a: linear(weights, &format!("{prefix}.A"), D_MODEL, rank, false)?,
-            b: linear(weights, &format!("{prefix}.B_and_lamb"), rank, D_MODEL, true)?,
+            b: linear(
+                weights,
+                &format!("{prefix}.B_and_lamb"),
+                rank,
+                D_MODEL,
+                true,
+            )?,
         })
     }
 
@@ -174,9 +182,16 @@ fn linear(
     output: usize,
     bias: bool,
 ) -> MataResult<Linear> {
-    let weight = &weights.tensor(&format!("{name}.weight"), &[output, input])?.values;
+    let weight = &weights
+        .tensor(&format!("{name}.weight"), &[output, input])?
+        .values;
     let bias = if bias {
-        Some(weights.tensor(&format!("{name}.bias"), &[output])?.values.clone())
+        Some(
+            weights
+                .tensor(&format!("{name}.bias"), &[output])?
+                .values
+                .clone(),
+        )
     } else {
         None
     };
@@ -187,8 +202,14 @@ fn norm(weights: &WeightMap, name: &str, dim: usize, groups: usize, eps: f32) ->
     Ok(Norm {
         groups,
         eps,
-        weight: weights.tensor(&format!("{name}.weight"), &[dim])?.values.clone(),
-        bias: weights.tensor(&format!("{name}.bias"), &[dim])?.values.clone(),
+        weight: weights
+            .tensor(&format!("{name}.weight"), &[dim])?
+            .values
+            .clone(),
+        bias: weights
+            .tensor(&format!("{name}.bias"), &[dim])?
+            .values
+            .clone(),
     })
 }
 
@@ -234,8 +255,20 @@ impl TimeMixer {
             w_k: linear(weights, &format!("{p}.W_k"), D_MODEL, D_MODEL, false)?,
             w_v: linear(weights, &format!("{p}.W_v"), D_MODEL, D_MODEL, false)?,
             w_o: linear(weights, &format!("{p}.W_o"), D_MODEL, D_MODEL, false)?,
-            k_scale: linear(weights, &format!("{p}.k_scale_linear"), D_MODEL, HEADS, true)?,
-            v_scale: linear(weights, &format!("{p}.v_scale_linear"), D_MODEL, HEADS, true)?,
+            k_scale: linear(
+                weights,
+                &format!("{p}.k_scale_linear"),
+                D_MODEL,
+                HEADS,
+                true,
+            )?,
+            v_scale: linear(
+                weights,
+                &format!("{p}.v_scale_linear"),
+                D_MODEL,
+                HEADS,
+                true,
+            )?,
             // Layer 0 produces `v0` directly; its value LoRA was stripped from the export.
             v_lora: if layer == 0 {
                 LoraSimple::zero(VALUE_LORA_RANK)
@@ -246,7 +279,13 @@ impl TimeMixer {
             d_lora: LoraSimple::load(weights, &format!("{p}.d_lora_mlp"), LORA_RANK)?,
             g_a: linear(weights, &format!("{p}.lora_A_g"), D_MODEL, LORA_RANK, false)?,
             g_b: linear(weights, &format!("{p}.lora_B_g"), LORA_RANK, D_MODEL, false)?,
-            out_norm: norm(weights, &format!("{p}.out_group_norm"), D_MODEL, HEADS, 64e-5)?,
+            out_norm: norm(
+                weights,
+                &format!("{p}.out_group_norm"),
+                D_MODEL,
+                HEADS,
+                64e-5,
+            )?,
         })
     }
 
@@ -386,7 +425,10 @@ fn single_timestep(parts: &TimeMixParts, state: &[f32]) -> (Vec<f32>, Vec<f32>) 
         }
         for row in 0..HEAD_SIZE {
             let start = mb + row * HEAD_SIZE;
-            out[hb + row] = dot(&next[start..start + HEAD_SIZE], &parts.r[hb..hb + HEAD_SIZE]);
+            out[hb + row] = dot(
+                &next[start..start + HEAD_SIZE],
+                &parts.r[hb..hb + HEAD_SIZE],
+            );
         }
     }
     (out, next)
@@ -460,14 +502,22 @@ impl SrsModel {
                 layers.push(Layer {
                     time: TimeMixer::load(w, module, layer)?,
                     channel: if stream.has_channel_mixer(layer) {
-                        Some(ChannelMixer::load(w, module, layer, stream.channel_mixer_dim)?)
+                        Some(ChannelMixer::load(
+                            w,
+                            module,
+                            layer,
+                            stream.channel_mixer_dim,
+                        )?)
                     } else {
                         None
                     },
                 });
             }
             // A layer the spec does not declare must not hide in the weights either.
-            if w.has_prefix(&format!("rwkv_modules.{module}.blocks.{}.", stream.n_layers)) {
+            if w.has_prefix(&format!(
+                "rwkv_modules.{module}.blocks.{}.",
+                stream.n_layers
+            )) {
                 return Err(MataError::InvalidInput(format!(
                     "RWKV weights: stream {} has more layers than architecture.json",
                     stream.name
@@ -543,9 +593,7 @@ impl SrsModel {
             let previous = states[module].map(|s| &s.layers[layer_id]);
             let layer = &self.modules[module][layer_id];
             let (out, value, time_state) =
-                layer
-                    .time
-                    .run(&x, &v0[module], previous.map(|p| &p.time));
+                layer.time.run(&x, &v0[module], previous.map(|p| &p.time));
             let (out, channel_shift) = match &layer.channel {
                 Some(mixer) => {
                     let (out, shift) =
@@ -716,7 +764,10 @@ struct FlatBuilder {
 impl FlatBuilder {
     fn push(&mut self, v: &[f32]) -> u32 {
         let offset = u32::try_from(self.values.len()).unwrap_or(FlatModel::ABSENT);
-        assert!(offset != FlatModel::ABSENT, "flat model exceeds u32 offsets");
+        assert!(
+            offset != FlatModel::ABSENT,
+            "flat model exceeds u32 offsets"
+        );
         self.values.extend_from_slice(v);
         offset
     }

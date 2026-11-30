@@ -37,7 +37,10 @@ impl VocabNotetype {
         if name.contains("kaishi") && roles.has("word") && roles.has("wordmeaning") {
             return Some(Self::Kaishi);
         }
-        if name.contains("lapis") && roles.has("expression") && (roles.has("glossary") || roles.has("maindefinition")) {
+        if name.contains("lapis")
+            && roles.has("expression")
+            && (roles.has("glossary") || roles.has("maindefinition"))
+        {
             return Some(Self::Lapis);
         }
         None
@@ -62,7 +65,11 @@ pub fn parse_note(kind: VocabNotetype, field_names: &[String], values: &[String]
 
 /// The word-audio field of a note of a recognised notetype, with the word it should say
 /// (`None` until the note has one). None when the notetype has no such field.
-pub fn word_audio_field(kind: VocabNotetype, field_names: &[String], values: &[String]) -> Option<WordAudioField> {
+pub fn word_audio_field(
+    kind: VocabNotetype,
+    field_names: &[String],
+    values: &[String],
+) -> Option<WordAudioField> {
     let roles: &[&str] = match kind {
         VocabNotetype::Kaishi => &["wordaudio"],
         VocabNotetype::Lapis => &["expressionaudio", "wordaudio"],
@@ -70,10 +77,16 @@ pub fn word_audio_field(kind: VocabNotetype, field_names: &[String], values: &[S
     let index = Roles::new(field_names).index(roles)?;
     let word = parse_note(kind, field_names, values).word;
     let spoken = (!word.text.is_empty()).then(|| {
-        let reading = word.reading.or_else(|| Some(ruby::reading(&word.furigana))).filter(|r| !r.is_empty() && *r != word.text);
+        let reading = word
+            .reading
+            .or_else(|| Some(ruby::reading(&word.furigana)))
+            .filter(|r| !r.is_empty() && *r != word.text);
         (word.text, reading)
     });
-    Some(WordAudioField { field: index, word: spoken })
+    Some(WordAudioField {
+        field: index,
+        word: spoken,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +99,10 @@ pub struct WordAudioField {
 /// Field names normalised the way published notetype versions differ ("Word Reading" vs
 /// "WordReading").
 fn normalise(name: &str) -> String {
-    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 struct Roles(BTreeMap<String, usize>);
@@ -117,14 +133,21 @@ struct Fields<'a> {
 
 impl<'a> Fields<'a> {
     fn new(names: &'a [String], values: &'a [String]) -> Self {
-        Self { names, values, roles: Roles::new(names) }
+        Self {
+            names,
+            values,
+            roles: Roles::new(names),
+        }
     }
 
     /// The field filling `role` (first of the alternatives present), with its name.
     fn get(&self, roles: &[&str]) -> Option<(&'a str, &'a str)> {
         roles.iter().find_map(|role| {
             let index = *self.roles.0.get(*role)?;
-            Some((self.names[index].as_str(), self.values.get(index).map_or("", String::as_str)))
+            Some((
+                self.names[index].as_str(),
+                self.values.get(index).map_or("", String::as_str),
+            ))
         })
     }
 
@@ -176,18 +199,33 @@ fn media(html: &str) -> Vec<String> {
         .collect()
 }
 
-fn word(fields: &Fields<'_>, text: &[&str], reading: &[&str], furigana: &[&str], audio: &[&str]) -> Word {
+fn word(
+    fields: &Fields<'_>,
+    text: &[&str],
+    reading: &[&str],
+    furigana: &[&str],
+    audio: &[&str],
+) -> Word {
     Word {
         text: fields.text(text).unwrap_or_default(),
         reading: fields.text(reading),
-        furigana: fields.value(furigana).map(ruby::parse_field).unwrap_or_default(),
+        furigana: fields
+            .value(furigana)
+            .map(ruby::parse_field)
+            .unwrap_or_default(),
         pitch: Vec::new(),
         pitch_notes: None,
         audio: fields.value(audio).map(sounds).unwrap_or_default(),
     }
 }
 
-fn sentence(fields: &Fields<'_>, furigana: &[&str], text: &[&str], translation: &[&str], audio: &[&str]) -> Option<Sentence> {
+fn sentence(
+    fields: &Fields<'_>,
+    furigana: &[&str],
+    text: &[&str],
+    translation: &[&str],
+    audio: &[&str],
+) -> Option<Sentence> {
     let source = fields.value(furigana).or_else(|| fields.value(text))?;
     Some(Sentence {
         text: ruby::parse_field(source),
@@ -200,24 +238,51 @@ fn sentence(fields: &Fields<'_>, furigana: &[&str], text: &[&str], translation: 
 
 fn kaishi(fields: &Fields<'_>) -> VocabNote {
     let mut unparsed = Vec::new();
-    let mut word = word(fields, &["word"], &["wordreading"], &["wordfurigana"], &["wordaudio"]);
-    if let Some((name, html)) = fields.get(&["pitchaccent", "pitch"]).filter(|(_, v)| !is_blank(v)) {
+    let mut word = word(
+        fields,
+        &["word"],
+        &["wordreading"],
+        &["wordfurigana"],
+        &["wordaudio"],
+    );
+    if let Some((name, html)) = fields
+        .get(&["pitchaccent", "pitch"])
+        .filter(|(_, v)| !is_blank(v))
+    {
         match pitch::parse_overline_html(html) {
             Some(accents) => word.pitch = accents,
-            None => unparsed.push(Unparsed { field: name.into(), what: "pitch markup".into() }),
+            None => unparsed.push(Unparsed {
+                field: name.into(),
+                what: "pitch markup".into(),
+            }),
         }
     }
     word.pitch_notes = fields.text(&["pitchaccentnotes"]);
     VocabNote {
         kind: CardKind::Word,
         word,
-        definitions: Definitions { summary: fields.text(&["wordmeaning"]), entries: Vec::new() },
-        sentence: sentence(fields, &["sentencefurigana"], &["sentence"], &["sentencemeaning"], &["sentenceaudio"]),
+        definitions: Definitions {
+            summary: fields.text(&["wordmeaning"]),
+            entries: Vec::new(),
+        },
+        sentence: sentence(
+            fields,
+            &["sentencefurigana"],
+            &["sentence"],
+            &["sentencemeaning"],
+            &["sentenceaudio"],
+        ),
         frequency: fields
             .text(&["frequency"])
             .and_then(|f| f.parse::<u32>().ok())
-            .map(|rank| Frequency { rank: Some(rank), entries: Vec::new() }),
-        pictures: fields.value(&["picture", "image"]).map(media).unwrap_or_default(),
+            .map(|rank| Frequency {
+                rank: Some(rank),
+                entries: Vec::new(),
+            }),
+        pictures: fields
+            .value(&["picture", "image"])
+            .map(media)
+            .unwrap_or_default(),
         source: None,
         notes: fields.text(&["notes"]),
         unparsed,
@@ -231,8 +296,17 @@ const LAPIS_UNKNOWN_RANK: u32 = 9_999_999;
 
 fn lapis(fields: &Fields<'_>) -> VocabNote {
     let mut unparsed = Vec::new();
-    let mut word = word(fields, &["expression"], &["expressionreading"], &["expressionfurigana"], &["expressionaudio", "wordaudio"]);
-    let reading = word.reading.clone().unwrap_or_else(|| ruby::reading(&word.furigana));
+    let mut word = word(
+        fields,
+        &["expression"],
+        &["expressionreading"],
+        &["expressionfurigana"],
+        &["expressionaudio", "wordaudio"],
+    );
+    let reading = word
+        .reading
+        .clone()
+        .unwrap_or_else(|| ruby::reading(&word.furigana));
     word.pitch = fields
         .value(&["pitchposition"])
         .map(|html| pitch::parse_positions(html, &reading))
@@ -265,8 +339,17 @@ fn lapis(fields: &Fields<'_>) -> VocabNote {
     VocabNote {
         kind,
         word,
-        definitions: Definitions { summary: None, entries },
-        sentence: sentence(fields, &["sentencefurigana"], &["sentence"], &[], &["sentenceaudio"]),
+        definitions: Definitions {
+            summary: None,
+            entries,
+        },
+        sentence: sentence(
+            fields,
+            &["sentencefurigana"],
+            &["sentence"],
+            &[],
+            &["sentenceaudio"],
+        ),
         frequency: lapis_frequency(fields),
         pictures: [&["picture"][..], &["definitionpicture"][..]]
             .iter()
@@ -290,7 +373,10 @@ fn lapis_frequency(fields: &Fields<'_>) -> Option<Frequency> {
                 .filter_map(|li| {
                     let text = li.text();
                     let (dictionary, value) = text.split_once(':')?;
-                    Some(FrequencyEntry { dictionary: dictionary.trim().into(), value: value.trim().into() })
+                    Some(FrequencyEntry {
+                        dictionary: dictionary.trim().into(),
+                        value: value.trim().into(),
+                    })
                 })
                 .collect()
         })
@@ -317,7 +403,11 @@ fn source(html: &str) -> Option<Source> {
         });
     let Some(url) = url else {
         let text = root.text();
-        return (!text.is_empty()).then_some(Source { kind: SourceKind::Text, label: text, url: None });
+        return (!text.is_empty()).then_some(Source {
+            kind: SourceKind::Text,
+            label: text,
+            url: None,
+        });
     };
     let host = url
         .split("://")
@@ -327,15 +417,23 @@ fn source(html: &str) -> Option<Source> {
         .to_lowercase();
     let bare = host.trim_start_matches("www.").trim_start_matches("m.");
     let (kind, label) = match bare {
-        "youtube.com" | "youtu.be" | "music.youtube.com" => (SourceKind::Video, "YouTube".to_string()),
+        "youtube.com" | "youtu.be" | "music.youtube.com" => {
+            (SourceKind::Video, "YouTube".to_string())
+        }
         "netflix.com" => (SourceKind::Video, "Netflix".to_string()),
         "x.com" | "twitter.com" => (SourceKind::Post, "X".to_string()),
         "reader.ttsu.app" => (SourceKind::Book, "ッツ Reader".to_string()),
         // Jellyfin serves its web player on 8096 by default.
-        h if h.ends_with(":8096") || url.contains("/web/#/") => (SourceKind::Video, "Jellyfin".to_string()),
+        h if h.ends_with(":8096") || url.contains("/web/#/") => {
+            (SourceKind::Video, "Jellyfin".to_string())
+        }
         h => (SourceKind::Web, h.to_string()),
     };
-    Some(Source { kind, label, url: Some(url) })
+    Some(Source {
+        kind,
+        label,
+        url: Some(url),
+    })
 }
 
 #[cfg(test)]
@@ -349,25 +447,54 @@ mod tests {
     #[test]
     fn recognises_by_name_and_signature() {
         let lapis = names(&["Expression", "MainDefinition"]);
-        assert_eq!(VocabNotetype::recognise("Lapis", &lapis), Some(VocabNotetype::Lapis));
+        assert_eq!(
+            VocabNotetype::recognise("Lapis", &lapis),
+            Some(VocabNotetype::Lapis)
+        );
         assert_eq!(VocabNotetype::recognise("Mining", &lapis), None);
-        assert_eq!(VocabNotetype::recognise("Lapis", &names(&["Front", "Back"])), None);
+        assert_eq!(
+            VocabNotetype::recognise("Lapis", &names(&["Front", "Back"])),
+            None
+        );
         let kaishi = names(&["Word", "Word Meaning"]);
-        assert_eq!(VocabNotetype::recognise("Kaishi 1.5k", &kaishi), Some(VocabNotetype::Kaishi));
+        assert_eq!(
+            VocabNotetype::recognise("Kaishi 1.5k", &kaishi),
+            Some(VocabNotetype::Kaishi)
+        );
     }
 
     #[test]
     fn lapis_fields() {
         let field_names = names(&[
-            "Expression", "ExpressionFurigana", "ExpressionReading", "ExpressionAudio", "MainDefinition",
-            "Sentence", "SentenceFurigana", "SentenceAudio", "Picture", "IsHintCard", "PitchPosition",
-            "Frequency", "FreqSort", "MiscInfo",
+            "Expression",
+            "ExpressionFurigana",
+            "ExpressionReading",
+            "ExpressionAudio",
+            "MainDefinition",
+            "Sentence",
+            "SentenceFurigana",
+            "SentenceAudio",
+            "Picture",
+            "IsHintCard",
+            "PitchPosition",
+            "Frequency",
+            "FreqSort",
+            "MiscInfo",
         ]);
         let values = names(&[
-            "正面", "正面[しょうめん]", "しょうめん", "[sound:a.mp3]",
+            "正面",
+            "正面[しょうめん]",
+            "しょうめん",
+            "[sound:a.mp3]",
             r#"<li data-dictionary="J"><ul data-sc-content="glossary"><li>front</li></ul></li>"#,
-            "こちらが<b>正面</b>", "こちらが<b> 正面[しょうめん]</b>", "[sound:s.mp3]", r#"<img src="p.jpeg">"#,
-            "x", "", "<ul><li>JPDBv2㋕: 2336</li><li>JPDBv2㋕: 121990㋕</li></ul>", "2336",
+            "こちらが<b>正面</b>",
+            "こちらが<b> 正面[しょうめん]</b>",
+            "[sound:s.mp3]",
+            r#"<img src="p.jpeg">"#,
+            "x",
+            "",
+            "<ul><li>JPDBv2㋕: 2336</li><li>JPDBv2㋕: 121990㋕</li></ul>",
+            "2336",
             r#"<a href="https://www.youtube.com/watch?v=1">https://www.youtube.com/watch?v=1</a>"#,
         ]);
         let note = parse_note(VocabNotetype::Lapis, &field_names, &values);
@@ -375,35 +502,88 @@ mod tests {
         assert_eq!(note.kind, CardKind::WordAndSentence);
         assert_eq!(note.word.text, "正面");
         assert_eq!(note.word.audio, vec!["a.mp3"]);
-        assert_eq!(note.definitions.entries[0].groups[0].senses[0].glosses, vec!["front"]);
-        let Some(sentence) = note.sentence else { panic!("expected sentence") };
+        assert_eq!(
+            note.definitions.entries[0].groups[0].senses[0].glosses,
+            vec!["front"]
+        );
+        let Some(sentence) = note.sentence else {
+            panic!("expected sentence")
+        };
         assert_eq!(sentence.audio, vec!["s.mp3"]);
-        assert!(sentence.text.iter().any(|r| r.target && r.reading.as_deref() == Some("しょうめん")));
+        assert!(
+            sentence
+                .text
+                .iter()
+                .any(|r| r.target && r.reading.as_deref() == Some("しょうめん"))
+        );
         assert_eq!(note.pictures, vec!["p.jpeg"]);
-        let Some(frequency) = note.frequency else { panic!("expected frequency") };
+        let Some(frequency) = note.frequency else {
+            panic!("expected frequency")
+        };
         assert_eq!(frequency.rank, Some(2336));
         assert_eq!(frequency.entries[1].value, "121990㋕");
-        let Some(source) = note.source else { panic!("expected source") };
-        assert_eq!((source.kind, source.label.as_str()), (SourceKind::Video, "YouTube"));
+        let Some(source) = note.source else {
+            panic!("expected source")
+        };
+        assert_eq!(
+            (source.kind, source.label.as_str()),
+            (SourceKind::Video, "YouTube")
+        );
     }
 
     #[test]
     fn kaishi_fields() {
         let field_names = names(&[
-            "Word", "Word Reading", "Word Meaning", "Word Furigana", "Word Audio", "Sentence", "Sentence Meaning",
-            "Sentence Furigana", "Sentence Audio", "Notes", "Pitch Accent", "Pitch Accent Notes", "Frequency", "Picture",
+            "Word",
+            "Word Reading",
+            "Word Meaning",
+            "Word Furigana",
+            "Word Audio",
+            "Sentence",
+            "Sentence Meaning",
+            "Sentence Furigana",
+            "Sentence Audio",
+            "Notes",
+            "Pitch Accent",
+            "Pitch Accent Notes",
+            "Frequency",
+            "Picture",
         ]);
         let high = r#"<span style="display:inline-block;"><span>タシ</span><span style="border-top-style:solid;"></span></span>"#;
         let values = names(&[
-            "私", "わたし", "I (polite, general)", "私[わたし]", "[sound:私.mp3]", "<b>私</b>はアンです。", "I am Ann.",
-            "<b>私[わたし]</b>はアンです。", "[sound:s.mp3]", "Also わたくし.<br>More.", &format!("ワ{high}"), "", "19",
+            "私",
+            "わたし",
+            "I (polite, general)",
+            "私[わたし]",
+            "[sound:私.mp3]",
+            "<b>私</b>はアンです。",
+            "I am Ann.",
+            "<b>私[わたし]</b>はアンです。",
+            "[sound:s.mp3]",
+            "Also わたくし.<br>More.",
+            &format!("ワ{high}"),
+            "",
+            "19",
             r#"<img alt="x" src="i.webp">"#,
         ]);
         let note = parse_note(VocabNotetype::Kaishi, &field_names, &values);
         assert!(note.unparsed.is_empty(), "{:?}", note.unparsed);
-        assert_eq!(note.word.pitch.iter().map(PitchAccent::downstep).collect::<Vec<_>>(), vec![0]);
-        assert_eq!(note.definitions.summary.as_deref(), Some("I (polite, general)"));
-        assert_eq!(note.sentence.and_then(|s| s.translation).as_deref(), Some("I am Ann."));
+        assert_eq!(
+            note.word
+                .pitch
+                .iter()
+                .map(PitchAccent::downstep)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(
+            note.definitions.summary.as_deref(),
+            Some("I (polite, general)")
+        );
+        assert_eq!(
+            note.sentence.and_then(|s| s.translation).as_deref(),
+            Some("I am Ann.")
+        );
         assert_eq!(note.notes.as_deref(), Some("Also わたくし.\nMore."));
         assert_eq!(note.frequency.and_then(|f| f.rank), Some(19));
         assert_eq!(note.pictures, vec!["i.webp"]);
@@ -411,18 +591,48 @@ mod tests {
 
     #[test]
     fn word_audio_field_takes_reading_from_furigana() {
-        let lapis = names(&["Expression", "ExpressionFurigana", "ExpressionAudio", "MainDefinition", "SentenceAudio"]);
-        let found = word_audio_field(VocabNotetype::Lapis, &lapis, &names(&["正面", "正面[しょうめん]", "", "", ""]));
+        let lapis = names(&[
+            "Expression",
+            "ExpressionFurigana",
+            "ExpressionAudio",
+            "MainDefinition",
+            "SentenceAudio",
+        ]);
+        let found = word_audio_field(
+            VocabNotetype::Lapis,
+            &lapis,
+            &names(&["正面", "正面[しょうめん]", "", "", ""]),
+        );
         assert_eq!(
             found,
-            Some(WordAudioField { field: 2, word: Some(("正面".into(), Some("しょうめん".into()))) })
+            Some(WordAudioField {
+                field: 2,
+                word: Some(("正面".into(), Some("しょうめん".into())))
+            })
         );
-        let kana = word_audio_field(VocabNotetype::Lapis, &lapis, &names(&["これ", "これ", "", "", ""]));
+        let kana = word_audio_field(
+            VocabNotetype::Lapis,
+            &lapis,
+            &names(&["これ", "これ", "", "", ""]),
+        );
         assert_eq!(kana.and_then(|f| f.word), Some(("これ".into(), None)));
         let blank = word_audio_field(VocabNotetype::Lapis, &lapis, &names(&["", "", "", "", ""]));
-        assert_eq!(blank, Some(WordAudioField { field: 2, word: None }));
+        assert_eq!(
+            blank,
+            Some(WordAudioField {
+                field: 2,
+                word: None
+            })
+        );
         let kaishi = names(&["Word", "Word Reading", "Word Meaning", "Word Audio"]);
-        let found = word_audio_field(VocabNotetype::Kaishi, &kaishi, &names(&["私", "わたし", "I", ""]));
-        assert_eq!(found.map(|f| (f.field, f.word)), Some((3, Some(("私".into(), Some("わたし".into()))))));
+        let found = word_audio_field(
+            VocabNotetype::Kaishi,
+            &kaishi,
+            &names(&["私", "わたし", "I", ""]),
+        );
+        assert_eq!(
+            found.map(|f| (f.field, f.word)),
+            Some((3, Some(("私".into(), Some("わたし".into())))))
+        );
     }
 }

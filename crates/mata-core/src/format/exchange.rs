@@ -63,7 +63,11 @@ pub struct LayerResponse {
 }
 
 fn next_lusn(conn: &Connection) -> MataResult<i64> {
-    let mut max: i64 = conn.query_row("SELECT COALESCE(MAX(lusn), 0) FROM mata.schema_ops", [], |r| r.get(0))?;
+    let mut max: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(lusn), 0) FROM mata.schema_ops",
+        [],
+        |r| r.get(0),
+    )?;
     for table in replicate::synced_tables() {
         let m: i64 = conn.query_row(
             &format!("SELECT COALESCE(MAX(lusn), 0) FROM mata.{}", table.table),
@@ -79,20 +83,29 @@ fn next_lusn(conn: &Connection) -> MataResult<i64> {
 /// table's key and brackets, and a separator per row (counted in [`replicate`]'s row
 /// lengths). `None` when nothing is left.
 fn rows_room(message_max: usize, envelope: &impl Serialize) -> MataResult<Option<usize>> {
-    let tables: usize = replicate::synced_tables().map(|t| t.table.len() + "\"\":[],".len()).sum();
+    let tables: usize = replicate::synced_tables()
+        .map(|t| t.table.len() + "\"\":[],".len())
+        .sum();
     let fixed = serde_json::to_vec(envelope)?.len() + tables;
     Ok(message_max.checked_sub(fixed).filter(|b| *b > 0))
 }
 
 fn rows_budget(message_max: usize, envelope: &impl Serialize) -> MataResult<usize> {
-    rows_room(message_max, envelope)?
-        .ok_or(MataError::BoundExceeded { name: "layer_message_bytes", limit: message_max })
+    rows_room(message_max, envelope)?.ok_or(MataError::BoundExceeded {
+        name: "layer_message_bytes",
+        limit: message_max,
+    })
 }
 
 /// What the server answers. `changed` is whether `collection.anki2` changed (an op
 /// was replayed or a row re-stamped), in which case an in-flight Anki sync session is
 /// stale. `message_max` is the largest answer the transport carries; rows are paged to fit.
-pub fn serve(conn: &Connection, req: &LayerRequest, message_max: usize, now_ms: i64) -> MataResult<(LayerResponse, bool)> {
+pub fn serve(
+    conn: &Connection,
+    req: &LayerRequest,
+    message_max: usize,
+    now_ms: i64,
+) -> MataResult<(LayerResponse, bool)> {
     let tx = conn.unchecked_transaction()?;
     let lusn = next_lusn(&tx)?;
     // Rows the server recorded itself (Anki clients' syncs replacing notes) get a
@@ -127,7 +140,11 @@ pub fn serve(conn: &Connection, req: &LayerRequest, message_max: usize, now_ms: 
     };
     let mut resp = LayerResponse {
         lusn,
-        end: Cursor { lusn: i64::MAX, table: usize::MAX, rowid: i64::MAX },
+        end: Cursor {
+            lusn: i64::MAX,
+            table: usize::MAX,
+            rowid: i64::MAX,
+        },
         more: false,
         server_scm,
         ops_accepted,
@@ -174,7 +191,10 @@ impl Outbox {
 
     /// The check after a successful Anki sync: both sides should now agree.
     pub fn check(conn: &Connection) -> MataResult<Self> {
-        Ok(Self { digest: Some(entropy::digest(conn)?), restamp: Vec::new() })
+        Ok(Self {
+            digest: Some(entropy::digest(conn)?),
+            restamp: Vec::new(),
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -216,13 +236,19 @@ pub fn request(
     };
     rows_budget(message_max, &req)?;
     if let Some(mut rest) = outbox.digest.take() {
-        let mut digest = Digest { since: rest.since, tables: Vec::new() };
+        let mut digest = Digest {
+            since: rest.since,
+            tables: Vec::new(),
+        };
         req.digest = Some(digest.clone());
         digest.tables = take_fitting(&mut rest.tables, rows_room(message_max, &req)?)?;
         if digest.tables.is_empty() {
             if req.ops.is_empty() {
                 // Nothing else in the message: no later one has more room.
-                return Err(MataError::BoundExceeded { name: "layer_digest_table_bytes", limit: message_max });
+                return Err(MataError::BoundExceeded {
+                    name: "layer_digest_table_bytes",
+                    limit: message_max,
+                });
             }
             // The ops leave the outbox once the server takes them, so the next has room.
             req.digest = None;
@@ -234,8 +260,15 @@ pub fn request(
         }
     }
     let restamp = take_fitting(&mut outbox.restamp, rows_room(message_max, &req)?)?;
-    if restamp.is_empty() && req.digest.is_none() && req.ops.is_empty() && !outbox.restamp.is_empty() {
-        return Err(MataError::BoundExceeded { name: "layer_restamp_bytes", limit: message_max });
+    if restamp.is_empty()
+        && req.digest.is_none()
+        && req.ops.is_empty()
+        && !outbox.restamp.is_empty()
+    {
+        return Err(MataError::BoundExceeded {
+            name: "layer_restamp_bytes",
+            limit: message_max,
+        });
     }
     req.restamp = restamp;
     let unsent = match rows_room(message_max, &req)? {
@@ -306,7 +339,9 @@ pub fn apply(
             reconciled.marked_pending
         }
         (None, Some(_)) => {
-            return Err(MataError::InvalidInput("a divergence answering no digest".to_string()));
+            return Err(MataError::InvalidInput(
+                "a divergence answering no digest".to_string(),
+            ));
         }
         (_, None) => 0,
     };
@@ -326,7 +361,13 @@ fn watermark(conn: &Connection, server: &str) -> MataResult<Cursor> {
         .query_row(
             "SELECT lusn, table_index, row FROM mata.layer_servers WHERE server = ?1",
             [server],
-            |r| Ok(Cursor { lusn: r.get(0)?, table: r.get::<_, i64>(1)? as usize, rowid: r.get(2)? }),
+            |r| {
+                Ok(Cursor {
+                    lusn: r.get(0)?,
+                    table: r.get::<_, i64>(1)? as usize,
+                    rowid: r.get(2)?,
+                })
+            },
         )
         .optional()?
         .unwrap_or_default())

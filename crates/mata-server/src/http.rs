@@ -12,8 +12,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
 use http_body_util::channel::{Channel, Sender};
-use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME, decode_body};
 use mata_sync::backup::ResolveRequest;
+use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME, decode_body};
 use mata_sync::protocol::{HostKeyRequest, HostKeyResponse, parse_json};
 use mata_sync::{SYNC_DB_BYTES_MAX, SyncEndpoint, SyncError, SyncHeader, SyncResponse};
 
@@ -71,7 +71,11 @@ async fn upload_handler(State(state): State<AppState>, headers: HeaderMap, body:
 
 /// Feeds the raw request body to the spooling thread, ending it with an error once it
 /// passes `limit` bytes: the bound a buffered body had (`DefaultBodyLimit`).
-async fn forward_body(body: Body, tx: tokio::sync::mpsc::Sender<mata_sync::SyncResult<Bytes>>, limit: usize) {
+async fn forward_body(
+    body: Body,
+    tx: tokio::sync::mpsc::Sender<mata_sync::SyncResult<Bytes>>,
+    limit: usize,
+) {
     let mut body = body;
     let mut seen: usize = 0;
     loop {
@@ -83,7 +87,11 @@ async fn forward_body(body: Body, tx: tokio::sync::mpsc::Sender<mata_sync::SyncR
                 Err(_) => continue,
                 Ok(data) => {
                     seen = seen.saturating_add(data.len());
-                    if seen > limit { Err(SyncError::PayloadTooLarge { limit }) } else { Ok(data) }
+                    if seen > limit {
+                        Err(SyncError::PayloadTooLarge { limit })
+                    } else {
+                        Ok(data)
+                    }
                 }
             },
         };
@@ -94,7 +102,11 @@ async fn forward_body(body: Body, tx: tokio::sync::mpsc::Sender<mata_sync::SyncR
     }
 }
 
-async fn download_handler(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn download_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let user = match authenticate(&state, &headers) {
         Ok(user) => user,
         Err(err) => return to_http(SyncResponse::error(&err)),
@@ -110,17 +122,28 @@ async fn download_handler(State(state): State<AppState>, headers: HeaderMap, bod
     let mut out = Response::new(Body::new(channel));
     // What a buffered `(StatusCode, Vec<u8>)` answer carried, less its length, which
     // is not known until the encoder finishes.
-    out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    out.headers_mut().insert(ORIGINAL_SIZE_HEADER_NAME, HeaderValue::from(len));
+    out.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    out.headers_mut()
+        .insert(ORIGINAL_SIZE_HEADER_NAME, HeaderValue::from(len));
     out
 }
 
 /// Compresses `file` into `sender` as `encode_body` does (one zstd frame at its
 /// level), aborting the body on failure so the client sees a broken download rather
 /// than a short one.
-fn stream_compressed(file: std::fs::File, mut sender: Sender<Bytes, SyncError>, runtime: &tokio::runtime::Handle) {
+fn stream_compressed(
+    file: std::fs::File,
+    mut sender: Sender<Bytes, SyncError>,
+    runtime: &tokio::runtime::Handle,
+) {
     let written = (|| {
-        let out = ChannelWriter { sender: &mut sender, runtime };
+        let out = ChannelWriter {
+            sender: &mut sender,
+            runtime,
+        };
         let mut encoder = zstd::stream::write::Encoder::new(out, zstd::DEFAULT_COMPRESSION_LEVEL)?;
         std::io::copy(&mut std::io::BufReader::new(file), &mut encoder)?;
         encoder.finish()?.flush()
@@ -193,8 +216,13 @@ async fn handle(state: AppState, path: &str, headers: &HeaderMap, body: Bytes) -
     let Some(username) = state.accounts.user_for_host_key(&header.host_key) else {
         return to_http(SyncResponse::error(&SyncError::Forbidden));
     };
-    if matches!(endpoint, SyncEndpoint::BackupStatus | SyncEndpoint::BackupResolve) {
-        return to_http(SyncResponse::from_result(backup(&state, endpoint, username, &body).await));
+    if matches!(
+        endpoint,
+        SyncEndpoint::BackupStatus | SyncEndpoint::BackupResolve
+    ) {
+        return to_http(SyncResponse::from_result(
+            backup(&state, endpoint, username, &body).await,
+        ));
     }
     let user = state.users.get(&username);
     to_http(user.sync(endpoint, header, body.to_vec()).await)
@@ -215,7 +243,10 @@ fn parse_header(headers: &HeaderMap) -> Result<SyncHeader, SyncError> {
 /// and before its body is read, so an unauthenticated upload is never spooled.
 fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<UserHandle, SyncError> {
     let header = parse_header(headers)?;
-    let username = state.accounts.user_for_host_key(&header.host_key).ok_or(SyncError::Forbidden)?;
+    let username = state
+        .accounts
+        .user_for_host_key(&header.host_key)
+        .ok_or(SyncError::Forbidden)?;
     Ok(state.users.get(&username))
 }
 

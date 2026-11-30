@@ -23,17 +23,18 @@ pub mod template;
 pub mod timing;
 pub mod vocab;
 
-pub use collection::{
-    CardFlag, CardRecord, ChangeToken, Collection, DeckRecord, DeleteNotesReport, RemoveDecksReport, DuplicateScope, NewNote, NoteRecord,
-    NoteKeys, NotetypeRecord, ReviewCommit, ReviewLogRecord, TemplateSpec, UndoResult,
-    compute_field_checksum, derive_note_keys, strip_html_for_checksum, validate_card_state,
-};
 pub use cardgen::cloze_numbers_in_fields;
+pub use collection::{
+    CardFlag, CardRecord, ChangeToken, Collection, DeckRecord, DeleteNotesReport, DuplicateScope,
+    NewNote, NoteKeys, NoteRecord, NotetypeRecord, RemoveDecksReport, ReviewCommit,
+    ReviewLogRecord, TemplateSpec, UndoResult, compute_field_checksum, derive_note_keys,
+    strip_html_for_checksum, validate_card_state,
+};
 pub use error::{MataError, MataResult};
 pub use format::history::NoteRevision;
 pub use format::media::{
     DiskFile, MediaApplied, MediaCollisionGroup, MediaDuplicate, MediaIndexEntry, MediaIndexError,
-    MediaNameCollision, MediaRecorded, MediaReconcileReport, MediaScan, MediaSha1, media_sha1,
+    MediaNameCollision, MediaReconcileReport, MediaRecorded, MediaScan, MediaSha1, media_sha1,
     media_sha1_from_hex, media_sha1_hex,
 };
 pub use format::upstream::{
@@ -41,8 +42,8 @@ pub use format::upstream::{
 };
 pub use format::{MATA_DB_EXTENSION, MATA_FORMAT_VERSION, mata_db_path};
 pub use media::{
-    FsMediaStore, InMemoryMediaStore, MEDIA_FILE_BYTES_MAX, MEDIA_FILENAME_BYTES_MAX, MediaStamp, MediaStore,
-    validate_media_filename,
+    FsMediaStore, InMemoryMediaStore, MEDIA_FILE_BYTES_MAX, MEDIA_FILENAME_BYTES_MAX, MediaStamp,
+    MediaStore, validate_media_filename,
 };
 pub use package::{
     ImportOptions, ImportReport, MediaEntries, MediaEntry, PACKAGE_MEDIA_ENTRIES_MAX,
@@ -59,28 +60,32 @@ pub use schema::{
 pub use schema11::{
     DECK_NAME_SEPARATOR, NotetypeRows, deck_config_from_schema11, deck_config_to_schema11,
     deck_from_schema11, deck_to_schema11, human_deck_name, native_deck_name,
-    normalize_native_deck_name,
-    notetype_from_schema11, notetype_to_schema11,
+    normalize_native_deck_name, notetype_from_schema11, notetype_to_schema11,
 };
-pub use search::{SEARCH_DEPTH_MAX, SEARCH_REGEX_SIZE_LIMIT, SEARCH_TOKENS_MAX, find_cards, find_notes};
+pub use search::{
+    SEARCH_DEPTH_MAX, SEARCH_REGEX_SIZE_LIMIT, SEARCH_TOKENS_MAX, find_cards, find_notes,
+};
 pub use sidecar::{
     RWKV_STATE_BYTES_MAX, RwkvStateBatch, RwkvStateRecord, SidecarStore, UndoCheckpoint,
     VocabModelRecord,
 };
 pub use study_days::{
-    LoggedReview, ServerSupport, StudyDay, StudyDayRecord, StudyDays, StudyDaysServer, replay_cards_left,
+    LoggedReview, ServerSupport, StudyDay, StudyDayRecord, StudyDays, StudyDaysServer,
+    replay_cards_left,
 };
 pub use sync_support::{
-    ChunkCursor, CollectionChanges, GraveBatch, LocalPending, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
-    SanityCheckCounts, SyncCardRow, SyncChunkData, SyncConfigRow, SyncDeckConfigRow, SyncDeckRow,
-    SyncFieldRow, SyncNoteRow, SyncNotetypeRow, SyncRevlogRow, SyncTagRow, SyncTemplateRow,
-    CollectionSnapshot, apply_changes, apply_chunk, apply_chunk_from_peer,
+    ChunkCursor, CollectionChanges, CollectionSnapshot, GraveBatch, LocalPending,
+    SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, SanityCheckCounts, SyncCardRow, SyncChunkData,
+    SyncConfigRow, SyncDeckConfigRow, SyncDeckRow, SyncFieldRow, SyncNoteRow, SyncNotetypeRow,
+    SyncRevlogRow, SyncTagRow, SyncTemplateRow, apply_changes, apply_chunk, apply_chunk_from_peer,
     apply_chunk_merging_pending, apply_graves, clear_config_usns, compute_sanity_counts,
-    export_layer_file, export_sqlite_bytes, export_sqlite_file, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
-    mark_synced, mark_modified, mark_synced_as_server, prepare_full_upload, record_graves,
-    replace_all_config, replace_from_sqlite_bytes, replace_from_sqlite_file, restore_from_files,
+    export_layer_file, export_sqlite_bytes, export_sqlite_file, extract_changes_since_usn,
+    extract_chunk, extract_graves_since_usn, mark_modified, mark_synced, mark_synced_as_server,
+    prepare_full_upload, record_graves, replace_all_config, replace_from_sqlite_bytes,
+    replace_from_sqlite_file, restore_from_files,
 };
 pub use template::{
-    RenderContext, SpecialFields, TEMPLATE_DEPTH_MAX, TEMPLATE_OUTPUT_BYTES_MAX, card_field_map, render_template,
+    RenderContext, SpecialFields, TEMPLATE_DEPTH_MAX, TEMPLATE_OUTPUT_BYTES_MAX, card_field_map,
+    render_template,
 };
 pub use timing::sched_days_elapsed;

@@ -21,12 +21,12 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
-use crate::schema11::{DECK_NAME_SEPARATOR, NotetypeRows, normalize_native_deck_name};
 use crate::schema_proto::{
-    DeckKind, decode_deck_kind, decode_field_config, decode_notetype_config,
-    decode_template_config, default_deck_common_bytes, default_deck_kind_bytes, deck_kind,
-    encode_deck_kind, encode_notetype_config,
+    DeckKind, deck_kind, decode_deck_kind, decode_field_config, decode_notetype_config,
+    decode_template_config, default_deck_common_bytes, default_deck_kind_bytes, encode_deck_kind,
+    encode_notetype_config,
 };
+use crate::schema11::{DECK_NAME_SEPARATOR, NotetypeRows, normalize_native_deck_name};
 use crate::sync_support::{SyncDeckConfigRow, SyncDeckRow};
 
 /// Default deck config id (`deck_config.id = 1`), which upstream never lets an
@@ -107,7 +107,11 @@ fn import_decks(
                 let merged = merged_deck_kind(existing_kind, &incoming_kind);
                 tx.execute(
                     "UPDATE decks SET kind = ?1, mtime_secs = ?2, usn = -1 WHERE id = ?3",
-                    (encode_deck_kind(&merged), clock.now_epoch_secs(), existing_id),
+                    (
+                        encode_deck_kind(&merged),
+                        clock.now_epoch_secs(),
+                        existing_id,
+                    ),
                 )?;
                 remap.decks.insert(incoming_id, existing_id);
                 written += 1;
@@ -141,7 +145,10 @@ fn reparented(name: &str, renamed_parents: &[(String, String)]) -> String {
     renamed_parents
         .iter()
         .find(|(old, _)| name.starts_with(old.as_str()))
-        .map_or_else(|| name.to_string(), |(old, new)| name.replacen(old.as_str(), new, 1))
+        .map_or_else(
+            || name.to_string(),
+            |(old, new)| name.replacen(old.as_str(), new, 1),
+        )
 }
 
 fn deck_by_name(tx: &Connection, name: &str) -> MataResult<Option<(i64, DeckKind)>> {
@@ -267,10 +274,12 @@ impl Schema {
     fn matches(&self, other: &Schema) -> bool {
         fn same(a: &[(Option<i64>, String)], b: &[(Option<i64>, String)]) -> bool {
             a.len() == b.len()
-                && a.iter().zip(b).all(|((id_a, name_a), (id_b, name_b))| match (id_a, id_b) {
-                    (Some(x), Some(y)) => x == y,
-                    _ => name_a == name_b,
-                })
+                && a.iter()
+                    .zip(b)
+                    .all(|((id_a, name_a), (id_b, name_b))| match (id_a, id_b) {
+                        (Some(x), Some(y)) => x == y,
+                        _ => name_a == name_b,
+                    })
         }
         same(&self.fields, &other.fields) && same(&self.templates, &other.templates)
     }
@@ -288,7 +297,12 @@ fn schema_of(rows: &NotetypeRows) -> MataResult<Schema> {
             .collect::<MataResult<_>>()?,
         templates: templates
             .iter()
-            .map(|t| Ok((decode_template_config(&t.name, &t.config)?.0.id, t.name.clone())))
+            .map(|t| {
+                Ok((
+                    decode_template_config(&t.name, &t.config)?.0.id,
+                    t.name.clone(),
+                ))
+            })
             .collect::<MataResult<_>>()?,
     })
 }
@@ -382,7 +396,9 @@ fn write_notetype(tx: &Connection, rows: &NotetypeRows, id: i64, replace: bool) 
     let mut name = rows.notetype.name.clone();
     loop {
         let holder: Option<i64> = tx
-            .query_row("SELECT id FROM notetypes WHERE name = ?1", [&name], |r| r.get(0))
+            .query_row("SELECT id FROM notetypes WHERE name = ?1", [&name], |r| {
+                r.get(0)
+            })
             .optional()?;
         match holder {
             Some(holder) if holder != id => name.push('+'),
@@ -412,7 +428,13 @@ fn write_notetype(tx: &Connection, rows: &NotetypeRows, id: i64, replace: bool) 
         tx.execute(
             "INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config)
              VALUES (?1, ?2, ?3, ?4, -1, ?5)",
-            (id, template.ord, &template.name, template.mtime_secs, &template.config),
+            (
+                id,
+                template.ord,
+                &template.name,
+                template.mtime_secs,
+                &template.config,
+            ),
         )?;
     }
     Ok(())
@@ -420,7 +442,11 @@ fn write_notetype(tx: &Connection, rows: &NotetypeRows, id: i64, replace: bool) 
 
 fn row_exists(tx: &Connection, table: &'static str, id: i64) -> MataResult<bool> {
     Ok(tx
-        .query_row(&format!("SELECT 1 FROM {table} WHERE id = ?1"), [id], |_| Ok(()))
+        .query_row(
+            &format!("SELECT 1 FROM {table} WHERE id = ?1"),
+            [id],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some())
 }

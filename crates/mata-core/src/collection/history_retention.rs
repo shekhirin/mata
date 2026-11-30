@@ -95,7 +95,10 @@ mod tests {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let col = Collection::open_in_memory(&clock)?;
         col.sidecar.put_meta(RETENTION_KEY, "0")?;
-        assert!(matches!(col.history_retention(), Err(MataError::SchemaViolation(_))));
+        assert!(matches!(
+            col.history_retention(),
+            Err(MataError::SchemaViolation(_))
+        ));
         Ok(())
     }
 
@@ -132,12 +135,20 @@ mod tests {
         col.update_note_fields(note.id, &["new".to_string(), "b".to_string()], &clock)?;
         assert_eq!(col.note_history(note.id)?.len(), 2);
 
-        assert_eq!(col.apply_history_retention(&clock)?, 0, "forever prunes nothing");
+        assert_eq!(
+            col.apply_history_retention(&clock)?,
+            0,
+            "forever prunes nothing"
+        );
         col.set_history_retention(days(5)?)?;
         assert_eq!(col.apply_history_retention(&clock)?, 1);
         let left = col.note_history(note.id)?;
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].fields, ["old".to_string(), "b".to_string()], "the 10-day-old version went");
+        assert_eq!(
+            left[0].fields,
+            ["old".to_string(), "b".to_string()],
+            "the 10-day-old version went"
+        );
         Ok(())
     }
 }

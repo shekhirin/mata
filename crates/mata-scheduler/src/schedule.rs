@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use mata_core::schema_proto::{decode_deck_kind, deck_kind};
+use mata_core::schema_proto::{deck_kind, decode_deck_kind};
 use mata_core::{
     CardRecord, Collection, MataError, MataResult, ReviewCommit, ReviewKind, RevlogInterval,
 };
@@ -87,14 +87,19 @@ impl QueryCards {
         let mut cards = BTreeMap::new();
         for row in stmt.query_map([], |row| {
             let (did, odid): (i64, i64) = (row.get(2)?, row.get(3)?);
-            Ok((row.get::<_, i64>(0)?, (row.get(1)?, if odid != 0 { odid } else { did }, row.get(4)?)))
+            Ok((
+                row.get::<_, i64>(0)?,
+                (row.get(1)?, if odid != 0 { odid } else { did }, row.get(4)?),
+            ))
         })? {
             let (id, card) = row?;
             cards.insert(id, card);
         }
         let mut stmt = conn.prepare("SELECT id, kind FROM decks")?;
         let mut presets = BTreeMap::new();
-        for row in stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))? {
+        for row in stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })? {
             let (deck_id, kind) = row?;
             let preset = match decode_deck_kind(&kind)?.kind {
                 Some(deck_kind::Kind::Normal(normal)) => Some(normal.config_id),
@@ -120,7 +125,15 @@ impl QueryCards {
                     "card {card_id} home deck {deck_id} is not a normal deck"
                 ))
             })?;
-        Ok((queue, QueryCard { card_id, note_id, deck_id, preset_id }))
+        Ok((
+            queue,
+            QueryCard {
+                card_id,
+                note_id,
+                deck_id,
+                preset_id,
+            },
+        ))
     }
 }
 
@@ -129,10 +142,16 @@ pub fn query_card(col: &Collection, card_id: i64) -> MataResult<(CardRecord, Que
     let card = col
         .get_card(card_id)?
         .ok_or_else(|| MataError::NotFound(format!("card {card_id}")))?;
-    let deck_id = if card.odid != 0 { card.odid } else { card.deck_id };
+    let deck_id = if card.odid != 0 {
+        card.odid
+    } else {
+        card.deck_id
+    };
     let kind: Vec<u8> = col
         .anki_connection()
-        .query_row("SELECT kind FROM decks WHERE id = ?1", [deck_id], |row| row.get(0))
+        .query_row("SELECT kind FROM decks WHERE id = ?1", [deck_id], |row| {
+            row.get(0)
+        })
         .map_err(|_| MataError::NotFound(format!("deck {deck_id} of card {card_id}")))?;
     let preset_id = match decode_deck_kind(&kind)?.kind {
         Some(deck_kind::Kind::Normal(normal)) => normal.config_id,
@@ -236,7 +255,9 @@ fn fsrs_interval(
     let mut previous: Option<i64> = None;
     let mut interval = 1.0;
     for (grade, at_ms) in answers {
-        let elapsed = previous.map_or(0, |prev| (timing.day_offset(at_ms) - timing.day_offset(prev)).max(0));
+        let elapsed = previous.map_or(0, |prev| {
+            (timing.day_offset(at_ms) - timing.day_offset(prev)).max(0)
+        });
         let step = fsrs.step(memory, grade, elapsed as f32)?;
         memory = Some(step.memory_state);
         interval = step.interval_days;
@@ -298,7 +319,9 @@ pub fn review_card(
 ) -> MataResult<ReviewOutcome> {
     config.validate()?;
     if duration_ms < 0 {
-        return Err(MataError::InvalidInput("duration_ms must be non-negative".to_string()));
+        return Err(MataError::InvalidInput(
+            "duration_ms must be non-negative".to_string(),
+        ));
     }
     let timing = config.timing(col, now_ms)?;
     engine.sync(col, &timing)?;

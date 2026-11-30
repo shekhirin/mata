@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mata_ankiconnect::AnkiConnectServerConfig;
-use mata_sync::auth::normalize_username;
 use mata_sync::SYNC_DB_BYTES_MAX;
+use mata_sync::auth::normalize_username;
 use mata_sync::backup::ShrinkLimit;
 use tokio::net::TcpListener;
 
@@ -99,17 +99,35 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--ankiconnect-bind" => ac_bind = Some(parse_addr(&value("--ankiconnect-bind")?)?),
             "--ankiconnect-user" => ac_user = Some(value("--ankiconnect-user")?),
             "--ankiconnect-api-key" => ac_api_key = Some(value("--ankiconnect-api-key")?),
-            "--backup-interval" => interval = parse_secs("--backup-interval", &value("--backup-interval")?)?,
+            "--backup-interval" => {
+                interval = parse_secs("--backup-interval", &value("--backup-interval")?)?
+            }
             "--backup-max-shrink" => shrink = parse_percent(&value("--backup-max-shrink")?)?,
-            "--backup-keep-daily" => retention.daily = parse_count("--backup-keep-daily", &value("--backup-keep-daily")?)?,
-            "--backup-keep-weekly" => retention.weekly = parse_count("--backup-keep-weekly", &value("--backup-keep-weekly")?)?,
-            "--backup-keep-monthly" => retention.monthly = parse_count("--backup-keep-monthly", &value("--backup-keep-monthly")?)?,
+            "--backup-keep-daily" => {
+                retention.daily =
+                    parse_count("--backup-keep-daily", &value("--backup-keep-daily")?)?
+            }
+            "--backup-keep-weekly" => {
+                retention.weekly =
+                    parse_count("--backup-keep-weekly", &value("--backup-keep-weekly")?)?
+            }
+            "--backup-keep-monthly" => {
+                retention.monthly =
+                    parse_count("--backup-keep-monthly", &value("--backup-keep-monthly")?)?
+            }
             "--backup-request-timeout" => {
-                request_timeout = parse_secs("--backup-request-timeout", &value("--backup-request-timeout")?)?;
+                request_timeout = parse_secs(
+                    "--backup-request-timeout",
+                    &value("--backup-request-timeout")?,
+                )?;
             }
             "--upload-bytes-max" => {
                 upload_bytes_max = match value("--upload-bytes-max")?.parse::<usize>() {
-                    Ok(0) | Err(_) => return Err("--upload-bytes-max takes a positive number of bytes".to_string()),
+                    Ok(0) | Err(_) => {
+                        return Err(
+                            "--upload-bytes-max takes a positive number of bytes".to_string()
+                        );
+                    }
                     Ok(bytes) => bytes,
                 };
             }
@@ -132,7 +150,8 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         }),
         backup: Policy {
             interval,
-            shrink: ShrinkLimit::from_per_mille(shrink).map_err(|err| format!("--backup-max-shrink: {err}"))?,
+            shrink: ShrinkLimit::from_per_mille(shrink)
+                .map_err(|err| format!("--backup-max-shrink: {err}"))?,
             retention,
             request_timeout,
         },
@@ -142,13 +161,16 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
 
 fn parse_secs(flag: &str, raw: &str) -> Result<Duration, String> {
     match raw.parse::<u64>() {
-        Ok(0) | Err(_) => Err(format!("{flag} takes a positive number of seconds, not {raw:?}")),
+        Ok(0) | Err(_) => Err(format!(
+            "{flag} takes a positive number of seconds, not {raw:?}"
+        )),
         Ok(secs) => Ok(Duration::from_secs(secs)),
     }
 }
 
 fn parse_count(flag: &str, raw: &str) -> Result<usize, String> {
-    raw.parse().map_err(|_| format!("{flag} takes a count, not {raw:?}"))
+    raw.parse()
+        .map_err(|_| format!("{flag} takes a count, not {raw:?}"))
 }
 
 /// `10`, `10%` or `2.5%`, in thousandths: the guard's precision.
@@ -161,7 +183,10 @@ fn parse_percent(raw: &str) -> Result<u16, String> {
     }
     let whole: u16 = whole.parse().map_err(|_| bad())?;
     let tenth: u16 = tenth.parse().map_err(|_| bad())?;
-    whole.checked_mul(10).and_then(|w| w.checked_add(tenth)).ok_or_else(bad)
+    whole
+        .checked_mul(10)
+        .and_then(|w| w.checked_add(tenth))
+        .ok_or_else(bad)
 }
 
 fn parse_addr(raw: &str) -> Result<SocketAddr, String> {

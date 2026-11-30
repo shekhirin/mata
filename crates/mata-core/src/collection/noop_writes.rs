@@ -11,8 +11,15 @@ mod tests {
     /// A usn a completed sync would have stamped; anything else than this after an
     /// edit means the row was written.
     const SYNCED_USN: i64 = 5;
-    const SYNCED_TABLES: [&str; 7] =
-        ["notes", "cards", "decks", "deck_config", "notetypes", "config", "tags"];
+    const SYNCED_TABLES: [&str; 7] = [
+        "notes",
+        "cards",
+        "decks",
+        "deck_config",
+        "notetypes",
+        "config",
+        "tags",
+    ];
 
     struct Fixture {
         col: Collection,
@@ -45,14 +52,21 @@ mod tests {
             &clock,
             &mut DeterministicRng::from_seed(7),
         )?;
-        let mut fixture = Fixture { col, clock, note_id: note.id, card_id: cards[0].id };
+        let mut fixture = Fixture {
+            col,
+            clock,
+            note_id: note.id,
+            card_id: cards[0].id,
+        };
         mark_synced(&mut fixture)?;
         Ok(fixture)
     }
 
     fn mark_synced(f: &mut Fixture) -> MataResult<()> {
         for table in SYNCED_TABLES {
-            f.col.anki_conn.execute(&format!("UPDATE {table} SET usn = ?1"), [SYNCED_USN])?;
+            f.col
+                .anki_conn
+                .execute(&format!("UPDATE {table} SET usn = ?1"), [SYNCED_USN])?;
         }
         f.col.anki_conn.execute("DELETE FROM graves", [])?;
         // Later edits must not be hidden by sharing the sync's second.
@@ -76,13 +90,19 @@ mod tests {
         let count = |sql: &str| -> MataResult<i64> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
         let mut pending_rows = 0;
         for table in SYNCED_TABLES {
-            pending_rows += count(&format!("SELECT COUNT(*) FROM {table} WHERE usn != {SYNCED_USN}"))?;
+            pending_rows += count(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE usn != {SYNCED_USN}"
+            ))?;
         }
         Ok(Footprint {
             pending_rows,
             col_mod: count("SELECT mod FROM col")?,
-            note_mod: conn.query_row("SELECT mod FROM notes WHERE id = ?1", [f.note_id], |r| r.get(0))?,
-            card_mod: conn.query_row("SELECT mod FROM cards WHERE id = ?1", [f.card_id], |r| r.get(0))?,
+            note_mod: conn.query_row("SELECT mod FROM notes WHERE id = ?1", [f.note_id], |r| {
+                r.get(0)
+            })?,
+            card_mod: conn.query_row("SELECT mod FROM cards WHERE id = ?1", [f.card_id], |r| {
+                r.get(0)
+            })?,
             revlog_rows: count("SELECT COUNT(*) FROM revlog")?,
             graves: count("SELECT COUNT(*) FROM graves")?,
             note_revisions: count("SELECT COUNT(*) FROM mata.note_revisions")?,
@@ -91,7 +111,10 @@ mod tests {
 
     fn assert_untouched(f: &Fixture, before: &Footprint, action: &str) -> MataResult<()> {
         let after = footprint(f)?;
-        assert_eq!(&after, before, "{action} wrote rows although nothing changed");
+        assert_eq!(
+            &after, before,
+            "{action} wrote rows although nothing changed"
+        );
         assert_eq!(after.pending_rows, 0, "{action}");
         assert_eq!(after.revlog_rows, 0, "{action}");
         Ok(())
@@ -105,9 +128,11 @@ mod tests {
         let note = f.col.update_note_fields(f.note_id, &fields, &f.clock)?;
         assert_eq!(note.usn, SYNCED_USN);
         assert_untouched(&f, &before, "update_note_fields")?;
-        f.col.add_tags(&[f.note_id], &["KEPT".to_string()], &f.clock)?;
+        f.col
+            .add_tags(&[f.note_id], &["KEPT".to_string()], &f.clock)?;
         assert_untouched(&f, &before, "add_tags")?;
-        f.col.remove_tags(&[f.note_id], &["absent".to_string()], &f.clock)?;
+        f.col
+            .remove_tags(&[f.note_id], &["absent".to_string()], &f.clock)?;
         assert_untouched(&f, &before, "remove_tags")?;
 
         // Positive space: a real edit is written and recorded.
@@ -132,7 +157,10 @@ mod tests {
             .into_iter()
             .find(|r| r.fields[1] == "back")
             .ok_or_else(|| MataError::NotFound("synced revision".to_string()))?;
-        assert_eq!(f.col.restore_note_revision(original.id, &f.clock)?.fields[1], "back");
+        assert_eq!(
+            f.col.restore_note_revision(original.id, &f.clock)?.fields[1],
+            "back"
+        );
         mark_synced(&mut f)?;
 
         let before = footprint(&f)?;

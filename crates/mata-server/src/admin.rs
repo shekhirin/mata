@@ -50,7 +50,8 @@ pub fn run(mut argv: impl Iterator<Item = String>) -> Result<(), AdminError> {
             extra => return Err(AdminError::Usage(format!("unexpected argument: {extra}"))),
         }
     }
-    let data_dir = data_dir.ok_or_else(|| AdminError::Usage("--data-dir is required".to_string()))?;
+    let data_dir =
+        data_dir.ok_or_else(|| AdminError::Usage("--data-dir is required".to_string()))?;
     let need_name = || {
         name.clone()
             .ok_or_else(|| AdminError::Usage("missing user NAME".to_string()))
@@ -116,7 +117,9 @@ pub(crate) fn read_password() -> Result<String, String> {
     let password = line.strip_suffix('\n').unwrap_or(&line);
     let password = password.strip_suffix('\r').unwrap_or(password);
     if password.is_empty() {
-        return Err("empty password (pass it on stdin, e.g. `printf '%s\\n' \"$PW\" | ...`)".into());
+        return Err(
+            "empty password (pass it on stdin, e.g. `printf '%s\\n' \"$PW\" | ...`)".into(),
+        );
     }
     Ok(password.to_string())
 }

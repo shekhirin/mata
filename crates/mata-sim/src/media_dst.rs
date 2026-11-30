@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::format::media::{fold_key, scan};
 use mata_core::{
-    Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MataResult, MediaApplied, MediaIndexError,
-    MediaStamp, MediaStore, Rng, media_sha1,
+    Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MataResult, MediaApplied,
+    MediaIndexError, MediaStamp, MediaStore, Rng, media_sha1,
 };
 use mata_sync::client::{ClientError, ClientMediaState};
 use mata_sync::memory::InMemorySyncServer;
@@ -39,7 +39,9 @@ const STEPS: u64 = 120;
 const HEAL_ROUNDS: usize = 4;
 /// Names devices and other apps pick from: case variants of one another, an NFC name and
 /// its NFD spelling (which Mata refuses), so collisions are common.
-const NAMES: &[&str] = &["a.png", "A.png", "b.mp3", "B.MP3", "c.jpg", "é.png", "é.png"];
+const NAMES: &[&str] = &[
+    "a.png", "A.png", "b.mp3", "B.MP3", "c.jpg", "é.png", "é.png",
+];
 /// Names another app may create: Anki's sync server refuses NFD names, so a real folder
 /// holding one would never sync whatever Mata did.
 const FOREIGN_NAMES: &[&str] = &["a.png", "A.png", "b.mp3", "B.MP3", "c.jpg", "é.png"];
@@ -97,7 +99,11 @@ struct LossyLink<'a> {
 
 impl SyncTransport for LossyLink<'_> {
     fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
-        let fault = if self.faults { self.rng.next_range_u64(10) } else { 9 };
+        let fault = if self.faults {
+            self.rng.next_range_u64(10)
+        } else {
+            9
+        };
         match fault {
             0 => Err(TransportError::Disconnected("request lost".into())),
             1 => {
@@ -127,10 +133,16 @@ fn s(e: impl std::fmt::Display) -> String {
 
 /// Lost messages are expected under faults, and so is the server refusing a session a
 /// restart or a duplicated request ended (409); the client retries on the next sync.
-fn tolerate<T>(result: Result<T, ClientError>, what: &str, faults: bool) -> Result<Option<T>, String> {
+fn tolerate<T>(
+    result: Result<T, ClientError>,
+    what: &str,
+    faults: bool,
+) -> Result<Option<T>, String> {
     match result {
         Ok(v) => Ok(Some(v)),
-        Err(ClientError::Transport(_)) | Err(ClientError::Http { status: 409, .. }) if faults => Ok(None),
+        Err(ClientError::Transport(_)) | Err(ClientError::Http { status: 409, .. }) if faults => {
+            Ok(None)
+        }
         Err(err) => Err(format!("{what}: {err}")),
     }
 }
@@ -154,18 +166,31 @@ impl Device {
     fn foreign_tombstones(&self) -> Result<Vec<String>, String> {
         let conn = self.col.anki_connection();
         let mut stmt = conn
-            .prepare("SELECT name FROM mata.media_files WHERE deleted = 1 AND lusn = -1 ORDER BY name")
+            .prepare(
+                "SELECT name FROM mata.media_files WHERE deleted = 1 AND lusn = -1 ORDER BY name",
+            )
             .map_err(s)?;
-        let names: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(s)?.collect::<Result<_, _>>().map_err(s)?;
-        Ok(names.into_iter().filter(|n| !self.materialized.contains(n)).collect())
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(s)?
+            .collect::<Result<_, _>>()
+            .map_err(s)?;
+        Ok(names
+            .into_iter()
+            .filter(|n| !self.materialized.contains(n))
+            .collect())
     }
 
     /// Live index entries as (name, hex SHA-1).
     fn live_index(&self) -> Result<BTreeMap<String, Vec<u8>>, String> {
         let conn = self.col.anki_connection();
-        let mut stmt = conn.prepare("SELECT name, sha1 FROM mata.media_files WHERE deleted = 0").map_err(s)?;
+        let mut stmt = conn
+            .prepare("SELECT name, sha1 FROM mata.media_files WHERE deleted = 0")
+            .map_err(s)?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
             .map_err(s)?
             .collect::<Result<_, _>>()
             .map_err(s)?;
@@ -193,7 +218,10 @@ fn sync_device(
     }
     let foreign = dev.foreign_tombstones()?;
     if !foreign.is_empty() {
-        return Err(format!("tombstoned files it never had: {foreign:?} (missing were {:?})", report.missing));
+        return Err(format!(
+            "tombstoned files it never had: {foreign:?} (missing were {:?})",
+            report.missing
+        ));
     }
     match fault {
         Fault::StaleClientScan => {
@@ -211,14 +239,31 @@ fn sync_device(
         }
     }
 
-    let synced = tolerate(client.sync(transport, &mut dev.col, clock, rng), "sync", faults)?;
+    let synced = tolerate(
+        client.sync(transport, &mut dev.col, clock, rng),
+        "sync",
+        faults,
+    )?;
     if synced.is_some() {
-        tolerate(client.sync_layer(transport, &dev.col, SERVER_NAME, clock), "layer", faults)?;
+        tolerate(
+            client.sync_layer(transport, &dev.col, SERVER_NAME, clock),
+            "layer",
+            faults,
+        )?;
     }
 
     let mut applied: Vec<MediaApplied> = Vec::new();
-    let mut folder = SyncFolder { media: &mut dev.media, keeps_deleted: fault == Fault::DeletionsLeftOnDisk };
-    let media = client.sync_media_logged(transport, &mut folder, &mut dev.media_state, &mut |_| {}, &mut applied);
+    let mut folder = SyncFolder {
+        media: &mut dev.media,
+        keeps_deleted: fault == Fault::DeletionsLeftOnDisk,
+    };
+    let media = client.sync_media_logged(
+        transport,
+        &mut folder,
+        &mut dev.media_state,
+        &mut |_| {},
+        &mut applied,
+    );
     for change in &applied {
         match change {
             MediaApplied::Written { name, .. } => {
@@ -226,7 +271,9 @@ fn sync_device(
             }
             MediaApplied::Removed { name } => {
                 if dev.media.get_media(name).map_err(s)?.is_some() {
-                    return Err(format!("media sync removed {name:?} but it is still on disk"));
+                    return Err(format!(
+                        "media sync removed {name:?} but it is still on disk"
+                    ));
                 }
             }
         }
@@ -250,18 +297,29 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
     let mut server = InMemorySyncServer::new(clock.clone(), seed, 1);
     server.add_user(USER, PASSWORD).map_err(s)?;
     let clients: Vec<SyncClient> = (0..DEVICES)
-        .map(|i| SyncClient::login(&mut server, USER, PASSWORD, format!("device-{i}").as_str()).map_err(s))
+        .map(|i| {
+            SyncClient::login(&mut server, USER, PASSWORD, format!("device-{i}").as_str())
+                .map_err(s)
+        })
         .collect::<Result<_, _>>()?;
 
     let mut first = Collection::open_in_memory(&clock).map_err(s)?;
     {
-        let mut t = LossyLink { server: &mut server, rng: &mut rng, faults: false };
+        let mut t = LossyLink {
+            server: &mut server,
+            rng: &mut rng,
+            faults: false,
+        };
         clients[0].full_upload(&mut t, &mut first).map_err(s)?;
     }
     let mut cols = vec![first];
     for client in &clients[1..] {
         let mut col = Collection::open_in_memory(&clock).map_err(s)?;
-        let mut t = LossyLink { server: &mut server, rng: &mut rng, faults: false };
+        let mut t = LossyLink {
+            server: &mut server,
+            rng: &mut rng,
+            faults: false,
+        };
         client.full_download(&mut t, &mut col).map_err(s)?;
         cols.push(col);
     }
@@ -294,8 +352,16 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
                     Ok(_) if rivals.is_empty() => dev.materialized.insert(name.to_string()),
                     Ok(_) => return Err(format!("{label}: {name:?} stored beside {rivals:?}")),
                     Err(MediaIndexError::NameCollision(c)) if rivals.contains(&c.existing) => false,
-                    Err(MediaIndexError::NotNfc { .. }) if rivals.is_empty() && name.starts_with('e') => false,
-                    Err(err) => return Err(format!("{label}: storing {name:?} beside {rivals:?}: {err}")),
+                    Err(MediaIndexError::NotNfc { .. })
+                        if rivals.is_empty() && name.starts_with('e') =>
+                    {
+                        false
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "{label}: storing {name:?} beside {rivals:?}: {err}"
+                        ));
+                    }
                 };
             }
             3 => {
@@ -315,7 +381,9 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
                 if !names.is_empty() {
                     let name = &names[rng.next_range_u64(names.len() as u64) as usize];
                     if rng.next_range_u64(2) == 0 {
-                        dev.col.remove_media(&mut dev.media, name, &clock).map_err(s)?;
+                        dev.col
+                            .remove_media(&mut dev.media, name, &clock)
+                            .map_err(s)?;
                     } else {
                         dev.media.delete_media(name).map_err(s)?;
                     }
@@ -324,7 +392,11 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
             _ => {
                 // Session keys come from this: every sync draws its own.
                 let mut sync_rng = DeterministicRng::from_seed(rng.next_u64());
-                let mut t = LossyLink { server: &mut server, rng: &mut rng, faults: true };
+                let mut t = LossyLink {
+                    server: &mut server,
+                    rng: &mut rng,
+                    faults: true,
+                };
                 sync_device(&clients[device], dev, &mut t, &clock, &mut sync_rng, fault)
                     .map_err(|e| format!("{label}: device {device}: {e}"))?;
             }
@@ -337,7 +409,11 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
             clock.advance_ms(1_000);
             server.clock = clock.clone();
             let mut sync_rng = DeterministicRng::from_seed(rng.next_u64());
-            let mut t = LossyLink { server: &mut server, rng: &mut rng, faults: false };
+            let mut t = LossyLink {
+                server: &mut server,
+                rng: &mut rng,
+                faults: false,
+            };
             sync_device(&clients[device], dev, &mut t, &clock, &mut sync_rng, fault)
                 .map_err(|e| format!("seed {seed} heal {round}: device {device}: {e}"))?;
         }
@@ -347,13 +423,19 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
         let label = format!("seed {seed} healed: device {device}");
         let on_disk = folder(&dev.media)?;
         if on_disk != server_media {
-            return Err(format!("{label}: folder {on_disk:?} differs from the server's {server_media:?}"));
+            return Err(format!(
+                "{label}: folder {on_disk:?} differs from the server's {server_media:?}"
+            ));
         }
-        let hashed: BTreeMap<String, Vec<u8>> =
-            on_disk.iter().map(|(name, bytes)| (name.clone(), media_sha1(bytes).to_vec())).collect();
+        let hashed: BTreeMap<String, Vec<u8>> = on_disk
+            .iter()
+            .map(|(name, bytes)| (name.clone(), media_sha1(bytes).to_vec()))
+            .collect();
         let index = dev.live_index()?;
         if index != hashed {
-            return Err(format!("{label}: index {index:?} does not describe its folder {hashed:?}"));
+            return Err(format!(
+                "{label}: index {index:?} does not describe its folder {hashed:?}"
+            ));
         }
     }
     Ok(())
@@ -362,7 +444,10 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
 fn folder(store: &dyn MediaStore) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = BTreeMap::new();
     for name in store.list_media().map_err(s)? {
-        let bytes = store.get_media(&name).map_err(s)?.ok_or_else(|| format!("{name:?} vanished"))?;
+        let bytes = store
+            .get_media(&name)
+            .map_err(s)?
+            .ok_or_else(|| format!("{name:?} vanished"))?;
         files.insert(name, bytes);
     }
     Ok(files)
@@ -378,15 +463,27 @@ fn canary(name: &str, fault: Fault, what: &str) -> Result<(), String> {
 
 /// An index that takes a file not yet downloaded for a deleted one must be caught.
 pub fn canary_media_missing_tombstoned_detected() -> Result<(), String> {
-    canary("canary_media_missing_tombstoned_detected", Fault::TombstoneMissing, "tombstoning undownloaded files")
+    canary(
+        "canary_media_missing_tombstoned_detected",
+        Fault::TombstoneMissing,
+        "tombstoning undownloaded files",
+    )
 }
 
 /// Media sync that reports a deletion it left on disk must be caught.
 pub fn canary_media_deletion_left_on_disk_detected() -> Result<(), String> {
-    canary("canary_media_deletion_left_on_disk_detected", Fault::DeletionsLeftOnDisk, "leaving a server deletion on disk")
+    canary(
+        "canary_media_deletion_left_on_disk_detected",
+        Fault::DeletionsLeftOnDisk,
+        "leaving a server deletion on disk",
+    )
 }
 
 /// Media sync that never sees an in-place edit must be caught.
 pub fn canary_media_same_name_edit_lost_detected() -> Result<(), String> {
-    canary("canary_media_same_name_edit_lost_detected", Fault::StaleClientScan, "losing a same-name edit")
+    canary(
+        "canary_media_same_name_edit_lost_detected",
+        Fault::StaleClientScan,
+        "losing a same-name edit",
+    )
 }

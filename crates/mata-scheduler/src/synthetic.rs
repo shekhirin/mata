@@ -52,7 +52,19 @@ fn stripped_channel_mixers(module: usize, layers: usize) -> Vec<usize> {
 
 /// SM98's interleaved layer schedule.
 const LAYER_STEPS: [(usize, usize); 13] = [
-    (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (0, 1), (1, 1), (3, 1), (4, 1), (1, 2), (3, 2), (4, 2), (1, 3),
+    (0, 0),
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (0, 1),
+    (1, 1),
+    (3, 1),
+    (4, 1),
+    (1, 2),
+    (3, 2),
+    (4, 2),
+    (1, 3),
 ];
 
 fn architecture() -> serde_json::Value {
@@ -140,23 +152,78 @@ fn tensors(rng: &mut SplitMix) -> Vec<(String, Vec<usize>, Vec<f32>)> {
     };
     let lin = |input: usize| Init::Uniform(1.0 / (input as f32).sqrt());
     for (head, scale) in [("w", 0.5), ("s", 0.5), ("d", 0.3)] {
-        add(format!("gru_{head}_weight"), vec![3, 128], Init::Uniform(scale / 11.3), rng);
-        add(format!("gru_{head}_bias"), vec![3], Init::Uniform(scale), rng);
+        add(
+            format!("gru_{head}_weight"),
+            vec![3, 128],
+            Init::Uniform(scale / 11.3),
+            rng,
+        );
+        add(
+            format!("gru_{head}_bias"),
+            vec![3],
+            Init::Uniform(scale),
+            rng,
+        );
     }
     add("features2card.0.weight".into(), vec![128, 92], lin(92), rng);
-    add("features2card.0.bias".into(), vec![128], Init::Uniform(0.05), rng);
-    add("features2card.2.weight".into(), vec![128], Init::Gain(0.1), rng);
-    add("features2card.2.bias".into(), vec![128], Init::Uniform(0.05), rng);
-    add("features2card.3.weight".into(), vec![64, 128], lin(128), rng);
-    add("features2card.3.bias".into(), vec![64], Init::Uniform(0.05), rng);
+    add(
+        "features2card.0.bias".into(),
+        vec![128],
+        Init::Uniform(0.05),
+        rng,
+    );
+    add(
+        "features2card.2.weight".into(),
+        vec![128],
+        Init::Gain(0.1),
+        rng,
+    );
+    add(
+        "features2card.2.bias".into(),
+        vec![128],
+        Init::Uniform(0.05),
+        rng,
+    );
+    add(
+        "features2card.3.weight".into(),
+        vec![64, 128],
+        lin(128),
+        rng,
+    );
+    add(
+        "features2card.3.bias".into(),
+        vec![64],
+        Init::Uniform(0.05),
+        rng,
+    );
     for (module, &layers) in MODULE_LAYERS.iter().enumerate() {
         let stripped = stripped_channel_mixers(module, layers);
         for layer in 0..layers {
             let t = format!("rwkv_modules.{module}.blocks.{layer}.time_mixer");
-            add(format!("{t}.rkvdag_lerp"), vec![8, 1, 1, 64], Init::Unit, rng);
-            add(format!("{t}.bonus"), vec![1, 1, 4, 16], Init::Uniform(0.5), rng);
-            add(format!("{t}.layer_norm.weight"), vec![64], Init::Gain(0.1), rng);
-            add(format!("{t}.layer_norm.bias"), vec![64], Init::Uniform(0.05), rng);
+            add(
+                format!("{t}.rkvdag_lerp"),
+                vec![8, 1, 1, 64],
+                Init::Unit,
+                rng,
+            );
+            add(
+                format!("{t}.bonus"),
+                vec![1, 1, 4, 16],
+                Init::Uniform(0.5),
+                rng,
+            );
+            add(
+                format!("{t}.layer_norm.weight"),
+                vec![64],
+                Init::Gain(0.1),
+                rng,
+            );
+            add(
+                format!("{t}.layer_norm.bias"),
+                vec![64],
+                Init::Uniform(0.05),
+                rng,
+            );
             for w in ["W_r", "W_k", "W_v", "W_o"] {
                 add(format!("{t}.{w}.weight"), vec![64, 64], lin(64), rng);
             }
@@ -167,22 +234,52 @@ fn tensors(rng: &mut SplitMix) -> Vec<(String, Vec<usize>, Vec<f32>)> {
             let v = format!("{t}.v_lora_simple");
             if layer == 0 {
                 add(format!("{v}.A.weight"), vec![1, 1], Init::Zero, rng);
-                add(format!("{v}.B_and_lamb.weight"), vec![1, 1], Init::Zero, rng);
+                add(
+                    format!("{v}.B_and_lamb.weight"),
+                    vec![1, 1],
+                    Init::Zero,
+                    rng,
+                );
                 add(format!("{v}.B_and_lamb.bias"), vec![1], Init::Zero, rng);
             } else {
                 add(format!("{v}.A.weight"), vec![2, 64], lin(64), rng);
                 add(format!("{v}.B_and_lamb.weight"), vec![64, 2], lin(2), rng);
-                add(format!("{v}.B_and_lamb.bias"), vec![64], Init::Uniform(0.5), rng);
+                add(
+                    format!("{v}.B_and_lamb.bias"),
+                    vec![64],
+                    Init::Uniform(0.5),
+                    rng,
+                );
             }
             for l in ["a_lora_simple", "d_lora_mlp"] {
                 add(format!("{t}.{l}.A.weight"), vec![4, 64], lin(64), rng);
-                add(format!("{t}.{l}.B_and_lamb.weight"), vec![64, 4], lin(4), rng);
-                add(format!("{t}.{l}.B_and_lamb.bias"), vec![64], Init::Uniform(0.5), rng);
+                add(
+                    format!("{t}.{l}.B_and_lamb.weight"),
+                    vec![64, 4],
+                    lin(4),
+                    rng,
+                );
+                add(
+                    format!("{t}.{l}.B_and_lamb.bias"),
+                    vec![64],
+                    Init::Uniform(0.5),
+                    rng,
+                );
             }
             add(format!("{t}.lora_A_g.weight"), vec![4, 64], lin(64), rng);
             add(format!("{t}.lora_B_g.weight"), vec![64, 4], lin(4), rng);
-            add(format!("{t}.out_group_norm.weight"), vec![64], Init::Gain(0.1), rng);
-            add(format!("{t}.out_group_norm.bias"), vec![64], Init::Uniform(0.05), rng);
+            add(
+                format!("{t}.out_group_norm.weight"),
+                vec![64],
+                Init::Gain(0.1),
+                rng,
+            );
+            add(
+                format!("{t}.out_group_norm.bias"),
+                vec![64],
+                Init::Uniform(0.05),
+                rng,
+            );
             let c = format!("rwkv_modules.{module}.blocks.{layer}.channel_mixer");
             if stripped.contains(&layer) {
                 add(format!("{c}.lerp_k"), vec![1, 1, 1], Init::Zero, rng);
@@ -192,15 +289,30 @@ fn tensors(rng: &mut SplitMix) -> Vec<(String, Vec<usize>, Vec<f32>)> {
                 add(format!("{c}.W_v.weight"), vec![1, 1], Init::Zero, rng);
             } else {
                 add(format!("{c}.lerp_k"), vec![1, 1, 64], Init::Unit, rng);
-                add(format!("{c}.layer_norm.weight"), vec![64], Init::Gain(0.1), rng);
-                add(format!("{c}.layer_norm.bias"), vec![64], Init::Uniform(0.05), rng);
+                add(
+                    format!("{c}.layer_norm.weight"),
+                    vec![64],
+                    Init::Gain(0.1),
+                    rng,
+                );
+                add(
+                    format!("{c}.layer_norm.bias"),
+                    vec![64],
+                    Init::Uniform(0.05),
+                    rng,
+                );
                 add(format!("{c}.W_k.weight"), vec![64, 64], lin(64), rng);
                 add(format!("{c}.W_v.weight"), vec![64, 64], lin(64), rng);
             }
         }
     }
     add("prehead_norm.weight".into(), vec![64], Init::Gain(0.1), rng);
-    add("prehead_norm.bias".into(), vec![64], Init::Uniform(0.05), rng);
+    add(
+        "prehead_norm.bias".into(),
+        vec![64],
+        Init::Uniform(0.05),
+        rng,
+    );
     for name in ["head_ahead_logits.0", "ahead_linear", "w_linear"] {
         add(format!("{name}.weight"), vec![1, 1], Init::Zero, rng);
         add(format!("{name}.bias"), vec![1], Init::Zero, rng);
@@ -244,7 +356,10 @@ fn encode_f32(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// A bundle with SM98's architecture and seeded random weights.

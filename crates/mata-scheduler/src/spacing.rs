@@ -57,11 +57,16 @@ impl RepeatSpacing {
                     .filter(|&n| n <= max)
                     .map(Some)
                     .ok_or_else(|| {
-                        MataError::InvalidInput(format!("{RWKV_FIELDS_KEY}.{name} {v} is not within 0..={max}"))
+                        MataError::InvalidInput(format!(
+                            "{RWKV_FIELDS_KEY}.{name} {v} is not within 0..={max}"
+                        ))
                     }),
             }
         };
-        if let Some(n) = read("rwkv_review_min_intervening_reviews", MAX_MIN_INTERVENING_REVIEWS)? {
+        if let Some(n) = read(
+            "rwkv_review_min_intervening_reviews",
+            MAX_MIN_INTERVENING_REVIEWS,
+        )? {
             spacing.min_intervening_reviews = n;
         }
         if let Some(n) = read("rwkv_review_min_elapsed_secs", MAX_MIN_ELAPSED_SECS)? {
@@ -122,9 +127,19 @@ mod tests {
             (None, Some(3), true),
             (Some(90), None, true),
         ] {
-            assert_eq!(spacing.allows(secs, reviews), eligible, "{secs:?} {reviews:?}");
+            assert_eq!(
+                spacing.allows(secs, reviews),
+                eligible,
+                "{secs:?} {reviews:?}"
+            );
         }
-        assert!(RepeatSpacing { min_intervening_reviews: 0, min_elapsed_secs: 0 }.allows(Some(0), Some(0)));
+        assert!(
+            RepeatSpacing {
+                min_intervening_reviews: 0,
+                min_elapsed_secs: 0
+            }
+            .allows(Some(0), Some(0))
+        );
     }
 
     #[test]
@@ -135,12 +150,21 @@ mod tests {
 
     #[test]
     fn reads_the_forks_preset_fields() -> MataResult<()> {
-        assert_eq!(RepeatSpacing::from_deck_config_other(b"")?, RepeatSpacing::default());
-        assert_eq!(RepeatSpacing::from_deck_config_other(b"{}")?, RepeatSpacing::default());
+        assert_eq!(
+            RepeatSpacing::from_deck_config_other(b"")?,
+            RepeatSpacing::default()
+        );
+        assert_eq!(
+            RepeatSpacing::from_deck_config_other(b"{}")?,
+            RepeatSpacing::default()
+        );
         let other = br#"{"jschoreels.rwkv":{"rwkv_review_min_intervening_reviews":3,"rwkv_review_min_elapsed_secs":90}}"#;
         assert_eq!(
             RepeatSpacing::from_deck_config_other(other)?,
-            RepeatSpacing { min_intervening_reviews: 3, min_elapsed_secs: 90 }
+            RepeatSpacing {
+                min_intervening_reviews: 3,
+                min_elapsed_secs: 90
+            }
         );
         let bad = br#"{"jschoreels.rwkv":{"rwkv_review_min_elapsed_secs":86401}}"#;
         assert!(RepeatSpacing::from_deck_config_other(bad).is_err());

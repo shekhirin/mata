@@ -112,7 +112,10 @@ impl Accounts {
     pub fn user_for_host_key(&self, host_key: &str) -> Option<String> {
         self.refresh();
         let loaded = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
-        loaded.registry.user_for_host_key(host_key).map(str::to_string)
+        loaded
+            .registry
+            .user_for_host_key(host_key)
+            .map(str::to_string)
     }
 
     pub fn has_user(&self, username: &str) -> bool {
@@ -216,10 +219,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "mata-accounts-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("mata-accounts-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }

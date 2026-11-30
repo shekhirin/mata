@@ -29,13 +29,19 @@ pub const COMPONENT: Component = Component {
 /// the same collection agree on them without syncing. The row's usn is left alone: an id
 /// is not a change Anki needs to see, and every Mata device derives the same one.
 fn adopt(conn: &Connection) -> MataResult<()> {
-    for (table, kind) in [("fields", SchemaIdKind::Field), ("templates", SchemaIdKind::Template)] {
-        let mut stmt = conn.prepare(&format!("SELECT ntid, ord, config FROM {table} ORDER BY ntid, ord"))?;
+    for (table, kind) in [
+        ("fields", SchemaIdKind::Field),
+        ("templates", SchemaIdKind::Template),
+    ] {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT ntid, ord, config FROM {table} ORDER BY ntid, ord"
+        ))?;
         let rows: Vec<(i64, i64, Vec<u8>)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         drop(stmt);
-        let mut by_notetype: std::collections::BTreeMap<i64, Vec<(i64, Vec<u8>)>> = Default::default();
+        let mut by_notetype: std::collections::BTreeMap<i64, Vec<(i64, Vec<u8>)>> =
+            Default::default();
         for (ntid, ord, config) in rows {
             by_notetype.entry(ntid).or_default().push((ord, config));
         }

@@ -76,13 +76,19 @@ fn check(package: &str) -> Option<f32> {
                 states[3].get(&row.ids[3]),
                 global.as_ref(),
             ];
-            let heads = model.review(&row.features, refs).unwrap_or_else(|e| panic!("{e}"));
+            let heads = model
+                .review(&row.features, refs)
+                .unwrap_or_else(|e| panic!("{e}"));
             let mut actual = vec![heads.retrievability.clamp(1e-5, 1.0 - 1e-5)];
             actual.extend(heads.button_probabilities);
             // Reference rows continue with the curve head (at `elapsed`, then the sweep),
             // which Mata does not run.
             let expected = &row.fp32;
-            assert_eq!(expected.len(), actual.len() + 1 + user.sweep.len(), "{package} output count");
+            assert_eq!(
+                expected.len(),
+                actual.len() + 1 + user.sweep.len(),
+                "{package} output count"
+            );
             for (head, (&a, &b)) in actual.iter().zip(expected).enumerate() {
                 let err = (a - b).abs();
                 max = max.max(err);
@@ -110,4 +116,3 @@ fn check(package: &str) -> Option<f32> {
 fn sm98_small_instant_only_matches_reference() {
     check("sm98");
 }
-

@@ -62,9 +62,21 @@ CREATE TABLE mata.layer_servers (
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SchemaOp {
-    AddField { notetype_id: i64, field_id: i64, name: String, ord: u32 },
-    RemoveField { notetype_id: i64, field_id: i64 },
-    MoveField { notetype_id: i64, field_id: i64, ord: u32 },
+    AddField {
+        notetype_id: i64,
+        field_id: i64,
+        name: String,
+        ord: u32,
+    },
+    RemoveField {
+        notetype_id: i64,
+        field_id: i64,
+    },
+    MoveField {
+        notetype_id: i64,
+        field_id: i64,
+        ord: u32,
+    },
 }
 
 impl SchemaOp {
@@ -105,11 +117,16 @@ struct FieldRow {
 
 fn field_rows(conn: &Connection, notetype_id: i64) -> MataResult<Vec<FieldRow>> {
     let mut stmt = conn.prepare("SELECT name, config FROM fields WHERE ntid = ?1 ORDER BY ord")?;
-    let rows = stmt.query_map([notetype_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    let rows = stmt.query_map([notetype_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
     let mut out = Vec::new();
     for row in rows {
         let (name, blob) = row?;
-        out.push(FieldRow { name, config: decode_field_config(&blob)? });
+        out.push(FieldRow {
+            name,
+            config: decode_field_config(&blob)?,
+        });
     }
     Ok(out)
 }
@@ -150,7 +167,11 @@ pub(crate) fn rename_mentions(template: &str, from: &str, to: &str) -> String {
         let inner = &after[..end];
         // The field name is the last `:`-separated part, after any section sigil.
         let name_start = inner.rfind(':').map_or_else(
-            || inner.find(|c: char| !c.is_whitespace() && !matches!(c, '#' | '^' | '/')).unwrap_or(0),
+            || {
+                inner
+                    .find(|c: char| !c.is_whitespace() && !matches!(c, '#' | '^' | '/'))
+                    .unwrap_or(0)
+            },
             |i| i + 1,
         );
         let (head, name) = inner.split_at(name_start);
@@ -175,14 +196,24 @@ pub(crate) fn rename_mentions(template: &str, from: &str, to: &str) -> String {
 
 /// Renames a field and its template mentions. Not a schema change (as in Anki): the
 /// notetype syncs as an ordinary changed row.
-pub fn rename_field(conn: &Connection, notetype_id: i64, field_id: i64, name: &str, mod_secs: i64) -> MataResult<()> {
+pub fn rename_field(
+    conn: &Connection,
+    notetype_id: i64,
+    field_id: i64,
+    name: &str,
+    mod_secs: i64,
+) -> MataResult<()> {
     let name = name.trim();
     if name.is_empty() {
-        return Err(MataError::InvalidInput("field name cannot be empty".to_string()));
+        return Err(MataError::InvalidInput(
+            "field name cannot be empty".to_string(),
+        ));
     }
     // Anki's template syntax cannot name such a field (forums 46171).
     if name.contains([':', '{', '}', '"']) || name.starts_with(['#', '^', '/']) {
-        return Err(MataError::InvalidInput(format!("field name {name} cannot be used in templates")));
+        return Err(MataError::InvalidInput(format!(
+            "field name {name} cannot be used in templates"
+        )));
     }
     let rows = field_rows(conn, notetype_id)?;
     let at = position_of(&rows, field_id, notetype_id)?;
@@ -190,8 +221,14 @@ pub fn rename_field(conn: &Connection, notetype_id: i64, field_id: i64, name: &s
     if old == name {
         return Ok(());
     }
-    if rows.iter().enumerate().any(|(i, r)| i != at && r.name.eq_ignore_ascii_case(name)) {
-        return Err(MataError::InvalidInput(format!("notetype already has a field {name}")));
+    if rows
+        .iter()
+        .enumerate()
+        .any(|(i, r)| i != at && r.name.eq_ignore_ascii_case(name))
+    {
+        return Err(MataError::InvalidInput(format!(
+            "notetype already has a field {name}"
+        )));
     }
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -199,7 +236,8 @@ pub fn rename_field(conn: &Connection, notetype_id: i64, field_id: i64, name: &s
         (name, notetype_id, at as i64),
     )?;
     let templates: Vec<(i64, String, Vec<u8>)> = {
-        let mut stmt = tx.prepare("SELECT ord, name, config FROM templates WHERE ntid = ?1 ORDER BY ord")?;
+        let mut stmt =
+            tx.prepare("SELECT ord, name, config FROM templates WHERE ntid = ?1 ORDER BY ord")?;
         let rows = stmt.query_map([notetype_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<Result<_, _>>()?
     };
@@ -216,63 +254,97 @@ pub fn rename_field(conn: &Connection, notetype_id: i64, field_id: i64, name: &s
             )?;
         }
     }
-    tx.execute("UPDATE notetypes SET mtime_secs = ?1, usn = -1 WHERE id = ?2", (mod_secs, notetype_id))?;
+    tx.execute(
+        "UPDATE notetypes SET mtime_secs = ?1, usn = -1 WHERE id = ?2",
+        (mod_secs, notetype_id),
+    )?;
     tx.commit()?;
     Ok(())
 }
 
 /// Applies `op` to the collection and records it. `scm` is the stamp the collection
 /// moves to; callers making a new op pass a fresh one, replays pass the op's.
-fn apply(conn: &Connection, op: &SchemaOp, notetype_usn: NotetypeUsn, mod_secs: i64) -> MataResult<()> {
+fn apply(
+    conn: &Connection,
+    op: &SchemaOp,
+    notetype_usn: NotetypeUsn,
+    mod_secs: i64,
+) -> MataResult<()> {
     let notetype_id = op.notetype_id();
     let (nt_config, nt_usn, nt_mtime): (Vec<u8>, i64, i64) = conn
-        .query_row("SELECT config, usn, mtime_secs FROM notetypes WHERE id = ?1", [notetype_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        .query_row(
+            "SELECT config, usn, mtime_secs FROM notetypes WHERE id = ?1",
+            [notetype_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()?
         .ok_or_else(|| MataError::NotFound(format!("notetype {notetype_id}")))?;
     let mut cfg = decode_notetype_config(&nt_config)?;
     let mut rows = field_rows(conn, notetype_id)?;
     let old_ids: Vec<Option<i64>> = rows.iter().map(|r| r.config.id).collect();
-    let sort_field_id = rows.get(cfg.sort_field_idx as usize).and_then(|r| r.config.id);
+    let sort_field_id = rows
+        .get(cfg.sort_field_idx as usize)
+        .and_then(|r| r.config.id);
 
     let mut templates: Vec<(String, Vec<u8>)> = {
-        let mut stmt = conn.prepare("SELECT name, config FROM templates WHERE ntid = ?1 ORDER BY ord")?;
+        let mut stmt =
+            conn.prepare("SELECT name, config FROM templates WHERE ntid = ?1 ORDER BY ord")?;
         let rows = stmt.query_map([notetype_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<_, _>>()?
     };
 
     match op {
-        SchemaOp::AddField { field_id, name, ord, .. } => {
+        SchemaOp::AddField {
+            field_id,
+            name,
+            ord,
+            ..
+        } => {
             let name = name.trim();
             if name.is_empty() {
-                return Err(MataError::InvalidInput("field name cannot be empty".to_string()));
+                return Err(MataError::InvalidInput(
+                    "field name cannot be empty".to_string(),
+                ));
             }
             if rows.iter().any(|r| r.name.eq_ignore_ascii_case(name)) {
-                return Err(MataError::InvalidInput(format!("notetype already has a field {name}")));
+                return Err(MataError::InvalidInput(format!(
+                    "notetype already has a field {name}"
+                )));
             }
             if rows.iter().any(|r| r.config.id == Some(*field_id)) {
-                return Err(MataError::InvalidInput(format!("field id {field_id} is taken")));
+                return Err(MataError::InvalidInput(format!(
+                    "field id {field_id} is taken"
+                )));
             }
             if rows.len() + 1 > NOTETYPE_FIELDS_MAX {
-                return Err(MataError::BoundExceeded { name: "notetype_fields", limit: NOTETYPE_FIELDS_MAX });
+                return Err(MataError::BoundExceeded {
+                    name: "notetype_fields",
+                    limit: NOTETYPE_FIELDS_MAX,
+                });
             }
             let at = *ord as usize;
             if at > rows.len() {
-                return Err(MataError::InvalidInput(format!("field position {at} is past the end")));
+                return Err(MataError::InvalidInput(format!(
+                    "field position {at} is past the end"
+                )));
             }
             rows.insert(
                 at,
                 FieldRow {
                     name: name.to_string(),
-                    config: FieldConfig { id: Some(*field_id), ..FieldConfig::default_preset() },
+                    config: FieldConfig {
+                        id: Some(*field_id),
+                        ..FieldConfig::default_preset()
+                    },
                 },
             );
         }
         SchemaOp::RemoveField { field_id, .. } => {
             let at = position_of(&rows, *field_id, notetype_id)?;
             if rows.len() == 1 {
-                return Err(MataError::InvalidInput("a notetype keeps at least one field".to_string()));
+                return Err(MataError::InvalidInput(
+                    "a notetype keeps at least one field".to_string(),
+                ));
             }
             let name = rows[at].name.clone();
             for (template_name, blob) in &templates {
@@ -291,7 +363,9 @@ fn apply(conn: &Connection, op: &SchemaOp, notetype_usn: NotetypeUsn, mod_secs: 
             let from = position_of(&rows, *field_id, notetype_id)?;
             let to = *ord as usize;
             if to >= rows.len() {
-                return Err(MataError::InvalidInput(format!("field position {to} is past the end")));
+                return Err(MataError::InvalidInput(format!(
+                    "field position {to} is past the end"
+                )));
             }
             let row = rows.remove(from);
             rows.insert(to, row);
@@ -301,14 +375,23 @@ fn apply(conn: &Connection, op: &SchemaOp, notetype_usn: NotetypeUsn, mod_secs: 
     // Old position of each new field, by id; a new field has none.
     let mapping: Vec<Option<usize>> = rows
         .iter()
-        .map(|r| r.config.id.and_then(|id| old_ids.iter().position(|o| *o == Some(id))))
+        .map(|r| {
+            r.config
+                .id
+                .and_then(|id| old_ids.iter().position(|o| *o == Some(id)))
+        })
         .collect();
 
     conn.execute("DELETE FROM fields WHERE ntid = ?1", [notetype_id])?;
     for (ord, row) in rows.iter().enumerate() {
         conn.execute(
             "INSERT INTO fields (ntid, ord, name, config) VALUES (?1, ?2, ?3, ?4)",
-            (notetype_id, ord as i64, &row.name, encode_field_config(&row.config)),
+            (
+                notetype_id,
+                ord as i64,
+                &row.name,
+                encode_field_config(&row.config),
+            ),
         )?;
     }
 
@@ -325,7 +408,9 @@ fn apply(conn: &Connection, op: &SchemaOp, notetype_usn: NotetypeUsn, mod_secs: 
     cfg.reqs = card_requirements(&names, &specs);
     let usn = match notetype_usn {
         NotetypeUsn::Pending => -1,
-        NotetypeUsn::Server => conn.query_row("SELECT usn FROM col WHERE id = 1", [], |r| r.get(0))?,
+        NotetypeUsn::Server => {
+            conn.query_row("SELECT usn FROM col WHERE id = 1", [], |r| r.get(0))?
+        }
         NotetypeUsn::Keep => nt_usn,
     };
     // A replay keeps the notetype's mtime. The device that made the op uploads its
@@ -351,13 +436,20 @@ fn apply(conn: &Connection, op: &SchemaOp, notetype_usn: NotetypeUsn, mod_secs: 
         )?;
     }
 
-    conn.execute("INSERT OR IGNORE INTO temp.mata_capture_paused (one) VALUES (1)", [])?;
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.mata_capture_paused (one) VALUES (1)",
+        [],
+    )?;
     let result = relayout_notes(conn, notetype_id, &mapping);
     conn.execute("DELETE FROM temp.mata_capture_paused", [])?;
     result
 }
 
-fn relayout_notes(conn: &Connection, notetype_id: i64, mapping: &[Option<usize>]) -> MataResult<()> {
+fn relayout_notes(
+    conn: &Connection,
+    notetype_id: i64,
+    mapping: &[Option<usize>],
+) -> MataResult<()> {
     let notes: Vec<(i64, String)> = {
         let mut stmt = conn.prepare("SELECT id, flds FROM notes WHERE mid = ?1 ORDER BY id")?;
         let rows = stmt.query_map([notetype_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -373,7 +465,12 @@ fn relayout_notes(conn: &Connection, notetype_id: i64, mapping: &[Option<usize>]
         let keys = derive_note_keys(conn, notetype_id, &new)?;
         conn.execute(
             "UPDATE notes SET flds = ?1, sfld = ?2, csum = ?3 WHERE id = ?4",
-            (new.join(&separator), &keys.sort_field, keys.checksum, note_id),
+            (
+                new.join(&separator),
+                &keys.sort_field,
+                keys.checksum,
+                note_id,
+            ),
         )?;
     }
     Ok(())
@@ -383,7 +480,14 @@ fn record(conn: &Connection, rec: &SchemaOpRecord, lusn: i64) -> MataResult<()> 
     conn.execute(
         "INSERT INTO mata.schema_ops (id, before_scm, after_scm, op, mod, lusn)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        (&rec.id, rec.before_scm, rec.after_scm, serde_json::to_string(&rec.op)?, rec.mod_secs, lusn),
+        (
+            &rec.id,
+            rec.before_scm,
+            rec.after_scm,
+            serde_json::to_string(&rec.op)?,
+            rec.mod_secs,
+            lusn,
+        ),
     )?;
     Ok(())
 }
@@ -394,7 +498,12 @@ pub fn current_scm(conn: &Connection) -> MataResult<i64> {
 
 /// Makes a schema change here. The new stamp is `now_ms`, moved past the current one
 /// if the clock has not advanced, because peers chain ops by stamp.
-pub fn make(conn: &Connection, id: String, op: SchemaOp, now_ms: i64) -> MataResult<SchemaOpRecord> {
+pub fn make(
+    conn: &Connection,
+    id: String,
+    op: SchemaOp,
+    now_ms: i64,
+) -> MataResult<SchemaOpRecord> {
     let before_scm = current_scm(conn)?;
     let rec = SchemaOpRecord {
         id,
@@ -405,7 +514,10 @@ pub fn make(conn: &Connection, id: String, op: SchemaOp, now_ms: i64) -> MataRes
     };
     let tx = conn.unchecked_transaction()?;
     apply(&tx, &rec.op, NotetypeUsn::Pending, rec.mod_secs)?;
-    tx.execute("UPDATE col SET scm = ?1, mod = ?2 WHERE id = 1", (rec.after_scm, now_ms))?;
+    tx.execute(
+        "UPDATE col SET scm = ?1, mod = ?2 WHERE id = 1",
+        (rec.after_scm, now_ms),
+    )?;
     record(&tx, &rec, -1)?;
     tx.commit()?;
     Ok(rec)
@@ -450,17 +562,32 @@ pub(crate) fn replay_in_transaction(
         )));
     }
     apply(conn, &rec.op, notetype_usn, rec.mod_secs)?;
-    conn.execute("UPDATE col SET scm = ?1, mod = MAX(mod, ?2) WHERE id = 1", (rec.after_scm, now_ms))?;
+    conn.execute(
+        "UPDATE col SET scm = ?1, mod = MAX(mod, ?2) WHERE id = 1",
+        (rec.after_scm, now_ms),
+    )?;
     record(conn, rec, lusn)
 }
 
 fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, i64, String, i64)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
 }
 
 fn decode(raw: (String, i64, i64, String, i64)) -> MataResult<SchemaOpRecord> {
     let (id, before_scm, after_scm, op, mod_secs) = raw;
-    Ok(SchemaOpRecord { id, before_scm, after_scm, op: serde_json::from_str(&op)?, mod_secs })
+    Ok(SchemaOpRecord {
+        id,
+        before_scm,
+        after_scm,
+        op: serde_json::from_str(&op)?,
+        mod_secs,
+    })
 }
 
 /// Ops made here that no Mata server has accepted yet, in the order they were made.
@@ -473,13 +600,20 @@ pub fn pending(conn: &Connection) -> MataResult<Vec<SchemaOpRecord>> {
 }
 
 pub fn mark_accepted(conn: &Connection, lusn: i64) -> MataResult<()> {
-    conn.execute("UPDATE mata.schema_ops SET lusn = ?1 WHERE lusn = -1", [lusn])?;
+    conn.execute(
+        "UPDATE mata.schema_ops SET lusn = ?1 WHERE lusn = -1",
+        [lusn],
+    )?;
     Ok(())
 }
 
 pub fn knows(conn: &Connection, op_id: &str) -> MataResult<bool> {
     Ok(conn
-        .query_row("SELECT 1 FROM mata.schema_ops WHERE id = ?1", [op_id], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM mata.schema_ops WHERE id = ?1",
+            [op_id],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some())
 }
@@ -520,7 +654,13 @@ mod tests {
 
     #[test]
     fn template_mentions_cover_sections_and_filters() {
-        for t in ["{{Back}}", "{{#Back}}x{{/Back}}", "{{^ Back }}", "{{furigana:Back}}", "{{text:hint:Back}}"] {
+        for t in [
+            "{{Back}}",
+            "{{#Back}}x{{/Back}}",
+            "{{^ Back }}",
+            "{{furigana:Back}}",
+            "{{text:hint:Back}}",
+        ] {
             assert!(template_mentions(t, "Back"), "{t}");
         }
         assert!(!template_mentions("{{Backside}} {{FrontSide}}", "Back"));
@@ -529,7 +669,11 @@ mod tests {
     #[test]
     fn rename_touches_only_mentions() {
         assert_eq!(
-            rename_mentions("A {{Back}} {{#Back}}x{{/Back}} {{^ Back }} {{furigana:Back}} {{Backside}} {{", "Back", "Rear"),
+            rename_mentions(
+                "A {{Back}} {{#Back}}x{{/Back}} {{^ Back }} {{furigana:Back}} {{Backside}} {{",
+                "Back",
+                "Rear"
+            ),
             "A {{Rear}} {{#Rear}}x{{/Rear}} {{^ Rear }} {{furigana:Rear}} {{Backside}} {{"
         );
     }

@@ -349,12 +349,16 @@ fn mutate_request(rng: &mut DeterministicRng, original: &Sent) -> Sent {
             // The header stays present: without one upstream falls back to the legacy
             // multipart transport, which mata-server does not implement (400 there,
             // and upstream resets the connection), so there is nothing to compare.
-            out.header = original.header.as_ref().map(|raw| {
-                match serde_json::from_str::<Value>(raw) {
-                    Ok(json) if pick(rng, 2) == 0 => mutate_json(rng, &json).to_string(),
-                    _ => String::from_utf8_lossy(&mutate_bytes(rng, raw.as_bytes())).into_owned(),
-                }
-            });
+            out.header =
+                original
+                    .header
+                    .as_ref()
+                    .map(|raw| match serde_json::from_str::<Value>(raw) {
+                        Ok(json) if pick(rng, 2) == 0 => mutate_json(rng, &json).to_string(),
+                        _ => {
+                            String::from_utf8_lossy(&mutate_bytes(rng, raw.as_bytes())).into_owned()
+                        }
+                    });
         }
         3 => {
             // Mata's own `/mata/v1/*` extensions are 404 on Anki servers by design.

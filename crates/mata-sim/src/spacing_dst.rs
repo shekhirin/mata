@@ -41,7 +41,11 @@ fn check(seed: u64, rule: Rule) -> Result<(), String> {
                     reviews_ok && now - answers[pos].1 >= i64::from(spacing.min_elapsed_secs)
                 }
             };
-            let got = rule(spacing, last.get(&card).map(|&at| now - at), counted.get(&card).copied());
+            let got = rule(
+                spacing,
+                last.get(&card).map(|&at| now - at),
+                counted.get(&card).copied(),
+            );
             if got != expected {
                 return Err(format!(
                     "seed {seed} round {round}: card {card} with {spacing:?} eligible={got}, \

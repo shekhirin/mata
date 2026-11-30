@@ -48,7 +48,11 @@ impl StudyDayRecord {
                 self.day.0, other.day.0
             )));
         }
-        Ok(if other.rank() < self.rank() { other } else { self })
+        Ok(if other.rank() < self.rank() {
+            other
+        } else {
+            self
+        })
     }
 }
 
@@ -151,7 +155,9 @@ pub fn replay_cards_left(
     card_eligible: &BTreeSet<i64>,
 ) -> MataResult<Vec<u32>> {
     let Some((&first, &last)) = day_starts.first().zip(day_starts.last()) else {
-        return Err(MataError::InvalidInput("cards left need at least one day start".into()));
+        return Err(MataError::InvalidInput(
+            "cards left need at least one day start".into(),
+        ));
     };
     if let Some(pair) = day_starts.windows(2).find(|pair| pair[0] >= pair[1]) {
         return Err(MataError::InvalidInput(format!(
@@ -191,7 +197,9 @@ pub fn replay_cards_left(
             (4, ivl) => Some(day + ivl),
             // An answer that kept the schedule (a filtered-deck preview).
             (_, 0) => card.due,
-            (_, ivl) if ivl < 0 => Some(day_of(review.id_ms.saturating_add(ivl.saturating_mul(-1000)))),
+            (_, ivl) if ivl < 0 => Some(day_of(
+                review.id_ms.saturating_add(ivl.saturating_mul(-1000)),
+            )),
             (_, ivl) => Some(day + ivl),
         };
         if !matches!(review.kind, 4 | 5) {
@@ -227,7 +235,9 @@ impl Owed {
         }
         self.cursor = Some(day);
         let later = self.later.split_off(&(day + 1));
-        self.count += std::mem::replace(&mut self.later, later).values().sum::<u32>();
+        self.count += std::mem::replace(&mut self.later, later)
+            .values()
+            .sum::<u32>();
     }
 
     fn at_end_of(&mut self, day: i64) -> u32 {
@@ -339,13 +349,21 @@ mod tests {
         store.set_study_days_server(&server("http://b/", ServerSupport::Supported))?;
         store.merge_study_days(&StudyDays::observed(record(12, 0, 3))?)?;
         store.forget_study_days()?;
-        assert_eq!((store.study_days()?, store.study_days_server()?), (None, None));
+        assert_eq!(
+            (store.study_days()?, store.study_days_server()?),
+            (None, None)
+        );
         Ok(())
     }
 
     fn logged(day: i64, card_id: i64, kind: i64, interval: i64) -> LoggedReview {
         // Noon of the day, with days starting at 0, 86_400, ...
-        LoggedReview { id_ms: (day * DAY_SECS + 43_200) * 1000, card_id, kind, interval }
+        LoggedReview {
+            id_ms: (day * DAY_SECS + 43_200) * 1000,
+            card_id,
+            kind,
+            interval,
+        }
     }
 
     #[test]
@@ -373,7 +391,10 @@ mod tests {
             logged(15, 3, 5, 1),
             logged(15, 2, 4, 0),
         ];
-        assert_eq!(replay_cards_left(&starts, log, &eligible)?, vec![0, 1, 1, 1, 0, 2]);
+        assert_eq!(
+            replay_cards_left(&starts, log, &eligible)?,
+            vec![0, 1, 1, 1, 0, 2]
+        );
         Ok(())
     }
 
@@ -389,10 +410,22 @@ mod tests {
     fn malformed_updates_are_rejected_whole() -> MataResult<()> {
         let store = SidecarStore::open_in_memory()?;
         for bad in [
-            StudyDays { since: StudyDay(5), records: vec![record(4, 0, 0)] },
-            StudyDays { since: StudyDay(1), records: vec![record(3, 0, 0), record(2, 0, 0)] },
-            StudyDays { since: StudyDay(1), records: vec![record(3, 0, 0), record(3, 1, 0)] },
-            StudyDays { since: StudyDay(1), records: vec![record(3, 0, -1)] },
+            StudyDays {
+                since: StudyDay(5),
+                records: vec![record(4, 0, 0)],
+            },
+            StudyDays {
+                since: StudyDay(1),
+                records: vec![record(3, 0, 0), record(2, 0, 0)],
+            },
+            StudyDays {
+                since: StudyDay(1),
+                records: vec![record(3, 0, 0), record(3, 1, 0)],
+            },
+            StudyDays {
+                since: StudyDay(1),
+                records: vec![record(3, 0, -1)],
+            },
         ] {
             assert!(store.merge_study_days(&bad).is_err());
         }

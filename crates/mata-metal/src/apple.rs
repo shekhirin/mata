@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mata_scheduler::{
-    ComputeBackend, MataError, MataResult, ModelBundle, ModuleState, PROB_CLAMP,
-    QueryOutput, QueryRow, SrsModel, validate_rows,
+    ComputeBackend, MataError, MataResult, ModelBundle, ModuleState, PROB_CLAMP, QueryOutput,
+    QueryRow, SrsModel, validate_rows,
 };
 
 use crate::ffi::{Context, ERR_BUFFER_TOO_LARGE, ERR_NO_DEVICE, Params};
@@ -126,8 +126,12 @@ impl Resident {
         }
         // A live slot keeps its allocation alive, so no new state can share its address;
         // once dropped here, a later state at that address is simply not resident.
-        let unused: Vec<*const ModuleState> =
-            self.slots.iter().filter(|(_, slot)| slot.epoch != epoch).map(|(key, _)| *key).collect();
+        let unused: Vec<*const ModuleState> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.epoch != epoch)
+            .map(|(key, _)| *key)
+            .collect();
         for key in unused {
             if let Some(slot) = self.slots.remove(&key) {
                 self.free.entry(slot.floats).or_default().push(slot.offset);
@@ -153,7 +157,9 @@ impl Resident {
             };
             placed.push((state, offset, floats));
         }
-        context.reserve_states(self.len).map_err(|e| bridge_error(e.code, e.message))?;
+        context
+            .reserve_states(self.len)
+            .map_err(|e| bridge_error(e.code, e.message))?;
         let mut values = Vec::new();
         for (state, offset, floats) in placed {
             values.clear();
@@ -169,7 +175,15 @@ impl Resident {
             context
                 .write_states(offset as usize, &values)
                 .map_err(|e| bridge_error(e.code, e.message))?;
-            self.slots.insert(Arc::as_ptr(state), Slot { _alive: Arc::clone(state), offset, floats, epoch });
+            self.slots.insert(
+                Arc::as_ptr(state),
+                Slot {
+                    _alive: Arc::clone(state),
+                    offset,
+                    floats,
+                    epoch,
+                },
+            );
         }
         let mut index = Vec::with_capacity(rows.len() * 5);
         for row in rows {

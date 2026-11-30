@@ -117,7 +117,8 @@ impl TorchIdRng {
     fn twist(&mut self) {
         let n = self.state.len();
         for index in 0..n {
-            let twist = (self.state[index] & 0x8000_0000) | (self.state[(index + 1) % n] & 0x7fff_ffff);
+            let twist =
+                (self.state[index] & 0x8000_0000) | (self.state[(index + 1) % n] & 0x7fff_ffff);
             let mut value = self.state[(index + 397) % n] ^ (twist >> 1);
             if twist & 1 != 0 {
                 value ^= 0x9908_b0df;
@@ -199,7 +200,11 @@ fn elapsed_days(input: &ReviewInput, elapsed_seconds: i64) -> i64 {
 }
 
 fn log_elapsed(x: i64) -> f32 {
-    if x == -1 { 0.0 } else { (1.0 + 1e-5 + x as f32).ln() }
+    if x == -1 {
+        0.0
+    } else {
+        (1.0 + 1e-5 + x as f32).ln()
+    }
 }
 
 fn log3(x: i64) -> f32 {
@@ -218,8 +223,7 @@ impl FeatureState {
         let card = self.cards.get(&input.card_id);
         let elapsed_seconds = elapsed_seconds(input);
         let elapsed_days = elapsed_days(input, elapsed_seconds);
-        let elapsed_days_cumulative =
-            card.map_or(0, |c| c.elapsed_days_cumulative) + elapsed_days;
+        let elapsed_days_cumulative = card.map_or(0, |c| c.elapsed_days_cumulative) + elapsed_days;
         let elapsed_seconds_cumulative =
             card.map_or(0, |c| c.elapsed_seconds_cumulative) + elapsed_seconds;
         let day_offset = self
@@ -260,7 +264,11 @@ impl FeatureState {
         ]);
         let rating = input.ease.unwrap_or(0);
         for ease in 1..=4 {
-            f.push(if !input.is_query && rating == ease { 1.0 } else { 0.0 });
+            f.push(if !input.is_query && rating == ease {
+                1.0
+            } else {
+                0.0
+            });
         }
         f.extend([
             // note/deck/preset "missing" flags: every Mata card has all three ids.
@@ -385,7 +393,10 @@ mod tests {
         assert_eq!(preview.len(), CARD_FEATURES);
         let rng_before = state.id_rng.clone();
         let _ = state.features_for(&first);
-        assert_eq!(state.id_rng, rng_before, "features_for must not consume ids");
+        assert_eq!(
+            state.id_rng, rng_before,
+            "features_for must not consume ids"
+        );
         state.store_review(&first);
         // The encodings the answer stored are exactly the previewed ones.
         assert_eq!(state.features_for(&first)[24..64], preview[24..64]);

@@ -12,35 +12,37 @@ mod backup;
 mod clock;
 mod collection;
 mod error;
-mod layer;
 pub mod estimate;
+mod layer;
 mod review;
 mod scheduling;
 mod sync;
 mod types;
 mod worker;
 
-pub use audio::{AudioCandidate, AudioHttpFetch, AudioSourceConfig, AudioSourceResult, WordAudioTarget, find_word_audio};
 pub use ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
+pub use audio::{
+    AudioCandidate, AudioHttpFetch, AudioSourceConfig, AudioSourceResult, WordAudioTarget,
+    find_word_audio,
+};
 pub use backup::{
-    BackupCounts, BackupDeckShrink, BackupDecision, BackupFinding, BackupInfo, BackupPhase, BackupReport,
-    BackupResolution, BlockedBackup,
+    BackupCounts, BackupDecision, BackupDeckShrink, BackupFinding, BackupInfo, BackupPhase,
+    BackupReport, BackupResolution, BlockedBackup,
 };
 pub use collection::{MataCollection, StudyOverview};
 pub use error::MataFfiError;
 pub use layer::{
-    CardHiddenState, ConflictSubject, ConflictValue, FieldKindInfo, GroupFieldInfo, NoteLinkInfo, NoteLinkKind,
-    NoteRevisionInfo, NotetypeFieldInfo, ScalarKindInfo, SyncConflictInfo,
+    CardHiddenState, ConflictSubject, ConflictValue, FieldKindInfo, GroupFieldInfo, NoteLinkInfo,
+    NoteLinkKind, NoteRevisionInfo, NotetypeFieldInfo, ScalarKindInfo, SyncConflictInfo,
 };
 pub use review::{IntervalPreview, NextCard, ReviewResult, ReviewSession, UndoInfo};
 pub use scheduling::{
-    ModelInfo, QueueCounts, QueueKind, QueuedCard, Rating,
-    SchedulerPrepareListener, StudyScope,
+    ModelInfo, QueueCounts, QueueKind, QueuedCard, Rating, SchedulerPrepareListener, StudyScope,
 };
 pub use sync::{
-    CollectionSyncOutcome, FeatureSupport, FullSyncDirection, HttpHeader, HttpResponse,
-    LayerSync, ServerFeatures, StudyDayInfo, StudyDaysInfo, StudyDaysSync, SyncCancellation, SyncHttpTransport, SyncProgress,
-    SyncProgressListener, SyncReport, SyncSettings, SyncStage,
+    CollectionSyncOutcome, FeatureSupport, FullSyncDirection, HttpHeader, HttpResponse, LayerSync,
+    ServerFeatures, StudyDayInfo, StudyDaysInfo, StudyDaysSync, SyncCancellation,
+    SyncHttpTransport, SyncProgress, SyncProgressListener, SyncReport, SyncSettings, SyncStage,
 };
 pub use types::{
     CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, FieldValue,
@@ -88,7 +90,10 @@ pub async fn sync_backup_status(
     settings: SyncSettings,
     transport: Option<Arc<dyn SyncHttpTransport>>,
 ) -> Result<BackupReport, MataFfiError> {
-    sync::on_thread("mata-backup-status", move || backup::status(&settings, transport)).await
+    sync::on_thread("mata-backup-status", move || {
+        backup::status(&settings, transport)
+    })
+    .await
 }
 
 /// Decides on the snapshot `snapshot_id` that the server holds for review.
@@ -106,6 +111,6 @@ pub async fn sync_resolve_backup(
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod layer_tests;
+#[cfg(test)]
+mod tests;

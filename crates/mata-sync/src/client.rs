@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::format::exchange::{self, LayerResponse, Outbox};
 use mata_core::{
-    ChunkCursor, Clock, Collection, CollectionSnapshot, DiskFile, MataError, MediaApplied, MediaStamp,
-    MediaStore, Rng, media_sha1_from_hex, media_sha1_hex,
-    SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, StudyDays, apply_changes, apply_chunk_merging_pending,
-    apply_graves, clear_config_usns, compute_sanity_counts, export_sqlite_bytes,
-    extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
-    prepare_full_upload, replace_all_config, replace_from_sqlite_bytes,
+    ChunkCursor, Clock, Collection, CollectionSnapshot, DiskFile, MataError, MediaApplied,
+    MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, StudyDays, apply_changes,
+    apply_chunk_merging_pending, apply_graves, clear_config_usns, compute_sanity_counts,
+    export_sqlite_bytes, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
+    mark_synced, media_sha1_from_hex, media_sha1_hex, prepare_full_upload, replace_all_config,
+    replace_from_sqlite_bytes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -28,8 +28,8 @@ use crate::media::{
     unzip_downloaded_files, zip_files_for_upload,
 };
 use crate::protocol::{
-    HostKeyRequest, HostKeyResponse, MediaBeginResponse, MediaChangesResponse,
-    MEDIA_SANITY_OK, MediaDownloadRequest, MediaResult, MediaSanityResponse, MediaUploadData,
+    HostKeyRequest, HostKeyResponse, MEDIA_SANITY_OK, MediaBeginResponse, MediaChangesResponse,
+    MediaDownloadRequest, MediaResult, MediaSanityResponse, MediaUploadData,
 };
 use crate::wire::{
     ApplyChangesRequest, ApplyChunkRequest, ApplyGravesRequest, Chunk, Graves, MetaRequest,
@@ -156,7 +156,13 @@ impl ClientMediaState {
         self.scanned = on_disk
             .iter()
             .map(|(fname, file)| {
-                (fname.clone(), ScannedMedia { stamp: file.stamp, sha1: media_sha1_hex(&file.sha1) })
+                (
+                    fname.clone(),
+                    ScannedMedia {
+                        stamp: file.stamp,
+                        sha1: media_sha1_hex(&file.sha1),
+                    },
+                )
             })
             .collect();
     }
@@ -198,7 +204,13 @@ pub(crate) fn local_sha1(
     };
     let sha1 = sha1_hex(&bytes);
     // Written during the read? Then the stamp moves again and the next scan rehashes.
-    scanned.insert(fname.to_string(), ScannedMedia { stamp, sha1: sha1.clone() });
+    scanned.insert(
+        fname.to_string(),
+        ScannedMedia {
+            stamp,
+            sha1: sha1.clone(),
+        },
+    );
     Ok(Some(sha1))
 }
 
@@ -605,8 +617,12 @@ impl SyncClient {
         if sanity.status != SanityCheckStatus::Ok {
             return Err(ClientError::SanityCheckFailed(Box::new(sanity)));
         }
-        let finished_ms: i64 =
-            self.call_json(transport, SyncEndpoint::Finish, skey, &serde_json::json!({}))?;
+        let finished_ms: i64 = self.call_json(
+            transport,
+            SyncEndpoint::Finish,
+            skey,
+            &serde_json::json!({}),
+        )?;
         let next_usn = server_usn
             .checked_add(1)
             .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
@@ -623,12 +639,15 @@ impl SyncClient {
         col: &Collection,
     ) -> ClientResult<StudyDaysOutcome> {
         let ours = col.sidecar().study_days()?;
-        let theirs: Option<StudyDays> = match self.call_json(transport, SyncEndpoint::StudyDays, "", &ours) {
-            // Anki servers route only /sync and /msync, and Mata's never answers this
-            // endpoint 404, so 404 means no Mata server is there.
-            Err(ClientError::Http { status: 404, .. }) => return Ok(StudyDaysOutcome::Unsupported),
-            other => other?,
-        };
+        let theirs: Option<StudyDays> =
+            match self.call_json(transport, SyncEndpoint::StudyDays, "", &ours) {
+                // Anki servers route only /sync and /msync, and Mata's never answers this
+                // endpoint 404, so 404 means no Mata server is there.
+                Err(ClientError::Http { status: 404, .. }) => {
+                    return Ok(StudyDaysOutcome::Unsupported);
+                }
+                other => other?,
+            };
         let changed = match theirs {
             Some(theirs) => col.sidecar().merge_study_days(&theirs)?,
             None => false,
@@ -678,18 +697,37 @@ impl SyncClient {
         clock: &dyn Clock,
         mut outbox: Outbox,
     ) -> ClientResult<LayerOutcome> {
-        let mut total =
-            LayerOutcome::Exchanged { ops_replayed: 0, rows_changed: 0, rows_repaired: 0, schema_in_sync: false };
+        let mut total = LayerOutcome::Exchanged {
+            ops_replayed: 0,
+            rows_changed: 0,
+            rows_repaired: 0,
+            schema_in_sync: false,
+        };
         loop {
             let conn = col.anki_connection();
             let (req, unsent) = exchange::request(conn, server, SYNC_CHUNK_BYTES_MAX, &mut outbox)?;
-            let resp: LayerResponse = match self.call_json(transport, SyncEndpoint::Layer, "", &req) {
+            let resp: LayerResponse = match self.call_json(transport, SyncEndpoint::Layer, "", &req)
+            {
                 // As for study days: only a non-Mata server answers this 404.
                 Err(ClientError::Http { status: 404, .. }) => return Ok(LayerOutcome::Unsupported),
                 other => other?,
             };
-            let applied = exchange::apply(conn, server, &req, unsent, &resp, clock.now_epoch_ms(), &mut outbox)?;
-            if let LayerOutcome::Exchanged { ops_replayed, rows_changed, rows_repaired, schema_in_sync } = &mut total {
+            let applied = exchange::apply(
+                conn,
+                server,
+                &req,
+                unsent,
+                &resp,
+                clock.now_epoch_ms(),
+                &mut outbox,
+            )?;
+            if let LayerOutcome::Exchanged {
+                ops_replayed,
+                rows_changed,
+                rows_repaired,
+                schema_in_sync,
+            } = &mut total
+            {
                 *ops_replayed += applied.ops_replayed;
                 *rows_changed += applied.rows_changed;
                 *rows_repaired += applied.rows_repaired;
@@ -779,7 +817,10 @@ impl SyncClient {
                 // describe the folder.
                 let forget = |state: &mut ClientMediaState| {
                     let scanned = std::mem::take(&mut state.scanned);
-                    *state = ClientMediaState { scanned, ..ClientMediaState::default() };
+                    *state = ClientMediaState {
+                        scanned,
+                        ..ClientMediaState::default()
+                    };
                 };
                 forget(state);
                 let rerun = self.media_pass(transport, media, state, progress, applied);
@@ -970,7 +1011,9 @@ impl SyncClient {
                     if !locally_modified && local.is_some() {
                         media.delete_media(change.fname())?;
                         state.scanned.remove(change.fname());
-                        applied.push(MediaApplied::Removed { name: change.fname().to_string() });
+                        applied.push(MediaApplied::Removed {
+                            name: change.fname().to_string(),
+                        });
                     }
                     if !locally_modified {
                         state.synced.remove(change.fname());
@@ -983,7 +1026,13 @@ impl SyncClient {
                     // The server holds what this device last synced (often its own upload
                     // echoing back): only the local side moved, and the upload below
                     // carries it. Downloading would silently revert a same-name edit.
-                } else if copy_local_duplicate(media, state, change.fname(), change.sha1(), applied)? {
+                } else if copy_local_duplicate(
+                    media,
+                    state,
+                    change.fname(),
+                    change.sha1(),
+                    applied,
+                )? {
                     state
                         .synced
                         .insert(change.fname().to_string(), change.sha1().to_string());
@@ -1048,10 +1097,15 @@ impl SyncClient {
                 continue;
             }
             if let Some(data) = media.get_media(fname)? {
-                uploads.push(UploadedChange::AddOrReplace { fname: fname.clone(), data });
+                uploads.push(UploadedChange::AddOrReplace {
+                    fname: fname.clone(),
+                    data,
+                });
             }
         }
-        state.scanned.retain(|fname, _| present.contains(fname.as_str()));
+        state
+            .scanned
+            .retain(|fname, _| present.contains(fname.as_str()));
         for fname in state.synced.keys() {
             if !present.contains(fname.as_str()) {
                 uploads.push(UploadedChange::Delete {
@@ -1130,9 +1184,13 @@ fn record_written(
 ) -> ClientResult<Option<MediaStamp>> {
     let stamp = media.media_stamp(fname)?;
     if let Some(stamp) = stamp {
-        state
-            .scanned
-            .insert(fname.to_string(), ScannedMedia { stamp, sha1: sha1.to_string() });
+        state.scanned.insert(
+            fname.to_string(),
+            ScannedMedia {
+                stamp,
+                sha1: sha1.to_string(),
+            },
+        );
     }
     let digest = media_sha1_from_hex(sha1)
         .ok_or_else(|| ClientError::MediaReply(format!("{sha1:?} is not a SHA-1")))?;
@@ -1253,7 +1311,12 @@ mod redirect_tests {
         }
     }
 
-    fn setup() -> ClientResult<(InMemorySyncServer, Collection, DeterministicClock, SyncClient)> {
+    fn setup() -> ClientResult<(
+        InMemorySyncServer,
+        Collection,
+        DeterministicClock,
+        SyncClient,
+    )> {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let mut server = InMemorySyncServer::new(clock.clone(), 3, 1);
         server.add_user("alice", "pw")?;
@@ -1268,7 +1331,12 @@ mod redirect_tests {
         let (mut server, mut col, clock, client) = setup()?;
         client.full_download(&mut server, &mut col)?;
         let mut transport = AnkiWebLike::new(&mut server);
-        let outcome = client.sync(&mut transport, &mut col, &clock, &mut DeterministicRng::from_seed(1))?;
+        let outcome = client.sync(
+            &mut transport,
+            &mut col,
+            &clock,
+            &mut DeterministicRng::from_seed(1),
+        )?;
         assert_eq!(outcome, SyncOutcome::NoChanges);
         assert_eq!(transport.moves, vec![HOME.to_string()]);
         assert_eq!(transport.base, HOME);
@@ -1296,7 +1364,10 @@ mod redirect_tests {
         transport.can_redirect = false;
         let err = client.meta(&mut transport).err();
         assert!(
-            matches!(err, Some(ClientError::Transport(TransportError::Redirect(_)))),
+            matches!(
+                err,
+                Some(ClientError::Transport(TransportError::Redirect(_)))
+            ),
             "{err:?}"
         );
         Ok(())
@@ -1349,7 +1420,11 @@ mod client_version_tests {
 
     impl SyncTransport for Recording<'_> {
         fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
-            let header = request.header.as_ref().map(|h| h.client_version.clone()).unwrap_or_default();
+            let header = request
+                .header
+                .as_ref()
+                .map(|h| h.client_version.clone())
+                .unwrap_or_default();
             let body = decode_body(&request.body, TEST_BODY_BYTES_MAX)
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
@@ -1365,19 +1440,41 @@ mod client_version_tests {
         let mut server = InMemorySyncServer::new(clock.clone(), 3, 1);
         server.add_user("alice", "pw")?;
         let version = ClientVersion::upstream("anki", "26.08.1", "mata-0.1.0", "ios");
-        let mut rec = Recording { server: &mut server, seen: Vec::new() };
+        let mut rec = Recording {
+            server: &mut server,
+            seen: Vec::new(),
+        };
         let client = SyncClient::login(&mut rec, "alice", "pw", &version)?;
         client.meta(&mut rec)?;
-        client.sync_media(&mut rec, &mut InMemoryMediaStore::new(), &mut ClientMediaState::default())?;
+        client.sync_media(
+            &mut rec,
+            &mut InMemoryMediaStore::new(),
+            &mut ClientMediaState::default(),
+        )?;
 
-        assert!(rec.seen.iter().all(|(_, header, _)| header == "26.08.1,mata-0.1.0,ios"));
+        assert!(
+            rec.seen
+                .iter()
+                .all(|(_, header, _)| header == "26.08.1,mata-0.1.0,ios")
+        );
         let body_of = |endpoint| {
-            rec.seen.iter().find(|(e, _, _)| *e == endpoint).map(|(_, _, b)| b.clone())
+            rec.seen
+                .iter()
+                .find(|(e, _, _)| *e == endpoint)
+                .map(|(_, _, b)| b.clone())
         };
-        assert_eq!(body_of(SyncEndpoint::Meta).and_then(|b| b["cv"].as_str().map(str::to_string)).as_deref(),
-                   Some("anki,26.08.1 (mata-0.1.0),ios"));
-        assert_eq!(body_of(SyncEndpoint::MediaBegin).and_then(|b| b["v"].as_str().map(str::to_string)).as_deref(),
-                   Some("anki,26.08.1 (mata-0.1.0),ios"));
+        assert_eq!(
+            body_of(SyncEndpoint::Meta)
+                .and_then(|b| b["cv"].as_str().map(str::to_string))
+                .as_deref(),
+            Some("anki,26.08.1 (mata-0.1.0),ios")
+        );
+        assert_eq!(
+            body_of(SyncEndpoint::MediaBegin)
+                .and_then(|b| b["v"].as_str().map(str::to_string))
+                .as_deref(),
+            Some("anki,26.08.1 (mata-0.1.0),ios")
+        );
         Ok(())
     }
 }
@@ -1398,15 +1495,30 @@ mod media_progress_tests {
         media: &mut InMemoryMediaStore,
     ) -> ClientResult<Vec<MediaProgress>> {
         let mut seen = Vec::new();
-        client.sync_media_with_progress(server, media, &mut ClientMediaState::default(), &mut |p| seen.push(p))?;
+        client.sync_media_with_progress(
+            server,
+            media,
+            &mut ClientMediaState::default(),
+            &mut |p| seen.push(p),
+        )?;
         Ok(seen)
     }
 
     fn assert_steady(seen: &[MediaProgress], expected_total: u64) {
-        assert!(seen.windows(2).all(|w| w[1].done >= w[0].done), "done never goes back: {seen:?}");
-        assert!(seen.iter().all(|p| p.done <= p.total), "done never exceeds total: {seen:?}");
+        assert!(
+            seen.windows(2).all(|w| w[1].done >= w[0].done),
+            "done never goes back: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|p| p.done <= p.total),
+            "done never exceeds total: {seen:?}"
+        );
         let last = seen.last().copied().unwrap_or_default();
-        assert_eq!((last.done, last.total), (expected_total, expected_total), "{seen:?}");
+        assert_eq!(
+            (last.done, last.total),
+            (expected_total, expected_total),
+            "{seen:?}"
+        );
     }
 
     #[test]
@@ -1428,7 +1540,10 @@ mod media_progress_tests {
         let down = record(&client, &mut server, &mut b)?;
         assert_steady(&down, FILES as u64);
         // The announced backlog is known before the first download lands.
-        assert_eq!(down.first().map(|p| (p.done, p.total)), Some((0, FILES as u64)));
+        assert_eq!(
+            down.first().map(|p| (p.done, p.total)),
+            Some((0, FILES as u64))
+        );
         assert_eq!(b.list_media()?.len(), FILES);
         Ok(())
     }
@@ -1475,7 +1590,9 @@ mod media_index_tests {
         applied
             .iter()
             .map(|change| match change {
-                MediaApplied::Written { name, sha1, stamp, .. } => (name.as_str(), Some(*sha1), stamp.is_some()),
+                MediaApplied::Written {
+                    name, sha1, stamp, ..
+                } => (name.as_str(), Some(*sha1), stamp.is_some()),
                 MediaApplied::Removed { name } => (name.as_str(), None, false),
             })
             .collect()
@@ -1494,18 +1611,27 @@ mod media_index_tests {
         ma.put_media("cat.png", b"meow")?;
         ca.sync_media(&mut server, &mut ma, &mut sa)?;
         let mut applied = Vec::new();
-        let mut link = CountsDownloads { server: &mut server, requested: Vec::new() };
+        let mut link = CountsDownloads {
+            server: &mut server,
+            requested: Vec::new(),
+        };
         cb.sync_media_logged(&mut link, &mut mb, &mut sb, &mut |_| {}, &mut applied)?;
         assert_eq!(link.requested, ["cat.png"]);
         assert_eq!(mb.get_media("dog copy.png")?, Some(b"woof".to_vec()));
         assert_eq!(mb.list_media()?, ["cat.png", "dog copy.png", "dog.png"]);
         assert_eq!(
             summary(&applied),
-            [("dog copy.png", Some(media_sha1(b"woof")), true), ("cat.png", Some(media_sha1(b"meow")), true)]
+            [
+                ("dog copy.png", Some(media_sha1(b"woof")), true),
+                ("cat.png", Some(media_sha1(b"meow")), true)
+            ]
         );
 
         // A second sync finds nothing to do: the copy's hash was recorded.
-        let mut link = CountsDownloads { server: &mut server, requested: Vec::new() };
+        let mut link = CountsDownloads {
+            server: &mut server,
+            requested: Vec::new(),
+        };
         let mut again = Vec::new();
         cb.sync_media_logged(&mut link, &mut mb, &mut sb, &mut |_| {}, &mut again)?;
         assert!(link.requested.is_empty() && again.is_empty(), "{again:?}");
@@ -1525,9 +1651,20 @@ mod media_index_tests {
 
         // Edited behind the scan's back: the recorded hash no longer describes it.
         mb.put_media("dog.png", b"WOOF")?;
-        let stamp = mb.media_stamp("dog.png")?.ok_or(ClientError::MediaSanityFailed)?;
-        sb.scanned.insert("dog.png".into(), ScannedMedia { stamp, sha1: sha1_hex(b"woof") });
-        let mut link = CountsDownloads { server: &mut server, requested: Vec::new() };
+        let stamp = mb
+            .media_stamp("dog.png")?
+            .ok_or(ClientError::MediaSanityFailed)?;
+        sb.scanned.insert(
+            "dog.png".into(),
+            ScannedMedia {
+                stamp,
+                sha1: sha1_hex(b"woof"),
+            },
+        );
+        let mut link = CountsDownloads {
+            server: &mut server,
+            requested: Vec::new(),
+        };
         cb.sync_media_logged(&mut link, &mut mb, &mut sb, &mut |_| {}, &mut Vec::new())?;
         assert_eq!(link.requested, ["dog copy.png"]);
         assert_eq!(mb.get_media("dog copy.png")?, Some(b"woof".to_vec()));
@@ -1540,7 +1677,10 @@ mod media_index_tests {
     fn a_same_name_edit_found_by_the_index_is_uploaded() -> Result<(), ClientError> {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let (mut server, ca, cb) = setup()?;
-        let (mut col_a, mut col_b) = (Collection::open_in_memory(&clock)?, Collection::open_in_memory(&clock)?);
+        let (mut col_a, mut col_b) = (
+            Collection::open_in_memory(&clock)?,
+            Collection::open_in_memory(&clock)?,
+        );
         let (mut ma, mut mb) = (InMemoryMediaStore::new(), InMemoryMediaStore::new());
         let (mut sa, mut sb) = (ClientMediaState::default(), ClientMediaState::default());
         col_a
@@ -1557,13 +1697,20 @@ mod media_index_tests {
         assert_eq!(report.changed, ["a.mp3"]);
         sa.adopt_scan(&col_a.media_disk_state()?);
         ca.sync_media(&mut server, &mut ma, &mut sa)?;
-        assert_eq!(ma.get_media("a.mp3")?, Some(b"take 2".to_vec()), "its own upload echoing back is no news");
+        assert_eq!(
+            ma.get_media("a.mp3")?,
+            Some(b"take 2".to_vec()),
+            "its own upload echoing back is no news"
+        );
 
         let mut applied = Vec::new();
         cb.sync_media_logged(&mut server, &mut mb, &mut sb, &mut |_| {}, &mut applied)?;
         assert_eq!(mb.get_media("a.mp3")?, Some(b"take 2".to_vec()));
         col_b.apply_media_sync(&applied, &clock)?;
-        assert_eq!(col_b.media_entry("a.mp3")?.map(|e| e.sha1), Some(media_sha1(b"take 2")));
+        assert_eq!(
+            col_b.media_entry("a.mp3")?.map(|e| e.sha1),
+            Some(media_sha1(b"take 2"))
+        );
         let report = col_b.reconcile_media_index(&mb, &clock)?;
         assert!(report.is_empty() && report.stale.is_empty(), "{report:?}");
         Ok(())
@@ -1591,7 +1738,10 @@ mod media_index_tests {
         cb.sync_media_logged(&mut server, &mut mb, &mut sb, &mut |_| {}, &mut applied)?;
         assert_eq!(mb.list_media()?, ["kept.txt"]);
         assert_eq!(summary(&applied), [("fuzz_1.png", None, false)]);
-        assert!(!sb.synced.contains_key("fuzz_0.mp3"), "its own deletion is settled");
+        assert!(
+            !sb.synced.contains_key("fuzz_0.mp3"),
+            "its own deletion is settled"
+        );
         assert!(!sb.synced.contains_key("fuzz_1.png"));
 
         // Nothing is left to send either way: both devices hold the server's folder.

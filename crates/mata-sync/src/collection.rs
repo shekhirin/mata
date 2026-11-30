@@ -8,12 +8,12 @@
 use std::collections::BTreeSet;
 
 use mata_core::{
-    ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, LocalPending, SYNC_CHUNK_BYTES_MAX,
-    SYNC_DB_BYTES_MAX, SyncChunkData, apply_changes, apply_chunk_from_peer, apply_graves,
-    clear_config_usns, compute_sanity_counts, derive_note_keys, export_sqlite_bytes,
-    extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced_as_server,
-    record_graves, replace_all_config, replace_from_sqlite_bytes, replace_from_sqlite_file,
-    export_sqlite_file,
+    ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, LocalPending,
+    SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, SyncChunkData, apply_changes, apply_chunk_from_peer,
+    apply_graves, clear_config_usns, compute_sanity_counts, derive_note_keys, export_sqlite_bytes,
+    export_sqlite_file, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
+    mark_synced_as_server, record_graves, replace_all_config, replace_from_sqlite_bytes,
+    replace_from_sqlite_file,
 };
 use rusqlite::OptionalExtension;
 
@@ -297,7 +297,9 @@ impl CollectionSyncServer {
                 (None, None)
             } else {
                 (
-                    Some(config_map(&extract_changes_since_usn(&s.working, -1)?.config)?),
+                    Some(config_map(
+                        &extract_changes_since_usn(&s.working, -1)?.config,
+                    )?),
                     Some(creation_stamp(&s.working)?),
                 )
             };
@@ -356,7 +358,8 @@ impl CollectionSyncServer {
                     s.resend.cards.insert(card.id);
                 }
             }
-            apply_chunk_from_peer(&mut s.working, &rows, pending).map_err(SyncError::from_peer_data)?;
+            apply_chunk_from_peer(&mut s.working, &rows, pending)
+                .map_err(SyncError::from_peer_data)?;
             s.sanity = SanityState::Unchecked;
             Ok(())
         })
@@ -393,7 +396,12 @@ impl CollectionSyncServer {
 
     /// `/sync/finish`: commits the session and answers with the new `mod`
     /// stamp in milliseconds, which the client adopts.
-    pub fn finish(&mut self, col: &mut Collection, key: &str, clock: &dyn Clock) -> SyncResult<i64> {
+    pub fn finish(
+        &mut self,
+        col: &mut Collection,
+        key: &str,
+        clock: &dyn Clock,
+    ) -> SyncResult<i64> {
         let session = self.session(key)?;
         if session.started_empty && session.sanity != SanityState::Passed {
             return Err(SyncError::Conflict(
@@ -418,9 +426,15 @@ impl CollectionSyncServer {
         conn.execute("UPDATE col SET usn = ?1 WHERE id = 1", [next_usn])?;
         // Stamped as if written after this session, so every client whose last
         // sync predates the next one, including this session's, receives them.
-        for (table, ids) in [("notes", &session.resend.notes), ("cards", &session.resend.cards)] {
+        for (table, ids) in [
+            ("notes", &session.resend.notes),
+            ("cards", &session.resend.cards),
+        ] {
             for id in ids {
-                conn.execute(&format!("UPDATE {table} SET usn = ?1 WHERE id = ?2"), (next_usn, id))?;
+                conn.execute(
+                    &format!("UPDATE {table} SET usn = ?1 WHERE id = ?2"),
+                    (next_usn, id),
+                )?;
             }
         }
         let bytes = export_sqlite_bytes(&session.working)?;
@@ -435,10 +449,16 @@ impl CollectionSyncServer {
     /// the uploader already cleared its pending usns and moved its usn on
     /// (`before_upload`), so a further bump here would put every later stamp
     /// one ahead of what AnkiWeb hands the same clients.
-    pub fn upload(&mut self, col: &mut Collection, sqlite_bytes: &[u8]) -> SyncResult<UploadOutcome> {
+    pub fn upload(
+        &mut self,
+        col: &mut Collection,
+        sqlite_bytes: &[u8],
+    ) -> SyncResult<UploadOutcome> {
         self.abort();
         if sqlite_bytes.len() >= SYNC_DB_BYTES_MAX {
-            return Ok(UploadOutcome::Rejected(UPLOAD_TOO_LARGE_MESSAGE.to_string()));
+            return Ok(UploadOutcome::Rejected(
+                UPLOAD_TOO_LARGE_MESSAGE.to_string(),
+            ));
         }
         if replace_from_sqlite_bytes(col, sqlite_bytes).is_err() {
             return Ok(UploadOutcome::Rejected(CORRUPT_UPLOAD_MESSAGE.to_string()));
@@ -449,11 +469,19 @@ impl CollectionSyncServer {
     /// [`Self::upload`] of a body already spooled to `path`, `len` bytes long, which is
     /// validated and copied in place instead of being loaded. `limit` is the caller's
     /// upload bound, which the spooled body was read against.
-    pub fn upload_file(&mut self, col: &mut Collection, path: &std::path::Path, len: u64, limit: usize) -> SyncResult<UploadOutcome> {
+    pub fn upload_file(
+        &mut self,
+        col: &mut Collection,
+        path: &std::path::Path,
+        len: u64,
+        limit: usize,
+    ) -> SyncResult<UploadOutcome> {
         self.abort();
         let limit = u64::try_from(limit).map_err(|e| SyncError::Internal(e.to_string()))?;
         if len >= limit {
-            return Ok(UploadOutcome::Rejected(UPLOAD_TOO_LARGE_MESSAGE.to_string()));
+            return Ok(UploadOutcome::Rejected(
+                UPLOAD_TOO_LARGE_MESSAGE.to_string(),
+            ));
         }
         if replace_from_sqlite_file(col, path).is_err() {
             return Ok(UploadOutcome::Rejected(CORRUPT_UPLOAD_MESSAGE.to_string()));
@@ -462,13 +490,20 @@ impl CollectionSyncServer {
     }
 
     /// [`Self::download`] into a new file at `path` instead of memory; returns its length.
-    pub fn download_file(&mut self, col: &mut Collection, clock: &dyn Clock, path: &std::path::Path) -> SyncResult<u64> {
+    pub fn download_file(
+        &mut self,
+        col: &mut Collection,
+        clock: &dyn Clock,
+        path: &std::path::Path,
+    ) -> SyncResult<u64> {
         self.begin_download(col, clock)?;
         export_sqlite_file(col, path)?;
         let conn = mata_core::schema::open_anki_file(path)?;
         conn.execute("DELETE FROM graves", [])?;
         drop(conn);
-        Ok(std::fs::metadata(path).map_err(|e| SyncError::Internal(format!("stat download: {e}")))?.len())
+        Ok(std::fs::metadata(path)
+            .map_err(|e| SyncError::Internal(format!("stat download: {e}")))?
+            .len())
     }
 
     /// Full download of the committed collection.
@@ -659,9 +694,11 @@ fn server_copy_is_newer(
     since_usn: i64,
 ) -> SyncResult<bool> {
     let existing: Option<(i64, i64)> = conn
-        .query_row(&format!("SELECT usn, mod FROM {table} WHERE id = ?1"), [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            &format!("SELECT usn, mod FROM {table} WHERE id = ?1"),
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
     Ok(existing.is_some_and(|(usn, mod_secs)| usn > since_usn && mod_secs > incoming_mod))
 }
@@ -675,7 +712,10 @@ fn stamp_pending(changes: &mut CollectionChanges, usn: i64) {
     changes.notetypes.iter_mut().for_each(|r| stamp(&mut r.usn));
     changes.templates.iter_mut().for_each(|r| stamp(&mut r.usn));
     changes.decks.iter_mut().for_each(|r| stamp(&mut r.usn));
-    changes.deck_config.iter_mut().for_each(|r| stamp(&mut r.usn));
+    changes
+        .deck_config
+        .iter_mut()
+        .for_each(|r| stamp(&mut r.usn));
     changes.config.iter_mut().for_each(|r| stamp(&mut r.usn));
     changes.tags.iter_mut().for_each(|r| stamp(&mut r.usn));
 }
@@ -704,7 +744,10 @@ pub fn normalize_peer_chunk(col: &Collection, chunk: &mut SyncChunkData) -> Sync
     let mut chunk_note_ids = BTreeSet::new();
     for note in &mut chunk.notes {
         if note.id <= 0 {
-            return Err(SyncError::BadRequest(format!("invalid note id {}", note.id)));
+            return Err(SyncError::BadRequest(format!(
+                "invalid note id {}",
+                note.id
+            )));
         }
         require_non_empty("note guid", &note.guid)?;
         let field_count: i64 = conn.query_row(
@@ -735,7 +778,10 @@ pub fn normalize_peer_chunk(col: &Collection, chunk: &mut SyncChunkData) -> Sync
 
     for card in &chunk.cards {
         if card.id <= 0 {
-            return Err(SyncError::BadRequest(format!("invalid card id {}", card.id)));
+            return Err(SyncError::BadRequest(format!(
+                "invalid card id {}",
+                card.id
+            )));
         }
         if !chunk_note_ids.contains(&card.nid)
             && !exists("SELECT 1 FROM notes WHERE id = ?1", card.nid)?
@@ -754,7 +800,10 @@ pub fn normalize_peer_chunk(col: &Collection, chunk: &mut SyncChunkData) -> Sync
     }
     for rev in &chunk.revlog {
         if rev.id <= 0 {
-            return Err(SyncError::BadRequest(format!("invalid revlog id {}", rev.id)));
+            return Err(SyncError::BadRequest(format!(
+                "invalid revlog id {}",
+                rev.id
+            )));
         }
     }
     Ok(())
@@ -778,7 +827,14 @@ fn skip_unchanged_rows(col: &Collection, chunk: &mut SyncChunkData) -> SyncResul
             .query_row(
                 "SELECT 1 FROM notes WHERE id = ?1 AND guid = ?2 AND mid = ?3 AND mod = ?4
                  AND tags = ?5 AND flds = ?6",
-                rusqlite::params![note.id, note.guid, note.mid, note.mod_secs, note.tags, note.flds],
+                rusqlite::params![
+                    note.id,
+                    note.guid,
+                    note.mid,
+                    note.mod_secs,
+                    note.tags,
+                    note.flds
+                ],
                 |r| r.get(0),
             )
             .optional()?;

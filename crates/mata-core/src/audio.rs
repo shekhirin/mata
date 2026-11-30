@@ -27,7 +27,11 @@ impl Collection {
     /// included). A recognised vocab notetype has one word-audio field, so its sentence
     /// audio is never offered a word's recording; other notetypes offer every Audio-kind
     /// field, saying the first field, read from its bracket furigana when it has some.
-    pub fn word_audio_targets(&self, notetype_id: i64, values: &[String]) -> MataResult<Vec<AudioTarget>> {
+    pub fn word_audio_targets(
+        &self,
+        notetype_id: i64,
+        values: &[String],
+    ) -> MataResult<Vec<AudioTarget>> {
         let notetype = self
             .get_notetype(notetype_id)?
             .ok_or_else(|| MataError::NotFound(format!("notetype {notetype_id}")))?;
@@ -55,7 +59,10 @@ impl Collection {
         Ok(kinds
             .iter()
             .filter(|f| f.kind == FieldKind::Audio)
-            .map(|f| AudioTarget { field: f.ord, query: word.clone() })
+            .map(|f| AudioTarget {
+                field: f.ord,
+                query: word.clone(),
+            })
             .collect())
     }
 }
@@ -66,7 +73,10 @@ fn word_of(html: &str) -> Option<AudioQuery> {
     if term.is_empty() {
         return None;
     }
-    let reading = runs.iter().any(|r| r.reading.is_some()).then(|| vocab::ruby::reading(&runs));
+    let reading = runs
+        .iter()
+        .any(|r| r.reading.is_some())
+        .then(|| vocab::ruby::reading(&runs));
     Some(AudioQuery { term, reading })
 }
 
@@ -129,7 +139,8 @@ pub struct SourceAudio {
 
 /// SHA-256 of the clip JapanesePod101 serves for words it has no recording of ("the audio
 /// for this clip is currently not available"); Yomitan rejects the same hash.
-const JPOD101_MISSING_SHA256: &str = "ae6398b5a27bc8c0a771df6c907ade794be15518174773c58c7c7ddd17098906";
+const JPOD101_MISSING_SHA256: &str =
+    "ae6398b5a27bc8c0a771df6c907ade794be15518174773c58c7c7ddd17098906";
 const JPOD101_URL: &str = "https://assets.languagepod101.com/dictionary/japanese/audiomp3.php";
 const FILENAME_PREFIX: &str = "mata-audio-";
 /// Hex digits of the content hash in a filename: 128 bits, collision-free for any
@@ -137,14 +148,25 @@ const FILENAME_PREFIX: &str = "mata-audio-";
 const FILENAME_HASH_HEX: usize = 32;
 
 /// Asks every source in order and returns what each answered.
-pub fn find_audio(sources: &[AudioSource], query: &AudioQuery, fetch: &dyn AudioFetch) -> Vec<SourceAudio> {
+pub fn find_audio(
+    sources: &[AudioSource],
+    query: &AudioQuery,
+    fetch: &dyn AudioFetch,
+) -> Vec<SourceAudio> {
     sources
         .iter()
-        .map(|source| SourceAudio { source: source.name().to_string(), result: lookup(source, query, fetch) })
+        .map(|source| SourceAudio {
+            source: source.name().to_string(),
+            result: lookup(source, query, fetch),
+        })
         .collect()
 }
 
-fn lookup(source: &AudioSource, query: &AudioQuery, fetch: &dyn AudioFetch) -> Result<Vec<AudioClip>, String> {
+fn lookup(
+    source: &AudioSource,
+    query: &AudioQuery,
+    fetch: &dyn AudioFetch,
+) -> Result<Vec<AudioClip>, String> {
     if query.term.trim().is_empty() {
         return Err("the note has no word to look up".to_string());
     }
@@ -203,25 +225,45 @@ fn clip(label: Option<String>, response: AudioResponse) -> Result<Option<AudioCl
         return Err(format!("HTTP {}", response.status));
     }
     if response.body.len() > MEDIA_FILE_BYTES_MAX {
-        return Err(format!("clip of {} bytes exceeds Anki's media limit", response.body.len()));
+        return Err(format!(
+            "clip of {} bytes exceeds Anki's media limit",
+            response.body.len()
+        ));
     }
-    let extension = audio_extension(response.content_type.as_deref(), &response.body)
-        .ok_or_else(|| format!("not audio ({})", response.content_type.as_deref().unwrap_or("no content type")))?;
+    let extension =
+        audio_extension(response.content_type.as_deref(), &response.body).ok_or_else(|| {
+            format!(
+                "not audio ({})",
+                response
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("no content type")
+            )
+        })?;
     let filename = clip_filename(&response.body, extension);
     validate_media_filename(&filename).map_err(|e| e.to_string())?;
-    Ok(Some(AudioClip { label: label.filter(|l| !l.trim().is_empty()), filename, data: response.body }))
+    Ok(Some(AudioClip {
+        label: label.filter(|l| !l.trim().is_empty()),
+        filename,
+        data: response.body,
+    }))
 }
 
 /// The media filename for a clip: its content hash, so identical recordings share a file.
 pub fn clip_filename(data: &[u8], extension: &str) -> String {
     let hash = blake3::hash(data).to_hex();
-    format!("{FILENAME_PREFIX}{}.{extension}", &hash.as_str()[..FILENAME_HASH_HEX])
+    format!(
+        "{FILENAME_PREFIX}{}.{extension}",
+        &hash.as_str()[..FILENAME_HASH_HEX]
+    )
 }
 
 /// The file extension Anki players recognise for this audio. Magic bytes win over the
 /// content type, which some servers send as `application/octet-stream`.
 fn audio_extension(content_type: Option<&str>, body: &[u8]) -> Option<&'static str> {
-    let sniffed = if body.starts_with(b"ID3") || (body.len() > 1 && body[0] == 0xFF && body[1] & 0xE0 == 0xE0 && body[1] & 0x06 != 0) {
+    let sniffed = if body.starts_with(b"ID3")
+        || (body.len() > 1 && body[0] == 0xFF && body[1] & 0xE0 == 0xE0 && body[1] & 0x06 != 0)
+    {
         Some("mp3")
     } else if body.starts_with(b"OggS") {
         Some("ogg")
@@ -271,7 +313,8 @@ fn jpod101_url(query: &AudioQuery) -> String {
 }
 
 fn is_kana(text: &str) -> bool {
-    text.chars().all(|c| matches!(c, '\u{3041}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}'))
+    text.chars()
+        .all(|c| matches!(c, '\u{3041}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}'))
 }
 
 /// Fills Yomitan's `{term}` and `{reading}` placeholders, percent-encoded. A missing
@@ -280,8 +323,14 @@ fn expand(template: &str, query: &AudioQuery) -> Result<String, String> {
     if !(template.starts_with("https://") || template.starts_with("http://")) {
         return Err(format!("{template} is not an http(s) URL"));
     }
-    let reading = query.reading.as_deref().filter(|r| !r.is_empty()).unwrap_or(&query.term);
-    Ok(template.replace("{term}", &percent_encode(&query.term)).replace("{reading}", &percent_encode(reading)))
+    let reading = query
+        .reading
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .unwrap_or(&query.term);
+    Ok(template
+        .replace("{term}", &percent_encode(&query.term))
+        .replace("{reading}", &percent_encode(reading)))
 }
 
 /// An entry URL of a source list; relative paths are on the list's host, which is the
@@ -293,8 +342,13 @@ fn resolve(list_url: &str, url: &str) -> Result<String, String> {
     if !url.starts_with('/') || url.starts_with("//") {
         return Err(format!("unsupported clip URL {url}"));
     }
-    let scheme_end = list_url.find("://").map(|i| i + 3).ok_or_else(|| format!("bad list URL {list_url}"))?;
-    let origin_end = list_url[scheme_end..].find(['/', '?', '#']).map_or(list_url.len(), |i| scheme_end + i);
+    let scheme_end = list_url
+        .find("://")
+        .map(|i| i + 3)
+        .ok_or_else(|| format!("bad list URL {list_url}"))?;
+    let origin_end = list_url[scheme_end..]
+        .find(['/', '?', '#'])
+        .map_or(list_url.len(), |i| scheme_end + i);
     Ok(format!("{}{url}", &list_url[..origin_end]))
 }
 
@@ -313,7 +367,10 @@ fn percent_encode(text: &str) -> String {
 
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -334,7 +391,10 @@ mod tests {
     impl Fake {
         fn new(answers: &[(&str, Result<AudioResponse, String>)]) -> Self {
             Self {
-                answers: answers.iter().map(|(u, r)| (u.to_string(), r.clone())).collect(),
+                answers: answers
+                    .iter()
+                    .map(|(u, r)| (u.to_string(), r.clone()))
+                    .collect(),
                 asked: RefCell::new(Vec::new()),
             }
         }
@@ -343,16 +403,26 @@ mod tests {
     impl AudioFetch for Fake {
         fn get(&self, url: &str) -> Result<AudioResponse, String> {
             self.asked.borrow_mut().push(url.to_string());
-            self.answers.get(url).cloned().unwrap_or(Ok(ok(404, None, b"")))
+            self.answers
+                .get(url)
+                .cloned()
+                .unwrap_or(Ok(ok(404, None, b"")))
         }
     }
 
     fn ok(status: u16, content_type: Option<&str>, body: &[u8]) -> AudioResponse {
-        AudioResponse { status, content_type: content_type.map(String::from), body: body.to_vec() }
+        AudioResponse {
+            status,
+            content_type: content_type.map(String::from),
+            body: body.to_vec(),
+        }
     }
 
     fn query(term: &str, reading: Option<&str>) -> AudioQuery {
-        AudioQuery { term: term.into(), reading: reading.map(String::from) }
+        AudioQuery {
+            term: term.into(),
+            reading: reading.map(String::from),
+        }
     }
 
     const INU: &str = "https://assets.languagepod101.com/dictionary/japanese/audiomp3.php?kanji=%E7%8A%AC&kana=%E3%81%84%E3%81%AC";
@@ -369,11 +439,17 @@ mod tests {
     #[test]
     fn jpod101_clip_is_named_by_content() {
         let fake = Fake::new(&[(INU, Ok(ok(200, Some("audio/mpeg"), MP3)))]);
-        let found = find_audio(&[AudioSource::JapanesePod101], &query("犬", Some("いぬ")), &fake);
+        let found = find_audio(
+            &[AudioSource::JapanesePod101],
+            &query("犬", Some("いぬ")),
+            &fake,
+        );
         let clips = found[0].result.clone().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].filename, clip_filename(MP3, "mp3"));
-        assert!(clips[0].filename.starts_with("mata-audio-") && clips[0].filename.ends_with(".mp3"));
+        assert!(
+            clips[0].filename.starts_with("mata-audio-") && clips[0].filename.ends_with(".mp3")
+        );
         assert_eq!(clips[0].data, MP3);
     }
 
@@ -382,11 +458,24 @@ mod tests {
         // The real placeholder is JapanesePod101's recording, kept out of the tree; any
         // body stands in for it once its hash is the "missing" one.
         let placeholder = ok(200, Some("audio/mpeg"), MP3);
-        assert_eq!(jpod101_clip(placeholder.clone(), &sha256_hex(MP3)), Ok(Vec::new()));
-        assert_eq!(jpod101_clip(placeholder, JPOD101_MISSING_SHA256).map(|c| c.len()), Ok(1));
-        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            jpod101_clip(placeholder.clone(), &sha256_hex(MP3)),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            jpod101_clip(placeholder, JPOD101_MISSING_SHA256).map(|c| c.len()),
+            Ok(1)
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         let fake = Fake::new(&[(INU, Ok(ok(200, Some("text/html"), b"<html>")))]);
-        let found = find_audio(&[AudioSource::JapanesePod101], &query("犬", Some("いぬ")), &fake);
+        let found = find_audio(
+            &[AudioSource::JapanesePod101],
+            &query("犬", Some("いぬ")),
+            &fake,
+        );
         assert!(found[0].result.is_err(), "HTML is not audio");
     }
 
@@ -394,8 +483,17 @@ mod tests {
     fn failing_source_keeps_the_others() {
         let template = "https://audio.example/{term}/{reading}.mp3";
         let url = "https://audio.example/%E7%8A%AC/%E3%81%84%E3%81%AC.mp3";
-        let fake = Fake::new(&[(INU, Err("offline".into())), (url, Ok(ok(200, Some("application/octet-stream"), MP3)))]);
-        let sources = [AudioSource::JapanesePod101, AudioSource::Url { name: "Mine".into(), template: template.into() }];
+        let fake = Fake::new(&[
+            (INU, Err("offline".into())),
+            (url, Ok(ok(200, Some("application/octet-stream"), MP3))),
+        ]);
+        let sources = [
+            AudioSource::JapanesePod101,
+            AudioSource::Url {
+                name: "Mine".into(),
+                template: template.into(),
+            },
+        ];
         let found = find_audio(&sources, &query("犬", Some("いぬ")), &fake);
         assert_eq!(found[0].result, Err("offline".to_string()));
         assert_eq!(found[1].source, "Mine");
@@ -411,15 +509,36 @@ mod tests {
             {"name":"Forvo (x)","url":"https://forvo.example/inu.ogg"},
             {"name":"gone","url":"/missing.mp3"}]}"#;
         let fake = Fake::new(&[
-            (list_url, Ok(ok(200, Some("application/json"), list.as_bytes()))),
-            ("http://box.tail:5050/nhk16/inu.mp3", Ok(ok(200, Some("audio/mpeg"), MP3))),
-            ("https://forvo.example/inu.ogg", Ok(ok(200, None, b"OggS\x00 inu"))),
+            (
+                list_url,
+                Ok(ok(200, Some("application/json"), list.as_bytes())),
+            ),
+            (
+                "http://box.tail:5050/nhk16/inu.mp3",
+                Ok(ok(200, Some("audio/mpeg"), MP3)),
+            ),
+            (
+                "https://forvo.example/inu.ogg",
+                Ok(ok(200, None, b"OggS\x00 inu")),
+            ),
         ]);
-        let source = AudioSource::Json { name: "Local".into(), template: template.into() };
+        let source = AudioSource::Json {
+            name: "Local".into(),
+            template: template.into(),
+        };
         let found = find_audio(&[source], &query("犬", Some("いぬ")), &fake);
         let clips = found[0].result.clone().unwrap_or_else(|e| panic!("{e}"));
-        let labels: Vec<_> = clips.iter().map(|c| (c.label.as_deref(), c.filename.rsplit('.').next())).collect();
-        assert_eq!(labels, vec![(Some("NHK16"), Some("mp3")), (Some("Forvo (x)"), Some("ogg"))]);
+        let labels: Vec<_> = clips
+            .iter()
+            .map(|c| (c.label.as_deref(), c.filename.rsplit('.').next()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                (Some("NHK16"), Some("mp3")),
+                (Some("Forvo (x)"), Some("ogg"))
+            ]
+        );
         assert_eq!(fake.asked.borrow().len(), 4);
     }
 
@@ -430,15 +549,36 @@ mod tests {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let mut col = Collection::open_in_memory(&clock)?;
         let fields: Vec<String> = ["Front", "Sound", "Back"].map(String::from).to_vec();
-        let template = TemplateSpec { name: "Card 1".into(), qfmt: "{{Front}}".into(), afmt: "{{Back}}".into() };
-        let notetype = col.create_notetype("Words", &fields, &[template], &clock)?.id;
+        let template = TemplateSpec {
+            name: "Card 1".into(),
+            qfmt: "{{Front}}".into(),
+            afmt: "{{Back}}".into(),
+        };
+        let notetype = col
+            .create_notetype("Words", &fields, &[template], &clock)?
+            .id;
         let sound = col.field_kinds(notetype)?[1].field_id;
         col.set_field_kind(notetype, sound, &FieldKind::Audio, &clock)?;
         let values = |front: &str| [front, "", ""].map(String::from).to_vec();
         let targets = col.word_audio_targets(notetype, &values(" <b>犬[いぬ]</b>"))?;
-        assert_eq!(targets, vec![AudioTarget { field: 1, query: Some(query("犬", Some("いぬ"))) }]);
-        assert_eq!(col.word_audio_targets(notetype, &values("a &amp; b"))?[0].query, Some(query("a & b", None)));
-        assert_eq!(col.word_audio_targets(notetype, &values(""))?, vec![AudioTarget { field: 1, query: None }]);
+        assert_eq!(
+            targets,
+            vec![AudioTarget {
+                field: 1,
+                query: Some(query("犬", Some("いぬ")))
+            }]
+        );
+        assert_eq!(
+            col.word_audio_targets(notetype, &values("a &amp; b"))?[0].query,
+            Some(query("a & b", None))
+        );
+        assert_eq!(
+            col.word_audio_targets(notetype, &values(""))?,
+            vec![AudioTarget {
+                field: 1,
+                query: None
+            }]
+        );
         assert!(col.word_audio_targets(notetype, &values("x")[..2]).is_err());
         Ok(())
     }
@@ -446,11 +586,25 @@ mod tests {
     #[test]
     fn rejects_what_is_not_a_lookup() {
         let fake = Fake::new(&[]);
-        let bad = AudioSource::Url { name: "x".into(), template: "file:///etc/{term}".into() };
-        assert!(find_audio(&[bad], &query("犬", None), &fake)[0].result.is_err());
-        assert!(find_audio(&[AudioSource::JapanesePod101], &query(" ", None), &fake)[0].result.is_err());
+        let bad = AudioSource::Url {
+            name: "x".into(),
+            template: "file:///etc/{term}".into(),
+        };
+        assert!(
+            find_audio(&[bad], &query("犬", None), &fake)[0]
+                .result
+                .is_err()
+        );
+        assert!(
+            find_audio(&[AudioSource::JapanesePod101], &query(" ", None), &fake)[0]
+                .result
+                .is_err()
+        );
         assert!(fake.asked.borrow().is_empty());
         assert_eq!(resolve("http://h:1/x?y", "//evil/a.mp3").ok(), None);
-        assert_eq!(resolve("http://h:1?q=/a", "/a.mp3").ok().as_deref(), Some("http://h:1/a.mp3"));
+        assert_eq!(
+            resolve("http://h:1?q=/a", "/a.mp3").ok().as_deref(),
+            Some("http://h:1/a.mp3")
+        );
     }
 }

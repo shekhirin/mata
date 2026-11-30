@@ -49,7 +49,9 @@ impl From<NoteRevision> for NoteRevisionInfo {
 /// What a sync merge decided between two sides.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum ConflictSubject {
-    NoteField { ord: u32 },
+    NoteField {
+        ord: u32,
+    },
     /// The notetype or field count differed, so the whole note was decided at once.
     WholeNote,
     CardSchedule,
@@ -70,12 +72,29 @@ pub enum CardHiddenState {
 /// One side of a conflict, shaped for display.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum ConflictValue {
-    Field { value: String },
-    Note { fields: Vec<String>, tags: Vec<String> },
-    Schedule { due: i64, interval_days: i64, reps: i64, lapses: i64 },
-    Deck { deck_id: i64, name: Option<String> },
-    Hidden { state: CardHiddenState },
-    Flag { flag: CardFlag },
+    Field {
+        value: String,
+    },
+    Note {
+        fields: Vec<String>,
+        tags: Vec<String>,
+    },
+    Schedule {
+        due: i64,
+        interval_days: i64,
+        reps: i64,
+        lapses: i64,
+    },
+    Deck {
+        deck_id: i64,
+        name: Option<String>,
+    },
+    Hidden {
+        state: CardHiddenState,
+    },
+    Flag {
+        flag: CardFlag,
+    },
     /// The note or card no longer exists.
     Gone,
 }
@@ -194,7 +213,10 @@ impl From<FieldKind> for FieldKindInfo {
             FieldKind::RepeatableGroup { fields } => Self::RepeatableGroup {
                 fields: fields
                     .into_iter()
-                    .map(|f| GroupFieldInfo { name: f.name, kind: f.kind.into() })
+                    .map(|f| GroupFieldInfo {
+                        name: f.name,
+                        kind: f.kind.into(),
+                    })
                     .collect(),
             },
         }
@@ -213,7 +235,10 @@ impl From<FieldKindInfo> for FieldKind {
             FieldKindInfo::RepeatableGroup { fields } => Self::RepeatableGroup {
                 fields: fields
                     .into_iter()
-                    .map(|f| GroupField { name: f.name, kind: f.kind.into() })
+                    .map(|f| GroupField {
+                        name: f.name,
+                        kind: f.kind.into(),
+                    })
                     .collect(),
             },
         }
@@ -254,7 +279,10 @@ fn field_info(f: FieldType) -> FfiResult<NotetypeFieldInfo> {
 }
 
 fn notetype_fields(col: &Collection, notetype_id: i64) -> FfiResult<Vec<NotetypeFieldInfo>> {
-    col.field_kinds(notetype_id)?.into_iter().map(field_info).collect()
+    col.field_kinds(notetype_id)?
+        .into_iter()
+        .map(field_info)
+        .collect()
 }
 
 fn flag_of(flags: i64) -> CardFlag {
@@ -280,7 +308,11 @@ fn hidden_state(queue: i64) -> CardHiddenState {
 }
 
 fn home_deck(card: &CardRecord) -> i64 {
-    if card.odid != 0 { card.odid } else { card.deck_id }
+    if card.odid != 0 {
+        card.odid
+    } else {
+        card.deck_id
+    }
 }
 
 fn card_value(col: &Collection, part: CardPart, card: &CardRecord) -> FfiResult<ConflictValue> {
@@ -293,20 +325,32 @@ fn card_value(col: &Collection, part: CardPart, card: &CardRecord) -> FfiResult<
         },
         CardPart::Deck => {
             let deck_id = home_deck(card);
-            ConflictValue::Deck { deck_id, name: col.get_deck(deck_id)?.map(|d| d.name) }
+            ConflictValue::Deck {
+                deck_id,
+                name: col.get_deck(deck_id)?.map(|d| d.name),
+            }
         }
-        CardPart::Override => ConflictValue::Hidden { state: hidden_state(card.queue) },
-        CardPart::Flags => ConflictValue::Flag { flag: flag_of(card.flags) },
+        CardPart::Override => ConflictValue::Hidden {
+            state: hidden_state(card.queue),
+        },
+        CardPart::Flags => ConflictValue::Flag {
+            flag: flag_of(card.flags),
+        },
     })
 }
 
 fn note_value(part: &NoteConflictPart, fields: &[String], tags: &[String]) -> ConflictValue {
     match part {
         NoteConflictPart::Field { ord } => match fields.get(*ord) {
-            Some(value) => ConflictValue::Field { value: value.clone() },
+            Some(value) => ConflictValue::Field {
+                value: value.clone(),
+            },
             None => ConflictValue::Gone,
         },
-        NoteConflictPart::WholeNote => ConflictValue::Note { fields: fields.to_vec(), tags: tags.to_vec() },
+        NoteConflictPart::WholeNote => ConflictValue::Note {
+            fields: fields.to_vec(),
+            tags: tags.to_vec(),
+        },
     }
 }
 
@@ -316,14 +360,22 @@ fn conflict_info(col: &Collection, c: SyncConflict) -> FfiResult<SyncConflictInf
         (ConflictPart::Note(part), LostValue::Note(lost)) => {
             let note = col.get_note(c.entity_id)?;
             let subject = match part {
-                NoteConflictPart::Field { ord } => ConflictSubject::NoteField { ord: u32_of(*ord, "field ordinal")? },
+                NoteConflictPart::Field { ord } => ConflictSubject::NoteField {
+                    ord: u32_of(*ord, "field ordinal")?,
+                },
                 NoteConflictPart::WholeNote => ConflictSubject::WholeNote,
             };
             let current = match &note {
                 Some(n) => note_value(part, &n.fields, &n.tags),
                 None => ConflictValue::Gone,
             };
-            (subject, note.map(|n| n.id), None, current, note_value(part, &lost.fields, &lost.tags))
+            (
+                subject,
+                note.map(|n| n.id),
+                None,
+                current,
+                note_value(part, &lost.fields, &lost.tags),
+            )
         }
         (ConflictPart::Card(part), LostValue::Card(lost)) => {
             let card = col.get_card(c.entity_id)?;
@@ -338,7 +390,13 @@ fn conflict_info(col: &Collection, c: SyncConflict) -> FfiResult<SyncConflictInf
                 None => ConflictValue::Gone,
             };
             let lost = card_value(col, *part, lost)?;
-            (subject, card.as_ref().map(|c| c.note_id), Some(c.entity_id), current, lost)
+            (
+                subject,
+                card.as_ref().map(|c| c.note_id),
+                Some(c.entity_id),
+                current,
+                lost,
+            )
         }
         (part, _) => {
             return Err(MataFfiError::invalid(format!(
@@ -362,9 +420,17 @@ fn conflict_info(col: &Collection, c: SyncConflict) -> FfiResult<SyncConflictInf
 
 fn link_info(col: &Collection, note_id: i64, link: NoteLink) -> FfiResult<NoteLinkInfo> {
     let outgoing = link.src_note_id == note_id;
-    let other_note_id = if outgoing { link.dst_note_id } else { link.src_note_id };
+    let other_note_id = if outgoing {
+        link.dst_note_id
+    } else {
+        link.src_note_id
+    };
     let preview = match col.get_note(other_note_id)? {
-        Some(note) => note.fields.first().map(|f| strip_html_for_checksum(f)).unwrap_or_default(),
+        Some(note) => note
+            .fields
+            .first()
+            .map(|f| strip_html_for_checksum(f))
+            .unwrap_or_default(),
         None => return Err(MataFfiError::not_found(format!("note {other_note_id}"))),
     };
     Ok(NoteLinkInfo {
@@ -389,14 +455,28 @@ impl MataCollection {
     /// Earlier versions of a note, oldest first.
     pub async fn note_history(&self, note_id: i64) -> FfiResult<Vec<NoteRevisionInfo>> {
         self.worker
-            .call(move |state| Ok(state.col.note_history(note_id)?.into_iter().map(Into::into).collect()))
+            .call(move |state| {
+                Ok(state
+                    .col
+                    .note_history(note_id)?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect())
+            })
             .await
     }
 
     /// Deleted notes with their last content, most recently deleted first.
     pub async fn deleted_notes(&self) -> FfiResult<Vec<NoteRevisionInfo>> {
         self.worker
-            .call(|state| Ok(state.col.deleted_notes()?.into_iter().map(Into::into).collect()))
+            .call(|state| {
+                Ok(state
+                    .col
+                    .deleted_notes()?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect())
+            })
             .await
     }
 
@@ -404,8 +484,11 @@ impl MataCollection {
     pub async fn restore_note_revision(&self, revision_id: i64) -> FfiResult<NoteInfo> {
         self.worker
             .call(move |state| {
-                let note = state.col.restore_note_revision(revision_id, state.clock.as_ref())?;
-                note_info(&state.col, note.id)?.ok_or_else(|| MataFfiError::not_found(format!("note {}", note.id)))
+                let note = state
+                    .col
+                    .restore_note_revision(revision_id, state.clock.as_ref())?;
+                note_info(&state.col, note.id)?
+                    .ok_or_else(|| MataFfiError::not_found(format!("note {}", note.id)))
             })
             .await
     }
@@ -414,8 +497,12 @@ impl MataCollection {
     pub async fn undelete_note(&self, revision_id: i64, deck_id: i64) -> FfiResult<NoteInfo> {
         self.worker
             .call(move |state| {
-                let (note, cards) =
-                    state.col.undelete_note(revision_id, deck_id, state.clock.as_ref(), state.rng.as_mut())?;
+                let (note, cards) = state.col.undelete_note(
+                    revision_id,
+                    deck_id,
+                    state.clock.as_ref(),
+                    state.rng.as_mut(),
+                )?;
                 Ok(NoteInfo::new(note, cards.iter().map(|c| c.id).collect()))
             })
             .await
@@ -439,10 +526,11 @@ impl MataCollection {
             .call(move |state| {
                 let retention = match days {
                     None => HistoryRetention::Forever,
-                    Some(days) => HistoryRetention::Days(
-                        NonZeroU32::new(days)
-                            .ok_or_else(|| MataFfiError::invalid("history must be kept for at least one day"))?,
-                    ),
+                    Some(days) => {
+                        HistoryRetention::Days(NonZeroU32::new(days).ok_or_else(|| {
+                            MataFfiError::invalid("history must be kept for at least one day")
+                        })?)
+                    }
                 };
                 Ok(state.col.set_history_retention(retention)?)
             })
@@ -476,7 +564,11 @@ impl MataCollection {
     /// Brings the lost value back as a new edit (it syncs as one) and dismisses the conflict.
     pub async fn take_lost_value(&self, conflict_id: i64) -> FfiResult<()> {
         self.worker
-            .call(move |state| Ok(state.col.take_lost_value(conflict_id, state.clock.as_ref())?))
+            .call(move |state| {
+                Ok(state
+                    .col
+                    .take_lost_value(conflict_id, state.clock.as_ref())?)
+            })
             .await
     }
 
@@ -490,15 +582,28 @@ impl MataCollection {
 
     /// The notetype's fields in order, with their kinds.
     pub async fn notetype_fields(&self, notetype_id: i64) -> FfiResult<Vec<NotetypeFieldInfo>> {
-        self.worker.call(move |state| notetype_fields(&state.col, notetype_id)).await
+        self.worker
+            .call(move |state| notetype_fields(&state.col, notetype_id))
+            .await
     }
 
     /// Adds an empty field at `ord`. Mata servers replay field changes on other devices;
     /// with an Anki server the next sync is a full sync, as after Anki's own field edits.
-    pub async fn add_field(&self, notetype_id: i64, name: String, ord: u32) -> FfiResult<Vec<NotetypeFieldInfo>> {
+    pub async fn add_field(
+        &self,
+        notetype_id: i64,
+        name: String,
+        ord: u32,
+    ) -> FfiResult<Vec<NotetypeFieldInfo>> {
         self.worker
             .call(move |state| {
-                state.col.add_field(notetype_id, &name, ord, state.clock.as_ref(), state.rng.as_mut())?;
+                state.col.add_field(
+                    notetype_id,
+                    &name,
+                    ord,
+                    state.clock.as_ref(),
+                    state.rng.as_mut(),
+                )?;
                 after_schema_change(state);
                 notetype_fields(&state.col, notetype_id)
             })
@@ -514,19 +619,30 @@ impl MataCollection {
     ) -> FfiResult<Vec<NotetypeFieldInfo>> {
         self.worker
             .call(move |state| {
-                state.col.rename_field(notetype_id, field_id, &name, state.clock.as_ref())?;
+                state
+                    .col
+                    .rename_field(notetype_id, field_id, &name, state.clock.as_ref())?;
                 after_schema_change(state);
                 notetype_fields(&state.col, notetype_id)
             })
             .await
     }
 
-    pub async fn move_field(&self, notetype_id: i64, field_id: i64, ord: u32) -> FfiResult<Vec<NotetypeFieldInfo>> {
+    pub async fn move_field(
+        &self,
+        notetype_id: i64,
+        field_id: i64,
+        ord: u32,
+    ) -> FfiResult<Vec<NotetypeFieldInfo>> {
         self.worker
             .call(move |state| {
-                state
-                    .col
-                    .move_field(notetype_id, field_id, ord, state.clock.as_ref(), state.rng.as_mut())?;
+                state.col.move_field(
+                    notetype_id,
+                    field_id,
+                    ord,
+                    state.clock.as_ref(),
+                    state.rng.as_mut(),
+                )?;
                 after_schema_change(state);
                 notetype_fields(&state.col, notetype_id)
             })
@@ -534,12 +650,19 @@ impl MataCollection {
     }
 
     /// Removes a field and its content from every note; refused while a template uses it.
-    pub async fn remove_field(&self, notetype_id: i64, field_id: i64) -> FfiResult<Vec<NotetypeFieldInfo>> {
+    pub async fn remove_field(
+        &self,
+        notetype_id: i64,
+        field_id: i64,
+    ) -> FfiResult<Vec<NotetypeFieldInfo>> {
         self.worker
             .call(move |state| {
-                state
-                    .col
-                    .remove_field(notetype_id, field_id, state.clock.as_ref(), state.rng.as_mut())?;
+                state.col.remove_field(
+                    notetype_id,
+                    field_id,
+                    state.clock.as_ref(),
+                    state.rng.as_mut(),
+                )?;
                 after_schema_change(state);
                 notetype_fields(&state.col, notetype_id)
             })
@@ -557,12 +680,17 @@ impl MataCollection {
             .call(move |state| {
                 match kind {
                     FieldKindInfo::Html => {
-                        state.col.clear_field_kind(notetype_id, field_id, state.clock.as_ref())?;
-                    }
-                    kind => {
                         state
                             .col
-                            .set_field_kind(notetype_id, field_id, &kind.into(), state.clock.as_ref())?;
+                            .clear_field_kind(notetype_id, field_id, state.clock.as_ref())?;
+                    }
+                    kind => {
+                        state.col.set_field_kind(
+                            notetype_id,
+                            field_id,
+                            &kind.into(),
+                            state.clock.as_ref(),
+                        )?;
                     }
                 }
                 notetype_fields(&state.col, notetype_id)
@@ -587,12 +715,20 @@ impl MataCollection {
     }
 
     /// Links `note_id` to `other_note_id`; linking an already linked pair changes nothing.
-    pub async fn link_notes(&self, note_id: i64, other_note_id: i64, kind: NoteLinkKind) -> FfiResult<NoteLinkInfo> {
+    pub async fn link_notes(
+        &self,
+        note_id: i64,
+        other_note_id: i64,
+        kind: NoteLinkKind,
+    ) -> FfiResult<NoteLinkInfo> {
         self.worker
             .call(move |state| {
-                let link = state
-                    .col
-                    .link_notes(note_id, other_note_id, kind.into(), state.clock.as_ref())?;
+                let link = state.col.link_notes(
+                    note_id,
+                    other_note_id,
+                    kind.into(),
+                    state.clock.as_ref(),
+                )?;
                 link_info(&state.col, note_id, link)
             })
             .await
@@ -600,12 +736,20 @@ impl MataCollection {
 
     /// Removes the link from `src_note_id` to `dst_note_id` (either order for symmetric
     /// kinds); `false` if the notes were not linked so.
-    pub async fn unlink_notes(&self, src_note_id: i64, dst_note_id: i64, kind: NoteLinkKind) -> FfiResult<bool> {
+    pub async fn unlink_notes(
+        &self,
+        src_note_id: i64,
+        dst_note_id: i64,
+        kind: NoteLinkKind,
+    ) -> FfiResult<bool> {
         self.worker
             .call(move |state| {
-                Ok(state
-                    .col
-                    .unlink_notes(src_note_id, dst_note_id, kind.into(), state.clock.as_ref())?)
+                Ok(state.col.unlink_notes(
+                    src_note_id,
+                    dst_note_id,
+                    kind.into(),
+                    state.clock.as_ref(),
+                )?)
             })
             .await
     }

@@ -89,7 +89,6 @@ pub struct Account {
     pub host_key: String,
 }
 
-
 /// Normalizes a username: ASCII-lowercased (Anki usernames are e-mail
 /// addresses, case-insensitive in practice) and restricted to characters that
 /// are safe as a directory name on every supported filesystem.
@@ -127,7 +126,9 @@ fn validate_password(password: &str) -> SyncResult<()> {
 /// without holding any lock on the registry.
 #[derive(Debug, Clone)]
 pub enum LoginPlan {
-    Verify { account: Account },
+    Verify {
+        account: Account,
+    },
     /// Unknown user: still burns a full hash so timing does not reveal
     /// whether the account exists.
     Reject,
@@ -335,7 +336,10 @@ mod tests {
         reg.add_user("carol", "pw", &mut rng, TEST_ITERATIONS)?;
         for (user, pass) in [("", "pw"), ("../x", "pw"), (".hidden", "pw"), ("carol", "")] {
             assert!(
-                matches!(login(&reg, user, pass, &mut rng, TEST_ITERATIONS), Err(SyncError::Forbidden)),
+                matches!(
+                    login(&reg, user, pass, &mut rng, TEST_ITERATIONS),
+                    Err(SyncError::Forbidden)
+                ),
                 "{user:?} {pass:?}"
             );
         }
@@ -350,12 +354,18 @@ mod tests {
         assert_eq!(name, "alice@example.com");
         let key = login(&reg, "ALICE@example.com", "pw", &mut rng, TEST_ITERATIONS)?;
         assert_eq!(reg.user_for_host_key(&key), Some("alice@example.com"));
-        assert_eq!(login(&reg, "alice@example.com", "pw", &mut rng, TEST_ITERATIONS)?, key);
+        assert_eq!(
+            login(&reg, "alice@example.com", "pw", &mut rng, TEST_ITERATIONS)?,
+            key
+        );
         assert!(matches!(
             login(&reg, "alice@example.com", "nope", &mut rng, TEST_ITERATIONS),
             Err(SyncError::Forbidden)
         ));
-        assert!(reg.add_user("alice@example.com", "x", &mut rng, TEST_ITERATIONS).is_err());
+        assert!(
+            reg.add_user("alice@example.com", "x", &mut rng, TEST_ITERATIONS)
+                .is_err()
+        );
         assert!(reg.add_user("eve", "", &mut rng, TEST_ITERATIONS).is_err());
         Ok(())
     }

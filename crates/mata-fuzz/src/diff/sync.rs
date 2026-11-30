@@ -234,7 +234,11 @@ impl MataDevice {
     }
 
     /// One seeded change to the fields of [`SCHEMA_NOTETYPE`]; whether it was made.
-    fn schema_edit(&mut self, rng: &mut DeterministicRng, tag: &str) -> Result<(String, bool), String> {
+    fn schema_edit(
+        &mut self,
+        rng: &mut DeterministicRng,
+        tag: &str,
+    ) -> Result<(String, bool), String> {
         self.tick()?;
         let nt = self
             .col
@@ -261,8 +265,7 @@ impl MataDevice {
             }
             (3, Some(id)) => (
                 format!("remove field {id}"),
-                self.col
-                    .remove_field(nt.id, id, &self.clock, &mut self.rng),
+                self.col.remove_field(nt.id, id, &self.clock, &mut self.rng),
             ),
             _ => {
                 let ord = u32::try_from(pick(rng, len + 1)).map_err(|e| e.to_string())?;
@@ -412,7 +415,8 @@ impl MataDevice {
 /// millisecond clock, and the harness runs both on one machine: unlike real devices
 /// they can mint the same id in the same millisecond, after which each keeps its own
 /// row under it (upstream and Mata alike) and the clients cannot converge.
-const ROW_IDS_SQL: &str = "SELECT id FROM notes UNION SELECT id FROM cards UNION SELECT id FROM decks";
+const ROW_IDS_SQL: &str =
+    "SELECT id FROM notes UNION SELECT id FROM cards UNION SELECT id FROM decks";
 
 /// Upstream's client in `anki_oracle.py`.
 struct UpstreamDevice<'a> {
@@ -421,8 +425,15 @@ struct UpstreamDevice<'a> {
 
 impl UpstreamDevice<'_> {
     fn row_ids(&mut self) -> Result<BTreeSet<i64>, String> {
-        let ids = self.pylib.ok(json!({"op": "row_ids", "sql": ROW_IDS_SQL}))?;
-        Ok(ids.as_array().into_iter().flatten().filter_map(Value::as_i64).collect())
+        let ids = self
+            .pylib
+            .ok(json!({"op": "row_ids", "sql": ROW_IDS_SQL}))?;
+        Ok(ids
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect())
     }
 
     fn sync(&mut self, addr: SocketAddr) -> Result<(), String> {
@@ -573,7 +584,11 @@ fn upstream_state(up: &mut Pylib, work: &Path) -> Result<(Value, Value), String>
 /// folder (one the user deleted too) and leaves the rest on disk while recording them all
 /// deleted (rslib `media/files.rs`, issue #69). Upstream then holds them deleted as Mata
 /// does, until a later folder rescan uploads them again.
-fn without_upstream_orphans(umedia: &mut Value, mmedia: &Value, tracked: &BTreeSet<String>) -> Vec<String> {
+fn without_upstream_orphans(
+    umedia: &mut Value,
+    mmedia: &Value,
+    tracked: &BTreeSet<String>,
+) -> Vec<String> {
     let Some(files) = umedia.as_object_mut() else {
         return Vec::new();
     };
@@ -689,7 +704,12 @@ impl Lockstep {
     /// A request only `mata-server` saw: a device's own must succeed, and no
     /// mutation of one may make the server fail (5xx) or drop the connection.
     fn check_mata_only(&mut self, ex: &Exchange, out: &mut Vec<String>) {
-        let label = format!("lockstep #{} {} mata-only {}", ex.seq, origin(ex.origin), ex.sent.path);
+        let label = format!(
+            "lockstep #{} {} mata-only {}",
+            ex.seq,
+            origin(ex.origin),
+            ex.sent.path
+        );
         match (&ex.mata, ex.origin) {
             (Ok(r), Origin::Client) if r.status == 200 => {}
             (Ok(r), Origin::Injected) if r.status < 500 => {}
@@ -1038,7 +1058,8 @@ pub fn run_seed(env: &OracleEnv, seed: u64, fault: Fault) -> Result<SeedReport, 
         for i in 1..SCHEMA_SEED_DEVICES {
             let clock = devs[0].clock.clone();
             let col = Collection::open_in_memory(&clock).map_err(|e| e.to_string())?;
-            let mut dev = MataDevice::login(&mut t, col, InMemoryMediaStore::new(), seed ^ i as u64)?;
+            let mut dev =
+                MataDevice::login(&mut t, col, InMemoryMediaStore::new(), seed ^ i as u64)?;
             // A new device facing a non-empty server downloads it, then syncs as usual.
             client(
                 &format!("mata device {i} initial sync"),
@@ -1142,7 +1163,12 @@ pub fn run_seed(env: &OracleEnv, seed: u64, fault: Fault) -> Result<SeedReport, 
     // Mata pushes, upstream pulls everything and pushes its own, Mata pulls that; then
     // each Mata device picks up the layer rows the ones after it pushed.
     for (d, dev) in devs.iter_mut().enumerate() {
-        client(&format!("final mata {d} sync"), dev.sync(&mut t), &mut failures, &mut log);
+        client(
+            &format!("final mata {d} sync"),
+            dev.sync(&mut t),
+            &mut failures,
+            &mut log,
+        );
     }
     client(
         "final upstream sync",
@@ -1161,7 +1187,12 @@ pub fn run_seed(env: &OracleEnv, seed: u64, fault: Fault) -> Result<SeedReport, 
         );
     }
     for (d, dev) in devs.iter_mut().enumerate() {
-        client(&format!("final mata {d} sync"), dev.sync(&mut t), &mut failures, &mut log);
+        client(
+            &format!("final mata {d} sync"),
+            dev.sync(&mut t),
+            &mut failures,
+            &mut log,
+        );
     }
     for (d, dev) in devs.iter_mut().enumerate() {
         client(
@@ -1194,7 +1225,9 @@ pub fn run_seed(env: &OracleEnv, seed: u64, fault: Fault) -> Result<SeedReport, 
         log.extend(
             without_upstream_orphans(&mut umedia, &mmedia, &tracked)
                 .into_iter()
-                .map(|name| format!("upstream left deleted media {name} on disk (Anki's remove_files)")),
+                .map(|name| {
+                    format!("upstream left deleted media {name} on disk (Anki's remove_files)")
+                }),
         );
         let (diffs, ties) = split_same_second_conflicts(canon::diff(&mdump, &udump));
         log.extend(
@@ -1335,9 +1368,9 @@ fn layer_rows(col: &Collection) -> Result<Value, String> {
                             rusqlite::types::ValueRef::Text(v) => {
                                 Value::from(String::from_utf8_lossy(v).into_owned())
                             }
-                            rusqlite::types::ValueRef::Blob(v) => Value::from(
-                                base64::engine::general_purpose::STANDARD.encode(v),
-                            ),
+                            rusqlite::types::ValueRef::Blob(v) => {
+                                Value::from(base64::engine::general_purpose::STANDARD.encode(v))
+                            }
                         })
                     })
                     .collect::<Result<Vec<Value>, rusqlite::Error>>()
@@ -1345,7 +1378,10 @@ fn layer_rows(col: &Collection) -> Result<Value, String> {
             .map_err(|e| format!("{sql}: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("{sql}: {e}"))?;
-        out.insert(table.table.to_string(), Value::from(rows.into_iter().map(Value::from).collect::<Vec<_>>()));
+        out.insert(
+            table.table.to_string(),
+            Value::from(rows.into_iter().map(Value::from).collect::<Vec<_>>()),
+        );
     }
     Ok(Value::Object(out))
 }
@@ -1524,9 +1560,17 @@ mod tests {
         Exchange {
             seq: 1,
             origin,
-            sent: Sent { path: path.to_string(), header: None, body: Vec::new() },
+            sent: Sent {
+                path: path.to_string(),
+                header: None,
+                body: Vec::new(),
+            },
             upstream: None,
-            mata: Ok(http::Response { status, headers: Vec::new(), body: Vec::new() }),
+            mata: Ok(http::Response {
+                status,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }),
         }
     }
 
@@ -1542,8 +1586,16 @@ mod tests {
         let path = SyncEndpoint::Layer.path();
         assert!(failures(&exchange(path, Origin::Client, 200)).is_empty());
         assert!(failures(&exchange(path, Origin::Injected, 400)).is_empty());
-        assert_eq!(failures(&exchange(path, Origin::Client, 400)).len(), 1, "a device's own request refused");
-        assert_eq!(failures(&exchange(path, Origin::Injected, 500)).len(), 1, "a mutation broke the server");
+        assert_eq!(
+            failures(&exchange(path, Origin::Client, 400)).len(),
+            1,
+            "a device's own request refused"
+        );
+        assert_eq!(
+            failures(&exchange(path, Origin::Injected, 500)).len(),
+            1,
+            "a mutation broke the server"
+        );
     }
 
     /// Issue #69: upstream's folder still holds `fuzz_1.png`, deleted by Mata and by

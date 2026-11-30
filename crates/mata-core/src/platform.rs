@@ -97,7 +97,10 @@ impl IdGenerator for MonotonicIdGenerator {
             };
             incremented
         };
-        assert!(next > self.last_id, "generated id must be strictly increasing");
+        assert!(
+            next > self.last_id,
+            "generated id must be strictly increasing"
+        );
         self.last_id = next;
         next
     }

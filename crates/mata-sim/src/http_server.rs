@@ -30,7 +30,8 @@ const LOGIN_ITERATIONS: u32 = 1;
 fn backup_policy() -> Result<Policy, String> {
     Ok(Policy {
         interval: Duration::MAX,
-        shrink: ShrinkLimit::from_per_mille(ShrinkLimit::PER_MILLE_MAX).map_err(|e| e.to_string())?,
+        shrink: ShrinkLimit::from_per_mille(ShrinkLimit::PER_MILLE_MAX)
+            .map_err(|e| e.to_string())?,
         retention: Retention::ANKI,
         request_timeout: Duration::MAX,
     })
@@ -62,27 +63,45 @@ pub struct HttpServer {
 impl HttpServer {
     /// A server with `users` (name, password), keeping its files in a fresh directory
     /// named by `scenario` and `seed` that is removed when the server is dropped.
-    pub fn start(scenario: &str, seed: u64, now_ms: i64, users: &[(&str, &str)]) -> Result<Self, String> {
-        let data_dir = std::env::temp_dir().join(format!("mata-sim-{scenario}-{}-{seed}", std::process::id()));
+    pub fn start(
+        scenario: &str,
+        seed: u64,
+        now_ms: i64,
+        users: &[(&str, &str)],
+    ) -> Result<Self, String> {
+        let data_dir =
+            std::env::temp_dir().join(format!("mata-sim-{scenario}-{}-{seed}", std::process::id()));
         if data_dir.exists() {
-            std::fs::remove_dir_all(&data_dir).map_err(|e| format!("clear {}: {e}", data_dir.display()))?;
+            std::fs::remove_dir_all(&data_dir)
+                .map_err(|e| format!("clear {}: {e}", data_dir.display()))?;
         }
-        std::fs::create_dir_all(data_dir.join("users")).map_err(|e| format!("create {}: {e}", data_dir.display()))?;
+        std::fs::create_dir_all(data_dir.join("users"))
+            .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
         let mut rng = DeterministicRng::from_seed(seed);
         let mut registry = AccountRegistry::new();
         for (name, password) in users {
-            registry.add_user(name, password, &mut rng, LOGIN_ITERATIONS).map_err(|e| e.to_string())?;
+            registry
+                .add_user(name, password, &mut rng, LOGIN_ITERATIONS)
+                .map_err(|e| e.to_string())?;
         }
         let accounts: Vec<_> = registry.accounts().collect();
         let json = serde_json::to_vec(&accounts).map_err(|e| e.to_string())?;
-        std::fs::write(data_dir.join(ACCOUNTS_FILE), json).map_err(|e| format!("write accounts: {e}"))?;
+        std::fs::write(data_dir.join(ACCOUNTS_FILE), json)
+            .map_err(|e| format!("write accounts: {e}"))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("runtime: {e}"))?;
         let now_ms = Arc::new(AtomicI64::new(now_ms));
         let router = boot(&data_dir, &now_ms, seed)?;
-        Ok(Self { data_dir, now_ms, seed, restarts: 0, runtime, router: Ok(router) })
+        Ok(Self {
+            data_dir,
+            now_ms,
+            seed,
+            restarts: 0,
+            runtime,
+            router: Ok(router),
+        })
     }
 
     pub fn set_now(&self, now_ms: i64) {
@@ -96,7 +115,11 @@ impl HttpServer {
         self.restarts += 1;
         // Dropping the old router stops its backup scheduler, which drops its workers.
         self.router = Err("restarting".to_string());
-        self.router = boot(&self.data_dir, &self.now_ms, self.seed.wrapping_add(self.restarts));
+        self.router = boot(
+            &self.data_dir,
+            &self.now_ms,
+            self.seed.wrapping_add(self.restarts),
+        );
     }
 
     /// What a client receives for `request`; a server that fails to answer at all
@@ -125,10 +148,21 @@ impl Drop for HttpServer {
 fn boot(data_dir: &std::path::Path, now_ms: &Arc<AtomicI64>, seed: u64) -> Result<Router, String> {
     let accounts = Arc::new(Accounts::load(data_dir)?);
     let clock: SharedClock = Arc::new(SimClock(Arc::clone(now_ms)));
-    let users = Arc::new(Users::new(data_dir.to_path_buf(), Arc::clone(&accounts), None, clock, Seeds::Fixed(seed)));
+    let users = Arc::new(Users::new(
+        data_dir.to_path_buf(),
+        Arc::clone(&accounts),
+        None,
+        clock,
+        Seeds::Fixed(seed),
+    ));
     let backups = Backups::spawn(data_dir.to_path_buf(), Arc::clone(&users), backup_policy()?);
     // The server's default, so uploads are bounded as in production.
-    Ok(router(AppState { accounts, users, backups, upload_bytes_max: SYNC_DB_BYTES_MAX }))
+    Ok(router(AppState {
+        accounts,
+        users,
+        backups,
+        upload_bytes_max: SYNC_DB_BYTES_MAX,
+    }))
 }
 
 async fn call(router: Router, request: SyncRequest) -> Result<SyncResponse, String> {
@@ -137,7 +171,9 @@ async fn call(router: Router, request: SyncRequest) -> Result<SyncResponse, Stri
     if let Some(header) = &request.header {
         builder = builder.header(SYNC_HEADER_NAME, header.to_json());
     }
-    let req = builder.body(Body::from(request.body)).map_err(|e| e.to_string())?;
+    let req = builder
+        .body(Body::from(request.body))
+        .map_err(|e| e.to_string())?;
     let resp = match router.oneshot(req).await {
         Ok(resp) => resp,
         Err(never) => match never {},
@@ -148,7 +184,18 @@ async fn call(router: Router, request: SyncRequest) -> Result<SyncResponse, Stri
         .get(ORIGINAL_SIZE_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok());
-    let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
-    let body = axum::body::to_bytes(resp.into_body(), SYNC_DB_BYTES_MAX).await.map_err(|e| e.to_string())?;
-    Ok(SyncResponse { status, body: body.to_vec(), original_size, location })
+    let location = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = axum::body::to_bytes(resp.into_body(), SYNC_DB_BYTES_MAX)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(SyncResponse {
+        status,
+        body: body.to_vec(),
+        original_size,
+        location,
+    })
 }

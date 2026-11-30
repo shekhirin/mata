@@ -387,7 +387,11 @@ pub fn record_write(
 /// no folder holds.
 fn superseding_mod(conn: &Connection, name: &str, mod_secs: i64) -> MataResult<i64> {
     let current: Option<i64> = conn
-        .query_row("SELECT mod FROM mata.media_files WHERE name = ?1", [name], |r| r.get(0))
+        .query_row(
+            "SELECT mod FROM mata.media_files WHERE name = ?1",
+            [name],
+            |r| r.get(0),
+        )
         .optional()?;
     Ok(match current {
         Some(current) if current >= mod_secs => current.checked_add(1).ok_or_else(|| {
@@ -474,7 +478,8 @@ pub fn duplicates(conn: &Connection) -> MataResult<Vec<MediaDuplicate>> {
 
 /// What this device's folder held when last looked at, by name.
 pub fn disk_state(conn: &Connection) -> MataResult<BTreeMap<String, DiskFile>> {
-    let mut stmt = conn.prepare("SELECT name, len, modified, sha1 FROM mata.media_disk ORDER BY name")?;
+    let mut stmt =
+        conn.prepare("SELECT name, len, modified, sha1 FROM mata.media_disk ORDER BY name")?;
     let rows: Vec<(String, i64, i64, Vec<u8>)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
@@ -482,7 +487,13 @@ pub fn disk_state(conn: &Connection) -> MataResult<BTreeMap<String, DiskFile>> {
         .map(|(name, len, modified, sha1)| {
             let len = size_from_sql(&name, len)?;
             let sha1 = sha1_from_sql(&name, sha1)?;
-            Ok((name, DiskFile { stamp: MediaStamp { len, modified }, sha1 }))
+            Ok((
+                name,
+                DiskFile {
+                    stamp: MediaStamp { len, modified },
+                    sha1,
+                },
+            ))
         })
         .collect()
 }
@@ -502,7 +513,13 @@ pub fn scan(base: BTreeMap<String, DiskFile>, store: &dyn MediaStore) -> MataRes
             continue;
         };
         // Written during the read? Then the stamp moves again and the next scan rehashes.
-        on_disk.insert(name, DiskFile { stamp, sha1: media_sha1(&bytes) });
+        on_disk.insert(
+            name,
+            DiskFile {
+                stamp,
+                sha1: media_sha1(&bytes),
+            },
+        );
     }
     Ok(MediaScan { base, on_disk })
 }
@@ -560,7 +577,9 @@ pub fn apply_scan(
          WHERE f.deleted = 0 AND NOT EXISTS (SELECT 1 FROM mata.media_disk d WHERE d.name = f.name)
          ORDER BY f.name",
     )?;
-    let unmaterialized: BTreeSet<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let unmaterialized: BTreeSet<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
     drop(stmt);
     report.missing = unmaterialized
         .into_iter()
@@ -585,14 +604,30 @@ pub fn reconcile(
 /// Records what media sync did to the folder. A download is the server's content, so
 /// it moves the shared entry only if that does not already say so; a shared entry a
 /// Mata peer moved ahead of media sync stays as it is.
-pub fn apply_media_sync(conn: &Connection, applied: &[MediaApplied], mod_secs: i64) -> MataResult<()> {
+pub fn apply_media_sync(
+    conn: &Connection,
+    applied: &[MediaApplied],
+    mod_secs: i64,
+) -> MataResult<()> {
     let tx = conn.unchecked_transaction()?;
     for change in applied {
         match change {
-            MediaApplied::Written { name, sha1, size_bytes, stamp } => {
+            MediaApplied::Written {
+                name,
+                sha1,
+                size_bytes,
+                stamp,
+            } => {
                 upsert(&tx, name, sha1, *size_bytes, mod_secs)?;
                 match stamp {
-                    Some(stamp) => put_disk(&tx, name, DiskFile { stamp: *stamp, sha1: *sha1 })?,
+                    Some(stamp) => put_disk(
+                        &tx,
+                        name,
+                        DiskFile {
+                            stamp: *stamp,
+                            sha1: *sha1,
+                        },
+                    )?,
                     None => {
                         mark_deleted(&tx, name, mod_secs)?;
                     }
@@ -879,13 +914,26 @@ mod tests {
     }
 
     /// A row as layer replication stores it: another device's write, not yet on this disk.
-    fn replicate_row(col: &Collection, name: &str, bytes: &[u8], mod_secs: i64, deleted: bool) -> MataResult<()> {
+    fn replicate_row(
+        col: &Collection,
+        name: &str,
+        bytes: &[u8],
+        mod_secs: i64,
+        deleted: bool,
+    ) -> MataResult<()> {
         col.anki_connection().execute(
             "INSERT INTO mata.media_files (name, fold, sha1, size, mod, deleted, lusn)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3)
              ON CONFLICT (name) DO UPDATE SET sha1 = excluded.sha1, size = excluded.size,
                  mod = excluded.mod, deleted = excluded.deleted, lusn = 3",
-            (name, fold_key(name), media_sha1(bytes).as_slice(), size_to_sql(bytes_len(bytes)?)?, mod_secs, deleted),
+            (
+                name,
+                fold_key(name),
+                media_sha1(bytes).as_slice(),
+                size_to_sql(bytes_len(bytes)?)?,
+                mod_secs,
+                deleted,
+            ),
         )?;
         Ok(())
     }
@@ -913,7 +961,11 @@ mod tests {
         assert_eq!(report.missing, names(&["remote.mp3"]));
         let remote = entry_of(&col, "remote.mp3")?;
         assert!(!remote.deleted);
-        assert_eq!(lusn(&col, "remote.mp3")?, 3, "an undownloaded file is not a local change");
+        assert_eq!(
+            lusn(&col, "remote.mp3")?,
+            3,
+            "an undownloaded file is not a local change"
+        );
 
         // Once downloaded and then deleted here, it is a local deletion.
         let mut applied = Vec::new();
@@ -925,7 +977,11 @@ mod tests {
             stamp: store.media_stamp("remote.mp3")?,
         });
         col.apply_media_sync(&applied, &clock)?;
-        assert_eq!(lusn(&col, "remote.mp3")?, 3, "the download matched the shared entry");
+        assert_eq!(
+            lusn(&col, "remote.mp3")?,
+            3,
+            "the download matched the shared entry"
+        );
         let report = col.reconcile_media_index(&store, &clock)?;
         assert!(report.is_empty() && report.missing.is_empty(), "{report:?}");
         store.delete_media("remote.mp3")?;
@@ -1002,7 +1058,12 @@ mod tests {
         store.put_media("a.mp3", b"a")?;
         col.reconcile_media_index(&store, &clock)?;
         store.delete_media("a.mp3")?;
-        col.apply_media_sync(&[MediaApplied::Removed { name: "a.mp3".into() }], &clock)?;
+        col.apply_media_sync(
+            &[MediaApplied::Removed {
+                name: "a.mp3".into(),
+            }],
+            &clock,
+        )?;
         assert!(entry_of(&col, "a.mp3")?.deleted);
         assert!(col.media_disk_state()?.is_empty());
         let report = col.reconcile_media_index(&store, &clock)?;

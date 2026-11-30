@@ -26,14 +26,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use mata_core::{Clock, Collection, FsMediaStore, SYNC_DB_BYTES_MAX, export_layer_file, export_sqlite_file, restore_from_files};
+use mata_core::{
+    Clock, Collection, FsMediaStore, SYNC_DB_BYTES_MAX, export_layer_file, export_sqlite_file,
+    restore_from_files,
+};
 use mata_sync::auth::normalize_username;
 use mata_sync::backup::{
-    BackupStatus, Ledger, Plan, Resolution, ResolveError, ShrinkLimit, Snapshot, StatusPhase, remote_summary,
-    upload_snapshot,
+    BackupStatus, Ledger, Plan, Resolution, ResolveError, ShrinkLimit, Snapshot, StatusPhase,
+    remote_summary, upload_snapshot,
 };
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
-use mata_sync::{ClientVersion, MirrorMediaState, SyncClient, SyncRequest, SyncResponse, SyncTransport, TransportError};
+use mata_sync::{
+    ClientVersion, MirrorMediaState, SyncClient, SyncRequest, SyncResponse, SyncTransport,
+    TransportError,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::platform::SystemClock;
@@ -74,7 +80,11 @@ pub struct Retention {
 
 impl Retention {
     /// Anki's own backup defaults (Preferences → Backups).
-    pub const ANKI: Self = Self { daily: 12, weekly: 10, monthly: 9 };
+    pub const ANKI: Self = Self {
+        daily: 12,
+        weekly: 10,
+        monthly: 9,
+    };
 
     fn keeps_any(self) -> bool {
         self.daily + self.weekly + self.monthly > 0
@@ -125,7 +135,11 @@ fn base_url(endpoint: &str) -> Result<String, String> {
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err(format!("sync endpoint {endpoint:?} must be an http(s) URL"));
     }
-    Ok(if trimmed.ends_with('/') { trimmed.to_string() } else { format!("{trimmed}/") })
+    Ok(if trimmed.ends_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/")
+    })
 }
 
 impl HttpTransport {
@@ -136,7 +150,10 @@ impl HttpTransport {
             .timeout_global(Some(timeout))
             .build()
             .new_agent();
-        Ok(Self { agent, base: base_url(endpoint)? })
+        Ok(Self {
+            agent,
+            base: base_url(endpoint)?,
+        })
     }
 
     pub fn base(&self) -> &str {
@@ -147,14 +164,22 @@ impl HttpTransport {
 impl SyncTransport for HttpTransport {
     fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
         let url = format!("{}{}", self.base, request.endpoint.path());
-        let mut builder = self.agent.post(&url).header("Content-Type", "application/octet-stream");
+        let mut builder = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/octet-stream");
         if let Some(header) = &request.header {
             builder = builder.header(SYNC_HEADER_NAME, header.to_json());
         }
-        let mut response =
-            builder.send(&request.body[..]).map_err(|err| TransportError::Disconnected(err.to_string()))?;
+        let mut response = builder
+            .send(&request.body[..])
+            .map_err(|err| TransportError::Disconnected(err.to_string()))?;
         let header = |name: &str| {
-            response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
         };
         let original_size = header(ORIGINAL_SIZE_HEADER_NAME).and_then(|v| v.parse().ok());
         let location = header("location");
@@ -166,14 +191,22 @@ impl SyncTransport for HttpTransport {
             .limit(u64::try_from(SYNC_DB_BYTES_MAX).unwrap_or(u64::MAX))
             .read_to_vec()
             .map_err(|err| TransportError::Disconnected(err.to_string()))?;
-        Ok(SyncResponse { status, body, original_size, location })
+        Ok(SyncResponse {
+            status,
+            body,
+            original_size,
+            location,
+        })
     }
 
     fn redirect(&mut self, endpoint: &str) -> Result<(), TransportError> {
         let target = base_url(endpoint).map_err(TransportError::Redirect)?;
         // The host key travels with every request: never let a redirect downgrade TLS.
         if self.base.starts_with("https://") && !target.starts_with("https://") {
-            return Err(TransportError::Redirect(format!("refusing to move from {} to insecure {target}", self.base)));
+            return Err(TransportError::Redirect(format!(
+                "refusing to move from {} to insecure {target}",
+                self.base
+            )));
         }
         self.base = target;
         Ok(())
@@ -250,7 +283,10 @@ impl Locked {
     fn account(&self) -> Result<Option<Account>, String> {
         let path = self.dir.join(ACCOUNT_FILE);
         read_optional(&path)?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(|err| format!("parse {}: {err}", path.display())))
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|err| format!("parse {}: {err}", path.display()))
+            })
             .transpose()
     }
 
@@ -262,7 +298,8 @@ impl Locked {
     fn ledger(&self) -> Result<Ledger, String> {
         let path = self.dir.join(LEDGER_FILE);
         Ok(match read_optional(&path)? {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|err| format!("parse {}: {err}", path.display()))?,
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|err| format!("parse {}: {err}", path.display()))?,
             None => Ledger::default(),
         })
     }
@@ -282,7 +319,10 @@ impl Locked {
     fn pending(&self, clock: &dyn Clock) -> Result<Option<Snapshot>, String> {
         let path = self.dir.join(PENDING_FILE);
         read_optional(&path)?
-            .map(|bytes| Snapshot::from_sqlite(bytes, clock).map_err(|err| format!("{}: {err}", path.display())))
+            .map(|bytes| {
+                Snapshot::from_sqlite(bytes, clock)
+                    .map_err(|err| format!("{}: {err}", path.display()))
+            })
             .transpose()
     }
 
@@ -303,7 +343,12 @@ impl Locked {
     }
 }
 
-fn status_of(account: Option<&Account>, ledger: &Ledger, policy: &Policy, running: bool) -> BackupStatus {
+fn status_of(
+    account: Option<&Account>,
+    ledger: &Ledger,
+    policy: &Policy,
+    running: bool,
+) -> BackupStatus {
     let Some(account) = account else {
         return BackupStatus {
             backup_user: None,
@@ -331,7 +376,9 @@ fn next_run_ms(ledger: &Ledger, policy: &Policy) -> Option<i64> {
     if ledger.approved().is_some() {
         return ledger.last_run_ms;
     }
-    ledger.last_run_ms.map(|t| t.saturating_add(policy.interval_ms()))
+    ledger
+        .last_run_ms
+        .map(|t| t.saturating_add(policy.interval_ms()))
 }
 
 /// The running server's side of backups: the scheduler thread and what devices ask.
@@ -356,19 +403,29 @@ impl Backups {
             clock: SystemClock,
         };
         thread::spawn(move || scheduler.run(&rx));
-        Arc::new(Self { data_dir, policy, running, wake })
+        Arc::new(Self {
+            data_dir,
+            policy,
+            running,
+            wake,
+        })
     }
 
     /// Asks the scheduler to look again now: for an approval, or an account the CLI added.
     pub fn wake(&self) {
         match self.wake.try_send(()) {
             Ok(()) | Err(TrySendError::Full(())) => {}
-            Err(TrySendError::Disconnected(())) => eprintln!("mata-server: backup scheduler stopped"),
+            Err(TrySendError::Disconnected(())) => {
+                eprintln!("mata-server: backup scheduler stopped")
+            }
         }
     }
 
     fn is_running(&self, user: &str) -> bool {
-        self.running.lock().unwrap_or_else(PoisonError::into_inner).contains(user)
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(user)
     }
 
     /// Blocking: reads the user's backup files.
@@ -378,7 +435,12 @@ impl Backups {
         let ledger = locked.ledger()?;
         drop(locked);
         self.wake();
-        Ok(status_of(account.as_ref(), &ledger, &self.policy, self.is_running(user)))
+        Ok(status_of(
+            account.as_ref(),
+            &ledger,
+            &self.policy,
+            self.is_running(user),
+        ))
     }
 
     /// Blocking. `Ok(Err(_))` when the snapshot is no longer the one waiting.
@@ -402,7 +464,8 @@ impl Backups {
             println!("backup {user}: snapshot {snapshot_id} resolved: {resolution:?}");
             self.wake();
         }
-        Ok(outcome.map(|()| status_of(Some(&account), &ledger, &self.policy, self.is_running(user))))
+        Ok(outcome
+            .map(|()| status_of(Some(&account), &ledger, &self.policy, self.is_running(user))))
     }
 }
 
@@ -433,7 +496,9 @@ impl Scheduler {
                 }
             };
             let wait = next.map_or(self.policy.interval, |due| {
-                Duration::from_millis(u64::try_from(due.saturating_sub(self.clock.now_epoch_ms())).unwrap_or(0))
+                Duration::from_millis(
+                    u64::try_from(due.saturating_sub(self.clock.now_epoch_ms())).unwrap_or(0),
+                )
             });
             match wake.recv_timeout(wait) {
                 Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -447,7 +512,9 @@ impl Scheduler {
         let mut out = Vec::new();
         for entry in fs::read_dir(&root).map_err(io("list", &root))? {
             let entry = entry.map_err(io("list", &root))?;
-            let Ok(name) = entry.file_name().into_string() else { continue };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
             if entry.path().join("backup").join(ACCOUNT_FILE).is_file() {
                 out.push(name);
             }
@@ -494,7 +561,9 @@ impl Scheduler {
         let started = self.clock.now_epoch_ms();
         let (account, ledger) = {
             let locked = Locked::open(&self.data_dir, user)?;
-            let Some(account) = locked.account()? else { return Ok(()) };
+            let Some(account) = locked.account()? else {
+                return Ok(());
+            };
             let ledger = locked.update(|l| {
                 l.last_run_ms = Some(started);
                 l.clone()
@@ -508,7 +577,10 @@ impl Scheduler {
             // AnkiWeb moved the account; keep talking to where it lives now.
             let locked = Locked::open(&self.data_dir, user)?;
             if locked.account()?.as_ref() == Some(&account) {
-                locked.set_account(&Account { endpoint: transport.base().to_string(), ..account.clone() })?;
+                locked.set_account(&Account {
+                    endpoint: transport.base().to_string(),
+                    ..account.clone()
+                })?;
             }
         }
         result
@@ -525,7 +597,8 @@ impl Scheduler {
         let clock = self.clock;
         if ledger.baseline.is_none() {
             // The guard compares against what the backup holds, before the first upload too.
-            let held = remote_summary(client, transport, &clock).map_err(|err| format!("read backup: {err}"))?;
+            let held = remote_summary(client, transport, &clock)
+                .map_err(|err| format!("read backup: {err}"))?;
             Locked::open(&self.data_dir, user)?.update(|l| {
                 if l.baseline.is_none() {
                     l.baseline = held;
@@ -537,9 +610,13 @@ impl Scheduler {
             let locked = Locked::open(&self.data_dir, user)?;
             match locked.ledger()?.approved().map(|s| s.id()) {
                 Some(id) => {
-                    let snapshot = locked.pending(&clock)?.ok_or("the approved snapshot's file is missing")?;
+                    let snapshot = locked
+                        .pending(&clock)?
+                        .ok_or("the approved snapshot's file is missing")?;
                     if snapshot.summary().id() != id {
-                        return Err(format!("the pending snapshot file is not the approved snapshot {id}"));
+                        return Err(format!(
+                            "the pending snapshot file is not the approved snapshot {id}"
+                        ));
                     }
                     Some(snapshot)
                 }
@@ -552,10 +629,19 @@ impl Scheduler {
         }
 
         let run = RunFiles::new(&backup_dir(&self.data_dir, user))?;
-        self.users.get(user).snapshot_blocking(&run.anki, &run.layer)?;
+        self.users
+            .get(user)
+            .snapshot_blocking(&run.anki, &run.layer)?;
         let sqlite = fs::read(&run.anki).map_err(io("read", &run.anki))?;
-        let snapshot = Snapshot::from_sqlite(sqlite, &clock).map_err(|err| format!("snapshot: {err}"))?;
-        keep_local(&user_dir(&self.data_dir, user), self.policy.retention, clock.now_epoch_ms(), &snapshot, &run)?;
+        let snapshot =
+            Snapshot::from_sqlite(sqlite, &clock).map_err(|err| format!("snapshot: {err}"))?;
+        keep_local(
+            &user_dir(&self.data_dir, user),
+            self.policy.retention,
+            clock.now_epoch_ms(),
+            &snapshot,
+            &run,
+        )?;
         run.remove()?;
         let plan = {
             let locked = Locked::open(&self.data_dir, user)?;
@@ -571,15 +657,23 @@ impl Scheduler {
             Plan::Skip => {}
             Plan::Upload => self.upload(user, client, transport, &snapshot)?,
             Plan::Block(blocked) => {
-                println!("backup {user}: snapshot {} blocked for approval: {:?}", blocked.id(), blocked.findings);
+                println!(
+                    "backup {user}: snapshot {} blocked for approval: {:?}",
+                    blocked.id(),
+                    blocked.findings
+                );
             }
         }
 
         let media_dir = user_dir(&self.data_dir, user).join("collection.media");
-        let media = FsMediaStore::open_dir_tagged(&media_dir, "backup").map_err(|err| format!("open media: {err}"))?;
+        let media = FsMediaStore::open_dir_tagged(&media_dir, "backup")
+            .map_err(|err| format!("open media: {err}"))?;
         let mirror = match self.mirrors.remove(user) {
             Some(mirror) if mirror.account == *account => mirror,
-            _ => Mirror { account: account.clone(), state: MirrorMediaState::default() },
+            _ => Mirror {
+                account: account.clone(),
+                state: MirrorMediaState::default(),
+            },
         };
         let mirror = self.mirrors.entry(user.to_string()).or_insert(mirror);
         client
@@ -593,13 +687,26 @@ impl Scheduler {
         Ok(())
     }
 
-    fn upload(&self, user: &str, client: &SyncClient, transport: &mut HttpTransport, snapshot: &Snapshot) -> Result<(), String> {
+    fn upload(
+        &self,
+        user: &str,
+        client: &SyncClient,
+        transport: &mut HttpTransport,
+        snapshot: &Snapshot,
+    ) -> Result<(), String> {
         let clock = self.clock;
-        upload_snapshot(client, transport, snapshot, &clock).map_err(|err| format!("upload: {err}"))?;
+        upload_snapshot(client, transport, snapshot, &clock)
+            .map_err(|err| format!("upload: {err}"))?;
         let now = clock.now_epoch_ms();
         Locked::open(&self.data_dir, user)?.update(|l| l.uploaded(snapshot.summary(), now))?;
         let c = snapshot.summary().counts();
-        println!("backup {user}: uploaded {} ({} notes, {} cards, {} reviews)", snapshot.summary().id(), c.notes, c.cards, c.reviews);
+        println!(
+            "backup {user}: uploaded {} ({} notes, {} cards, {} reviews)",
+            snapshot.summary().id(),
+            c.notes,
+            c.cards,
+            c.reviews
+        );
         Ok(())
     }
 }
@@ -614,7 +721,10 @@ impl RunFiles {
     /// Clears what an interrupted run left: `VACUUM INTO` writes only new files.
     fn new(dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(io("create", dir))?;
-        let run = Self { anki: dir.join(RUN_ANKI_FILE), layer: dir.join(RUN_LAYER_FILE) };
+        let run = Self {
+            anki: dir.join(RUN_ANKI_FILE),
+            layer: dir.join(RUN_LAYER_FILE),
+        };
         run.remove()?;
         Ok(run)
     }
@@ -627,7 +737,13 @@ impl RunFiles {
 
 /// Writes a local snapshot of `run` when the collection changed since the newest one,
 /// then rotates. Local snapshots are what a bug that got past the guard can be undone from.
-fn keep_local(user_dir: &Path, retention: Retention, now_ms: i64, snapshot: &Snapshot, run: &RunFiles) -> Result<(), String> {
+fn keep_local(
+    user_dir: &Path,
+    retention: Retention,
+    now_ms: i64,
+    snapshot: &Snapshot,
+    run: &RunFiles,
+) -> Result<(), String> {
     if !retention.keeps_any() {
         return Ok(());
     }
@@ -641,14 +757,24 @@ fn keep_local(user_dir: &Path, retention: Retention, now_ms: i64, snapshot: &Sna
 
 /// Writes a local snapshot of `run` unless the newest one already holds it; returns
 /// the snapshots' directory.
-fn write_local(user_dir: &Path, now_ms: i64, snapshot: &Snapshot, run: &RunFiles) -> Result<PathBuf, String> {
+fn write_local(
+    user_dir: &Path,
+    now_ms: i64,
+    snapshot: &Snapshot,
+    run: &RunFiles,
+) -> Result<PathBuf, String> {
     let dir = user_dir.join("backups");
     fs::create_dir_all(&dir).map_err(io("create", &dir))?;
     let names = local_snapshots(&dir)?;
     let id = snapshot.summary().id();
-    let short = id.get(..SNAPSHOT_NAME_ID_LEN).ok_or_else(|| format!("snapshot id {id:?} is too short to name"))?;
+    let short = id
+        .get(..SNAPSHOT_NAME_ID_LEN)
+        .ok_or_else(|| format!("snapshot id {id:?} is too short to name"))?;
     if !names.last().is_some_and(|newest| newest.id == short) {
-        let name = format!("{SNAPSHOT_PREFIX}{}-{short}{SNAPSHOT_SUFFIX}", format_utc(now_ms));
+        let name = format!(
+            "{SNAPSHOT_PREFIX}{}-{short}{SNAPSHOT_SUFFIX}",
+            format_utc(now_ms)
+        );
         // The layer first: an Anki half without its layer is a snapshot cut short.
         compress_private(&run.layer, &dir.join(layer_name(&name)))?;
         compress_private(&run.anki, &dir.join(&name))?;
@@ -674,8 +800,10 @@ fn compress_private(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(io("create", &tmp))?;
     let source = File::open(from).map_err(io("open", from))?;
     // Level 0 is zstd's default, as local snapshots were always written.
-    let mut encoder = zstd::stream::write::Encoder::new(file, 0).map_err(io("compress into", &tmp))?;
-    std::io::copy(&mut std::io::BufReader::new(source), &mut encoder).map_err(io("compress into", &tmp))?;
+    let mut encoder =
+        zstd::stream::write::Encoder::new(file, 0).map_err(io("compress into", &tmp))?;
+    std::io::copy(&mut std::io::BufReader::new(source), &mut encoder)
+        .map_err(io("compress into", &tmp))?;
     let file = encoder.finish().map_err(io("compress into", &tmp))?;
     file.sync_all().map_err(io("sync", &tmp))?;
     fs::rename(&tmp, to).map_err(io("rename to", to))
@@ -707,9 +835,10 @@ pub fn lock_server(data_dir: &Path) -> Result<File, String> {
         .map_err(io("open", &path))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => {
-            Err(format!("another mata-server holds {}; stop it first", path.display()))
-        }
+        Err(fs::TryLockError::WouldBlock) => Err(format!(
+            "another mata-server holds {}; stop it first",
+            path.display()
+        )),
         Err(fs::TryLockError::Error(err)) => Err(format!("lock {}: {err}", path.display())),
     }
 }
@@ -737,18 +866,29 @@ fn restore_local(user_dir: &Path, which: &str, clock: &dyn Clock) -> Result<Stri
             layer.display()
         ));
     }
-    let staged = RunFiles { anki: user_dir.join(RESTORE_ANKI_FILE), layer: user_dir.join(RESTORE_LAYER_FILE) };
+    let staged = RunFiles {
+        anki: user_dir.join(RESTORE_ANKI_FILE),
+        layer: user_dir.join(RESTORE_LAYER_FILE),
+    };
     staged.remove()?;
     let restored = (|| {
         decompress(&dir.join(&chosen.file), &staged.anki)?;
         decompress(&layer, &staged.layer)?;
-        let mut col = Collection::open_files(&user_dir.join("collection.anki2"), &user_dir.join("mata_state.db"), clock)
-            .map_err(|err| format!("open collection: {err}"))?;
+        let mut col = Collection::open_files(
+            &user_dir.join("collection.anki2"),
+            &user_dir.join("mata_state.db"),
+            clock,
+        )
+        .map_err(|err| format!("open collection: {err}"))?;
         keep_restore_point(user_dir, &col, clock)?;
-        restore_from_files(&mut col, &staged.anki, &staged.layer).map_err(|err| format!("restore {}: {err}", chosen.file))?;
+        restore_from_files(&mut col, &staged.anki, &staged.layer)
+            .map_err(|err| format!("restore {}: {err}", chosen.file))?;
         let now = clock.now_epoch_ms();
         col.anki_connection()
-            .execute("UPDATE col SET scm = max(scm + 1, ?1), mod = ?1 WHERE id = 1", [now])
+            .execute(
+                "UPDATE col SET scm = max(scm + 1, ?1), mod = ?1 WHERE id = 1",
+                [now],
+            )
             .map_err(|err| format!("force a one-way sync: {err}"))?;
         Ok(chosen.file.clone())
     })();
@@ -764,7 +904,10 @@ fn keep_restore_point(user_dir: &Path, col: &Collection, clock: &dyn Clock) -> R
     let run = RunFiles::new(&dir)?;
     export_layer_file(col, &run.layer).map_err(|err| format!("export layer: {err}"))?;
     export_sqlite_file(col, &run.anki).map_err(|err| format!("export collection: {err}"))?;
-    let name = format!("{RESTORE_POINT_PREFIX}{}{SNAPSHOT_SUFFIX}", format_utc(clock.now_epoch_ms()));
+    let name = format!(
+        "{RESTORE_POINT_PREFIX}{}{SNAPSHOT_SUFFIX}",
+        format_utc(clock.now_epoch_ms())
+    );
     compress_private(&run.layer, &dir.join(layer_name(&name)))?;
     compress_private(&run.anki, &dir.join(&name))?;
     run.remove()
@@ -783,7 +926,9 @@ fn local_snapshots(dir: &Path) -> Result<Vec<LocalSnapshot>, String> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).map_err(io("list", dir))? {
         let entry = entry.map_err(io("list", dir))?;
-        let Ok(file) = entry.file_name().into_string() else { continue };
+        let Ok(file) = entry.file_name().into_string() else {
+            continue;
+        };
         if let Some(snapshot) = parse_snapshot_name(&file) {
             out.push(snapshot);
         }
@@ -794,14 +939,21 @@ fn local_snapshots(dir: &Path) -> Result<Vec<LocalSnapshot>, String> {
 }
 
 fn parse_snapshot_name(file: &str) -> Option<LocalSnapshot> {
-    let stem = file.strip_prefix(SNAPSHOT_PREFIX)?.strip_suffix(SNAPSHOT_SUFFIX)?;
+    let stem = file
+        .strip_prefix(SNAPSHOT_PREFIX)?
+        .strip_suffix(SNAPSHOT_SUFFIX)?;
     // 2026-11-30T12-00-00Z-<id>
     let (stamp, id) = stem.split_at_checked(20)?;
     let id = id.strip_prefix('-')?;
     let year: i64 = stamp.get(0..4)?.parse().ok()?;
     let month: u32 = stamp.get(5..7)?.parse().ok()?;
     let day: u32 = stamp.get(8..10)?.parse().ok()?;
-    Some(LocalSnapshot { file: file.to_string(), day: days_from_civil(year, month, day), month: (year, month), id: id.to_string() })
+    Some(LocalSnapshot {
+        file: file.to_string(),
+        day: days_from_civil(year, month, day),
+        month: (year, month),
+        id: id.to_string(),
+    })
 }
 
 /// Which snapshots to delete: walking newest to oldest, each keeps its slot if it is
@@ -816,7 +968,11 @@ fn rotate(oldest_first: &[LocalSnapshot], keep: Retention) -> Vec<LocalSnapshot>
             days.insert(snapshot.day);
         } else if weeks.len() < keep.weekly && !covered && !weeks.contains(&week) {
             weeks.insert(week);
-        } else if months.len() < keep.monthly && !covered && !weeks.contains(&week) && !months.contains(&snapshot.month) {
+        } else if months.len() < keep.monthly
+            && !covered
+            && !weeks.contains(&week)
+            && !months.contains(&snapshot.month)
+        {
             months.insert(snapshot.month);
         } else {
             stale.push(snapshot.clone());
@@ -853,7 +1009,12 @@ fn format_utc(epoch_ms: i64) -> String {
     let secs = epoch_ms.div_euclid(1000);
     let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
     let s = secs.rem_euclid(86_400);
-    format!("{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}Z", s / 3600, s / 60 % 60, s % 60)
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}Z",
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
 }
 
 pub enum AdminError {
@@ -870,18 +1031,36 @@ pub fn admin(mut argv: impl Iterator<Item = String>, timeout: Duration) -> Resul
     let mut endpoint = ANKIWEB_ENDPOINT.to_string();
     while let Some(arg) = argv.next() {
         match arg.as_str() {
-            "--data-dir" => data_dir = Some(PathBuf::from(argv.next().ok_or_else(|| usage("--data-dir requires a value"))?)),
-            "--endpoint" => endpoint = argv.next().ok_or_else(|| usage("--endpoint requires a value"))?,
-            flag if flag.starts_with('-') => return Err(AdminError::Usage(format!("unknown argument: {flag}"))),
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(
+                    argv.next()
+                        .ok_or_else(|| usage("--data-dir requires a value"))?,
+                ))
+            }
+            "--endpoint" => {
+                endpoint = argv
+                    .next()
+                    .ok_or_else(|| usage("--endpoint requires a value"))?
+            }
+            flag if flag.starts_with('-') => {
+                return Err(AdminError::Usage(format!("unknown argument: {flag}")));
+            }
             _ => positional.push(arg),
         }
     }
     let data_dir = data_dir.ok_or_else(|| usage("--data-dir is required"))?;
     let mut positional = positional.into_iter();
-    let name = positional.next().ok_or_else(|| usage("missing user NAME"))?;
+    let name = positional
+        .next()
+        .ok_or_else(|| usage("missing user NAME"))?;
     let user = normalize_username(&name).map_err(|err| AdminError::Usage(err.to_string()))?;
-    if !crate::accounts::list(&data_dir).map_err(AdminError::Failed)?.contains(&user) {
-        return Err(AdminError::Failed(format!("no sync account {user:?} (create it with `user add`)")));
+    if !crate::accounts::list(&data_dir)
+        .map_err(AdminError::Failed)?
+        .contains(&user)
+    {
+        return Err(AdminError::Failed(format!(
+            "no sync account {user:?} (create it with `user add`)"
+        )));
     }
     let failed = AdminError::Failed;
     let extra = |mut rest: std::vec::IntoIter<String>| match rest.next() {
@@ -897,13 +1076,22 @@ pub fn admin(mut argv: impl Iterator<Item = String>, timeout: Duration) -> Resul
             let client = SyncClient::login(&mut transport, &username, &password, client_version())
                 .map_err(|err| AdminError::Failed(format!("log in to {endpoint}: {err}")))?;
             // `meta` moves the account to its sync host now, so every run starts there.
-            let meta = client.meta(&mut transport).map_err(|err| AdminError::Failed(format!("meta: {err}")))?;
+            let meta = client
+                .meta(&mut transport)
+                .map_err(|err| AdminError::Failed(format!("meta: {err}")))?;
             if !meta.should_continue {
-                return Err(AdminError::Failed(format!("{endpoint} refused: {}", meta.server_message)));
+                return Err(AdminError::Failed(format!(
+                    "{endpoint} refused: {}",
+                    meta.server_message
+                )));
             }
             let locked = Locked::open(&data_dir, &user).map_err(failed)?;
             locked.reset().map_err(failed)?;
-            let account = Account { username, host_key: client.host_key().to_string(), endpoint: transport.base().to_string() };
+            let account = Account {
+                username,
+                host_key: client.host_key().to_string(),
+                endpoint: transport.base().to_string(),
+            };
             locked.set_account(&account).map_err(failed)?;
             println!(
                 "{user} now backs up to {} at {}; a running server starts at its next device sync or scheduled run",
@@ -917,17 +1105,24 @@ pub fn admin(mut argv: impl Iterator<Item = String>, timeout: Duration) -> Resul
             let account = locked.account().map_err(failed)?;
             let policy = Policy {
                 interval: Duration::ZERO,
-                shrink: ShrinkLimit::from_per_mille(0).map_err(|e| AdminError::Failed(e.to_string()))?,
+                shrink: ShrinkLimit::from_per_mille(0)
+                    .map_err(|e| AdminError::Failed(e.to_string()))?,
                 retention: Retention::ANKI,
                 request_timeout: timeout,
             };
             let mut status = status_of(account.as_ref(), &ledger, &policy, false);
             // The interval is the server's flag, unknown here.
             status.next_run_ms = None;
-            println!("{}", serde_json::to_string_pretty(&status).map_err(|e| AdminError::Failed(e.to_string()))?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status)
+                    .map_err(|e| AdminError::Failed(e.to_string()))?
+            );
         }
         "resolve" => {
-            let id = positional.next().ok_or_else(|| usage("missing SNAPSHOT_ID"))?;
+            let id = positional
+                .next()
+                .ok_or_else(|| usage("missing SNAPSHOT_ID"))?;
             let resolution = match positional.next().as_deref() {
                 Some("upload") => Resolution::Upload,
                 Some("keep") => Resolution::Keep,
@@ -942,13 +1137,18 @@ pub fn admin(mut argv: impl Iterator<Item = String>, timeout: Duration) -> Resul
             if resolution == Resolution::Keep {
                 locked.clear_pending().map_err(failed)?;
             }
-            println!("resolved {id}: {resolution:?}; a running server acts on it at its next device sync or scheduled run");
+            println!(
+                "resolved {id}: {resolution:?}; a running server acts on it at its next device sync or scheduled run"
+            );
         }
         "restore" => {
-            let which = positional.next().ok_or_else(|| usage("missing SNAPSHOT (a file under backups/ or its id)"))?;
+            let which = positional
+                .next()
+                .ok_or_else(|| usage("missing SNAPSHOT (a file under backups/ or its id)"))?;
             extra(positional)?;
             let _server = lock_server(&data_dir).map_err(failed)?;
-            let file = restore_local(&user_dir(&data_dir, &user), &which, &SystemClock).map_err(failed)?;
+            let file =
+                restore_local(&user_dir(&data_dir, &user), &which, &SystemClock).map_err(failed)?;
             println!(
                 "restored {user} from {file}; the collection before it was kept under {}. Every device \
                  now needs a one-way sync: choose download there.",
@@ -957,13 +1157,20 @@ pub fn admin(mut argv: impl Iterator<Item = String>, timeout: Duration) -> Resul
         }
         "remove" => {
             extra(positional)?;
-            Locked::open(&data_dir, &user).map_err(failed)?.reset().map_err(failed)?;
+            Locked::open(&data_dir, &user)
+                .map_err(failed)?
+                .reset()
+                .map_err(failed)?;
             println!(
                 "{user} no longer backs up; local snapshots under {} were kept",
                 user_dir(&data_dir, &user).join("backups").display()
             );
         }
-        other => return Err(AdminError::Usage(format!("unknown backup command: {other}"))),
+        other => {
+            return Err(AdminError::Usage(format!(
+                "unknown backup command: {other}"
+            )));
+        }
     }
     Ok(())
 }
@@ -975,7 +1182,10 @@ fn read_line(prompt: &str) -> Result<String, String> {
         let _ = std::io::stderr().flush();
     }
     let mut line = String::new();
-    stdin.lock().read_line(&mut line).map_err(|err| format!("read stdin: {err}"))?;
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|err| format!("read stdin: {err}"))?;
     let line = line.trim().to_string();
     if line.is_empty() {
         return Err("empty username on stdin".to_string());
@@ -999,7 +1209,10 @@ mod tests {
         }
         assert_eq!(format_utc(0), "1970-01-01T00-00-00Z");
         assert_eq!(format_utc(1_796_040_000_000), "2026-11-30T12-00-00Z");
-        let s = snap(&format!("collection-{}-0123456789ab.anki2.zst", format_utc(1_796_040_000_000)));
+        let s = snap(&format!(
+            "collection-{}-0123456789ab.anki2.zst",
+            format_utc(1_796_040_000_000)
+        ));
         assert_eq!((s.month, s.id.as_str()), ((2026, 11), "0123456789ab"));
         assert!(parse_snapshot_name("collection-junk.anki2.zst").is_none());
     }
@@ -1008,16 +1221,40 @@ mod tests {
     fn rotation_keeps_the_newest_per_day_then_week_then_month() {
         // One snapshot every 12 hours for 120 days.
         let names: Vec<LocalSnapshot> = (0..240)
-            .map(|i| snap(&format!("collection-{}-{i:012}.anki2.zst", format_utc(1_790_000_000_000 + i * 43_200_000))))
+            .map(|i| {
+                snap(&format!(
+                    "collection-{}-{i:012}.anki2.zst",
+                    format_utc(1_790_000_000_000 + i * 43_200_000)
+                ))
+            })
             .collect();
-        let keep = Retention { daily: 3, weekly: 2, monthly: 2 };
+        let keep = Retention {
+            daily: 3,
+            weekly: 2,
+            monthly: 2,
+        };
         let stale = rotate(&names, keep);
         let kept: Vec<&LocalSnapshot> = names.iter().filter(|n| !stale.contains(n)).collect();
         assert_eq!(kept.len(), 7);
-        assert_eq!(kept.last().map(|n| &n.file), names.last().map(|n| &n.file), "the newest is always kept");
+        assert_eq!(
+            kept.last().map(|n| &n.file),
+            names.last().map(|n| &n.file),
+            "the newest is always kept"
+        );
         let mut days: Vec<i64> = kept.iter().map(|n| n.day).collect();
         days.dedup();
         assert_eq!(days.len(), 7, "one per slot");
-        assert_eq!(rotate(&names, Retention { daily: 0, weekly: 0, monthly: 0 }).len(), names.len());
+        assert_eq!(
+            rotate(
+                &names,
+                Retention {
+                    daily: 0,
+                    weekly: 0,
+                    monthly: 0
+                }
+            )
+            .len(),
+            names.len()
+        );
     }
 }

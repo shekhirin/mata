@@ -70,8 +70,7 @@ const DIFF_SUITES: [Suite; 7] = [
 type SeedRun = fn(u64) -> Result<(), String>;
 
 /// Differential suites that take arbitrary seeds.
-const SEEDED_DIFF_SUITES: [(&str, SeedRun); 1] =
-    [("diff/sync", diff::sync::fuzz_seed)];
+const SEEDED_DIFF_SUITES: [(&str, SeedRun); 1] = [("diff/sync", diff::sync::fuzz_seed)];
 
 enum Check {
     Apkg(PathBuf),
@@ -163,8 +162,7 @@ fn sweep_seeds(suites: &[String], seeds: std::ops::Range<u64>) -> ExitCode {
     }
     // A missing or stale install, or an unbuilt mata-server, fails every seed alike;
     // that is not a finding.
-    if let Err(err) =
-        oracle::OracleEnv::locate().and_then(|_| oracle::OracleEnv::mata_server_bin())
+    if let Err(err) = oracle::OracleEnv::locate().and_then(|_| oracle::OracleEnv::mata_server_bin())
     {
         eprintln!("mata-fuzz: {err}");
         return ExitCode::from(3);

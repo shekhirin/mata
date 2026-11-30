@@ -173,7 +173,10 @@ impl ArchitectureSpec {
             ));
         }
         let value: serde_json::Value = serde_json::from_slice(json).map_err(|e| {
-            BundleError::new(BundleErrorKind::Malformed, format!("architecture.json: {e}"))
+            BundleError::new(
+                BundleErrorKind::Malformed,
+                format!("architecture.json: {e}"),
+            )
         })?;
         Self::from_value(value)
     }
@@ -196,7 +199,10 @@ impl ArchitectureSpec {
             ));
         }
         let spec: Self = serde_json::from_value(value).map_err(|e| {
-            BundleError::new(BundleErrorKind::Malformed, format!("architecture.json: {e}"))
+            BundleError::new(
+                BundleErrorKind::Malformed,
+                format!("architecture.json: {e}"),
+            )
         })?;
         spec.validate()?;
         Ok(spec)
@@ -351,9 +357,8 @@ impl ModelBundle {
             ));
         }
 
-        let weights = WeightMap::parse(weight_file).map_err(|e| {
-            BundleError::new(BundleErrorKind::WeightLayout, e.to_string())
-        })?;
+        let weights = WeightMap::parse(weight_file)
+            .map_err(|e| BundleError::new(BundleErrorKind::WeightLayout, e.to_string()))?;
         let weights_sha256 = sha256_hex(weight_file);
         for (name, bytes) in [
             ("architecture.json", architecture_json),
@@ -368,7 +373,11 @@ impl ModelBundle {
             if entry.bytes != bytes.len() as u64 {
                 return Err(BundleError::new(
                     BundleErrorKind::ChecksumMismatch,
-                    format!("{name} is {} bytes, manifest says {}", bytes.len(), entry.bytes),
+                    format!(
+                        "{name} is {} bytes, manifest says {}",
+                        bytes.len(),
+                        entry.bytes
+                    ),
                 ));
             }
             let actual = sha256_hex(bytes);

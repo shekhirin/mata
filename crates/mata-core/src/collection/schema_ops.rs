@@ -8,7 +8,12 @@ use crate::format::schema::{self, SchemaOp, SchemaOpRecord};
 use crate::platform::{Clock, Rng};
 
 impl Collection {
-    fn make_schema_op(&mut self, op: SchemaOp, clock: &dyn Clock, rng: &mut dyn Rng) -> MataResult<NotetypeRecord> {
+    fn make_schema_op(
+        &mut self,
+        op: SchemaOp,
+        clock: &dyn Clock,
+        rng: &mut dyn Rng,
+    ) -> MataResult<NotetypeRecord> {
         let notetype_id = op.notetype_id();
         let id = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
         schema::make(self.anki_connection(), id, op, clock.now_epoch_ms())?;
@@ -31,7 +36,12 @@ impl Collection {
         // one (from notetype and position) would.
         let field_id = (rng.next_u64() >> 1) as i64;
         self.make_schema_op(
-            SchemaOp::AddField { notetype_id, field_id, name: name.to_string(), ord },
+            SchemaOp::AddField {
+                notetype_id,
+                field_id,
+                name: name.to_string(),
+                ord,
+            },
             clock,
             rng,
         )
@@ -45,7 +55,14 @@ impl Collection {
         clock: &dyn Clock,
         rng: &mut dyn Rng,
     ) -> MataResult<NotetypeRecord> {
-        self.make_schema_op(SchemaOp::RemoveField { notetype_id, field_id }, clock, rng)
+        self.make_schema_op(
+            SchemaOp::RemoveField {
+                notetype_id,
+                field_id,
+            },
+            clock,
+            rng,
+        )
     }
 
     pub fn move_field(
@@ -56,7 +73,15 @@ impl Collection {
         clock: &dyn Clock,
         rng: &mut dyn Rng,
     ) -> MataResult<NotetypeRecord> {
-        self.make_schema_op(SchemaOp::MoveField { notetype_id, field_id, ord }, clock, rng)
+        self.make_schema_op(
+            SchemaOp::MoveField {
+                notetype_id,
+                field_id,
+                ord,
+            },
+            clock,
+            rng,
+        )
     }
 
     pub fn rename_field(
@@ -66,7 +91,13 @@ impl Collection {
         name: &str,
         clock: &dyn Clock,
     ) -> MataResult<NotetypeRecord> {
-        schema::rename_field(self.anki_connection(), notetype_id, field_id, name, clock.now_epoch_secs())?;
+        schema::rename_field(
+            self.anki_connection(),
+            notetype_id,
+            field_id,
+            name,
+            clock.now_epoch_secs(),
+        )?;
         self.get_notetype(notetype_id)?
             .ok_or_else(|| MataError::NotFound(format!("notetype {notetype_id}")))
     }

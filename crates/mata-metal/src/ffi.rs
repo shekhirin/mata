@@ -47,7 +47,12 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> i32;
 
-    fn mata_metal_states_reserve(ctx: *mut c_void, floats: usize, err: *mut c_char, err_cap: usize) -> i32;
+    fn mata_metal_states_reserve(
+        ctx: *mut c_void,
+        floats: usize,
+        err: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
 
     fn mata_metal_states_write(
         ctx: *mut c_void,
@@ -82,7 +87,10 @@ fn check(code: i32, err: &[u8]) -> Result<(), BridgeError> {
     if code == OK {
         Ok(())
     } else {
-        Err(BridgeError { code, message: message(err) })
+        Err(BridgeError {
+            code,
+            message: message(err),
+        })
     }
 }
 
@@ -126,7 +134,9 @@ impl Context {
     pub fn reserve_states(&self, floats: usize) -> Result<(), BridgeError> {
         let mut err = [0_u8; ERR_CAP];
         // SAFETY: `self.raw` is a live context; the bridge writes at most `ERR_CAP` bytes.
-        let code = unsafe { mata_metal_states_reserve(self.raw, floats, err.as_mut_ptr().cast(), ERR_CAP) };
+        let code = unsafe {
+            mata_metal_states_reserve(self.raw, floats, err.as_mut_ptr().cast(), ERR_CAP)
+        };
         check(code, &err)
     }
 
@@ -136,7 +146,14 @@ impl Context {
         // SAFETY: `self.raw` is a live context and `data` is valid for `data.len()` floats;
         // the bridge rejects ranges outside the reserved buffer before copying.
         let code = unsafe {
-            mata_metal_states_write(self.raw, offset, data.as_ptr(), data.len(), err.as_mut_ptr().cast(), ERR_CAP)
+            mata_metal_states_write(
+                self.raw,
+                offset,
+                data.as_ptr(),
+                data.len(),
+                err.as_mut_ptr().cast(),
+                ERR_CAP,
+            )
         };
         check(code, &err)
     }

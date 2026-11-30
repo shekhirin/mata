@@ -15,19 +15,26 @@ const T0: i64 = 1_700_000_000_000;
 const DAY: i64 = 86_400_000;
 
 fn from_files(b: &mata_scheduler::synthetic::SyntheticBundle) -> ModelBundle {
-    ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, &b.weights_f32).unwrap_or_else(|e| panic!("{e}"))
+    ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, &b.weights_f32)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Query rows for `cards` cards across several moments, with real recurrent history.
 fn rows(bundle: &ModelBundle, cards: usize, moments: usize) -> Vec<QueryRow> {
     let clock = DeterministicClock::new(T0);
     let mut col = Collection::open_in_memory(&clock).unwrap_or_else(|e| panic!("{e}"));
-    let deck = col.create_deck("Deck", &clock).unwrap_or_else(|e| panic!("{e}"));
+    let deck = col
+        .create_deck("Deck", &clock)
+        .unwrap_or_else(|e| panic!("{e}"));
     let nt = col
         .create_notetype(
             "Basic",
             &["Front".into(), "Back".into()],
-            &[TemplateSpec { name: "Card 1".into(), qfmt: "{{Front}}".into(), afmt: "{{Back}}".into() }],
+            &[TemplateSpec {
+                name: "Card 1".into(),
+                qfmt: "{{Front}}".into(),
+                afmt: "{{Back}}".into(),
+            }],
             &clock,
         )
         .unwrap_or_else(|e| panic!("{e}"));
@@ -37,7 +44,13 @@ fn rows(bundle: &ModelBundle, cards: usize, moments: usize) -> Vec<QueryRow> {
         let fields = [format!("w{i}"), format!("m{i}")];
         let (_, added) = col
             .add_note(
-                &NewNote { deck_id: deck.id, notetype_id: nt.id, fields: &fields, tags: &[], allow_duplicate: true },
+                &NewNote {
+                    deck_id: deck.id,
+                    notetype_id: nt.id,
+                    fields: &fields,
+                    tags: &[],
+                    allow_duplicate: true,
+                },
                 &clock,
                 &mut rng,
             )
@@ -50,8 +63,16 @@ fn rows(bundle: &ModelBundle, cards: usize, moments: usize) -> Vec<QueryRow> {
     for round in 0..3 {
         for (i, &card) in ids.iter().enumerate().take(cards * 3 / 4) {
             let now = T0 + DAY + round as i64 * 2 * DAY + i as i64 * 1000;
-            review_card(&mut col, &mut engine, card, Rating::ALL[(i + round) % 4], now, 2500, &config)
-                .unwrap_or_else(|e| panic!("{e}"));
+            review_card(
+                &mut col,
+                &mut engine,
+                card,
+                Rating::ALL[(i + round) % 4],
+                now,
+                2500,
+                &config,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
         }
     }
     let mut out = Vec::new();
@@ -60,7 +81,11 @@ fn rows(bundle: &ModelBundle, cards: usize, moments: usize) -> Vec<QueryRow> {
         let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
         for &card in &ids {
             let (_, q) = query_card(&col, card).unwrap_or_else(|e| panic!("{e}"));
-            out.push(engine.query(&col, &q, now, &timing).unwrap_or_else(|e| panic!("{e}")));
+            out.push(
+                engine
+                    .query(&col, &q, now, &timing)
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
         }
     }
     out
@@ -85,7 +110,10 @@ fn synthetic_parity() {
         let bundle = from_files(&synthetic_bundle(seed));
         let rows = rows(&bundle, 24, 5);
         let diff = parity(&bundle, &rows);
-        eprintln!("synthetic seed {seed}: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
+        eprintln!(
+            "synthetic seed {seed}: max |Metal - CPU| {diff:.3e} over {} rows",
+            rows.len()
+        );
     }
 }
 
@@ -93,7 +121,12 @@ fn synthetic_parity() {
 fn empty_batch_and_shape_errors() {
     let bundle = from_files(&synthetic_bundle(3));
     let metal = MetalBackend::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
-    assert!(metal.score(&[]).unwrap_or_else(|e| panic!("{e}")).is_empty());
+    assert!(
+        metal
+            .score(&[])
+            .unwrap_or_else(|e| panic!("{e}"))
+            .is_empty()
+    );
     let mut bad = rows(&bundle, 2, 1);
     bad[0].features.pop();
     assert!(metal.score(&bad).is_err());
@@ -106,7 +139,11 @@ fn real_models_parity_when_reference_available() {
     let dir = match std::env::var_os("MATA_RWKV_REFERENCE_DIR").map(PathBuf::from) {
         Some(root) => {
             let dir = root.join("qt/aqt/rwkv_inference");
-            assert!(dir.is_dir(), "MATA_RWKV_REFERENCE_DIR={} is not an anki-rwkv checkout", root.display());
+            assert!(
+                dir.is_dir(),
+                "MATA_RWKV_REFERENCE_DIR={} is not an anki-rwkv checkout",
+                root.display()
+            );
             dir
         }
         None => {
@@ -123,7 +160,10 @@ fn real_models_parity_when_reference_available() {
     let bundle = ModelBundle::load_dir(&dir.join("sm98")).unwrap_or_else(|e| panic!("{e}"));
     let rows = rows(&bundle, 16, 4);
     let diff = parity(&bundle, &rows);
-    eprintln!("sm98: max |Metal - CPU| {diff:.3e} over {} rows", rows.len());
+    eprintln!(
+        "sm98: max |Metal - CPU| {diff:.3e} over {} rows",
+        rows.len()
+    );
 }
 
 /// States stay resident on the GPU between batches and only new ones are written, so
@@ -137,12 +177,18 @@ fn resident_states_follow_changing_batches() {
     let metal = MetalBackend::new(&bundle).unwrap_or_else(|e| panic!("Metal unavailable: {e}"));
     let clock = DeterministicClock::new(T0);
     let mut col = Collection::open_in_memory(&clock).unwrap_or_else(|e| panic!("{e}"));
-    let deck = col.create_deck("Deck", &clock).unwrap_or_else(|e| panic!("{e}"));
+    let deck = col
+        .create_deck("Deck", &clock)
+        .unwrap_or_else(|e| panic!("{e}"));
     let nt = col
         .create_notetype(
             "Basic",
             &["Front".into(), "Back".into()],
-            &[TemplateSpec { name: "Card 1".into(), qfmt: "{{Front}}".into(), afmt: "{{Back}}".into() }],
+            &[TemplateSpec {
+                name: "Card 1".into(),
+                qfmt: "{{Front}}".into(),
+                afmt: "{{Back}}".into(),
+            }],
             &clock,
         )
         .unwrap_or_else(|e| panic!("{e}"));
@@ -152,7 +198,13 @@ fn resident_states_follow_changing_batches() {
         let fields = [format!("w{i}"), format!("m{i}")];
         let (_, added) = col
             .add_note(
-                &NewNote { deck_id: deck.id, notetype_id: nt.id, fields: &fields, tags: &[], allow_duplicate: true },
+                &NewNote {
+                    deck_id: deck.id,
+                    notetype_id: nt.id,
+                    fields: &fields,
+                    tags: &[],
+                    allow_duplicate: true,
+                },
                 &clock,
                 &mut rng,
             )
@@ -168,7 +220,9 @@ fn resident_states_follow_changing_batches() {
             .iter()
             .map(|&card| {
                 let (_, q) = query_card(col, card).unwrap_or_else(|e| panic!("{e}"));
-                engine.query(col, &q, now, &timing).unwrap_or_else(|e| panic!("{e}"))
+                engine
+                    .query(col, &q, now, &timing)
+                    .unwrap_or_else(|e| panic!("{e}"))
             })
             .collect();
         let a = cpu.score(&rows).unwrap_or_else(|e| panic!("{e}"));
@@ -181,8 +235,16 @@ fn resident_states_follow_changing_batches() {
         // Answer a few cards: their card/note states and the shared deck, preset and user
         // states are replaced by new allocations.
         for (i, &card) in ids.iter().enumerate().filter(|(i, _)| (i + round) % 3 == 0) {
-            review_card(&mut col, &mut engine, card, Rating::ALL[(i + round) % 4], now, 2500, &config)
-                .unwrap_or_else(|e| panic!("{e}"));
+            review_card(
+                &mut col,
+                &mut engine,
+                card,
+                Rating::ALL[(i + round) % 4],
+                now,
+                2500,
+                &config,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
             now += 60_000;
         }
         now += DAY;

@@ -103,8 +103,7 @@ impl AnswerHistory {
                 COUNT(CASE WHEN type = ?2 AND ease = ?4 THEN 1 END),
                 COUNT(CASE WHEN type = ?3 THEN 1 END)
             FROM answers";
-        let day_shift =
-            i64::from(window.utc_offset_secs) - i64::from(window.rollover_hour) * 3600;
+        let day_shift = i64::from(window.utc_offset_secs) - i64::from(window.rollover_hour) * 3600;
         let row = col
             .anki_connection()
             .query_row(
@@ -132,8 +131,10 @@ impl AnswerHistory {
                 },
             )
             .map_err(MataError::from)?;
-        let ([learn_ms, review_ms, relearn_ms, any_ms], [learns, learned, reviews, lapses, relearns]) =
-            row;
+        let (
+            [learn_ms, review_ms, relearn_ms, any_ms],
+            [learns, learned, reviews, lapses, relearns],
+        ) = row;
         let ratio = |num: i64, den: i64| (den > 0).then(|| num as f64 / den as f64);
         Ok(Self {
             learn_ms,
@@ -152,7 +153,10 @@ impl AnswerHistory {
 pub enum Pending {
     New,
     /// A (re)learning card with `steps_left` steps to go today.
-    Learning { steps_left: u32, relearning: bool },
+    Learning {
+        steps_left: u32,
+        relearning: bool,
+    },
     Review,
 }
 
@@ -171,7 +175,10 @@ pub fn expected_ms(history: &AnswerHistory, pending: &[Pending]) -> Option<f64> 
             .iter()
             .map(|p| match *p {
                 Pending::New => per_new * learn,
-                Pending::Learning { steps_left, relearning } => {
+                Pending::Learning {
+                    steps_left,
+                    relearning,
+                } => {
                     // Even a card on its last step takes one more answer.
                     f64::from(steps_left.max(1)) * if relearning { relearn } else { learn }
                 }
@@ -230,11 +237,23 @@ mod tests {
         // 5 s plus a 10% chance of two 8 s relearning answers.
         assert_eq!(expected_ms(&h, &[Pending::Review]), Some(6_600.0));
         assert_eq!(
-            expected_ms(&h, &[Pending::Learning { steps_left: 2, relearning: false }]),
+            expected_ms(
+                &h,
+                &[Pending::Learning {
+                    steps_left: 2,
+                    relearning: false
+                }]
+            ),
             Some(20_000.0)
         );
         assert_eq!(
-            expected_ms(&h, &[Pending::Learning { steps_left: 0, relearning: true }]),
+            expected_ms(
+                &h,
+                &[Pending::Learning {
+                    steps_left: 0,
+                    relearning: true
+                }]
+            ),
             Some(8_000.0)
         );
     }
@@ -281,7 +300,10 @@ mod tests {
         assert_eq!(h.answers_per_new, Some(2.0));
         assert_eq!(h.lapse_rate, Some(1.0 / 3.0));
         assert_eq!(h.answers_per_lapse, Some(2.0));
-        assert_eq!(AnswerHistory::load(&col, window(0, 12))?.lapse_rate, Some(0.5));
+        assert_eq!(
+            AnswerHistory::load(&col, window(0, 12))?.lapse_rate,
+            Some(0.5)
+        );
         assert_eq!(AnswerHistory::load(&col, window(5, 12))?.learn_ms, None);
         Ok(())
     }
@@ -296,7 +318,10 @@ mod tests {
             answers_per_lapse: None,
             ..history()
         };
-        assert_eq!(expected_ms(&h, &[Pending::New, Pending::Review]), Some(11_000.0));
+        assert_eq!(
+            expected_ms(&h, &[Pending::New, Pending::Review]),
+            Some(11_000.0)
+        );
         let empty = AnswerHistory { any_ms: None, ..h };
         assert_eq!(expected_ms(&empty, &[Pending::Review]), None);
     }

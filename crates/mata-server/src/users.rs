@@ -17,10 +17,14 @@ use mata_ankiconnect::{
     AnkiConnectDispatcher, AnkiConnectError, AnkiConnectRequest, AnkiConnectResponse,
     HttpMediaSourceFetcher, SyncTrigger,
 };
-use mata_core::{Clock, Collection, DeterministicRng, FsMediaStore, MediaStore, export_layer_file, export_sqlite_file};
+use mata_core::{
+    Clock, Collection, DeterministicRng, FsMediaStore, MediaStore, export_layer_file,
+    export_sqlite_file,
+};
 use mata_sync::framing::spool_body;
 use mata_sync::{
-    MediaIndex, SyncEndpoint, SyncError, SyncHeader, SyncResponse, SyncResult, UserContext, UserSyncState,
+    MediaIndex, SyncEndpoint, SyncError, SyncHeader, SyncResponse, SyncResult, UserContext,
+    UserSyncState,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -163,11 +167,21 @@ impl UserHandle {
     /// `/sync/upload`: spools `chunks` (the raw body) to a file in the user's directory
     /// on the blocking pool, so a slow uplink never holds the worker, then has the
     /// worker validate it and copy it in. `limit` bounds the decoded collection.
-    pub async fn upload(&self, chunks: mpsc::Receiver<SyncResult<Bytes>>, limit: usize) -> SyncResponse {
+    pub async fn upload(
+        &self,
+        chunks: mpsc::Receiver<SyncResult<Bytes>>,
+        limit: usize,
+    ) -> SyncResponse {
         // A worker that is still opening creates the user's directory and removes every
         // spool in it, this one included; a new user's first request can be an upload.
         let (opened, rx) = oneshot::channel();
-        if self.tx.send(Command::Opened { reply: opened }).await.is_err() || rx.await.is_err() {
+        if self
+            .tx
+            .send(Command::Opened { reply: opened })
+            .await
+            .is_err()
+            || rx.await.is_err()
+        {
             return unavailable();
         }
         let n = self.uploads.fetch_add(1, Ordering::Relaxed);
@@ -178,14 +192,28 @@ impl UserHandle {
                 .write(true)
                 .create_new(true)
                 .open(&spool_path)
-                .map_err(|err| SyncError::Internal(format!("create {}: {err}", spool_path.display())))?;
-            let reader = ChunkReader { rx: chunks, chunk: Bytes::new() };
+                .map_err(|err| {
+                    SyncError::Internal(format!("create {}: {err}", spool_path.display()))
+                })?;
+            let reader = ChunkReader {
+                rx: chunks,
+                chunk: Bytes::new(),
+            };
             spool_body(reader, &mut std::io::BufWriter::new(file), limit)
         })
         .await
-        .unwrap_or_else(|err| Err(SyncError::Internal(format!("upload spool task failed: {err}"))));
+        .unwrap_or_else(|err| {
+            Err(SyncError::Internal(format!(
+                "upload spool task failed: {err}"
+            )))
+        });
         let (reply, rx) = oneshot::channel();
-        let command = Command::Upload { path: path.clone(), spooled, limit, reply };
+        let command = Command::Upload {
+            path: path.clone(),
+            spooled,
+            limit,
+            reply,
+        };
         if self.tx.send(command).await.is_err() {
             let _ = tokio::task::spawn_blocking(move || remove_spool(&path)).await;
             return unavailable();
@@ -197,7 +225,10 @@ impl UserHandle {
     pub async fn download(&self, body: Vec<u8>) -> SyncResult<(std::fs::File, u64)> {
         let gone = || SyncError::Internal("user worker is unavailable".to_string());
         let (reply, rx) = oneshot::channel();
-        self.tx.send(Command::Download { body, reply }).await.map_err(|_| gone())?;
+        self.tx
+            .send(Command::Download { body, reply })
+            .await
+            .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
 
@@ -208,7 +239,11 @@ impl UserHandle {
     pub fn snapshot_blocking(&self, anki: &Path, layer: &Path) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .blocking_send(Command::Snapshot { anki: anki.to_path_buf(), layer: layer.to_path_buf(), reply })
+            .blocking_send(Command::Snapshot {
+                anki: anki.to_path_buf(),
+                layer: layer.to_path_buf(),
+                reply,
+            })
             .map_err(|_| "user worker is unavailable".to_string())?;
         rx.blocking_recv()
             .map_err(|_| "user worker dropped the snapshot".to_string())?
@@ -216,7 +251,9 @@ impl UserHandle {
 }
 
 fn unavailable() -> SyncResponse {
-    SyncResponse::error(&SyncError::Internal("user worker is unavailable".to_string()))
+    SyncResponse::error(&SyncError::Internal(
+        "user worker is unavailable".to_string(),
+    ))
 }
 
 fn remove_spool(path: &Path) -> Result<(), String> {
@@ -384,8 +421,15 @@ impl Worker {
                     };
                     let _ = reply.send(resp);
                 }
-                Command::Upload { path, spooled, limit, reply } => {
-                    let resp = self.sync.handle_spooled_upload(&mut self.col, spooled, &path, limit);
+                Command::Upload {
+                    path,
+                    spooled,
+                    limit,
+                    reply,
+                } => {
+                    let resp =
+                        self.sync
+                            .handle_spooled_upload(&mut self.col, spooled, &path, limit);
                     let resp = match remove_spool(&path) {
                         Ok(()) => resp,
                         Err(reason) => SyncResponse::error(&SyncError::Internal(reason)),
@@ -415,7 +459,9 @@ impl Worker {
         // Downloads run one at a time here, and each unlinks its file before the
         // next, so one name serves them all.
         remove_spool(&path).map_err(SyncError::Internal)?;
-        let written = self.sync.handle_file_download(&mut self.col, self.clock.as_ref(), body, &path);
+        let written =
+            self.sync
+                .handle_file_download(&mut self.col, self.clock.as_ref(), body, &path);
         let opened = written.and_then(|len| {
             let file = std::fs::File::open(&path)
                 .map_err(|err| SyncError::Internal(format!("open {}: {err}", path.display())))?;
@@ -490,7 +536,11 @@ impl Users {
         }
         let (tx, rx) = mpsc::channel(ANKICONNECT_QUEUE_CAPACITY_MAX);
         let dir = self.data_dir.join("users").join(username);
-        let handle = UserHandle { tx, dir: dir.clone(), uploads: Arc::new(AtomicU64::new(0)) };
+        let handle = UserHandle {
+            tx,
+            dir: dir.clone(),
+            uploads: Arc::new(AtomicU64::new(0)),
+        };
         handles.insert(username.to_string(), handle.clone());
         drop(handles);
 
@@ -511,13 +561,15 @@ impl Users {
                 },
             });
         let (clock, seeds) = (Arc::clone(&self.clock), self.seeds);
-        thread::spawn(move || match Worker::open(&dir, &username, ankiconnect, clock, seeds) {
-            Ok(worker) => worker.run(rx),
-            Err(reason) => {
-                eprintln!("mata-server: {reason}");
-                run_failed(reason, rx);
-            }
-        });
+        thread::spawn(
+            move || match Worker::open(&dir, &username, ankiconnect, clock, seeds) {
+                Ok(worker) => worker.run(rx),
+                Err(reason) => {
+                    eprintln!("mata-server: {reason}");
+                    run_failed(reason, rx);
+                }
+            },
+        );
         handle
     }
 }

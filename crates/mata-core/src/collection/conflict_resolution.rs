@@ -114,7 +114,11 @@ impl Collection {
                 }
             },
             CardPart::Deck => {
-                let home = if lost.odid != 0 { lost.odid } else { lost.deck_id };
+                let home = if lost.odid != 0 {
+                    lost.odid
+                } else {
+                    lost.deck_id
+                };
                 self.set_card_home_deck(card_id, home, clock)?;
             }
             CardPart::Schedule => {
@@ -128,7 +132,12 @@ impl Collection {
 
     /// Moves a card's home deck, as the merge decides it: `odid` while the card is lent
     /// to a filtered deck (it returns home there), `did` otherwise.
-    fn set_card_home_deck(&mut self, card_id: i64, deck_id: i64, clock: &dyn Clock) -> MataResult<()> {
+    fn set_card_home_deck(
+        &mut self,
+        card_id: i64,
+        deck_id: i64,
+        clock: &dyn Clock,
+    ) -> MataResult<()> {
         let deck = get_deck_row(&self.anki_conn, deck_id)?
             .ok_or_else(|| MataError::NotFound(format!("deck {deck_id}")))?;
         if deck.filtered {
@@ -139,7 +148,11 @@ impl Collection {
         let card = self
             .get_card(card_id)?
             .ok_or_else(|| MataError::NotFound(format!("card {card_id}")))?;
-        let (column, home) = if card.odid != 0 { ("odid", card.odid) } else { ("did", card.deck_id) };
+        let (column, home) = if card.odid != 0 {
+            ("odid", card.odid)
+        } else {
+            ("did", card.deck_id)
+        };
         if home == deck_id {
             return Ok(());
         }
@@ -157,7 +170,9 @@ mod tests {
     use crate::collection::{ANKI_FIELD_SEPARATOR, NewNote, TemplateSpec};
     use crate::format::merge::Side;
     use crate::platform::{DeterministicClock, DeterministicRng};
-    use crate::sync_support::{SyncCardRow, SyncChunkData, SyncNoteRow, apply_chunk_merging_pending, mark_synced};
+    use crate::sync_support::{
+        SyncCardRow, SyncChunkData, SyncNoteRow, apply_chunk_merging_pending, mark_synced,
+    };
 
     struct Fixture {
         clock: DeterministicClock,
@@ -187,7 +202,13 @@ mod tests {
         )?;
         let fields = strings(&["front", "back"]);
         let (note, cards) = col.add_note(
-            &NewNote { deck_id: 1, notetype_id: notetype.id, fields: &fields, tags: &[], allow_duplicate: false },
+            &NewNote {
+                deck_id: 1,
+                notetype_id: notetype.id,
+                fields: &fields,
+                tags: &[],
+                allow_duplicate: false,
+            },
             &clock,
             &mut rng,
         )?;
@@ -197,7 +218,12 @@ mod tests {
             .ok_or_else(|| MataError::NotFound("card".to_string()))?;
         mark_synced(&mut col, 4, clock.now_epoch_ms())?;
         clock.advance_ms(1_000);
-        Ok(Fixture { clock, col, note: note.id, card })
+        Ok(Fixture {
+            clock,
+            col,
+            note: note.id,
+            card,
+        })
     }
 
     impl Fixture {
@@ -257,22 +283,41 @@ mod tests {
     #[test]
     fn lost_field_comes_back_as_an_edit() -> MataResult<()> {
         let mut f = fixture()?;
-        f.col.update_note_fields(f.note, &strings(&["mine", "back"]), &f.clock)?;
+        f.col
+            .update_note_fields(f.note, &strings(&["mine", "back"]), &f.clock)?;
         let remote = f.remote_note(&["theirs", "back"], f.clock.now_epoch_secs() + 60)?;
-        apply_chunk_merging_pending(&mut f.col, &SyncChunkData { notes: vec![remote], ..SyncChunkData::default() })?;
+        apply_chunk_merging_pending(
+            &mut f.col,
+            &SyncChunkData {
+                notes: vec![remote],
+                ..SyncChunkData::default()
+            },
+        )?;
         let conflict = f.only_conflict()?;
         assert_eq!(conflict.kept, Side::Remote);
         assert!(conflict_restorable(&conflict.part));
 
         f.clock.advance_ms(120_000);
         f.col.take_lost_value(conflict.id, &f.clock)?;
-        let note = f.col.get_note(f.note)?.ok_or_else(|| MataError::NotFound("note".to_string()))?;
+        let note = f
+            .col
+            .get_note(f.note)?
+            .ok_or_else(|| MataError::NotFound("note".to_string()))?;
         assert_eq!(note.fields, strings(&["mine", "back"]));
         assert_eq!(note.usn, -1, "taking it back must sync");
-        assert!(f.col.sync_conflicts()?.is_empty(), "taking it back dismisses the conflict");
+        assert!(
+            f.col.sync_conflicts()?.is_empty(),
+            "taking it back dismisses the conflict"
+        );
         let history = f.col.note_history(f.note)?;
-        assert_eq!(history.last().map(|r| r.fields.clone()), Some(strings(&["theirs", "back"])));
-        assert!(matches!(f.col.take_lost_value(conflict.id, &f.clock), Err(MataError::NotFound(_))));
+        assert_eq!(
+            history.last().map(|r| r.fields.clone()),
+            Some(strings(&["theirs", "back"]))
+        );
+        assert!(matches!(
+            f.col.take_lost_value(conflict.id, &f.clock),
+            Err(MataError::NotFound(_))
+        ));
         f.col.sanity_check()?;
         Ok(())
     }
@@ -284,14 +329,27 @@ mod tests {
         let remote_deck = f.col.create_deck("Remote", &f.clock)?.id;
         f.col.set_card_flag(&[f.card.id], CardFlag::Red, &f.clock)?;
         f.col.set_card_home_deck(f.card.id, local_deck, &f.clock)?;
-        let remote = f.remote_card(remote_deck, CardFlag::Blue.bits(), f.clock.now_epoch_secs() + 60);
-        apply_chunk_merging_pending(&mut f.col, &SyncChunkData { cards: vec![remote], ..SyncChunkData::default() })?;
+        let remote = f.remote_card(
+            remote_deck,
+            CardFlag::Blue.bits(),
+            f.clock.now_epoch_secs() + 60,
+        );
+        apply_chunk_merging_pending(
+            &mut f.col,
+            &SyncChunkData {
+                cards: vec![remote],
+                ..SyncChunkData::default()
+            },
+        )?;
         let conflicts = f.col.sync_conflicts()?;
         assert_eq!(conflicts.len(), 2, "{conflicts:?}");
         for conflict in &conflicts {
             f.col.take_lost_value(conflict.id, &f.clock)?;
         }
-        let card = f.col.get_card(f.card.id)?.ok_or_else(|| MataError::NotFound("card".to_string()))?;
+        let card = f
+            .col
+            .get_card(f.card.id)?
+            .ok_or_else(|| MataError::NotFound("card".to_string()))?;
         assert_eq!(CardFlag::of(card.flags), CardFlag::Red);
         assert_eq!(card.deck_id, local_deck);
         assert_eq!(card.usn, -1);
@@ -302,9 +360,13 @@ mod tests {
 
     #[test]
     fn schedule_conflicts_are_not_restorable() {
-        assert!(!conflict_restorable(&ConflictPart::Card(CardPart::Schedule)));
+        assert!(!conflict_restorable(&ConflictPart::Card(
+            CardPart::Schedule
+        )));
         assert!(conflict_restorable(&ConflictPart::Card(CardPart::Flags)));
-        assert!(conflict_restorable(&ConflictPart::Note(NoteConflictPart::WholeNote)));
+        assert!(conflict_restorable(&ConflictPart::Note(
+            NoteConflictPart::WholeNote
+        )));
     }
 
     #[test]

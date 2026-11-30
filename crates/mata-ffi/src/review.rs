@@ -165,13 +165,8 @@ impl ReviewSession {
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                let (planned, revlog_id) = scheduling::answer(
-                    state,
-                    card_id,
-                    rating,
-                    now,
-                    i64::from(answer_time_ms),
-                )?;
+                let (planned, revlog_id) =
+                    scheduling::answer(state, card_id, rating, now, i64::from(answer_time_ms))?;
                 Ok(ReviewResult {
                     card_id,
                     rating,

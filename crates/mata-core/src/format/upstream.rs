@@ -20,8 +20,8 @@ use crate::collection::{
 };
 use crate::error::{MataError, MataResult};
 use crate::format::Component;
-use crate::format::replicate::{MergePolicy, SyncedTable};
 use crate::format::merge::{NoteConflictPart, NoteContent, Side, merge_note, tags_equal};
+use crate::format::replicate::{MergePolicy, SyncedTable};
 use crate::import_merge::ImportRemap;
 use crate::platform::Clock;
 use crate::schema_proto::decode_field_config;
@@ -36,7 +36,17 @@ pub const COMPONENT: Component = Component {
     synced: &[SyncedTable {
         table: "note_upstream",
         key: &["note_id"],
-        columns: &["note_id", "guid", "source", "field_keys", "flds", "tags", "upstream_mod", "mod", "deleted"],
+        columns: &[
+            "note_id",
+            "guid",
+            "source",
+            "field_keys",
+            "flds",
+            "tags",
+            "upstream_mod",
+            "mod",
+            "deleted",
+        ],
         policy: MergePolicy::LastWriterWins,
     }],
     // Records are only ever written by Mata's importer and are checked against the live

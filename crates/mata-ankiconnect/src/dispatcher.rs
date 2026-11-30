@@ -1195,7 +1195,11 @@ fn handle_cards_info(col: &Collection, params: Option<&Value>) -> Result<Value, 
 
         let fields_info = build_fields_info(&notetype, &note.fields);
         // Templates see the original deck of a card in a filtered deck, as upstream.
-        let render_deck_id = if card.odid != 0 { card.odid } else { card.deck_id };
+        let render_deck_id = if card.odid != 0 {
+            card.odid
+        } else {
+            card.deck_id
+        };
         let render_deck_name = col.get_deck(render_deck_id)?.map(|d| d.name);
 
         let template_spec = usize::try_from(card.ord)
@@ -1897,7 +1901,10 @@ mod tests {
             json!({"action": "storeMediaFile", "version": 6,
                 "params": {"filename": name, "data": data, "deleteExisting": delete_existing}})
         };
-        assert_eq!(w.call(store("dog.png", "aGk=", true))?["result"], json!("dog.png"));
+        assert_eq!(
+            w.call(store("dog.png", "aGk=", true))?["result"],
+            json!("dog.png")
+        );
         let entry = w.col.media_entry("dog.png").map_err(|e| e.to_string())?;
         assert_eq!(entry.map(|e| e.sha1), Some(mata_core::media_sha1(b"hi")));
 
@@ -1906,9 +1913,17 @@ mod tests {
             error(&refused),
             "media file name \"Dog.png\" differs from existing \"dog.png\" only by letter case or Unicode normalization"
         );
-        assert!(w.media.get_media("Dog.png").map_err(|e| e.to_string())?.is_none());
+        assert!(
+            w.media
+                .get_media("Dog.png")
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
         // Without deleteExisting a taken spelling moves to a free name, as a taken name does.
-        assert_eq!(w.call(store("Dog.png", "aGk=", false))?["result"], json!("Dog_1.png"));
+        assert_eq!(
+            w.call(store("Dog.png", "aGk=", false))?["result"],
+            json!("Dog_1.png")
+        );
 
         // The same name within one note is one file too.
         let add = w.call(json!({"action": "addNote", "version": 6, "params": {"note": {
@@ -1919,15 +1934,26 @@ mod tests {
             error(&add),
             "media file name \"A.mp3\" differs from existing \"a.mp3\" only by letter case or Unicode normalization"
         );
-        assert!(w.media.get_media("a.mp3").map_err(|e| e.to_string())?.is_none(), "nothing written");
+        assert!(
+            w.media
+                .get_media("a.mp3")
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "nothing written"
+        );
 
-        assert_eq!(w.call(json!({"action": "deleteMediaFile", "version": 6,
-            "params": {"filename": "dog.png"}}))?["result"], json!(null));
+        assert_eq!(
+            w.call(json!({"action": "deleteMediaFile", "version": 6,
+            "params": {"filename": "dog.png"}}))?["result"],
+            json!(null)
+        );
         let entry = w.col.media_entry("dog.png").map_err(|e| e.to_string())?;
         assert_eq!(entry.map(|e| e.deleted), Some(true));
         // A deleted name frees its spelling.
-        assert_eq!(w.call(store("DOG.png", "aGk=", true))?["result"], json!("DOG.png"));
+        assert_eq!(
+            w.call(store("DOG.png", "aGk=", true))?["result"],
+            json!("DOG.png")
+        );
         Ok(())
     }
 }
-

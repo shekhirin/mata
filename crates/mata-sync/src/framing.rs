@@ -222,7 +222,9 @@ pub fn spool_body(raw: impl Read, out: &mut impl Write, limit: usize) -> SyncRes
     // A short read only says that much has arrived, so keep reading to tell a zstd
     // frame from a raw body.
     while seen < magic.len() {
-        let n = raw.read(&mut magic[seen..]).map_err(|err| spool_error("reading body", err))?;
+        let n = raw
+            .read(&mut magic[seen..])
+            .map_err(|err| spool_error("reading body", err))?;
         if n == 0 {
             break;
         }
@@ -242,7 +244,8 @@ pub fn spool_body(raw: impl Read, out: &mut impl Write, limit: usize) -> SyncRes
     if copied > read_cap.saturating_sub(1) {
         return Err(SyncError::PayloadTooLarge { limit });
     }
-    out.flush().map_err(|err| SyncError::Internal(format!("spooling body: {err}")))?;
+    out.flush()
+        .map_err(|err| SyncError::Internal(format!("spooling body: {err}")))?;
     Ok(copied)
 }
 
@@ -258,9 +261,13 @@ fn copy_spooled(mut from: impl Read, out: &mut impl Write, reading: &str) -> Syn
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(spool_error(reading, err)),
         };
-        let chunk = buf.get(..n).ok_or_else(|| SyncError::Internal("reader overran its buffer".to_string()))?;
-        out.write_all(chunk).map_err(|err| SyncError::Internal(format!("spooling body: {err}")))?;
-        total = total.saturating_add(u64::try_from(n).map_err(|e| SyncError::Internal(e.to_string()))?);
+        let chunk = buf
+            .get(..n)
+            .ok_or_else(|| SyncError::Internal("reader overran its buffer".to_string()))?;
+        out.write_all(chunk)
+            .map_err(|err| SyncError::Internal(format!("spooling body: {err}")))?;
+        total =
+            total.saturating_add(u64::try_from(n).map_err(|e| SyncError::Internal(e.to_string()))?);
     }
 }
 
@@ -369,14 +376,27 @@ mod tests {
 
     #[test]
     fn spooled_bodies_match_decoded_bodies_and_their_bounds() -> SyncResult<()> {
-        let payload: Vec<u8> = (0..100_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        let payload: Vec<u8> = (0..100_000u32)
+            .flat_map(|i| (i % 251).to_le_bytes())
+            .collect();
         let framed = encode_body(&payload)?;
         for raw in [&framed[..], &payload[..]] {
             // One byte per read splits the zstd magic, which must still be recognized.
             for step in [1, 3, raw.len()] {
                 let mut out = Vec::new();
-                let len = spool_body(Trickle { data: raw, step, then: None }, &mut out, payload.len())?;
-                assert_eq!(len, u64::try_from(payload.len()).map_err(|e| SyncError::Internal(e.to_string()))?);
+                let len = spool_body(
+                    Trickle {
+                        data: raw,
+                        step,
+                        then: None,
+                    },
+                    &mut out,
+                    payload.len(),
+                )?;
+                assert_eq!(
+                    len,
+                    u64::try_from(payload.len()).map_err(|e| SyncError::Internal(e.to_string()))?
+                );
                 assert_eq!(out, decode_body(raw, payload.len())?);
             }
             let mut out = Vec::new();
@@ -387,7 +407,10 @@ mod tests {
         }
         let mut out = Vec::new();
         assert_eq!(spool_body(&b""[..], &mut out, 1)?, 0);
-        assert!(matches!(spool_body(&ZSTD_MAGIC[..], &mut out, 1), Err(SyncError::BadRequest(_))));
+        assert!(matches!(
+            spool_body(&ZSTD_MAGIC[..], &mut out, 1),
+            Err(SyncError::BadRequest(_))
+        ));
         Ok(())
     }
 
@@ -395,10 +418,23 @@ mod tests {
     fn spooling_passes_the_transports_error_through() -> SyncResult<()> {
         let framed = encode_body(b"partial")?;
         let mut out = Vec::new();
-        let raw = Trickle { data: &framed[..framed.len() / 2], step: 2, then: Some(SyncError::PayloadTooLarge { limit: 9 }) };
-        assert!(matches!(spool_body(raw, &mut out, 1024), Err(SyncError::PayloadTooLarge { limit: 9 })));
-        let raw = Trickle { data: b"raw body", step: 2, then: Some(SyncError::BadRequest("gone".to_string())) };
-        assert!(matches!(spool_body(raw, &mut out, 1024), Err(SyncError::BadRequest(m)) if m == "gone"));
+        let raw = Trickle {
+            data: &framed[..framed.len() / 2],
+            step: 2,
+            then: Some(SyncError::PayloadTooLarge { limit: 9 }),
+        };
+        assert!(matches!(
+            spool_body(raw, &mut out, 1024),
+            Err(SyncError::PayloadTooLarge { limit: 9 })
+        ));
+        let raw = Trickle {
+            data: b"raw body",
+            step: 2,
+            then: Some(SyncError::BadRequest("gone".to_string())),
+        };
+        assert!(
+            matches!(spool_body(raw, &mut out, 1024), Err(SyncError::BadRequest(m)) if m == "gone")
+        );
         Ok(())
     }
 
@@ -434,10 +470,17 @@ mod tests {
         }
         let mut trailing = framed.clone();
         trailing.extend_from_slice(b"junk");
-        assert!(matches!(decode_body(&trailing, 4096), Err(SyncError::BadRequest(_))));
+        assert!(matches!(
+            decode_body(&trailing, 4096),
+            Err(SyncError::BadRequest(_))
+        ));
         let mut two = framed.clone();
         two.extend_from_slice(&encode_body(b"x")?);
-        assert_eq!(decode_body(&two, 4096)?.len(), 2049, "concatenated frames are one body");
+        assert_eq!(
+            decode_body(&two, 4096)?.len(),
+            2049,
+            "concatenated frames are one body"
+        );
         Ok(())
     }
 

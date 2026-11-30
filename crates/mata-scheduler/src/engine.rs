@@ -20,8 +20,8 @@ use mata_core::{
 use crate::bundle::ModelBundle;
 use crate::features::{CardFeatures, FeatureState, IdKind, ReviewInput, TorchIdRng};
 use crate::history::{
-    HistoryRow, SchedTiming, canonical_history, card_history, empty_history_hash, history_hash_after,
-    review_inputs,
+    HistoryRow, SchedTiming, canonical_history, card_history, empty_history_hash,
+    history_hash_after, review_inputs,
 };
 use crate::model::{ModuleState, ReviewHeads, STREAM_USER, SrsModel, StreamStates};
 
@@ -309,7 +309,9 @@ impl RwkvEngine {
                 self.apply(row.review_id, input)?;
             }
             if !complete {
-                return Ok(SyncStart::Rebuild(self.begin_rebuild(rows, inputs, token, *timing)));
+                return Ok(SyncStart::Rebuild(
+                    self.begin_rebuild(rows, inputs, token, *timing),
+                ));
             } else if count == rows.len() {
                 SyncOutcome::UpToDate
             } else {
@@ -318,7 +320,9 @@ impl RwkvEngine {
         } else if rows.is_empty() && count == 0 {
             SyncOutcome::UpToDate
         } else {
-            return Ok(SyncStart::Rebuild(self.begin_rebuild(rows, inputs, token, *timing)));
+            return Ok(SyncStart::Rebuild(
+                self.begin_rebuild(rows, inputs, token, *timing),
+            ));
         };
         if outcome != SyncOutcome::UpToDate {
             self.persist(col.sidecar())?;
@@ -395,12 +399,21 @@ impl RwkvEngine {
     ) -> Rebuild {
         self.reset();
         self.synced = false;
-        Rebuild { rows, inputs, next: 0, token, timing }
+        Rebuild {
+            rows,
+            inputs,
+            next: 0,
+            token,
+            timing,
+        }
     }
 
     /// Replays up to `max_rows` more reviews of `rebuild`; true once all are replayed.
     pub fn continue_rebuild(&mut self, rebuild: &mut Rebuild, max_rows: usize) -> MataResult<bool> {
-        let end = rebuild.next.saturating_add(max_rows).min(rebuild.rows.len());
+        let end = rebuild
+            .next
+            .saturating_add(max_rows)
+            .min(rebuild.rows.len());
         for index in rebuild.next..end {
             self.apply(rebuild.rows[index].review_id, &rebuild.inputs[index])?;
         }
@@ -411,7 +424,11 @@ impl RwkvEngine {
     /// Persists a fully replayed rebuild and marks the engine synced to the history it
     /// replayed. Anything written to the collection meanwhile changed the change token, so
     /// the next [`Self::sync`] re-checks and appends it.
-    pub fn finish_rebuild(&mut self, col: &Collection, rebuild: Rebuild) -> MataResult<SyncOutcome> {
+    pub fn finish_rebuild(
+        &mut self,
+        col: &Collection,
+        rebuild: Rebuild,
+    ) -> MataResult<SyncOutcome> {
         if rebuild.next != rebuild.rows.len() {
             return Err(MataError::InvalidInput(format!(
                 "RWKV rebuild finished after {} of {} reviews",
@@ -516,7 +533,13 @@ impl RwkvEngine {
 
     // ---- persistence -------------------------------------------------------------------
 
-    fn record(&self, scope_kind: i64, scope_id: i64, last_revlog_id: i64, blob: Vec<u8>) -> RwkvStateRecord {
+    fn record(
+        &self,
+        scope_kind: i64,
+        scope_id: i64,
+        last_revlog_id: i64,
+        blob: Vec<u8>,
+    ) -> RwkvStateRecord {
         RwkvStateRecord {
             scope_kind,
             scope_id,
@@ -555,7 +578,12 @@ impl RwkvEngine {
         }
         let f = &self.features;
         let mut blob = Blob::default();
-        blob.bytes(&self.user.as_deref().map_or_else(Vec::new, ModuleState::encode));
+        blob.bytes(
+            &self
+                .user
+                .as_deref()
+                .map_or_else(Vec::new, ModuleState::encode),
+        );
         blob.i64s(&[
             self.cursor.count as i64,
             f.first_day_offset.unwrap_or(i64::MIN),
@@ -613,7 +641,10 @@ impl RwkvEngine {
         self.user = if user.is_empty() {
             None
         } else {
-            Some(Arc::new(ModuleState::decode(user, self.model.module_layers()[STREAM_USER])?))
+            Some(Arc::new(ModuleState::decode(
+                user,
+                self.model.module_layers()[STREAM_USER],
+            )?))
         };
         self.cursor = HistoryCursor {
             count: u64::try_from(v[0]).map_err(|_| corrupt("cursor count"))?,
@@ -661,7 +692,12 @@ impl RwkvEngine {
             };
             let (state, encoding, card) = decoded;
             if let Some(features) = card {
-                self.cards.insert(id, CardMemory { last_review_id: expected });
+                self.cards.insert(
+                    id,
+                    CardMemory {
+                        last_review_id: expected,
+                    },
+                );
                 self.features.cards.insert(id, features);
             }
             self.streams[slot].insert(id, Arc::new(state));
@@ -744,7 +780,9 @@ struct BlobReader<'a> {
 
 impl<'a> BlobReader<'a> {
     fn new(blob: &'a [u8]) -> MataResult<Self> {
-        let rest = blob.strip_prefix(BLOB_MAGIC).ok_or_else(|| corrupt("magic"))?;
+        let rest = blob
+            .strip_prefix(BLOB_MAGIC)
+            .ok_or_else(|| corrupt("magic"))?;
         Ok(Self { rest })
     }
     fn raw(&mut self, len: usize) -> MataResult<&'a [u8]> {

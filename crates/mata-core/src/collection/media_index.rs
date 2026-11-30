@@ -97,7 +97,11 @@ impl Collection {
     }
 
     /// Records the downloads and deletions a media sync made to the folder.
-    pub fn apply_media_sync(&mut self, applied: &[MediaApplied], clock: &dyn Clock) -> MataResult<()> {
+    pub fn apply_media_sync(
+        &mut self,
+        applied: &[MediaApplied],
+        clock: &dyn Clock,
+    ) -> MataResult<()> {
         media::apply_media_sync(self.anki_connection(), applied, clock.now_epoch_secs())
     }
 

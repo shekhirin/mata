@@ -46,7 +46,9 @@ pub enum Cell {
     Integer(i64),
     Text(String),
     /// Blobs travel hex-encoded under this tag so they are never confused with text.
-    Blob { blob: String },
+    Blob {
+        blob: String,
+    },
 }
 
 impl Cell {
@@ -55,7 +57,9 @@ impl Cell {
             SqlValue::Null => Cell::Null,
             SqlValue::Integer(i) => Cell::Integer(i),
             SqlValue::Text(t) => Cell::Text(t),
-            SqlValue::Blob(b) => Cell::Blob { blob: hex_encode(&b) },
+            SqlValue::Blob(b) => Cell::Blob {
+                blob: hex_encode(&b),
+            },
             SqlValue::Real(_) => {
                 return Err(MataError::SchemaViolation(
                     "synced Mata layer tables hold no REAL columns".to_string(),
@@ -144,7 +148,10 @@ pub struct Page {
 }
 
 fn push(rows: &mut LayerRows, table: &SyncedTable, cells: Vec<Cell>) {
-    rows.tables.entry(table.table.to_string()).or_default().push(cells);
+    rows.tables
+        .entry(table.table.to_string())
+        .or_default()
+        .push(cells);
 }
 
 /// Rows this device has not sent yet, at most `budget` encoded bytes of them. A single
@@ -194,7 +201,11 @@ pub fn rows_after(conn: &Connection, after: Cursor, budget: usize) -> MataResult
         let mut rows = stmt.query((after.lusn, after.table as i64, index as i64, after.rowid))?;
         let mut used = 0;
         while let Some(row) = rows.next()? {
-            let cursor = Cursor { lusn: row.get(0)?, table: index, rowid: row.get(1)? };
+            let cursor = Cursor {
+                lusn: row.get(0)?,
+                table: index,
+                rowid: row.get(1)?,
+            };
             let cells = read_cells(row, 2, table.columns.len())?;
             used += encoded_len(&cells)?;
             candidates.push((cursor, cells));
@@ -207,7 +218,10 @@ pub fn rows_after(conn: &Connection, after: Cursor, budget: usize) -> MataResult
         }
     }
     candidates.sort_by_key(|(cursor, _)| *cursor);
-    let mut page = Page { end: after, ..Page::default() };
+    let mut page = Page {
+        end: after,
+        ..Page::default()
+    };
     let mut used = 0;
     for (cursor, cells) in candidates {
         if cutoff.is_some_and(|c| cursor > c) {
@@ -254,7 +268,10 @@ pub fn mark_sent(conn: &Connection, rows: &LayerRows, lusn: i64) -> MataResult<(
             .map(|(i, c)| format!("{c} IS ?{}", i + 2))
             .collect::<Vec<_>>()
             .join(" AND ");
-        let sql = format!("UPDATE mata.{} SET lusn = ?1 WHERE lusn = -1 AND {cond}", table.table);
+        let sql = format!(
+            "UPDATE mata.{} SET lusn = ?1 WHERE lusn = -1 AND {cond}",
+            table.table
+        );
         for row in table_rows {
             let mut values = vec![SqlValue::Integer(lusn)];
             for cell in row {
@@ -283,9 +300,16 @@ pub fn apply_rows(conn: &Connection, rows: &LayerRows, lusn: i64) -> MataResult<
 }
 
 fn column_index(table: &SyncedTable, column: &str) -> MataResult<usize> {
-    table.columns.iter().position(|c| *c == column).ok_or_else(|| {
-        MataError::SchemaViolation(format!("synced table {} lacks column {column}", table.table))
-    })
+    table
+        .columns
+        .iter()
+        .position(|c| *c == column)
+        .ok_or_else(|| {
+            MataError::SchemaViolation(format!(
+                "synced table {} lacks column {column}",
+                table.table
+            ))
+        })
 }
 
 fn apply_row(conn: &Connection, table: &SyncedTable, row: &[Cell], lusn: i64) -> MataResult<bool> {
@@ -344,11 +368,20 @@ fn apply_row(conn: &Connection, table: &SyncedTable, row: &[Cell], lusn: i64) ->
             rusqlite::params_from_iter(key_values.iter()),
         )?;
     }
-    let placeholders = (1..=table.columns.len() + 1).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
-    let mut values = row.iter().map(Cell::to_sql).collect::<MataResult<Vec<_>>>()?;
+    let placeholders = (1..=table.columns.len() + 1)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut values = row
+        .iter()
+        .map(Cell::to_sql)
+        .collect::<MataResult<Vec<_>>>()?;
     values.push(SqlValue::Integer(lusn));
     conn.execute(
-        &format!("INSERT INTO mata.{} ({columns}, lusn) VALUES ({placeholders})", table.table),
+        &format!(
+            "INSERT INTO mata.{} ({columns}, lusn) VALUES ({placeholders})",
+            table.table
+        ),
         rusqlite::params_from_iter(values.iter()),
     )?;
     Ok(true)

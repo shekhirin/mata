@@ -7,8 +7,26 @@ use super::model::PitchAccent;
 fn extends_mora(ch: char) -> bool {
     matches!(
         ch,
-        'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ゎ' | 'ャ' | 'ュ' | 'ョ' | 'ァ' | 'ィ' | 'ゥ'
-            | 'ェ' | 'ォ' | 'ヮ' | '°' | '゚' | '゙'
+        'ゃ' | 'ゅ'
+            | 'ょ'
+            | 'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'ゎ'
+            | 'ャ'
+            | 'ュ'
+            | 'ョ'
+            | 'ァ'
+            | 'ィ'
+            | 'ゥ'
+            | 'ェ'
+            | 'ォ'
+            | 'ヮ'
+            | '°'
+            | '゚'
+            | '゙'
     )
 }
 
@@ -46,7 +64,11 @@ pub fn contour(reading: &str, downstep: u32) -> PitchAccent {
             n => position > 1 && position <= n,
         })
         .collect();
-    let drops = if downstep == 0 { Vec::new() } else { vec![downstep] };
+    let drops = if downstep == 0 {
+        Vec::new()
+    } else {
+        vec![downstep]
+    };
     PitchAccent { morae, high, drops }
 }
 
@@ -54,7 +76,10 @@ pub fn contour(reading: &str, downstep: u32) -> PitchAccent {
 pub fn parse_positions(html: &str, reading: &str) -> Vec<PitchAccent> {
     let text = dom::fragment(html).text();
     let mut out: Vec<PitchAccent> = Vec::new();
-    for number in text.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()) {
+    for number in text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+    {
         if let Ok(downstep) = number.parse::<u32>() {
             let accent = contour(reading, downstep);
             if !out.contains(&accent) {
@@ -71,7 +96,11 @@ pub fn parse_positions(html: &str, reading: &str) -> Vec<PitchAccent> {
 /// markup is not that shape.
 pub fn parse_overline_html(html: &str) -> Option<Vec<PitchAccent>> {
     let mut patterns = Vec::new();
-    let mut current = PitchAccent { morae: Vec::new(), high: Vec::new(), drops: Vec::new() };
+    let mut current = PitchAccent {
+        morae: Vec::new(),
+        high: Vec::new(),
+        drops: Vec::new(),
+    };
     for node in &dom::parse(html) {
         match node {
             Node::Text(text) => {
@@ -82,7 +111,9 @@ pub fn parse_overline_html(html: &str) -> Option<Vec<PitchAccent>> {
                     extend(&mut current, part, false);
                 }
             }
-            Node::Element(e) if e.tag == "br" => patterns.push(finish(std::mem::replace(&mut current, empty()))?),
+            Node::Element(e) if e.tag == "br" => {
+                patterns.push(finish(std::mem::replace(&mut current, empty()))?)
+            }
             Node::Element(e) => {
                 let high = is_high(e);
                 extend(&mut current, &e.text(), high);
@@ -98,7 +129,11 @@ pub fn parse_overline_html(html: &str) -> Option<Vec<PitchAccent>> {
 }
 
 fn empty() -> PitchAccent {
-    PitchAccent { morae: Vec::new(), high: Vec::new(), drops: Vec::new() }
+    PitchAccent {
+        morae: Vec::new(),
+        high: Vec::new(),
+        drops: Vec::new(),
+    }
 }
 
 fn extend(accent: &mut PitchAccent, text: &str, high: bool) {
@@ -121,7 +156,8 @@ fn finish(accent: PitchAccent) -> Option<PitchAccent> {
 }
 
 fn style_has(e: &Element, needle: &str) -> bool {
-    e.attr("style").is_some_and(|s| s.replace(' ', "").contains(needle))
+    e.attr("style")
+        .is_some_and(|s| s.replace(' ', "").contains(needle))
 }
 
 fn any_descendant(e: &Element, pred: &dyn Fn(&Element) -> bool) -> bool {
@@ -130,7 +166,9 @@ fn any_descendant(e: &Element, pred: &dyn Fn(&Element) -> bool) -> bool {
 
 fn is_high(e: &Element) -> bool {
     // Two drawings exist: an absolutely positioned top border, or a plain text overline.
-    let drawn = |c: &Element| style_has(c, "border-top-style:solid") || style_has(c, "text-decoration:overline");
+    let drawn = |c: &Element| {
+        style_has(c, "border-top-style:solid") || style_has(c, "text-decoration:overline")
+    };
     drawn(e) || any_descendant(e, &drawn)
 }
 
@@ -159,31 +197,53 @@ mod tests {
 
     #[test]
     fn overline_patterns() {
-        let Some(heiban) = parse_overline_html(&format!("ワ{}", high("タシ"))) else { panic!("expected a pattern") };
+        let Some(heiban) = parse_overline_html(&format!("ワ{}", high("タシ"))) else {
+            panic!("expected a pattern")
+        };
         assert_eq!(heiban[0].morae, vec!["ワ", "タ", "シ"]);
         assert_eq!(heiban[0].high, vec![false, true, true]);
         assert!(heiban[0].drops.is_empty());
         assert_eq!(drops(&format!("ア{}タ", drop("ナ"))), Some(vec![vec![2]]));
         assert_eq!(drops(&format!("{}ン*", drop("サ"))), Some(vec![vec![1]]));
-        assert_eq!(drops(&format!("ヒ{}・ヒ{}", high("ト"), drop("ト"))), Some(vec![vec![], vec![2]]));
+        assert_eq!(
+            drops(&format!("ヒ{}・ヒ{}", high("ト"), drop("ト"))),
+            Some(vec![vec![], vec![2]])
+        );
         // Small kana and the nasal mark extend a mora.
-        let Some(nasal) = parse_overline_html(&format!("キ{}", drop("ョーカ°"))) else { panic!("expected a pattern") };
+        let Some(nasal) = parse_overline_html(&format!("キ{}", drop("ョーカ°"))) else {
+            panic!("expected a pattern")
+        };
         assert_eq!(nasal[0].morae, vec!["キョ", "ー", "カ°"]);
         assert_eq!(nasal[0].drops, vec![3]);
         // Two accent units in one phrase.
-        assert_eq!(drops(&format!("ア{}ガトウゴ{}ス*", drop("リ"), drop("ザイマ"))), Some(vec![vec![2, 9]]));
+        assert_eq!(
+            drops(&format!("ア{}ガトウゴ{}ス*", drop("リ"), drop("ザイマ"))),
+            Some(vec![vec![2, 9]])
+        );
         // A one-mora heiban word is drawn without an overline.
         assert_eq!(drops("コ"), Some(vec![vec![]]));
         // Plain overline styling, and lookalike kanji typed for kana.
-        assert_eq!(drops(r#"ベ<span style="text-decoration:overline;">ンキョー</span>"#), Some(vec![vec![]]));
-        assert_eq!(drops(&format!("厶{}イ", drop("ズカシ"))), Some(vec![vec![4]]));
+        assert_eq!(
+            drops(r#"ベ<span style="text-decoration:overline;">ンキョー</span>"#),
+            Some(vec![vec![]])
+        );
+        assert_eq!(
+            drops(&format!("厶{}イ", drop("ズカシ"))),
+            Some(vec![vec![4]])
+        );
         assert_eq!(parse_overline_html(""), None);
     }
 
     #[test]
     fn positions_become_contours() {
         let accents = parse_positions("<ol><li>[0]</li><li>[2]</li></ol>", "どくしょ");
-        assert_eq!(accents.iter().map(PitchAccent::downstep).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(
+            accents
+                .iter()
+                .map(PitchAccent::downstep)
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
         assert_eq!(accents[0].morae, vec!["ど", "く", "しょ"]);
         assert_eq!(accents[0].high, vec![false, true, true]);
         assert_eq!(accents[1].high, vec![false, true, false]);

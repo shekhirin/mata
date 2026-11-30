@@ -11,7 +11,8 @@ use super::model::Ruby;
 /// Anki's furigana syntax (rslib `template_filters.rs`): a base of non-space characters
 /// directly before `[reading]`, with one optional leading space that only separates.
 static BRACKET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r" ?([^ >\[\]]+?)\[([^\]]*)\]").unwrap_or_else(|e| panic!("bracket furigana regex: {e}"))
+    Regex::new(r" ?([^ >\[\]]+?)\[([^\]]*)\]")
+        .unwrap_or_else(|e| panic!("bracket furigana regex: {e}"))
 });
 
 /// Parses a field that may mix HTML, bracket furigana and target markers.
@@ -54,7 +55,12 @@ fn walk(nodes: &[Node], target: bool, out: &mut Vec<Ruby>) {
                         Node::Element(c) => base.push_str(&c.text()),
                     }
                 }
-                push(out, base.trim(), (!reading.is_empty()).then_some(reading), target);
+                push(
+                    out,
+                    base.trim(),
+                    (!reading.is_empty()).then_some(reading),
+                    target,
+                );
             }
             Node::Element(e) if e.tag == "br" => push(out, "\n", None, target),
             Node::Element(e) if dom::is_invisible(e) => {}
@@ -66,12 +72,18 @@ fn walk(nodes: &[Node], target: bool, out: &mut Vec<Ruby>) {
 fn brackets(text: &str, target: bool, out: &mut Vec<Ruby>) {
     let mut last = 0;
     for caps in BRACKET.captures_iter(text) {
-        let (Some(whole), Some(base), Some(reading)) = (caps.get(0), caps.get(1), caps.get(2)) else {
+        let (Some(whole), Some(base), Some(reading)) = (caps.get(0), caps.get(1), caps.get(2))
+        else {
             continue;
         };
         push(out, &text[last..whole.start()], None, target);
         let reading = reading.as_str().trim();
-        push(out, base.as_str(), (!reading.is_empty()).then(|| reading.to_string()), target);
+        push(
+            out,
+            base.as_str(),
+            (!reading.is_empty()).then(|| reading.to_string()),
+            target,
+        );
         last = whole.end();
     }
     push(out, &text[last..], None, target);
@@ -89,14 +101,22 @@ fn push(out: &mut Vec<Ruby>, base: &str, reading: Option<String>, target: bool) 
         prev.base.push_str(base);
         return;
     }
-    out.push(Ruby { base: base.to_string(), reading, target });
+    out.push(Ruby {
+        base: base.to_string(),
+        reading,
+        target,
+    });
 }
 
 /// Collapses whitespace inside plain runs and drops runs left empty, as rendered HTML would.
 fn finish(runs: Vec<Ruby>) -> Vec<Ruby> {
     let mut out: Vec<Ruby> = Vec::with_capacity(runs.len());
     for run in runs {
-        let base = if run.reading.is_some() { run.base } else { squash(&run.base) };
+        let base = if run.reading.is_some() {
+            run.base
+        } else {
+            squash(&run.base)
+        };
         if base.is_empty() {
             continue;
         }
@@ -139,7 +159,9 @@ fn squash(s: &str) -> String {
 
 /// The kana reading: each run's reading, or its text when it has none.
 pub fn reading(runs: &[Ruby]) -> String {
-    runs.iter().map(|r| r.reading.as_deref().unwrap_or(&r.base)).collect()
+    runs.iter()
+        .map(|r| r.reading.as_deref().unwrap_or(&r.base))
+        .collect()
 }
 
 /// The text without readings.
@@ -152,7 +174,11 @@ mod tests {
     use super::*;
 
     fn r(base: &str, reading: Option<&str>, target: bool) -> Ruby {
-        Ruby { base: base.into(), reading: reading.map(Into::into), target }
+        Ruby {
+            base: base.into(),
+            reading: reading.map(Into::into),
+            target,
+        }
     }
 
     #[test]

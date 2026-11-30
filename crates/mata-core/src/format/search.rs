@@ -21,8 +21,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, OptionalExtension};
 use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, OptionalExtension};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::collection::ANKI_FIELD_SEPARATOR;
@@ -180,7 +180,11 @@ pub fn fold_for_search(text: &str) -> String {
     // around it, as Unicode's NFKC_Casefold does. Uppercasing before lowercasing
     // approximates full case folding without a folding table: ß becomes ss and final ς
     // becomes σ, as folding does.
-    let cased: String = text.nfkc().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect();
+    let cased: String = text
+        .nfkc()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect();
     cased.nfkc().map(fold_kana).collect()
 }
 
@@ -328,10 +332,15 @@ pub(crate) fn notes_containing(conn: &Connection, runs: &[String]) -> MataResult
     assert!(!runs.is_empty());
     assert!(runs.iter().all(|run| run.chars().count() >= TRIGRAM_CHARS));
     assert!(runs.iter().all(|run| !run.contains('\0')));
-    assert!(runs.iter().all(|run| !run.bytes().any(|b| b.is_ascii_uppercase())));
+    assert!(
+        runs.iter()
+            .all(|run| !run.bytes().any(|b| b.is_ascii_uppercase()))
+    );
     // Each run is one quoted phrase; FTS5 escapes a quote inside one by doubling it.
-    let phrases: Vec<String> =
-        runs.iter().map(|run| format!("\"{}\"", run.replace('"', "\"\""))).collect();
+    let phrases: Vec<String> = runs
+        .iter()
+        .map(|run| format!("\"{}\"", run.replace('"', "\"\"")))
+        .collect();
     let mut stmt =
         conn.prepare("SELECT rowid FROM mata.note_search_raw WHERE note_search_raw MATCH ?1")?;
     let rows = stmt.query_map([phrases.join(" AND ")], |r| r.get(0))?;
@@ -345,10 +354,15 @@ pub fn search_text(conn: &Connection, query: &str, limit: usize) -> MataResult<V
     let folded = fold_for_search(query);
     let terms: Vec<&str> = folded.split_whitespace().collect();
     if terms.is_empty() {
-        return Err(MataError::InvalidInput("text search needs at least one term".to_string()));
+        return Err(MataError::InvalidInput(
+            "text search needs at least one term".to_string(),
+        ));
     }
     if terms.len() > SEARCH_TOKENS_MAX {
-        return Err(MataError::BoundExceeded { name: "SEARCH_TOKENS_MAX", limit: SEARCH_TOKENS_MAX });
+        return Err(MataError::BoundExceeded {
+            name: "SEARCH_TOKENS_MAX",
+            limit: SEARCH_TOKENS_MAX,
+        });
     }
     if terms.iter().any(|term| term.contains(ANKI_FIELD_SEPARATOR)) {
         return Err(MataError::InvalidInput(
@@ -357,15 +371,18 @@ pub fn search_text(conn: &Connection, query: &str, limit: usize) -> MataResult<V
     }
     let limit = i64::try_from(limit)
         .map_err(|_| MataError::InvalidInput(format!("search limit {limit} exceeds i64")))?;
-    let (indexed, scanned): (Vec<&str>, Vec<&str>) =
-        terms.into_iter().partition(|term| term.chars().count() >= TRIGRAM_CHARS);
+    let (indexed, scanned): (Vec<&str>, Vec<&str>) = terms
+        .into_iter()
+        .partition(|term| term.chars().count() >= TRIGRAM_CHARS);
 
     let mut conditions = Vec::new();
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     if !indexed.is_empty() {
         // Each term is one quoted phrase; FTS5 escapes a quote inside one by doubling it.
-        let phrases: Vec<String> =
-            indexed.iter().map(|term| format!("\"{}\"", term.replace('"', "\"\""))).collect();
+        let phrases: Vec<String> = indexed
+            .iter()
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect();
         params.push(phrases.join(" AND ").into());
         conditions.push(format!("note_search MATCH ?{}", params.len()));
     }
@@ -374,7 +391,11 @@ pub fn search_text(conn: &Connection, query: &str, limit: usize) -> MataResult<V
         conditions.push(format!("instr(text, ?{}) > 0", params.len()));
     }
     params.push(limit.into());
-    let order = if indexed.is_empty() { "rowid DESC" } else { "rank, rowid DESC" };
+    let order = if indexed.is_empty() {
+        "rowid DESC"
+    } else {
+        "rank, rowid DESC"
+    };
     let sql = format!(
         "SELECT rowid FROM mata.note_search WHERE {} ORDER BY {order} LIMIT ?{}",
         conditions.join(" AND "),
@@ -401,7 +422,9 @@ pub fn find_duplicates(
          LEFT JOIN mata.note_search AS s ON s.rowid = n.id
          WHERE n.mid = ?1 ORDER BY n.id",
     )?;
-    let rows = stmt.query_map([notetype_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?;
+    let rows = stmt.query_map([notetype_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
     let mut groups: BTreeMap<Vec<String>, Vec<i64>> = BTreeMap::new();
     for row in rows {
         let (note_id, text) = row?;
@@ -417,7 +440,10 @@ pub fn find_duplicates(
                 fields.len()
             )));
         }
-        let key: Vec<String> = field_ords.iter().map(|ord| fields[*ord].trim().to_string()).collect();
+        let key: Vec<String> = field_ords
+            .iter()
+            .map(|ord| fields[*ord].trim().to_string())
+            .collect();
         if key.iter().all(String::is_empty) {
             continue;
         }
@@ -435,18 +461,27 @@ pub(crate) fn field_ords(
     field_ids: &[i64],
 ) -> MataResult<Vec<usize>> {
     if field_ids.is_empty() {
-        return Err(MataError::InvalidInput("duplicate search needs at least one field".to_string()));
+        return Err(MataError::InvalidInput(
+            "duplicate search needs at least one field".to_string(),
+        ));
     }
     let unique: BTreeSet<i64> = field_ids.iter().copied().collect();
     if unique.len() != field_ids.len() {
-        return Err(MataError::InvalidInput(format!("field ids repeat: {field_ids:?}")));
+        return Err(MataError::InvalidInput(format!(
+            "field ids repeat: {field_ids:?}"
+        )));
     }
     field_ids
         .iter()
         .map(|id| {
-            notetype_field_ids.iter().position(|candidate| *candidate == Some(*id)).ok_or_else(|| {
-                MataError::InvalidInput(format!("field {id} is not a field of notetype {notetype_id}"))
-            })
+            notetype_field_ids
+                .iter()
+                .position(|candidate| *candidate == Some(*id))
+                .ok_or_else(|| {
+                    MataError::InvalidInput(format!(
+                        "field {id} is not a field of notetype {notetype_id}"
+                    ))
+                })
         })
         .collect()
 }
@@ -481,7 +516,13 @@ mod tests {
                 &clock,
             )?
             .id;
-        Ok(Fixture { clock, rng: DeterministicRng::from_seed(7), col, deck, notetype })
+        Ok(Fixture {
+            clock,
+            rng: DeterministicRng::from_seed(7),
+            col,
+            deck,
+            notetype,
+        })
     }
 
     impl Fixture {
@@ -502,13 +543,17 @@ mod tests {
         }
 
         fn found(&self, query: &str) -> MataResult<BTreeSet<i64>> {
-            Ok(self.col.search_text(query, usize::MAX >> 1)?.into_iter().collect())
+            Ok(self
+                .col
+                .search_text(query, usize::MAX >> 1)?
+                .into_iter()
+                .collect())
         }
 
         fn index(&self) -> MataResult<Vec<(i64, String, i64)>> {
             let conn = self.col.anki_connection();
-            let mut stmt =
-                conn.prepare("SELECT rowid, text, source_hash FROM mata.note_search ORDER BY rowid")?;
+            let mut stmt = conn
+                .prepare("SELECT rowid, text, source_hash FROM mata.note_search ORDER BY rowid")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<Result<_, _>>()?)
         }
@@ -534,14 +579,25 @@ mod tests {
         assert_eq!(fold_for_search("カタカナ ｶﾀｶﾅ"), "かたかな かたかな");
         assert_eq!(fold_for_search("ガヴヵヶヽヾ"), "がゔゕゖゝゞ");
         assert_eq!(fold_for_search("ヷー"), "ヷー", "no hiragana counterpart");
-        assert_eq!(fold_for_search("\u{F91D}"), "\u{6B04}", "compatibility ideograph");
+        assert_eq!(
+            fold_for_search("\u{F91D}"),
+            "\u{6B04}",
+            "compatibility ideograph"
+        );
         assert_eq!(fold_for_search("ﬁ ①"), "fi 1");
-        assert_ne!(fold_for_search("は"), fold_for_search("ば"), "voicing is not folded");
+        assert_ne!(
+            fold_for_search("は"),
+            fold_for_search("ば"),
+            "voicing is not folded"
+        );
     }
 
     #[test]
     fn note_fields_fold_per_field_without_html() {
-        assert_eq!(fold_note_fields("<b>Bold</b> &amp; X\u{1f}<img src=\"Pic.PNG\">"), "bold & x\u{1f} pic.png ");
+        assert_eq!(
+            fold_note_fields("<b>Bold</b> &amp; X\u{1f}<img src=\"Pic.PNG\">"),
+            "bold & x\u{1f} pic.png "
+        );
         assert_eq!(fold_note_fields(""), "");
     }
 
@@ -550,8 +606,14 @@ mod tests {
         let mut f = fixture()?;
         let compatibility = "\u{F91D}\u{6B04}";
         let note = f.add(compatibility, "<b>カタカナ</b>")?;
-        let stored = f.col.get_note(note)?.ok_or_else(|| MataError::NotFound("note".to_string()))?;
-        assert_eq!(stored.fields[0], compatibility, "collection.anki2 keeps what was typed");
+        let stored = f
+            .col
+            .get_note(note)?
+            .ok_or_else(|| MataError::NotFound("note".to_string()))?;
+        assert_eq!(
+            stored.fields[0], compatibility,
+            "collection.anki2 keeps what was typed"
+        );
         assert_eq!(f.found("\u{F91D}")?, ids(&[note]));
         assert_eq!(f.found("\u{6B04}\u{6B04}")?, ids(&[note]));
         assert_eq!(f.found("かたかな")?, ids(&[note]));
@@ -573,7 +635,8 @@ mod tests {
         assert!(f.found("ab")?.is_empty());
         assert!(f.found("語j")?.is_empty(), "a match never spans two fields");
 
-        f.col.update_note_fields(japan, &["日本".to_string(), "Japan".to_string()], &f.clock)?;
+        f.col
+            .update_note_fields(japan, &["日本".to_string(), "Japan".to_string()], &f.clock)?;
         assert!(f.found("日本語")?.is_empty());
         assert_eq!(f.found("日本")?, ids(&[japan]));
 
@@ -599,13 +662,30 @@ mod tests {
         let newer = f.add("apple", "")?;
         assert_eq!(f.col.search_text("apple", 10)?, vec![often, newer, once]);
         assert_eq!(f.col.search_text("apple", 1)?, vec![often]);
-        assert_eq!(f.col.search_text("ap", 10)?, vec![newer, often, once], "scan: newest first");
+        assert_eq!(
+            f.col.search_text("ap", 10)?,
+            vec![newer, often, once],
+            "scan: newest first"
+        );
         assert!(f.col.search_text("apple", 0)?.is_empty());
-        assert!(matches!(f.col.search_text("  ", 10), Err(MataError::InvalidInput(_))));
-        assert!(matches!(f.col.search_text("a\u{1f}b", 10), Err(MataError::InvalidInput(_))));
+        assert!(matches!(
+            f.col.search_text("  ", 10),
+            Err(MataError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            f.col.search_text("a\u{1f}b", 10),
+            Err(MataError::InvalidInput(_))
+        ));
         let too_many = vec!["x"; SEARCH_TOKENS_MAX + 1].join(" ");
-        assert!(matches!(f.col.search_text(&too_many, 10), Err(MataError::BoundExceeded { .. })));
-        assert_eq!(f.found("\"app\"")?, BTreeSet::new(), "quotes are literal text");
+        assert!(matches!(
+            f.col.search_text(&too_many, 10),
+            Err(MataError::BoundExceeded { .. })
+        ));
+        assert_eq!(
+            f.found("\"app\"")?,
+            BTreeSet::new(),
+            "quotes are literal text"
+        );
         Ok(())
     }
 
@@ -620,7 +700,9 @@ mod tests {
         let mut f = fixture()?;
         let mut rng = DeterministicRng::from_seed(11);
         let pick = |rng: &mut DeterministicRng, pieces: u64| -> String {
-            (0..pieces).map(|_| ALPHABET[(rng.next_u64() % ALPHABET.len() as u64) as usize]).collect()
+            (0..pieces)
+                .map(|_| ALPHABET[(rng.next_u64() % ALPHABET.len() as u64) as usize])
+                .collect()
         };
         let mut notes = Vec::new();
         for _ in 0..NOTES {
@@ -665,7 +747,10 @@ mod tests {
              DROP TRIGGER temp.mata_search_note_deleted;
              DROP TRIGGER temp.mata_search_note_inserted;",
         )?;
-        conn.execute("UPDATE notes SET flds = 'after' || char(31) WHERE id = ?1", [edited])?;
+        conn.execute(
+            "UPDATE notes SET flds = 'after' || char(31) WHERE id = ?1",
+            [edited],
+        )?;
         conn.execute("DELETE FROM notes WHERE id = ?1", [gone])?;
         conn.execute("DELETE FROM mata.note_search WHERE rowid = ?1", [kept])?;
         assert_eq!(f.found("before")?, ids(&[edited]), "stale until adopted");
@@ -676,7 +761,10 @@ mod tests {
         assert!(f.found("before")?.is_empty());
         assert!(f.found("gone")?.is_empty());
         assert_eq!(f.found("kept")?, ids(&[kept]));
-        assert_eq!(adopted[0], fresh[0], "a refolded row equals the trigger-written one");
+        assert_eq!(
+            adopted[0], fresh[0],
+            "a refolded row equals the trigger-written one"
+        );
 
         crate::format::convert(conn)?;
         assert_eq!(f.index()?, adopted);
@@ -692,9 +780,14 @@ mod tests {
         let _other = f.add("ほか", "x")?;
         let empty_one = f.add("", "z")?;
         let empty_two = f.add("<br>", "z")?;
-        let [front, back] = f.field_ids()?[..] else { panic!("two fields") };
+        let [front, back] = f.field_ids()?[..] else {
+            panic!("two fields")
+        };
 
-        assert_eq!(f.col.find_duplicates(f.notetype, &[front])?, vec![vec![katakana, hiragana, halfwidth]]);
+        assert_eq!(
+            f.col.find_duplicates(f.notetype, &[front])?,
+            vec![vec![katakana, hiragana, halfwidth]]
+        );
         assert_eq!(
             f.col.find_duplicates(f.notetype, &[front, back])?,
             vec![vec![katakana, halfwidth], vec![empty_one, empty_two]],
@@ -703,10 +796,22 @@ mod tests {
         let by_back = f.col.find_duplicates(f.notetype, &[back])?;
         assert_eq!(by_back.len(), 2, "x/X group and z/z group: {by_back:?}");
 
-        assert!(matches!(f.col.find_duplicates(f.notetype, &[]), Err(MataError::InvalidInput(_))));
-        assert!(matches!(f.col.find_duplicates(f.notetype, &[front, front]), Err(MataError::InvalidInput(_))));
-        assert!(matches!(f.col.find_duplicates(f.notetype, &[front ^ 1]), Err(MataError::InvalidInput(_))));
-        assert!(matches!(f.col.find_duplicates(-1, &[front]), Err(MataError::NotFound(_))));
+        assert!(matches!(
+            f.col.find_duplicates(f.notetype, &[]),
+            Err(MataError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            f.col.find_duplicates(f.notetype, &[front, front]),
+            Err(MataError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            f.col.find_duplicates(f.notetype, &[front ^ 1]),
+            Err(MataError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            f.col.find_duplicates(-1, &[front]),
+            Err(MataError::NotFound(_))
+        ));
         Ok(())
     }
 }

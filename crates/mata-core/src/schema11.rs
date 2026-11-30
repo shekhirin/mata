@@ -60,10 +60,7 @@ pub fn normalize_native_deck_name(native: &str) -> String {
 
 fn normalized_deck_name_component(component: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let cleaned: String = component
-        .nfc()
-        .filter(|c| !c.is_ascii_control())
-        .collect();
+    let cleaned: String = component.nfc().filter(|c| !c.is_ascii_control()).collect();
     let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == ':');
     if trimmed.is_empty() {
         "blank".to_string()

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use mata_core::schema_proto::{decode_deck_kind, deck_kind};
+use mata_core::schema_proto::{deck_kind, decode_deck_kind};
 use mata_core::{Collection, MataError, MataResult};
 use sha2::{Digest, Sha256};
 
@@ -54,9 +54,9 @@ impl SchedTiming {
         rollover_hour: u8,
         utc_offset_secs: i32,
     ) -> MataResult<Self> {
-        let crt: i64 = col
-            .anki_connection()
-            .query_row("SELECT crt FROM col WHERE id = 1", [], |row| row.get(0))?;
+        let crt: i64 =
+            col.anki_connection()
+                .query_row("SELECT crt FROM col WHERE id = 1", [], |row| row.get(0))?;
         Self::new(now_ms, crt, rollover_hour, utc_offset_secs)
     }
 
@@ -131,8 +131,12 @@ ORDER BY r.id";
 
 /// Preset (deck options id) of every normal deck; filtered decks have none.
 fn deck_presets(col: &Collection) -> MataResult<BTreeMap<i64, i64>> {
-    let mut stmt = col.anki_connection().prepare("SELECT id, kind FROM decks")?;
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?;
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT id, kind FROM decks")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
     let mut presets = BTreeMap::new();
     for row in rows {
         let (deck_id, kind) = row?;
@@ -284,7 +288,11 @@ pub(crate) fn empty_history_hash() -> [u8; 32] {
 
 /// Chains one replayed input onto a history fingerprint. Everything the model reads is
 /// hashed, so a change to any past input (undo, sync, timezone) invalidates the cache.
-pub(crate) fn history_hash_after(previous: [u8; 32], review_id: i64, input: &ReviewInput) -> [u8; 32] {
+pub(crate) fn history_hash_after(
+    previous: [u8; 32],
+    review_id: i64,
+    input: &ReviewInput,
+) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(HISTORY_HASH_DOMAIN);
     digest.update(previous);

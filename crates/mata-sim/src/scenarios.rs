@@ -542,14 +542,20 @@ fn run_html_notetype_isolation(seed: u64) -> Result<(), String> {
     };
     let expected: Vec<i64> = expected.into_iter().collect();
     if stored(&col)? != expected {
-        return Err(format!("seed {seed}: HTML notetype marks did not round-trip"));
+        return Err(format!(
+            "seed {seed}: HTML notetype marks did not round-trip"
+        ));
     }
     if export_sqlite_bytes(&col).map_err(|e| e.to_string())? != anki_before {
-        return Err(format!("seed {seed}: HTML notetype marks changed the Anki DB"));
+        return Err(format!(
+            "seed {seed}: HTML notetype marks changed the Anki DB"
+        ));
     }
     replace_from_sqlite_bytes(&mut col, &anki_before).map_err(|e| e.to_string())?;
     if stored(&col)? != expected {
-        return Err(format!("seed {seed}: full sync dropped HTML notetype marks"));
+        return Err(format!(
+            "seed {seed}: full sync dropped HTML notetype marks"
+        ));
     }
     verify_schema_v18(col.anki_connection()).map_err(|e| e.to_string())?;
     Ok(())

@@ -8,11 +8,13 @@ use sha1::{Digest, Sha1};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
-use crate::collection::{
-    CardRecord, Collection,
-    read_sort_field, validate_card_state,
-};
+use crate::collection::{CardRecord, Collection, read_sort_field, validate_card_state};
 use crate::error::{MataError, MataResult};
+use crate::format::upstream::{
+    IncomingNote, PackageFields, UpstreamCollision, UpstreamFieldReport, UpstreamImport,
+    import_note, package_source,
+};
+use crate::import_merge::merge_package_objects;
 use crate::media::{MediaStore, validate_media_filename};
 use crate::platform::Clock;
 use crate::schema::sanity_check_conn;
@@ -20,16 +22,11 @@ use crate::schema11::{
     NotetypeRows, deck_config_from_schema11, deck_config_to_schema11, deck_from_schema11,
     deck_to_schema11, notetype_from_schema11, notetype_to_schema11,
 };
-use crate::format::upstream::{
-    IncomingNote, PackageFields, UpstreamCollision, UpstreamFieldReport, UpstreamImport,
-    import_note, package_source,
-};
-use crate::import_merge::merge_package_objects;
+use crate::sync_support::export_sqlite_bytes;
 use crate::sync_support::extract_changes_since_usn;
 use crate::sync_support::{
     SyncDeckConfigRow, SyncDeckRow, SyncFieldRow, SyncNotetypeRow, SyncTemplateRow,
 };
-use crate::sync_support::export_sqlite_bytes;
 
 pub const PACKAGE_SQLITE_BYTES_MAX: usize = 256 * 1024 * 1024;
 pub const PACKAGE_PROTO_BYTES_MAX: usize = 16 * 1024 * 1024;
@@ -159,8 +156,15 @@ pub fn import_apkg_bytes_with_options(
         PackageFormat::LegacyAnki21 => extract_legacy_media(&mut archive, &entry_names)?,
     };
 
-    let mut report =
-        merge_source_database(&src_conn, dst, format, clock, options, &validated_media, media)?;
+    let mut report = merge_source_database(
+        &src_conn,
+        dst,
+        format,
+        clock,
+        options,
+        &validated_media,
+        media,
+    )?;
     report.media_imported = validated_media.len();
     crate::format::convert(dst.anki_connection())?;
 
@@ -287,8 +291,9 @@ fn detect_package_container(
             PACKAGE_PROTO_BYTES_MAX,
             "package_proto_bytes",
         )?;
-        let meta = PackageMetadata::decode(meta_bytes.as_slice())
-            .map_err(|err| MataError::InvalidInput(format!("invalid package meta protobuf: {err}")))?;
+        let meta = PackageMetadata::decode(meta_bytes.as_slice()).map_err(|err| {
+            MataError::InvalidInput(format!("invalid package meta protobuf: {err}"))
+        })?;
         return match meta.version {
             3 => {
                 if !entry_names.contains("collection.anki21b") {
@@ -343,9 +348,9 @@ fn read_zip_entry_bounded(
     max_bytes: usize,
     bound_name: &'static str,
 ) -> MataResult<Vec<u8>> {
-    let entry = archive
-        .by_name(name)
-        .map_err(|err| MataError::InvalidInput(format!("missing/invalid zip entry '{name}': {err}")))?;
+    let entry = archive.by_name(name).map_err(|err| {
+        MataError::InvalidInput(format!("missing/invalid zip entry '{name}': {err}"))
+    })?;
     if entry.size() > max_bytes as u64 {
         return Err(MataError::BoundExceeded {
             name: bound_name,
@@ -357,7 +362,9 @@ fn read_zip_entry_bounded(
     entry
         .take((max_bytes + 1) as u64)
         .read_to_end(&mut out)
-        .map_err(|err| MataError::InvalidInput(format!("failed reading zip entry '{name}': {err}")))?;
+        .map_err(|err| {
+            MataError::InvalidInput(format!("failed reading zip entry '{name}': {err}"))
+        })?;
     if out.len() > max_bytes {
         return Err(MataError::BoundExceeded {
             name: bound_name,
@@ -542,9 +549,27 @@ fn merge_source_database(
             now_secs,
         )?);
     if has_v18_tables > 0 && col_ver >= 18 {
-        merge_v18_database(src, dst, format, clock, options, due_shift, validated_media, media)
+        merge_v18_database(
+            src,
+            dst,
+            format,
+            clock,
+            options,
+            due_shift,
+            validated_media,
+            media,
+        )
     } else {
-        merge_v11_database(src, dst, format, clock, options, due_shift, validated_media, media)
+        merge_v11_database(
+            src,
+            dst,
+            format,
+            clock,
+            options,
+            due_shift,
+            validated_media,
+            media,
+        )
     }
 }
 
@@ -564,10 +589,12 @@ fn write_imported_media(
         if let Some(existing) = folds.insert(crate::format::media::fold_key(name), name)
             && existing != name
         {
-            return Err(MataError::MediaNameCollision(crate::format::media::MediaNameCollision {
-                name: name.clone(),
-                existing: existing.to_string(),
-            }));
+            return Err(MataError::MediaNameCollision(
+                crate::format::media::MediaNameCollision {
+                    name: name.clone(),
+                    existing: existing.to_string(),
+                },
+            ));
         }
     }
     let mod_secs = clock.now_epoch_secs();
@@ -737,9 +764,8 @@ fn merge_v18_database(
     }
 
     {
-        let mut stmt = src.prepare(
-            "SELECT id, guid, mid, mod, tags, flds, sfld, csum, flags, data FROM notes",
-        )?;
+        let mut stmt = src
+            .prepare("SELECT id, guid, mid, mod, tags, flds, sfld, csum, flags, data FROM notes")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -840,9 +866,8 @@ fn merge_v18_database(
     }
 
     {
-        let mut stmt = src.prepare(
-            "SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog",
-        )?;
+        let mut stmt =
+            src.prepare("SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -909,8 +934,8 @@ fn merge_v11_database(
         .map_err(|err| MataError::InvalidInput(format!("invalid v11 col.decks JSON: {err}")))?;
     let dconf_json: Map<String, Value> = serde_json::from_str(&dconf_raw)
         .map_err(|err| MataError::InvalidInput(format!("invalid v11 col.dconf JSON: {err}")))?;
-    let tags_json: Value = serde_json::from_str(&tags_raw)
-        .unwrap_or_else(|_| Value::Object(Map::new()));
+    let tags_json: Value =
+        serde_json::from_str(&tags_raw).unwrap_or_else(|_| Value::Object(Map::new()));
 
     let mut decks_imported = 0usize;
     let mut notetypes_imported = 0usize;
@@ -1052,9 +1077,8 @@ fn merge_v11_database(
     }
 
     {
-        let mut stmt = src.prepare(
-            "SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog",
-        )?;
+        let mut stmt =
+            src.prepare("SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -1201,17 +1225,26 @@ fn build_v11_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
     for nt in &all.notetypes {
         let rows = NotetypeRows {
             notetype: nt.clone(),
-            fields: all.fields.iter().filter(|f| f.ntid == nt.id).cloned().collect(),
-            templates: all.templates.iter().filter(|t| t.ntid == nt.id).cloned().collect(),
+            fields: all
+                .fields
+                .iter()
+                .filter(|f| f.ntid == nt.id)
+                .cloned()
+                .collect(),
+            templates: all
+                .templates
+                .iter()
+                .filter(|t| t.ntid == nt.id)
+                .cloned()
+                .collect(),
         };
         models_map.insert(nt.id.to_string(), notetype_to_schema11(&rows)?);
     }
 
-    let (crt, mod_ms, scm, ls): (i64, i64, i64, i64) = src.query_row(
-        "SELECT crt, mod, scm, ls FROM col WHERE id = 1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+    let (crt, mod_ms, scm, ls): (i64, i64, i64, i64) =
+        src.query_row("SELECT crt, mod, scm, ls FROM col WHERE id = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
     v11.execute(
         "INSERT INTO col (id, crt, mod, scm, ver, dty, usn, ls, conf, models, decks, dconf, tags)
          VALUES (1, ?1, ?2, ?3, 11, 0, -1, ?4, ?8, ?5, ?6, ?7, '{}')",
@@ -1251,7 +1284,9 @@ fn build_v11_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
             v11.execute(
                 "INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                (id, guid, mid, mod_s, usn, tags, flds, sfld, csum, flags, data),
+                (
+                    id, guid, mid, mod_s, usn, tags, flds, sfld, csum, flags, data,
+                ),
             )?;
         }
     }
@@ -1344,7 +1379,11 @@ pub mod fixtures {
         let deck = col.create_deck("Japanese::Kaishi", &clock)?;
         let nt = col.create_notetype(
             "Kaishi",
-            &["Word".to_string(), "Reading".to_string(), "Meaning".to_string()],
+            &[
+                "Word".to_string(),
+                "Reading".to_string(),
+                "Meaning".to_string(),
+            ],
             &[TemplateSpec {
                 name: "Recognition".to_string(),
                 qfmt: "{{Word}}".to_string(),
@@ -1677,15 +1716,15 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
-    use crate::collection::{NewNote, NotetypeRecord, TemplateSpec};
     use crate::collection::compute_field_checksum;
-    use crate::schema_proto::{
-        DeckCommon, DeckKind, FieldConfig, NormalDeck, decode_deck_common, decode_deck_kind,
-        decode_field_config, deck_kind, encode_deck_common, encode_deck_kind,
-        encode_field_config,
-    };
+    use crate::collection::{NewNote, NotetypeRecord, TemplateSpec};
     use crate::media::InMemoryMediaStore;
     use crate::platform::{DeterministicClock, DeterministicRng};
+    use crate::schema_proto::{
+        DeckCommon, DeckKind, FieldConfig, NormalDeck, deck_kind, decode_deck_common,
+        decode_deck_kind, decode_field_config, encode_deck_common, encode_deck_kind,
+        encode_field_config,
+    };
 
     #[test]
     fn imports_legacy_anki21_with_sparse_media_and_v18_normalization() -> MataResult<()> {
@@ -1700,7 +1739,10 @@ mod tests {
         assert_eq!(report.cards_imported, 1);
         assert_eq!(report.media_imported, 2);
         assert_eq!(media.get_media("eat.mp3")?, Some(b"ID3-eat-audio".to_vec()));
-        assert_eq!(media.get_media("kanji.png")?, Some(b"\x89PNG-kanji".to_vec()));
+        assert_eq!(
+            media.get_media("kanji.png")?,
+            Some(b"\x89PNG-kanji".to_vec())
+        );
 
         let note_ids = col.find_notes("deck:Japanese::Kaishi", &clock)?;
         assert_eq!(note_ids.len(), 1);
@@ -1724,8 +1766,14 @@ mod tests {
         assert_eq!(report.format, PackageFormat::Anki21b);
         assert_eq!(report.notes_imported, 1);
         assert_eq!(report.media_imported, 2);
-        assert_eq!(media.get_media("drink.mp3")?, Some(b"zstd-audio-bytes".to_vec()));
-        assert_eq!(media.get_media("cup.png")?, Some(b"raw-image-bytes".to_vec()));
+        assert_eq!(
+            media.get_media("drink.mp3")?,
+            Some(b"zstd-audio-bytes".to_vec())
+        );
+        assert_eq!(
+            media.get_media("cup.png")?,
+            Some(b"raw-image-bytes".to_vec())
+        );
         assert_eq!(col.find_notes("飲む", &clock)?.len(), 1);
         col.sanity_check()?;
         Ok(())
@@ -1739,7 +1787,10 @@ mod tests {
         for format in [PackageFormat::LegacyAnki21, PackageFormat::Anki21b] {
             let bytes_a = export_apkg_bytes(&col, &media, format)?;
             let bytes_b = export_apkg_bytes(&col, &media, format)?;
-            assert_eq!(bytes_a, bytes_b, "export must be deterministic for {format:?}");
+            assert_eq!(
+                bytes_a, bytes_b,
+                "export must be deterministic for {format:?}"
+            );
 
             let mut dst = Collection::open_in_memory(&clock)?;
             let mut dst_media = InMemoryMediaStore::new();
@@ -1820,7 +1871,8 @@ mod tests {
         dst_media.put_media("keep.mp3", b"keep-bytes")?;
 
         // Build an anki21b .apkg containing valid media plus an orphan card (missing note).
-        let (bad_src, bad_media) = build_roundtrip_source(&mut DeterministicClock::new(1_700_000_000_000), 88)?;
+        let (bad_src, bad_media) =
+            build_roundtrip_source(&mut DeterministicClock::new(1_700_000_000_000), 88)?;
         bad_src.anki_connection().execute(
             "INSERT INTO cards
              (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
@@ -1840,7 +1892,10 @@ mod tests {
         assert!(dst.get_note(existing_note.id)?.is_some());
         assert!(dst.get_card(777777)?.is_none());
         assert_eq!(dst_media.list_media()?, vec!["keep.mp3".to_string()]);
-        assert_eq!(dst_media.get_media("keep.mp3")?, Some(b"keep-bytes".to_vec()));
+        assert_eq!(
+            dst_media.get_media("keep.mp3")?,
+            Some(b"keep-bytes".to_vec())
+        );
         assert_eq!(dst_media.get_media("clip.mp3")?, None);
         dst.sanity_check()?;
         Ok(())
@@ -1867,7 +1922,11 @@ mod tests {
         };
         src.anki_connection().execute(
             "UPDATE decks SET common = ?1, kind = ?2 WHERE id = ?3",
-            (encode_deck_common(&custom_common), encode_deck_kind(&custom_kind), deck.id),
+            (
+                encode_deck_common(&custom_common),
+                encode_deck_kind(&custom_kind),
+                deck.id,
+            ),
         )?;
 
         let nt = src.create_notetype(
@@ -1947,7 +2006,11 @@ mod tests {
         let nt = src.create_notetype(
             nt_name,
             &names,
-            &[tpl("Card 1", &format!("{{{{{}}}}}", fields[0]), "{{FrontSide}}")],
+            &[tpl(
+                "Card 1",
+                &format!("{{{{{}}}}}", fields[0]),
+                "{{FrontSide}}",
+            )],
             clock,
         )?;
         let deck = src.create_deck(deck, clock)?;
@@ -1965,7 +2028,10 @@ mod tests {
             &mut DeterministicRng::from_seed(7),
         )?;
         clock.advance_ms(10_000);
-        Ok((export_apkg_bytes(&src, &InMemoryMediaStore::new(), PackageFormat::Anki21b)?, nt.id))
+        Ok((
+            export_apkg_bytes(&src, &InMemoryMediaStore::new(), PackageFormat::Anki21b)?,
+            nt.id,
+        ))
     }
 
     fn notetype_named(col: &Collection, name: &str) -> MataResult<Option<NotetypeRecord>> {
@@ -1981,8 +2047,13 @@ mod tests {
             .ok_or_else(|| MataError::NotFound("stock Basic".to_string()))?;
 
         clock.advance_ms(1_000);
-        let (bytes, src_ntid) =
-            one_note_package(&mut clock, "Basic", &["Word", "Meaning", "Extra"], "Vocab", "猫")?;
+        let (bytes, src_ntid) = one_note_package(
+            &mut clock,
+            "Basic",
+            &["Word", "Meaning", "Extra"],
+            "Vocab",
+            "猫",
+        )?;
         assert_ne!(src_ntid, stock.id);
         let report = import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
         assert_eq!(report.notes_imported, 1);
@@ -1990,7 +2061,10 @@ mod tests {
         // The stock notetype survives untouched; the import is added as "Basic+".
         let basic = notetype_named(&dst, "Basic")?
             .ok_or_else(|| MataError::NotFound("Basic".to_string()))?;
-        assert_eq!((basic.id, basic.fields.clone()), (stock.id, stock.fields.clone()));
+        assert_eq!(
+            (basic.id, basic.fields.clone()),
+            (stock.id, stock.fields.clone())
+        );
         let added = notetype_named(&dst, "Basic+")?
             .ok_or_else(|| MataError::NotFound("Basic+".to_string()))?;
         assert_eq!(added.id, src_ntid);
@@ -2005,8 +2079,8 @@ mod tests {
     }
 
     #[test]
-    fn import_duplicates_same_id_with_different_schema_and_reuses_the_duplicate()
-    -> MataResult<()> {
+    fn import_duplicates_same_id_with_different_schema_and_reuses_the_duplicate() -> MataResult<()>
+    {
         let mut clock = DeterministicClock::new(1_700_000_000_000);
         let (bytes, src_ntid) =
             one_note_package(&mut clock, "Vocab", &["Word", "Meaning"], "Default", "犬")?;
@@ -2044,7 +2118,10 @@ mod tests {
             .ok_or_else(|| MataError::NotFound("note".to_string()))?;
         // Upstream skips a note whose notetype changed since it was imported
         // ("conflicting") rather than moving it to the duplicate.
-        assert_eq!(note.notetype_id, src_ntid, "the existing note keeps its notetype");
+        assert_eq!(
+            note.notetype_id, src_ntid,
+            "the existing note keeps its notetype"
+        );
         assert_eq!(note.fields, vec!["犬", ""]);
 
         // A third import of the same original reuses the duplicate instead of adding
@@ -2087,8 +2164,13 @@ mod tests {
         let mut dst = Collection::open_in_memory(&clock)?;
         let local = dst.create_deck("Japanese::Vocab", &clock)?;
         clock.advance_ms(1_000);
-        let (bytes, _) =
-            one_note_package(&mut clock, "Vocab", &["Word", "Meaning"], "Japanese::Vocab", "魚")?;
+        let (bytes, _) = one_note_package(
+            &mut clock,
+            "Vocab",
+            &["Word", "Meaning"],
+            "Japanese::Vocab",
+            "魚",
+        )?;
         import_apkg_bytes(&bytes, &mut dst, &mut InMemoryMediaStore::new(), &clock)?;
 
         let decks = dst.list_decks()?;
@@ -2099,7 +2181,10 @@ mod tests {
         );
         let note_id = dst.find_notes("魚", &clock)?[0];
         let cards = dst.list_cards_for_note(note_id)?;
-        assert_eq!(cards[0].deck_id, local.id, "cards land in the existing deck");
+        assert_eq!(
+            cards[0].deck_id, local.id,
+            "cards land in the existing deck"
+        );
 
         // A filtered local deck with the incoming name forces a renamed import.
         let filtered = encode_deck_kind(&DeckKind {
@@ -2107,13 +2192,17 @@ mod tests {
         });
         let mut dst2 = Collection::open_in_memory(&clock)?;
         let f = dst2.create_deck("Japanese", &clock)?;
-        dst2.anki_connection_mut()
-            .execute("UPDATE decks SET kind = ?1 WHERE id = ?2", (&filtered, f.id))?;
+        dst2.anki_connection_mut().execute(
+            "UPDATE decks SET kind = ?1 WHERE id = ?2",
+            (&filtered, f.id),
+        )?;
         import_apkg_bytes(&bytes, &mut dst2, &mut InMemoryMediaStore::new(), &clock)?;
         let names: Vec<String> = dst2.list_decks()?.into_iter().map(|d| d.name).collect();
         assert!(names.contains(&"Japanese".to_string()));
         assert!(
-            names.iter().any(|n| n.starts_with("Japanese ") && n.ends_with("::Vocab")),
+            names
+                .iter()
+                .any(|n| n.starts_with("Japanese ") && n.ends_with("::Vocab")),
             "child follows its renamed parent: {names:?}"
         );
         dst2.sanity_check()?;
@@ -2130,8 +2219,14 @@ mod tests {
         let mut dst_media = InMemoryMediaStore::new();
         import_apkg_bytes(&pkg, &mut dst, &mut dst_media, &clock)?;
         let entry = dst.media_entry("clip.mp3")?;
-        assert_eq!(entry.map(|e| e.sha1), Some(crate::format::media::media_sha1(b"audio-5")));
-        assert!(dst.reconcile_media_index(&dst_media, &clock)?.is_empty(), "import stamped its writes");
+        assert_eq!(
+            entry.map(|e| e.sha1),
+            Some(crate::format::media::media_sha1(b"audio-5"))
+        );
+        assert!(
+            dst.reconcile_media_index(&dst_media, &clock)?.is_empty(),
+            "import stamped its writes"
+        );
 
         let mut cased = Collection::open_in_memory(&clock)?;
         let mut cased_media = InMemoryMediaStore::new();
@@ -2144,8 +2239,10 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(cased_media.list_media()?, ["Clip.mp3"]);
-        assert!(cased.find_notes("", &clock)?.is_empty(), "the import rolled back");
+        assert!(
+            cased.find_notes("", &clock)?.is_empty(),
+            "the import rolled back"
+        );
         Ok(())
     }
 }
-

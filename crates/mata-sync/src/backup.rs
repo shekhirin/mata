@@ -106,7 +106,11 @@ impl Summary {
     }
 
     pub fn counts(&self) -> Counts {
-        Counts { notes: self.notes, cards: self.cards, reviews: self.reviews }
+        Counts {
+            notes: self.notes,
+            cards: self.cards,
+            reviews: self.reviews,
+        }
     }
 }
 
@@ -545,16 +549,26 @@ impl Ledger {
                 }
                 Plan::Upload
             }
-            Verdict::Blocked { findings, shrunk_decks } => {
+            Verdict::Blocked {
+                findings,
+                shrunk_decks,
+            } => {
                 let id = next.id();
                 let already = match &self.phase {
                     Phase::Idle { declined } => declined.as_ref() == Some(&id),
-                    Phase::Blocked { snapshot } | Phase::Approved { snapshot } => snapshot.id() == id,
+                    Phase::Blocked { snapshot } | Phase::Approved { snapshot } => {
+                        snapshot.id() == id
+                    }
                 };
                 if already {
                     Plan::Skip
                 } else {
-                    Plan::Block(BlockedSnapshot { summary: next.clone(), findings, shrunk_decks, blocked_at_ms: now_ms })
+                    Plan::Block(BlockedSnapshot {
+                        summary: next.clone(),
+                        findings,
+                        shrunk_decks,
+                        blocked_at_ms: now_ms,
+                    })
                 }
             }
         }
@@ -577,12 +591,19 @@ impl Ledger {
     }
 
     pub fn failed(&mut self, message: String, now_ms: i64) {
-        self.last_failure = Some(Failure { at_ms: now_ms, message });
+        self.last_failure = Some(Failure {
+            at_ms: now_ms,
+            message,
+        });
     }
 
     /// Applies a decision on the snapshot `snapshot_id`, which must be the one
     /// waiting. Exactly one decision lands per snapshot: once decided it no longer waits.
-    pub fn resolve(&mut self, snapshot_id: &str, resolution: Resolution) -> Result<(), ResolveError> {
+    pub fn resolve(
+        &mut self,
+        snapshot_id: &str,
+        resolution: Resolution,
+    ) -> Result<(), ResolveError> {
         let Phase::Blocked { snapshot } = &self.phase else {
             return Err(ResolveError::Superseded(snapshot_id.to_string()));
         };
@@ -590,8 +611,12 @@ impl Ledger {
             return Err(ResolveError::Superseded(snapshot_id.to_string()));
         }
         self.phase = match resolution {
-            Resolution::Upload => Phase::Approved { snapshot: snapshot.clone() },
-            Resolution::Keep => Phase::Idle { declined: Some(snapshot.id()) },
+            Resolution::Upload => Phase::Approved {
+                snapshot: snapshot.clone(),
+            },
+            Resolution::Keep => Phase::Idle {
+                declined: Some(snapshot.id()),
+            },
         };
         Ok(())
     }
@@ -646,9 +671,15 @@ impl From<&BlockedSnapshot> for BlockedView {
 impl From<&Phase> for StatusPhase {
     fn from(phase: &Phase) -> Self {
         match phase {
-            Phase::Idle { declined } => Self::Idle { declined: declined.clone() },
-            Phase::Blocked { snapshot } => Self::Blocked { snapshot: snapshot.into() },
-            Phase::Approved { snapshot } => Self::Approved { snapshot: snapshot.into() },
+            Phase::Idle { declined } => Self::Idle {
+                declined: declined.clone(),
+            },
+            Phase::Blocked { snapshot } => Self::Blocked {
+                snapshot: snapshot.into(),
+            },
+            Phase::Approved { snapshot } => Self::Approved {
+                snapshot: snapshot.into(),
+            },
         }
     }
 }
@@ -668,8 +699,16 @@ pub enum BackupStatusOutcome {
 }
 
 impl SyncClient {
-    pub fn backup_status(&self, transport: &mut dyn SyncTransport) -> ClientResult<BackupStatusOutcome> {
-        match self.call_json(transport, SyncEndpoint::BackupStatus, "", &serde_json::Value::Null) {
+    pub fn backup_status(
+        &self,
+        transport: &mut dyn SyncTransport,
+    ) -> ClientResult<BackupStatusOutcome> {
+        match self.call_json(
+            transport,
+            SyncEndpoint::BackupStatus,
+            "",
+            &serde_json::Value::Null,
+        ) {
             // As for study days: only a non-Mata server answers 404.
             Err(ClientError::Http { status: 404, .. }) => Ok(BackupStatusOutcome::Unsupported),
             other => other.map(|status| BackupStatusOutcome::Status(Box::new(status))),
@@ -688,7 +727,10 @@ impl SyncClient {
             transport,
             SyncEndpoint::BackupResolve,
             "",
-            &ResolveRequest { snapshot_id: snapshot_id.to_string(), resolution },
+            &ResolveRequest {
+                snapshot_id: snapshot_id.to_string(),
+                resolution,
+            },
         )
     }
 }
@@ -1023,7 +1065,13 @@ mod tests {
     }
 
     fn summary(notes: u64, reviews: u64, tag: u8) -> Summary {
-        Summary { notes, cards: notes, reviews, deck_cards: BTreeMap::new(), digest: [tag; 32] }
+        Summary {
+            notes,
+            cards: notes,
+            reviews,
+            deck_cards: BTreeMap::new(),
+            digest: [tag; 32],
+        }
     }
 
     #[test]
@@ -1036,15 +1084,24 @@ mod tests {
         assert_eq!(ledger.plan(&first, limit, 2), Plan::Skip);
 
         let wiped = summary(0, 0, 2);
-        let Plan::Block(blocked) = ledger.plan(&wiped, limit, 3) else { panic!("a wipe passed") };
+        let Plan::Block(blocked) = ledger.plan(&wiped, limit, 3) else {
+            panic!("a wipe passed")
+        };
         ledger.block(blocked);
-        assert_eq!(ledger.plan(&wiped, limit, 4), Plan::Skip, "the same snapshot is not raised twice");
+        assert_eq!(
+            ledger.plan(&wiped, limit, 4),
+            Plan::Skip,
+            "the same snapshot is not raised twice"
+        );
         assert_eq!(
             ledger.resolve(&summary(0, 0, 9).id(), Resolution::Upload),
             Err(ResolveError::Superseded(summary(0, 0, 9).id()))
         );
         ledger.resolve(&wiped.id(), Resolution::Upload)?;
-        assert!(ledger.resolve(&wiped.id(), Resolution::Keep).is_err(), "a second decision landed");
+        assert!(
+            ledger.resolve(&wiped.id(), Resolution::Keep).is_err(),
+            "a second decision landed"
+        );
         assert_eq!(ledger.approved().map(BlockedSnapshot::id), Some(wiped.id()));
 
         // Nothing newer is planned before the approved snapshot is uploaded.
@@ -1059,13 +1116,21 @@ mod tests {
     #[test]
     fn a_kept_snapshot_is_not_raised_again_but_later_changes_are() -> Result<(), ResolveError> {
         let limit = limit(100);
-        let mut ledger = Ledger { baseline: Some(summary(10, 10, 1)), ..Ledger::default() };
+        let mut ledger = Ledger {
+            baseline: Some(summary(10, 10, 1)),
+            ..Ledger::default()
+        };
         let lost = summary(10, 9, 2);
-        let Plan::Block(blocked) = ledger.plan(&lost, limit, 0) else { panic!() };
+        let Plan::Block(blocked) = ledger.plan(&lost, limit, 0) else {
+            panic!()
+        };
         ledger.block(blocked);
         ledger.resolve(&lost.id(), Resolution::Keep)?;
         assert_eq!(ledger.plan(&lost, limit, 1), Plan::Skip);
-        assert!(matches!(ledger.plan(&summary(10, 8, 3), limit, 2), Plan::Block(_)));
+        assert!(matches!(
+            ledger.plan(&summary(10, 8, 3), limit, 2),
+            Plan::Block(_)
+        ));
         assert_eq!(ledger.plan(&summary(11, 11, 4), limit, 3), Plan::Upload);
         Ok(())
     }
@@ -1073,20 +1138,33 @@ mod tests {
     #[test]
     fn growing_past_a_blocked_snapshot_turns_its_approval_away() {
         let limit = limit(100);
-        let mut ledger = Ledger { baseline: Some(summary(10, 10, 1)), ..Ledger::default() };
+        let mut ledger = Ledger {
+            baseline: Some(summary(10, 10, 1)),
+            ..Ledger::default()
+        };
         let lost = summary(10, 9, 2);
-        let Plan::Block(blocked) = ledger.plan(&lost, limit, 0) else { panic!() };
+        let Plan::Block(blocked) = ledger.plan(&lost, limit, 0) else {
+            panic!()
+        };
         ledger.block(blocked);
         assert_eq!(ledger.plan(&summary(12, 12, 3), limit, 1), Plan::Upload);
         // Arrives while the newer upload runs: must not queue the older snapshot.
-        assert_eq!(ledger.resolve(&lost.id(), Resolution::Upload), Err(ResolveError::Superseded(lost.id())));
+        assert_eq!(
+            ledger.resolve(&lost.id(), Resolution::Upload),
+            Err(ResolveError::Superseded(lost.id()))
+        );
         assert_eq!(ledger.approved(), None);
     }
 
     #[test]
     fn ledger_and_status_round_trip_through_json() -> Result<(), serde_json::Error> {
-        let mut ledger = Ledger { baseline: Some(summary(5, 5, 1)), ..Ledger::default() };
-        let Plan::Block(blocked) = ledger.plan(&summary(0, 0, 2), limit(0), 7) else { panic!() };
+        let mut ledger = Ledger {
+            baseline: Some(summary(5, 5, 1)),
+            ..Ledger::default()
+        };
+        let Plan::Block(blocked) = ledger.plan(&summary(0, 0, 2), limit(0), 7) else {
+            panic!()
+        };
         ledger.block(blocked);
         ledger.failed("offline".into(), 8);
         let json = serde_json::to_string(&ledger)?;
@@ -1102,15 +1180,22 @@ mod tests {
         };
         let json = serde_json::to_value(&status)?;
         assert_eq!(json["phase"]["phase"], "blocked");
-        assert_eq!(json["phase"]["snapshot"]["findings"][0]["kind"], "empties_collection");
+        assert_eq!(
+            json["phase"]["snapshot"]["findings"][0]["kind"],
+            "empties_collection"
+        );
         assert_eq!(serde_json::from_value::<BackupStatus>(json)?, status);
         Ok(())
     }
 
     #[test]
-    fn backup_endpoints_are_unsupported_where_no_mata_server_runs_backups() -> Result<(), BackupError> {
+    fn backup_endpoints_are_unsupported_where_no_mata_server_runs_backups()
+    -> Result<(), BackupError> {
         let mut f = fixture()?;
-        assert_eq!(f.client.backup_status(&mut f.backup)?, BackupStatusOutcome::Unsupported);
+        assert_eq!(
+            f.client.backup_status(&mut f.backup)?,
+            BackupStatusOutcome::Unsupported
+        );
         Ok(())
     }
 }

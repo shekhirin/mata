@@ -151,7 +151,11 @@ impl SidecarStore {
         })
     }
 
-    pub fn get_rwkv_state(&self, scope_kind: i64, scope_id: i64) -> MataResult<Option<RwkvStateRecord>> {
+    pub fn get_rwkv_state(
+        &self,
+        scope_kind: i64,
+        scope_id: i64,
+    ) -> MataResult<Option<RwkvStateRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT scope_kind, scope_id, model_hash, last_revlog_id, state_blob
              FROM rwkv_states
@@ -251,8 +255,10 @@ impl SidecarStore {
                 [notetype_id],
             )?;
         } else {
-            self.conn
-                .execute("DELETE FROM html_notetypes WHERE notetype_id = ?1", [notetype_id])?;
+            self.conn.execute(
+                "DELETE FROM html_notetypes WHERE notetype_id = ?1",
+                [notetype_id],
+            )?;
         }
         Ok(())
     }
@@ -304,9 +310,11 @@ impl SidecarStore {
         update.validate()?;
         let tx = self.conn.unchecked_transaction()?;
         let since = tx
-            .query_row("SELECT val FROM mata_meta WHERE key = ?1", [STUDY_DAYS_SINCE_KEY], |row| {
-                row.get::<_, String>(0)
-            })
+            .query_row(
+                "SELECT val FROM mata_meta WHERE key = ?1",
+                [STUDY_DAYS_SINCE_KEY],
+                |row| row.get::<_, String>(0),
+            )
             .optional()?
             .map(|val| parse_study_day(&val))
             .transpose()?;
@@ -329,7 +337,8 @@ impl SidecarStore {
                      < (study_days.cards_left, study_days.observed_at_ms)",
             )?;
             for record in &update.records {
-                changed |= upsert.execute((record.day.0, record.cards_left, record.observed_at_ms))? > 0;
+                changed |=
+                    upsert.execute((record.day.0, record.cards_left, record.observed_at_ms))? > 0;
             }
         }
         tx.commit()?;
@@ -356,9 +365,9 @@ impl SidecarStore {
     /// shown, and later sent, as this account's.
     pub fn set_study_days_server(&self, server: &StudyDaysServer) -> MataResult<()> {
         let keeps_days = server.support == ServerSupport::Supported
-            && self
-                .study_days_server()?
-                .is_some_and(|held| held.endpoint == server.endpoint && held.support == ServerSupport::Supported);
+            && self.study_days_server()?.is_some_and(|held| {
+                held.endpoint == server.endpoint && held.support == ServerSupport::Supported
+            });
         let tx = self.conn.unchecked_transaction()?;
         if !keeps_days {
             clear_study_days_on(&tx)?;
@@ -377,7 +386,10 @@ impl SidecarStore {
     pub fn forget_study_days(&self) -> MataResult<()> {
         let tx = self.conn.unchecked_transaction()?;
         clear_study_days_on(&tx)?;
-        tx.execute("DELETE FROM mata_meta WHERE key = ?1", [STUDY_DAYS_SERVER_KEY])?;
+        tx.execute(
+            "DELETE FROM mata_meta WHERE key = ?1",
+            [STUDY_DAYS_SERVER_KEY],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -401,7 +413,10 @@ impl SidecarStore {
         for row in rows {
             records.push(row?);
         }
-        let days = StudyDays { since: parse_study_day(&since)?, records };
+        let days = StudyDays {
+            since: parse_study_day(&since)?,
+            records,
+        };
         days.validate()?;
         Ok(Some(days))
     }
@@ -437,14 +452,25 @@ impl SidecarStore {
             return Ok(None);
         };
         let fields_hash = <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| {
-            MataError::InvalidInput(format!("vocab model of note {note_id} has a {}-byte hash", hash.len()))
+            MataError::InvalidInput(format!(
+                "vocab model of note {note_id} has a {}-byte hash",
+                hash.len()
+            ))
         })?;
-        Ok(Some(VocabModelRecord { note_id, notetype_id, parser_version, fields_hash, model_json }))
+        Ok(Some(VocabModelRecord {
+            note_id,
+            notetype_id,
+            parser_version,
+            fields_hash,
+            model_json,
+        }))
     }
 
     /// Note ids with a stored model, ascending.
     pub fn vocab_model_note_ids(&self) -> MataResult<Vec<i64>> {
-        let mut stmt = self.conn.prepare("SELECT note_id FROM vocab_models ORDER BY note_id")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT note_id FROM vocab_models ORDER BY note_id")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -454,7 +480,10 @@ impl SidecarStore {
     }
 
     pub fn delete_vocab_model(&self, note_id: i64) -> MataResult<bool> {
-        Ok(self.conn.execute("DELETE FROM vocab_models WHERE note_id = ?1", [note_id])? > 0)
+        Ok(self
+            .conn
+            .execute("DELETE FROM vocab_models WHERE note_id = ?1", [note_id])?
+            > 0)
     }
 
     pub fn clear_undo_checkpoints(&self) -> MataResult<usize> {
@@ -469,10 +498,7 @@ impl SidecarStore {
         let tx = self.conn.unchecked_transaction()?;
         let mut deleted = 0usize;
         for &card_id in card_ids {
-            deleted += tx.execute(
-                "DELETE FROM undo_checkpoints WHERE card_id = ?1",
-                [card_id],
-            )?;
+            deleted += tx.execute("DELETE FROM undo_checkpoints WHERE card_id = ?1", [card_id])?;
         }
         tx.commit()?;
         Ok(deleted)
@@ -481,7 +507,9 @@ impl SidecarStore {
     pub fn undo_checkpoint_count(&self) -> MataResult<usize> {
         let count: i64 =
             self.conn
-                .query_row("SELECT COUNT(*) FROM undo_checkpoints", [], |row| row.get(0))?;
+                .query_row("SELECT COUNT(*) FROM undo_checkpoints", [], |row| {
+                    row.get(0)
+                })?;
         Ok(count.max(0) as usize)
     }
 
@@ -597,13 +625,18 @@ impl RwkvStateBatch<'_> {
 
 fn clear_study_days_on(conn: &Connection) -> MataResult<()> {
     conn.execute("DELETE FROM study_days", [])?;
-    conn.execute("DELETE FROM mata_meta WHERE key = ?1", [STUDY_DAYS_SINCE_KEY])?;
+    conn.execute(
+        "DELETE FROM mata_meta WHERE key = ?1",
+        [STUDY_DAYS_SINCE_KEY],
+    )?;
     Ok(())
 }
 
 fn parse_study_day(val: &str) -> MataResult<StudyDay> {
     val.parse().map(StudyDay).map_err(|_| {
-        MataError::InvalidInput(format!("{STUDY_DAYS_SINCE_KEY} is not a day number: {val:?}"))
+        MataError::InvalidInput(format!(
+            "{STUDY_DAYS_SINCE_KEY} is not a day number: {val:?}"
+        ))
     })
 }
 
@@ -614,7 +647,10 @@ fn put_rwkv_state_on(conn: &Connection, record: &RwkvStateRecord) -> MataResult<
             limit: RWKV_STATE_BYTES_MAX,
         });
     }
-    assert!(record.last_revlog_id >= 0, "last_revlog_id must be non-negative");
+    assert!(
+        record.last_revlog_id >= 0,
+        "last_revlog_id must be non-negative"
+    );
 
     conn.execute(
         "INSERT INTO rwkv_states (scope_kind, scope_id, model_hash, last_revlog_id, state_blob)
@@ -624,12 +660,13 @@ fn put_rwkv_state_on(conn: &Connection, record: &RwkvStateRecord) -> MataResult<
              last_revlog_id = excluded.last_revlog_id,
              state_blob = excluded.state_blob",
         (
-        record.scope_kind,
-        record.scope_id,
-        &record.model_hash,
-        record.last_revlog_id,
-        &record.state_blob,
-    ))?;
+            record.scope_kind,
+            record.scope_id,
+            &record.model_hash,
+            record.last_revlog_id,
+            &record.state_blob,
+        ),
+    )?;
     Ok(())
 }
 

@@ -7,21 +7,21 @@ use sha1::{Digest, Sha1};
 
 use crate::cardgen::{CardGenRequest, GeneratedCard, generate_cards};
 use crate::error::{MataError, MataResult};
-use crate::format::{self, MataDbLocation};
 use crate::format::history::{self, NoteRevision};
+use crate::format::{self, MataDbLocation};
 use crate::platform::{Clock, DeterministicClock, IdGenerator, MonotonicIdGenerator, Rng};
 use crate::revlog::{ReviewKind, RevlogInterval, current_step_delay_secs};
 use crate::schema::{init_schema_v18, open_anki_file, open_anki_in_memory, sanity_check_conn};
-use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 use crate::schema_proto::{
     CARD_REQUIREMENT_ALL, CARD_REQUIREMENT_ANY, CARD_REQUIREMENT_NONE, CardRequirement,
     DeckConfigProto, FieldConfig, NotetypeConfig, OriginalStockKind, TemplateConfig, deck_kind,
     decode_deck_config, decode_deck_kind, decode_field_config, decode_notetype_config,
-    decode_template_config,
-    encode_field_config, encode_notetype_config, encode_template_config, template_config_from_spec,
+    decode_template_config, encode_field_config, encode_notetype_config, encode_template_config,
+    template_config_from_spec,
 };
-use crate::template::renders_with_fields;
+use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
+use crate::template::renders_with_fields;
 
 mod card_states;
 mod conflict_resolution;
@@ -37,8 +37,8 @@ mod upstream;
 
 pub use card_states::CardFlag;
 pub use conflict_resolution::conflict_restorable;
-pub use history_retention::HistoryRetention;
 pub use decks::RemoveDecksReport;
+pub use history_retention::HistoryRetention;
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
 /// clients use to decide which cards a note generates: upstream's
@@ -594,8 +594,7 @@ impl Collection {
         let mut created = Vec::with_capacity(stock.len());
         for (name, fields, templates, kind) in &stock {
             // Upstream creates these with the collection, before its first sync: usn 0.
-            let record =
-                self.insert_notetype(name, fields, templates, *kind, 0, clock)?;
+            let record = self.insert_notetype(name, fields, templates, *kind, 0, clock)?;
             if *kind == OriginalStockKind::ImageOcclusion {
                 // Upstream `image_occlusion_notetype`: its own CSS replaces the cloze CSS,
                 // and every field but Comments is tagged and protected.
@@ -677,7 +676,13 @@ impl Collection {
         // Upstream builds new notetypes from stock Basic (pylib `models.new`, which
         // AnkiConnect's `createModel` and the desktop "Add note type" use), so that is
         // their recorded origin.
-        self.create_notetype_with_stock_kind(name, fields, templates, OriginalStockKind::Basic, clock)
+        self.create_notetype_with_stock_kind(
+            name,
+            fields,
+            templates,
+            OriginalStockKind::Basic,
+            clock,
+        )
     }
 
     /// `create_notetype` recording a specific stock origin (`original_stock_kind`).
@@ -977,10 +982,11 @@ impl Collection {
             } => {
                 let target_deck_name = native_deck_name(&match deck_name {
                     Some(name) => name.trim().to_string(),
-                    None => self
-                        .get_deck(input.deck_id)?
-                        .ok_or_else(|| MataError::NotFound(format!("deck {}", input.deck_id)))?
-                        .name,
+                    None => {
+                        self.get_deck(input.deck_id)?
+                            .ok_or_else(|| MataError::NotFound(format!("deck {}", input.deck_id)))?
+                            .name
+                    }
                 });
                 (*check_all_models, Some((target_deck_name, *check_children)))
             }
@@ -1132,7 +1138,10 @@ impl Collection {
         )?;
         set_config_json(&tx, "curModel", &input.notetype_id.to_string(), clock)?;
         tx.commit()?;
-        assert!(!generated.is_empty(), "a new note always gets at least one card");
+        assert!(
+            !generated.is_empty(),
+            "a new note always gets at least one card"
+        );
         let cards = generated
             .into_iter()
             .map(|card| new_card_record(note_id, mod_secs, card))
@@ -1222,7 +1231,13 @@ impl Collection {
         let tx = self.anki_conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE notes SET flds = ?1, sfld = ?2, csum = ?3, mod = ?4, usn = -1 WHERE id = ?5",
-            (&joined_fields, &keys.sort_field, keys.checksum, mod_secs, note_id),
+            (
+                &joined_fields,
+                &keys.sort_field,
+                keys.checksum,
+                mod_secs,
+                note_id,
+            ),
         )?;
         // Upstream regenerates cards on every edit: newly non-empty templates or new
         // cloze numbers get cards; existing cards are never removed.
@@ -1275,8 +1290,7 @@ impl Collection {
             }
 
             let card_ids: Vec<i64> = {
-                let mut stmt =
-                    tx.prepare("SELECT id FROM cards WHERE nid = ?1 ORDER BY id ASC")?;
+                let mut stmt = tx.prepare("SELECT id FROM cards WHERE nid = ?1 ORDER BY id ASC")?;
                 let rows = stmt.query_map([note_id], |r| r.get::<_, i64>(0))?;
                 let mut ids = Vec::new();
                 for r in rows {
@@ -1564,11 +1578,9 @@ impl Collection {
             None => (None, None),
         };
 
-        let max_revlog_id: i64 = self.anki_conn.query_row(
-            "SELECT COALESCE(MAX(id), 0) FROM revlog",
-            [],
-            |r| r.get(0),
-        )?;
+        let max_revlog_id: i64 =
+            self.anki_conn
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM revlog", [], |r| r.get(0))?;
         self.id_gen.ensure_floor(max_revlog_id);
         let revlog_clock = DeterministicClock::new(review.now_epoch_ms);
         let revlog_id = self.id_gen.next_id(&revlog_clock);
@@ -1627,7 +1639,10 @@ impl Collection {
                 revlog.rev_type,
             ),
         )?;
-        tx.execute("UPDATE col SET mod = ?1 WHERE id = 1", [review.now_epoch_ms])?;
+        tx.execute(
+            "UPDATE col SET mod = ?1 WHERE id = 1",
+            [review.now_epoch_ms],
+        )?;
 
         let checkpoint_id = self.sidecar.apply_review_checkpoint(
             revlog_id,
@@ -1719,7 +1734,10 @@ impl Collection {
             ],
         )?;
         let removed = tx.execute("DELETE FROM revlog WHERE id = ?1", [checkpoint.revlog_id])?;
-        assert_eq!(removed, 1, "expected exactly one revlog row deleted on undo");
+        assert_eq!(
+            removed, 1,
+            "expected exactly one revlog row deleted on undo"
+        );
         tx.commit()?;
 
         self.sidecar.restore_rwkv_checkpoint(
@@ -1767,7 +1785,9 @@ impl Collection {
                 revision.notetype_id, current.notetype_id
             )));
         }
-        let expected_fields = self.get_notetype(current.notetype_id)?.map_or(0, |nt| nt.fields.len());
+        let expected_fields = self
+            .get_notetype(current.notetype_id)?
+            .map_or(0, |nt| nt.fields.len());
         if revision.fields.len() != expected_fields {
             return Err(MataError::InvalidInput(format!(
                 "revision {revision_id} has {} fields, notetype {} now has {expected_fields}",
@@ -1820,7 +1840,10 @@ impl Collection {
                 mod_secs,
             },
         )?;
-        tx.execute("UPDATE col SET mod = ?1 WHERE id = 1", [clock.now_epoch_ms()])?;
+        tx.execute(
+            "UPDATE col SET mod = ?1 WHERE id = 1",
+            [clock.now_epoch_ms()],
+        )?;
         tx.commit()?;
         self.get_note(current.id)?
             .ok_or_else(|| MataError::NotFound(format!("note {}", current.id)))
@@ -1856,7 +1879,9 @@ impl Collection {
                 tags: &revision.tags,
                 allow_duplicate: true,
             },
-            DuplicateScope::Collection { check_all_models: false },
+            DuplicateScope::Collection {
+                check_all_models: false,
+            },
             clock,
             rng,
         )
@@ -1933,7 +1958,11 @@ pub fn derive_note_keys<S: AsRef<str>>(
     fields: &[S],
 ) -> MataResult<NoteKeys> {
     let config: Vec<u8> = conn
-        .query_row("SELECT config FROM notetypes WHERE id = ?1", [notetype_id], |r| r.get(0))
+        .query_row(
+            "SELECT config FROM notetypes WHERE id = ?1",
+            [notetype_id],
+            |r| r.get(0),
+        )
         .optional()?
         .ok_or_else(|| MataError::NotFound(format!("notetype {notetype_id}")))?;
     let sort_idx = decode_notetype_config(&config)?.sort_field_idx as usize;
@@ -2129,11 +2158,16 @@ mod tests {
         let (col, _, _, nt) = setup_basic_collection()?;
         assert_eq!(nt.field_ids.len(), nt.fields.len());
         assert!(nt.field_ids.iter().all(Option::is_some));
-        let loaded = col.get_notetype(nt.id)?.ok_or_else(|| MataError::NotFound("nt".into()))?;
+        let loaded = col
+            .get_notetype(nt.id)?
+            .ok_or_else(|| MataError::NotFound("nt".into()))?;
         assert_eq!(loaded.field_ids, nt.field_ids);
 
         col.set_notetype_html(nt.id, true)?;
-        assert!(matches!(col.set_notetype_html(-nt.id, true), Err(MataError::NotFound(_))));
+        assert!(matches!(
+            col.set_notetype_html(-nt.id, true),
+            Err(MataError::NotFound(_))
+        ));
         assert_eq!(col.sidecar().html_notetypes()?, vec![nt.id]);
         col.set_notetype_html(nt.id, false)?;
         assert!(col.sidecar().html_notetypes()?.is_empty());
@@ -2222,21 +2256,25 @@ mod tests {
         Ok(())
     }
 
-    fn setup_basic_collection() -> MataResult<(Collection, DeterministicClock, DeterministicRng, NotetypeRecord)> {
+    fn setup_basic_collection() -> MataResult<(
+        Collection,
+        DeterministicClock,
+        DeterministicRng,
+        NotetypeRecord,
+    )> {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let rng = DeterministicRng::from_seed(42);
         let mut col = Collection::open_in_memory(&clock)?;
-        let nt = col
-            .create_notetype(
-                "Basic",
-                &["Front".to_string(), "Back".to_string()],
-                &[TemplateSpec {
-                    name: "Card 1".to_string(),
-                    qfmt: "{{Front}}".to_string(),
-                    afmt: "{{FrontSide}}<hr>{{Back}}".to_string(),
-                }],
-                &clock,
-            )?;
+        let nt = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{FrontSide}}<hr>{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
         Ok((col, clock, rng, nt))
     }
 
@@ -2305,15 +2343,24 @@ mod tests {
 
         let mut bad_type = valid.clone();
         bad_type.card_type = 4;
-        assert!(matches!(validate_card_state(&bad_type), Err(MataError::InvalidInput(_))));
+        assert!(matches!(
+            validate_card_state(&bad_type),
+            Err(MataError::InvalidInput(_))
+        ));
 
         let mut bad_queue = valid.clone();
         bad_queue.queue = -4;
-        assert!(matches!(validate_card_state(&bad_queue), Err(MataError::InvalidInput(_))));
+        assert!(matches!(
+            validate_card_state(&bad_queue),
+            Err(MataError::InvalidInput(_))
+        ));
 
         let mut bad_factor = valid.clone();
         bad_factor.factor = 1299;
-        assert!(matches!(validate_card_state(&bad_factor), Err(MataError::InvalidInput(_))));
+        assert!(matches!(
+            validate_card_state(&bad_factor),
+            Err(MataError::InvalidInput(_))
+        ));
     }
 
     #[test]
@@ -2362,7 +2409,10 @@ mod tests {
                 check_all_models: false,
             },
         )?;
-        assert_eq!(empty_res, Err("cannot create note because it is empty".to_string()));
+        assert_eq!(
+            empty_res,
+            Err("cannot create note because it is empty".to_string())
+        );
 
         // Same deck (Parent, check_children=false) allows duplicate; check_children=true rejects
         assert_eq!(
@@ -2404,13 +2454,14 @@ mod tests {
 
         // Update fields & tags
         clock.advance_ms(1000);
-        let updated = col.update_note_fields(
-            note1.id,
-            &["飲む".to_string(), "drink".to_string()],
+        let updated =
+            col.update_note_fields(note1.id, &["飲む".to_string(), "drink".to_string()], &clock)?;
+        assert_eq!(updated.sort_field, "飲む");
+        col.add_tags(
+            &[note1.id],
+            &["verb".to_string(), "JLPT".to_string()],
             &clock,
         )?;
-        assert_eq!(updated.sort_field, "飲む");
-        col.add_tags(&[note1.id], &["verb".to_string(), "JLPT".to_string()], &clock)?;
         assert_eq!(col.list_tags()?, vec!["jlpt", "verb"]);
         col.remove_tags(&[note1.id], &["jlpt".to_string()], &clock)?;
         let reloaded = col
@@ -2682,7 +2733,10 @@ mod tests {
         assert_eq!(undo1.restored_card, card0);
         assert_eq!(undo1.restored_rwkv_state, None);
         assert_eq!(col.sidecar().get_rwkv_state(1, card0.id)?, None);
-        assert!(matches!(col.undo_last_review(), Err(MataError::NotFound(_))));
+        assert!(matches!(
+            col.undo_last_review(),
+            Err(MataError::NotFound(_))
+        ));
         verify_schema_v18(col.anki_connection())?;
         Ok(())
     }
@@ -2947,7 +3001,10 @@ mod tests {
             compute_field_checksum("食べる")
         );
         // Media filenames survive (padded), so image-only fields are not empty.
-        assert_eq!(strip_html_for_checksum("<img src=\"cat.jpg\">"), " cat.jpg ");
+        assert_eq!(
+            strip_html_for_checksum("<img src=\"cat.jpg\">"),
+            " cat.jpg "
+        );
 
         let (mut col, clock, mut rng, nt) = setup_basic_collection()?;
         col.add_note(
@@ -2989,7 +3046,11 @@ mod tests {
                 check_all_models: false,
             },
         )?;
-        assert_eq!(with_sound, Ok(()), "a sound tag makes the first field differ");
+        assert_eq!(
+            with_sound,
+            Ok(()),
+            "a sound tag makes the first field differ"
+        );
 
         let sound_only = col.can_add_note(
             &NewNote {
@@ -3004,7 +3065,11 @@ mod tests {
                 check_all_models: false,
             },
         )?;
-        assert_eq!(sound_only, Ok(()), "a sound-only first field is not empty upstream");
+        assert_eq!(
+            sound_only,
+            Ok(()),
+            "a sound-only first field is not empty upstream"
+        );
         Ok(())
     }
 
@@ -3056,7 +3121,11 @@ mod tests {
         Ok(())
     }
 
-    fn stock(col: &mut Collection, clock: &DeterministicClock, name: &str) -> MataResult<NotetypeRecord> {
+    fn stock(
+        col: &mut Collection,
+        clock: &DeterministicClock,
+        name: &str,
+    ) -> MataResult<NotetypeRecord> {
         col.add_stock_notetypes(clock)?
             .into_iter()
             .find(|nt| nt.name == name)
@@ -3068,8 +3137,9 @@ mod tests {
     }
 
     fn card_ords(col: &Collection, note_id: i64) -> MataResult<Vec<(i64, i64, i64)>> {
-        let mut stmt =
-            col.anki_conn.prepare("SELECT ord, did, due FROM cards WHERE nid = ?1 ORDER BY ord")?;
+        let mut stmt = col
+            .anki_conn
+            .prepare("SELECT ord, did, due FROM cards WHERE nid = ?1 ORDER BY ord")?;
         let rows = stmt
             .query_map([note_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3106,18 +3176,34 @@ mod tests {
 
         let fields = strings(&["{{c1::犬}} and {{c2,3::猫}}", "{{c1::dup}}"]);
         let (note, cards) = add(&mut col, &clock, &mut rng, 1, cloze.id, &fields)?;
-        assert_eq!(cards.iter().map(|c| c.ord).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            cards.iter().map(|c| c.ord).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
         // Siblings added together share one new-queue position.
         assert!(cards.iter().all(|c| c.due == cards[0].due));
 
         // Adding c5 creates its card; dropping c2/c3 never deletes cards.
         col.update_note_fields(note.id, &strings(&["{{c1::犬}} {{c5::鳥}}", ""]), &clock)?;
         let after = card_ords(&col, note.id)?;
-        assert_eq!(after.iter().map(|c| c.0).collect::<Vec<_>>(), vec![0, 1, 2, 4]);
-        assert!(after.iter().all(|c| c.2 == cards[0].due), "new sibling reuses position");
+        assert_eq!(
+            after.iter().map(|c| c.0).collect::<Vec<_>>(),
+            vec![0, 1, 2, 4]
+        );
+        assert!(
+            after.iter().all(|c| c.2 == cards[0].due),
+            "new sibling reuses position"
+        );
 
         // A cloze note without any cloze still gets card 0, as upstream does.
-        let (_, lone) = add(&mut col, &clock, &mut rng, 1, cloze.id, &strings(&["plain", ""]))?;
+        let (_, lone) = add(
+            &mut col,
+            &clock,
+            &mut rng,
+            1,
+            cloze.id,
+            &strings(&["plain", ""]),
+        )?;
         assert_eq!(lone.iter().map(|c| c.ord).collect::<Vec<_>>(), vec![0]);
         Ok(())
     }
@@ -3128,25 +3214,50 @@ mod tests {
         let mut rng = DeterministicRng::from_seed(7);
         let mut col = Collection::open_in_memory(&clock)?;
         let stock_types = col.add_stock_notetypes(&clock)?;
-        let by_name = |name: &str| stock_types.iter().find(|nt| nt.name == name).map(|nt| nt.id);
-        let optional_id = by_name("Basic (optional reversed card)").ok_or_else(|| MataError::NotFound("optional".into()))?;
+        let by_name = |name: &str| {
+            stock_types
+                .iter()
+                .find(|nt| nt.name == name)
+                .map(|nt| nt.id)
+        };
+        let optional_id = by_name("Basic (optional reversed card)")
+            .ok_or_else(|| MataError::NotFound("optional".into()))?;
         let basic_id = by_name("Basic").ok_or_else(|| MataError::NotFound("basic".into()))?;
         let deck = col.create_deck("Mining", &clock)?;
 
-        let (note, cards) =
-            add(&mut col, &clock, &mut rng, deck.id, optional_id, &strings(&["食べる", "eat", "<br>"]))?;
-        assert_eq!(cards.iter().map(|c| (c.ord, c.deck_id)).collect::<Vec<_>>(), vec![(0, deck.id)]);
+        let (note, cards) = add(
+            &mut col,
+            &clock,
+            &mut rng,
+            deck.id,
+            optional_id,
+            &strings(&["食べる", "eat", "<br>"]),
+        )?;
+        assert_eq!(
+            cards.iter().map(|c| (c.ord, c.deck_id)).collect::<Vec<_>>(),
+            vec![(0, deck.id)]
+        );
 
         col.update_note_fields(note.id, &strings(&["食べる", "eat", "y"]), &clock)?;
         let after = card_ords(&col, note.id)?;
-        assert_eq!(after, vec![(0, deck.id, cards[0].due), (1, deck.id, cards[0].due)]);
+        assert_eq!(
+            after,
+            vec![(0, deck.id, cards[0].due), (1, deck.id, cards[0].due)]
+        );
 
         // Clearing the field again keeps the generated card.
         col.update_note_fields(note.id, &strings(&["食べる", "eat", ""]), &clock)?;
         assert_eq!(card_ords(&col, note.id)?.len(), 2);
 
         // A note whose every front is empty still gets card 0.
-        let (_, empty) = add(&mut col, &clock, &mut rng, 1, basic_id, &strings(&["", "back"]))?;
+        let (_, empty) = add(
+            &mut col,
+            &clock,
+            &mut rng,
+            1,
+            basic_id,
+            &strings(&["", "back"]),
+        )?;
         assert_eq!(empty.iter().map(|c| c.ord).collect::<Vec<_>>(), vec![0]);
         Ok(())
     }
@@ -3157,11 +3268,11 @@ mod tests {
         let (_, first) = add(&mut col, &clock, &mut rng, 1, nt.id, &strings(&["a", "b"]))?;
         let (_, second) = add(&mut col, &clock, &mut rng, 1, nt.id, &strings(&["c", "d"]))?;
         assert_eq!((first[0].due, second[0].due), (1, 2));
-        let next: Vec<u8> = col.anki_conn.query_row(
-            "SELECT val FROM config WHERE KEY = 'nextPos'",
-            [],
-            |r| r.get(0),
-        )?;
+        let next: Vec<u8> =
+            col.anki_conn
+                .query_row("SELECT val FROM config WHERE KEY = 'nextPos'", [], |r| {
+                    r.get(0)
+                })?;
         assert_eq!(next, b"3");
 
         let target = col.create_deck("Override", &clock)?;
@@ -3184,8 +3295,11 @@ mod tests {
     #[test]
     fn sort_field_follows_notetype_index_while_csum_and_dupes_use_first_field() -> MataResult<()> {
         let (mut col, clock, mut rng, nt) = setup_basic_collection()?;
-        let blob: Vec<u8> =
-            col.anki_conn.query_row("SELECT config FROM notetypes WHERE id = ?1", [nt.id], |r| r.get(0))?;
+        let blob: Vec<u8> = col.anki_conn.query_row(
+            "SELECT config FROM notetypes WHERE id = ?1",
+            [nt.id],
+            |r| r.get(0),
+        )?;
         let mut cfg = decode_notetype_config(&blob)?;
         cfg.sort_field_idx = 1;
         col.anki_conn.execute(
@@ -3193,14 +3307,21 @@ mod tests {
             (encode_notetype_config(&cfg), nt.id),
         )?;
 
-        let (note, _) = add(&mut col, &clock, &mut rng, 1, nt.id, &strings(&["<b>犬</b>", "Zed"]))?;
+        let (note, _) = add(
+            &mut col,
+            &clock,
+            &mut rng,
+            1,
+            nt.id,
+            &strings(&["<b>犬</b>", "Zed"]),
+        )?;
         assert_eq!(note.sort_field, "Zed");
         assert_eq!(note.checksum, compute_field_checksum("犬"));
-        let stored: String = col.anki_conn.query_row(
-            "SELECT sfld FROM notes WHERE id = ?1",
-            [note.id],
-            |r| read_sort_field(r, 0),
-        )?;
+        let stored: String =
+            col.anki_conn
+                .query_row("SELECT sfld FROM notes WHERE id = ?1", [note.id], |r| {
+                    read_sort_field(r, 0)
+                })?;
         assert_eq!(stored, "Zed");
 
         let dup_fields = strings(&["犬", "other"]);
@@ -3211,7 +3332,9 @@ mod tests {
             tags: &[],
             allow_duplicate: false,
         };
-        let scope = DuplicateScope::Collection { check_all_models: false };
+        let scope = DuplicateScope::Collection {
+            check_all_models: false,
+        };
         assert!(col.can_add_note(&candidate, false, scope)?.is_err());
 
         let updated = col.update_note_fields(note.id, &strings(&["猫", "<i>Ant</i>"]), &clock)?;
@@ -3220,5 +3343,3 @@ mod tests {
         Ok(())
     }
 }
-
-

@@ -287,7 +287,10 @@ fn require_distinct_name(
         && existing != name
     {
         return Err(AnkiConnectError::from(MediaIndexError::NameCollision(
-            mata_core::MediaNameCollision { name: name.to_string(), existing: existing.clone() },
+            mata_core::MediaNameCollision {
+                name: name.to_string(),
+                existing: existing.clone(),
+            },
         )));
     }
     col.check_media_name(name)?;

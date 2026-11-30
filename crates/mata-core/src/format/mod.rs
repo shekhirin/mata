@@ -144,7 +144,9 @@ pub fn pin_rollback_journal(conn: &Connection) -> MataResult<()> {
     for schema in ["main", "mata"] {
         // Returns the resulting mode; in-memory databases report "memory".
         let mode: String =
-            conn.query_row(&format!("PRAGMA {schema}.journal_mode = DELETE"), [], |r| r.get(0))?;
+            conn.query_row(&format!("PRAGMA {schema}.journal_mode = DELETE"), [], |r| {
+                r.get(0)
+            })?;
         if mode != "delete" && mode != "memory" {
             return Err(MataError::SchemaViolation(format!(
                 "{schema} database refused journal_mode = DELETE (is {mode})"
@@ -171,7 +173,10 @@ fn migrate(conn: &Connection, component: &Component) -> MataResult<()> {
         )));
     }
     let start = usize::try_from(version).map_err(|_| {
-        MataError::InvalidInput(format!("component {} has version {version}", component.name))
+        MataError::InvalidInput(format!(
+            "component {} has version {version}",
+            component.name
+        ))
     })?;
     for (index, step) in component.migrations.iter().enumerate().skip(start) {
         let tx = conn.unchecked_transaction()?;
@@ -194,7 +199,12 @@ pub fn export_layer_bytes(conn: &Connection) -> MataResult<Vec<u8>> {
 /// Puts back a layer snapshot taken by [`export_layer_bytes`].
 pub fn restore_layer_bytes(conn: &mut Connection, bytes: &[u8]) -> MataResult<()> {
     let mut src = Connection::open_in_memory()?;
-    src.deserialize_read_exact(rusqlite::MAIN_DB, std::io::Cursor::new(bytes), bytes.len(), true)?;
+    src.deserialize_read_exact(
+        rusqlite::MAIN_DB,
+        std::io::Cursor::new(bytes),
+        bytes.len(),
+        true,
+    )?;
     let backup = rusqlite::backup::Backup::new_with_names(&src, rusqlite::MAIN_DB, conn, c"mata")?;
     backup.run_to_completion(1024, std::time::Duration::ZERO, None)?;
     Ok(())

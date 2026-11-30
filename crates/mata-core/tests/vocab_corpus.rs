@@ -26,14 +26,23 @@ fn every_vocab_note_parses_fully() -> MataResult<()> {
     let mut parsed = 0usize;
     let mut unparsed: BTreeMap<String, usize> = BTreeMap::new();
     for notetype in col.list_notetypes()? {
-        let Some(kind) = VocabNotetype::recognise(&notetype.name, &notetype.fields) else { continue };
+        let Some(kind) = VocabNotetype::recognise(&notetype.name, &notetype.fields) else {
+            continue;
+        };
         for id in col.find_notes(&format!("mid:{}", notetype.id), &clock)? {
-            let Some(note) = col.get_note(id)? else { continue };
+            let Some(note) = col.get_note(id)? else {
+                continue;
+            };
             let model = parse_note(kind, &notetype.fields, &note.fields);
             // Parsing is pure: the same fields always give the same model.
             assert_eq!(model, parse_note(kind, &notetype.fields, &note.fields));
             for item in model.unparsed {
-                *unparsed.entry(format!("{} / {} / {}", notetype.name, item.field, item.what)).or_default() += 1;
+                *unparsed
+                    .entry(format!(
+                        "{} / {} / {}",
+                        notetype.name, item.field, item.what
+                    ))
+                    .or_default() += 1;
             }
             parsed += 1;
         }

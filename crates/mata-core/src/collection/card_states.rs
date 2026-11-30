@@ -92,7 +92,10 @@ fn queue_from_type(card: &CardState) -> MataResult<i64> {
 }
 
 fn is_hidden(queue: i64) -> bool {
-    matches!(queue, QUEUE_USER_BURIED | QUEUE_SCHED_BURIED | QUEUE_SUSPENDED)
+    matches!(
+        queue,
+        QUEUE_USER_BURIED | QUEUE_SCHED_BURIED | QUEUE_SUSPENDED
+    )
 }
 
 struct CardState {
@@ -122,7 +125,9 @@ fn card_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<CardState> {
 /// The existing cards among `ids`, by id. Upstream looks cards up by search, so ids of
 /// cards that no longer exist (deleted since the caller listed them) match nothing.
 fn card_states(conn: &Connection, ids: &[i64]) -> MataResult<Vec<CardState>> {
-    let mut stmt = conn.prepare(&format!("SELECT {CARD_STATE_COLUMNS} FROM cards WHERE id = ?1"))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CARD_STATE_COLUMNS} FROM cards WHERE id = ?1"
+    ))?;
     let mut out = Vec::new();
     for id in ids.iter().copied().collect::<BTreeSet<i64>>() {
         out.extend(stmt.query_row([id], card_state).optional()?);
@@ -131,7 +136,10 @@ fn card_states(conn: &Connection, ids: &[i64]) -> MataResult<Vec<CardState>> {
 }
 
 fn touch_collection(conn: &Connection, clock: &dyn Clock) -> MataResult<()> {
-    conn.execute("UPDATE col SET mod = ?1 WHERE id = 1", [clock.now_epoch_ms()])?;
+    conn.execute(
+        "UPDATE col SET mod = ?1 WHERE id = 1",
+        [clock.now_epoch_ms()],
+    )?;
     Ok(())
 }
 
@@ -192,7 +200,12 @@ impl Collection {
 
     /// Upstream `set_flag`: replaces the flag bits, keeping the others. Like upstream the
     /// card is marked for sync but its `mod` is kept, since a flag is not a study change.
-    pub fn set_card_flag(&mut self, card_ids: &[i64], flag: CardFlag, clock: &dyn Clock) -> MataResult<usize> {
+    pub fn set_card_flag(
+        &mut self,
+        card_ids: &[i64],
+        flag: CardFlag,
+        clock: &dyn Clock,
+    ) -> MataResult<usize> {
         let tx = self.anki_conn.unchecked_transaction()?;
         let mut changed = 0;
         for card in card_states(&tx, card_ids)? {
@@ -219,7 +232,11 @@ impl Collection {
     /// `today` is the collection's day number (`days_elapsed`). Like upstream the cards
     /// are not marked modified — every device unburies on its own day boundary — and only
     /// the day it happened is recorded (and synced). Returns how many cards came back.
-    pub fn unbury_if_day_rolled_over(&mut self, today: u32, clock: &dyn Clock) -> MataResult<usize> {
+    pub fn unbury_if_day_rolled_over(
+        &mut self,
+        today: u32,
+        clock: &dyn Clock,
+    ) -> MataResult<usize> {
         let last = self.last_unburied_day()?;
         if !(last < today || today.saturating_add(LAST_UNBURIED_AHEAD_DAYS_MAX) < last) {
             return Ok(0);
@@ -246,7 +263,11 @@ impl Collection {
     fn last_unburied_day(&self) -> MataResult<u32> {
         let raw: Option<Vec<u8>> = self
             .anki_conn
-            .query_row("SELECT val FROM config WHERE KEY = ?1", [LAST_UNBURIED_KEY], |r| r.get(0))
+            .query_row(
+                "SELECT val FROM config WHERE KEY = ?1",
+                [LAST_UNBURIED_KEY],
+                |r| r.get(0),
+            )
             .optional()?;
         let Some(raw) = raw else {
             return Ok(0);
@@ -303,8 +324,12 @@ mod tests {
     #[test]
     fn flag_keeps_the_bits_above_it() -> MataResult<()> {
         let (mut col, clock, id) = one_card()?;
-        col.anki_conn.execute("UPDATE cards SET flags = ?2, usn = 0 WHERE id = ?1", (id, 0b100_0101))?;
-        col.anki_conn.execute("UPDATE cards SET mod = 0 WHERE id = ?1", [id])?;
+        col.anki_conn.execute(
+            "UPDATE cards SET flags = ?2, usn = 0 WHERE id = ?1",
+            (id, 0b100_0101),
+        )?;
+        col.anki_conn
+            .execute("UPDATE cards SET mod = 0 WHERE id = ?1", [id])?;
         assert_eq!(col.set_card_flag(&[id], CardFlag::Green, &clock)?, 1);
         assert_eq!(row(&col, id)?, (QUEUE_NEW, 0b100_0011, -1));
         let mod_secs: i64 =
@@ -341,7 +366,10 @@ mod tests {
         assert_eq!(col.bury_cards(&[id], &clock)?, 1);
         assert_eq!(col.unbury_if_day_rolled_over(1, &clock)?, 0);
         // A day count that went backwards past the bound unburies, as upstream does.
-        col.anki_conn.execute("UPDATE config SET val = CAST('20' AS BLOB) WHERE KEY = 'lastUnburied'", [])?;
+        col.anki_conn.execute(
+            "UPDATE config SET val = CAST('20' AS BLOB) WHERE KEY = 'lastUnburied'",
+            [],
+        )?;
         assert_eq!(col.unbury_if_day_rolled_over(12, &clock)?, 1);
         Ok(())
     }

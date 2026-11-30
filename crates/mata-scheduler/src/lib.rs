@@ -29,8 +29,9 @@ pub use bundle::{
     BundleSummary, MODULE_LAYERS, ModelBundle, StreamSpec,
 };
 pub use engine::{
-    CardMemory, CommittedReview, HistoryCursor, QueryCard, QueryRow, RWKV_SCOPE_CARD, RWKV_SCOPE_DECK,
-    RWKV_SCOPE_GLOBAL, RWKV_SCOPE_NOTE, RWKV_SCOPE_PRESET, Rebuild, RwkvEngine, SyncOutcome, SyncStart,
+    CardMemory, CommittedReview, HistoryCursor, QueryCard, QueryRow, RWKV_SCOPE_CARD,
+    RWKV_SCOPE_DECK, RWKV_SCOPE_GLOBAL, RWKV_SCOPE_NOTE, RWKV_SCOPE_PRESET, Rebuild, RwkvEngine,
+    SyncOutcome, SyncStart,
 };
 pub use features::{CARD_TYPE_LEARNING_START, FeatureState, ReviewInput};
 pub use fsrs::{
@@ -40,12 +41,10 @@ pub use fsrs::{
 pub use history::{HistoryRow, SchedTiming, canonical_history, card_history, review_inputs};
 pub use mata_core::{MataError, MataResult};
 pub use model::{
-    FlatModel, LayerState, ModuleState, ReviewHeads, STREAM_CARD, STREAM_DECK,
-    STREAM_NOTE, STREAM_PRESET, STREAM_USER, SrsModel, StreamStates, TimeState,
+    FlatModel, LayerState, ModuleState, ReviewHeads, STREAM_CARD, STREAM_DECK, STREAM_NOTE,
+    STREAM_PRESET, STREAM_USER, SrsModel, StreamStates, TimeState,
 };
-pub use schedule::{
-    ReviewOutcome, SchedulerConfig, query_card, rank_instant, review_card,
-};
+pub use schedule::{ReviewOutcome, SchedulerConfig, query_card, rank_instant, review_card};
 pub use spacing::{RepeatSpacing, intervening_reviews};
 pub use weights::{WEIGHT_FILE_BYTES_MAX, WEIGHT_FILE_NAME};
 
@@ -143,7 +142,9 @@ pub fn validate_rows(model: &SrsModel, rows: &[QueryRow]) -> MataResult<()> {
                         l.time.x_shift.len() == bundle::D_MODEL
                             && l.time.matrix.len()
                                 == bundle::HEADS * bundle::HEAD_SIZE * bundle::HEAD_SIZE
-                            && l.channel_shift.as_ref().is_none_or(|c| c.len() == bundle::D_MODEL)
+                            && l.channel_shift
+                                .as_ref()
+                                .is_none_or(|c| c.len() == bundle::D_MODEL)
                     });
                 if !valid_shape {
                     return Err(MataError::InvalidInput(format!(

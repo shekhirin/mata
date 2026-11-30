@@ -21,7 +21,16 @@ pub const COMPONENT: Component = Component {
     synced: &[SyncedTable {
         table: "note_links",
         key: &["id"],
-        columns: &["id", "src_guid", "dst_guid", "src_note_id", "dst_note_id", "kind", "mod", "deleted"],
+        columns: &[
+            "id",
+            "src_guid",
+            "dst_guid",
+            "src_note_id",
+            "dst_note_id",
+            "kind",
+            "mod",
+            "deleted",
+        ],
         policy: MergePolicy::LastWriterWins,
     }],
     adopt,

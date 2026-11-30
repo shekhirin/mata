@@ -652,7 +652,13 @@ mod tests {
 
         col.set_current_deck(child.id)?;
         let report = col.remove_decks(&[parent], &clock)?;
-        assert_eq!(report, RemoveDecksReport { removed_decks: 2, removed_cards: 1 });
+        assert_eq!(
+            report,
+            RemoveDecksReport {
+                removed_decks: 2,
+                removed_cards: 1
+            }
+        );
         assert!(col.get_deck(child.id)?.is_none());
         assert_eq!(col.current_deck_id(), DEFAULT_DECK_ID);
         assert_eq!(count(&col, "SELECT COUNT(*) FROM notes")?, 0);
@@ -681,7 +687,11 @@ mod tests {
         col.anki_connection().execute(
             "INSERT INTO decks (id, name, mtime_secs, usn, common, kind)
              VALUES (?1, 'Filtered', 0, 0, ?2, ?3)",
-            (filtered_id, default_deck_common_bytes(), encode_deck_kind(&kind)),
+            (
+                filtered_id,
+                default_deck_common_bytes(),
+                encode_deck_kind(&kind),
+            ),
         )?;
         // Lent out as a learning card due by timestamp, as rescheduling in it would.
         col.anki_connection().execute(
@@ -691,17 +701,29 @@ mod tests {
         )?;
 
         assert!(col.rename_deck(home.id, "Filtered::Sub", &clock).is_err());
-        assert!(col.reparent_decks(&[home.id], Some(filtered_id), &clock).is_err());
+        assert!(
+            col.reparent_decks(&[home.id], Some(filtered_id), &clock)
+                .is_err()
+        );
 
         let report = col.remove_decks(&[filtered_id], &clock)?;
-        assert_eq!(report, RemoveDecksReport { removed_decks: 1, removed_cards: 0 });
+        assert_eq!(
+            report,
+            RemoveDecksReport {
+                removed_decks: 1,
+                removed_cards: 0
+            }
+        );
         let (did, odid, due, odue, queue): (i64, i64, i64, i64, i64) =
             col.anki_connection().query_row(
                 "SELECT did, odid, due, odue, queue FROM cards WHERE id = ?1",
                 [card],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?;
-        assert_eq!((did, odid, due, odue, queue), (home.id, 0, 1_700_001_000, 0, 1));
+        assert_eq!(
+            (did, odid, due, odue, queue),
+            (home.id, 0, 1_700_001_000, 0, 1)
+        );
         assert!(col.get_note(note)?.is_some());
         Ok(())
     }
@@ -724,7 +746,10 @@ mod tests {
         assert!(col.default_deck_hidden()?, "deleting Default hides it");
 
         col.reparent_decks(&[DEFAULT_DECK_ID], Some(other.id), &clock)?;
-        assert!(!col.default_deck_hidden()?, "only a top-level Default hides");
+        assert!(
+            !col.default_deck_hidden()?,
+            "only a top-level Default hides"
+        );
         Ok(())
     }
 
@@ -734,7 +759,13 @@ mod tests {
         add_note(&mut col, &mut clock, &mut rng, nt, DEFAULT_DECK_ID)?;
         col.rename_deck(DEFAULT_DECK_ID, "Mine", &clock)?;
         let report = col.remove_decks(&[DEFAULT_DECK_ID], &clock)?;
-        assert_eq!(report, RemoveDecksReport { removed_decks: 0, removed_cards: 1 });
+        assert_eq!(
+            report,
+            RemoveDecksReport {
+                removed_decks: 0,
+                removed_cards: 1
+            }
+        );
         let default = found(col.get_deck(DEFAULT_DECK_ID)?, "Default")?;
         assert_eq!(default.name, "Default");
         assert_eq!(count(&col, "SELECT COUNT(*) FROM cards")?, 0);

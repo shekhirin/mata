@@ -285,7 +285,9 @@ mod tests {
         let root = fragment(
             r#"<div class="a" data-sc-content="glossary"><ul><li>x &amp; y<li>z</ul><br>t</span>end"#,
         );
-        let Some(div) = root.elements().next() else { panic!("expected an element") };
+        let Some(div) = root.elements().next() else {
+            panic!("expected an element")
+        };
         assert_eq!(div.role(), Some("glossary"));
         assert_eq!(div.attr("class"), Some("a"));
         // `<li>z` nests inside the unclosed `<li>`; the end tag of `ul` closes both.
@@ -301,7 +303,9 @@ mod tests {
     #[test]
     fn quoted_gt_and_unterminated_lt() {
         let root = fragment(r#"<img alt="a > b" src="x.png">1 < 2"#);
-        let Some(img) = root.elements().next() else { panic!("expected an element") };
+        let Some(img) = root.elements().next() else {
+            panic!("expected an element")
+        };
         assert_eq!(img.attr("src"), Some("x.png"));
         assert_eq!(img.attr("alt"), Some("a > b"));
         assert_eq!(root.text(), "1 < 2");

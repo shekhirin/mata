@@ -33,7 +33,9 @@ pub struct NoteContent {
 /// A part of a note both sides changed to different values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoteConflictPart {
-    Field { ord: usize },
+    Field {
+        ord: usize,
+    },
     /// Notetype or field count differ, so fields cannot be paired up: the whole note
     /// was decided at once.
     WholeNote,
@@ -72,7 +74,11 @@ fn newer(local_mod: i64, remote_mod: i64) -> Side {
 
 /// Merges `local` and `remote`, both changed from `base`. Without a base (the note was
 /// added on both sides, or the base was pruned) every difference is a conflict.
-pub fn merge_note(base: Option<&NoteContent>, local: &NoteContent, remote: &NoteContent) -> NoteMerge {
+pub fn merge_note(
+    base: Option<&NoteContent>,
+    local: &NoteContent,
+    remote: &NoteContent,
+) -> NoteMerge {
     let winner = newer(local.mod_secs, remote.mod_secs);
     let mod_secs = local.mod_secs.max(remote.mod_secs);
     let shape_matches = |a: &NoteContent, b: &NoteContent| {
@@ -84,16 +90,21 @@ pub fn merge_note(base: Option<&NoteContent>, local: &NoteContent, remote: &Note
             Side::Local => (local, remote),
             Side::Remote => (remote, local),
         };
-        let identical =
-            kept.notetype_id == other.notetype_id && kept.fields == other.fields;
+        let identical = kept.notetype_id == other.notetype_id && kept.fields == other.fields;
         let conflicts = if !shape_matches(local, remote) {
-            vec![NoteConflict { part: NoteConflictPart::WholeNote, kept: winner }]
+            vec![NoteConflict {
+                part: NoteConflictPart::WholeNote,
+                kept: winner,
+            }]
         } else if identical {
             Vec::new()
         } else {
             (0..kept.fields.len())
                 .filter(|&ord| kept.fields[ord] != other.fields[ord])
-                .map(|ord| NoteConflict { part: NoteConflictPart::Field { ord }, kept: winner })
+                .map(|ord| NoteConflict {
+                    part: NoteConflictPart::Field { ord },
+                    kept: winner,
+                })
                 .collect()
         };
         let tags = if shape_matches(local, remote) {
@@ -121,7 +132,10 @@ pub fn merge_note(base: Option<&NoteContent>, local: &NoteContent, remote: &Note
             } else if l == b {
                 r.clone()
             } else {
-                conflicts.push(NoteConflict { part: NoteConflictPart::Field { ord }, kept: winner });
+                conflicts.push(NoteConflict {
+                    part: NoteConflictPart::Field { ord },
+                    kept: winner,
+                });
                 match winner {
                     Side::Local => l.clone(),
                     Side::Remote => r.clone(),
@@ -166,7 +180,8 @@ pub fn merge_tags(base: Option<&[String]>, local: &[String], remote: &[String]) 
             Some(_) => true,
         };
         if keep && (in_local || in_remote) {
-            out.entry(UniCase::new(tag.clone())).or_insert_with(|| tag.clone());
+            out.entry(UniCase::new(tag.clone()))
+                .or_insert_with(|| tag.clone());
         }
     }
     out.into_values().collect()
@@ -249,7 +264,11 @@ fn schedule(card: &CardRecord) -> Schedule {
 
 /// The home deck: `did` normally, `odid` while in a filtered deck.
 fn home_deck(card: &CardRecord) -> i64 {
-    if card.odid != 0 { card.odid } else { card.deck_id }
+    if card.odid != 0 {
+        card.odid
+    } else {
+        card.deck_id
+    }
 }
 
 /// Merges a card both sides changed since `base`. The review log is merged separately
@@ -359,7 +378,10 @@ mod tests {
         assert_eq!(m.merged.fields, vec!["remote"]);
         assert_eq!(
             m.conflicts,
-            vec![NoteConflict { part: NoteConflictPart::Field { ord: 0 }, kept: Side::Remote }]
+            vec![NoteConflict {
+                part: NoteConflictPart::Field { ord: 0 },
+                kept: Side::Remote
+            }]
         );
     }
 
@@ -388,12 +410,19 @@ mod tests {
 
     #[test]
     fn without_base_tags_union_and_fields_conflict() {
-        let m = merge_note(None, &note(&["l", "same"], &["a"], 9), &note(&["r", "same"], &["b"], 1));
+        let m = merge_note(
+            None,
+            &note(&["l", "same"], &["a"], 9),
+            &note(&["r", "same"], &["b"], 1),
+        );
         assert_eq!(m.merged.fields, vec!["l", "same"]);
         assert_eq!(m.merged.tags, vec!["a", "b"]);
         assert_eq!(
             m.conflicts,
-            vec![NoteConflict { part: NoteConflictPart::Field { ord: 0 }, kept: Side::Local }]
+            vec![NoteConflict {
+                part: NoteConflictPart::Field { ord: 0 },
+                kept: Side::Local
+            }]
         );
     }
 
@@ -406,7 +435,10 @@ mod tests {
         assert_eq!(m.merged.notetype_id, 2);
         assert_eq!(
             m.conflicts,
-            vec![NoteConflict { part: NoteConflictPart::WholeNote, kept: Side::Remote }]
+            vec![NoteConflict {
+                part: NoteConflictPart::WholeNote,
+                kept: Side::Remote
+            }]
         );
     }
 
@@ -447,7 +479,10 @@ mod tests {
         let m = merge_card(Some(&base), &local, &remote);
         assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
         assert_eq!((m.merged.due, m.merged.ivl, m.merged.reps), (130, 30, 6));
-        assert_eq!((m.merged.flags, m.merged.deck_id, m.merged.queue), (3, 11, -1));
+        assert_eq!(
+            (m.merged.flags, m.merged.deck_id, m.merged.queue),
+            (3, 11, -1)
+        );
         assert_eq!((m.merged.mod_secs, m.merged.usn), (9, -1));
     }
 
@@ -464,7 +499,10 @@ mod tests {
         remote.mod_secs = 4;
         let m = merge_card(Some(&base), &local, &remote);
         assert!(m.conflicts.is_empty());
-        assert_eq!((m.merged.card_type, m.merged.queue, m.merged.due), (3, 1, 7));
+        assert_eq!(
+            (m.merged.card_type, m.merged.queue, m.merged.due),
+            (3, 1, 7)
+        );
     }
 
     #[test]
@@ -476,6 +514,12 @@ mod tests {
         remote.due = 140;
         let m = merge_card(Some(&base), &local, &remote);
         assert_eq!(m.merged.due, 120);
-        assert_eq!(m.conflicts, vec![CardConflict { part: CardPart::Schedule, kept: Side::Local }]);
+        assert_eq!(
+            m.conflicts,
+            vec![CardConflict {
+                part: CardPart::Schedule,
+                kept: Side::Local
+            }]
+        );
     }
 }

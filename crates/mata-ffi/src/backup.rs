@@ -20,7 +20,11 @@ pub struct BackupCounts {
 
 impl From<backup::Counts> for BackupCounts {
     fn from(c: backup::Counts) -> Self {
-        Self { notes: c.notes, cards: c.cards, reviews: c.reviews }
+        Self {
+            notes: c.notes,
+            cards: c.cards,
+            reviews: c.reviews,
+        }
     }
 }
 
@@ -29,9 +33,18 @@ impl From<backup::Counts> for BackupCounts {
 pub enum BackupFinding {
     /// The snapshot is empty and the backup is not.
     EmptiesCollection,
-    ReviewsLost { before: u64, after: u64 },
-    NotesShrank { before: u64, after: u64 },
-    CardsShrank { before: u64, after: u64 },
+    ReviewsLost {
+        before: u64,
+        after: u64,
+    },
+    NotesShrank {
+        before: u64,
+        after: u64,
+    },
+    CardsShrank {
+        before: u64,
+        after: u64,
+    },
 }
 
 impl From<&Finding> for BackupFinding {
@@ -72,7 +85,11 @@ impl From<backup::BlockedView> for BlockedBackup {
             shrunk_decks: b
                 .shrunk_decks
                 .into_iter()
-                .map(|d| BackupDeckShrink { deck: d.deck, before: d.before, after: d.after })
+                .map(|d| BackupDeckShrink {
+                    deck: d.deck,
+                    before: d.before,
+                    after: d.after,
+                })
                 .collect(),
             blocked_at_ms: b.blocked_at_ms,
         }
@@ -85,9 +102,13 @@ pub enum BackupPhase {
     NotConfigured,
     Idle,
     /// Uploads nothing until someone decides.
-    NeedsReview { blocked: BlockedBackup },
+    NeedsReview {
+        blocked: BlockedBackup,
+    },
     /// Approved; the server's next run uploads it.
-    Approved { blocked: BlockedBackup },
+    Approved {
+        blocked: BlockedBackup,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -109,8 +130,12 @@ impl From<backup::BackupStatus> for BackupInfo {
         let phase = match s.phase {
             backup::StatusPhase::NotConfigured => BackupPhase::NotConfigured,
             backup::StatusPhase::Idle { .. } => BackupPhase::Idle,
-            backup::StatusPhase::Blocked { snapshot } => BackupPhase::NeedsReview { blocked: snapshot.into() },
-            backup::StatusPhase::Approved { snapshot } => BackupPhase::Approved { blocked: snapshot.into() },
+            backup::StatusPhase::Blocked { snapshot } => BackupPhase::NeedsReview {
+                blocked: snapshot.into(),
+            },
+            backup::StatusPhase::Approved { snapshot } => BackupPhase::Approved {
+                blocked: snapshot.into(),
+            },
         };
         Self {
             phase,
@@ -131,7 +156,9 @@ impl From<backup::BackupStatus> for BackupInfo {
 pub enum BackupReport {
     /// Not a Mata sync server (AnkiWeb, upstream's server): there is no backup to show.
     Unsupported,
-    Status { info: BackupInfo },
+    Status {
+        info: BackupInfo,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -145,7 +172,9 @@ pub enum BackupResolution {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum BackupDecision {
-    Accepted { info: BackupInfo },
+    Accepted {
+        info: BackupInfo,
+    },
     /// The snapshot is no longer the one waiting (a newer one replaced it, or another
     /// device decided first); nothing changed. Show the status again.
     Superseded,
@@ -163,7 +192,9 @@ pub(crate) fn status(
     let mut t = sync::Transport::new(&http, &settings.endpoint, None, None)?;
     match client(settings).backup_status(&mut t) {
         Ok(BackupStatusOutcome::Unsupported) => Ok(BackupReport::Unsupported),
-        Ok(BackupStatusOutcome::Status(status)) => Ok(BackupReport::Status { info: (*status).into() }),
+        Ok(BackupStatusOutcome::Status(status)) => Ok(BackupReport::Status {
+            info: (*status).into(),
+        }),
         Err(err) => Err(sync::map_client_error(err, None, t.failure.take())),
     }
 }
@@ -181,7 +212,9 @@ pub(crate) fn resolve(
         BackupResolution::Keep => backup::Resolution::Keep,
     };
     match client(settings).resolve_backup(&mut t, snapshot_id, resolution) {
-        Ok(status) => Ok(BackupDecision::Accepted { info: status.into() }),
+        Ok(status) => Ok(BackupDecision::Accepted {
+            info: status.into(),
+        }),
         Err(ClientError::Http { status: 409, .. }) => Ok(BackupDecision::Superseded),
         Err(err) => Err(sync::map_client_error(err, None, t.failure.take())),
     }

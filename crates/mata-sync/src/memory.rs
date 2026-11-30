@@ -132,7 +132,9 @@ mod tests {
     use super::*;
     use mata_core::{MataError, StudyDay, StudyDayRecord, StudyDays};
 
-    use crate::client::{ClientError, ClientMediaState, LayerOutcome, StudyDaysOutcome, SyncClient, SyncOutcome};
+    use crate::client::{
+        ClientError, ClientMediaState, LayerOutcome, StudyDaysOutcome, SyncClient, SyncOutcome,
+    };
     use crate::collection::read_markers;
 
     fn note(
@@ -240,7 +242,10 @@ mod tests {
     }
 
     fn server_usn(server: &InMemorySyncServer) -> Result<i64, ClientError> {
-        let user = server.users.get("alice").ok_or(ClientError::MediaSanityFailed)?;
+        let user = server
+            .users
+            .get("alice")
+            .ok_or(ClientError::MediaSanityFailed)?;
         Ok(read_markers(&user.col)?.usn)
     }
 
@@ -248,8 +253,8 @@ mod tests {
     /// client stamped its pushed rows with) and only then advances `col.usn`; a peer's
     /// new tags arrive collapsed, as `Tag::new` registers them.
     #[test]
-    fn session_rows_carry_the_start_usn_and_peer_tags_arrive_collapsed()
-    -> Result<(), ClientError> {
+    fn session_rows_carry_the_start_usn_and_peer_tags_arrive_collapsed() -> Result<(), ClientError>
+    {
         let mut clock = DeterministicClock::new(1_700_000_000_000);
         let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
         server.add_user("alice", "pw")?;
@@ -293,7 +298,9 @@ mod tests {
         assert_eq!(server_usn(&server)?, usn_at_start + 2);
         let collapsed: bool = b
             .anki_connection()
-            .query_row("SELECT collapsed FROM tags WHERE tag = 'peer'", [], |r| r.get(0))
+            .query_row("SELECT collapsed FROM tags WHERE tag = 'peer'", [], |r| {
+                r.get(0)
+            })
             .map_err(mata_core::MataError::from)?;
         assert!(collapsed, "a peer's new tag must arrive collapsed");
         Ok(())
@@ -304,7 +311,12 @@ mod tests {
     fn bulky_media(count: usize) -> Vec<(String, Vec<u8>)> {
         let size = crate::media::MEDIA_ZIP_TARGET_BYTES / 2 + 1;
         (0..count)
-            .map(|i| (format!("audio-{i}.mp3"), vec![u8::try_from(i % 251).unwrap_or(0); size]))
+            .map(|i| {
+                (
+                    format!("audio-{i}.mp3"),
+                    vec![u8::try_from(i % 251).unwrap_or(0); size],
+                )
+            })
             .collect()
     }
 
@@ -383,10 +395,15 @@ mod tests {
         fn delete_media(&mut self, filename: &str) -> mata_core::MataResult<bool> {
             self.inner.delete_media(filename)
         }
-        fn list_media_stamped(&self) -> mata_core::MataResult<Vec<(String, mata_core::MediaStamp)>> {
+        fn list_media_stamped(
+            &self,
+        ) -> mata_core::MataResult<Vec<(String, mata_core::MediaStamp)>> {
             self.inner.list_media_stamped()
         }
-        fn media_stamp(&self, filename: &str) -> mata_core::MataResult<Option<mata_core::MediaStamp>> {
+        fn media_stamp(
+            &self,
+            filename: &str,
+        ) -> mata_core::MataResult<Option<mata_core::MediaStamp>> {
             self.inner.media_stamp(filename)
         }
     }
@@ -396,7 +413,10 @@ mod tests {
     #[test]
     fn unchanged_media_is_not_reread() -> Result<(), ClientError> {
         let (mut server, ca, cb) = media_server()?;
-        let mut ma = CountingReads { inner: InMemoryMediaStore::new(), reads: std::cell::Cell::new(0) };
+        let mut ma = CountingReads {
+            inner: InMemoryMediaStore::new(),
+            reads: std::cell::Cell::new(0),
+        };
         for i in 0..20 {
             ma.put_media(&format!("f{i}.mp3"), format!("data-{i:02}").as_bytes())?;
         }
@@ -412,7 +432,11 @@ mod tests {
         ma.delete_media("f7.mp3")?;
         ma.reads.set(0);
         ca.sync_media(&mut server, &mut ma, &mut sa)?;
-        assert!(ma.reads.get() <= 2, "only the edited file is read: {}", ma.reads.get());
+        assert!(
+            ma.reads.get() <= 2,
+            "only the edited file is read: {}",
+            ma.reads.get()
+        );
         let mut sb = ClientMediaState::default();
         let mut mb = InMemoryMediaStore::new();
         cb.sync_media(&mut server, &mut mb, &mut sb)?;
@@ -461,7 +485,11 @@ mod tests {
     }
 
     fn sighting(day: i32, cards_left: u32) -> Result<StudyDays, MataError> {
-        StudyDays::observed(StudyDayRecord { day: StudyDay(day), cards_left, observed_at_ms: i64::from(day) * 86_400_000 })
+        StudyDays::observed(StudyDayRecord {
+            day: StudyDay(day),
+            cards_left,
+            observed_at_ms: i64::from(day) * 86_400_000,
+        })
     }
 
     #[test]
@@ -470,21 +498,43 @@ mod tests {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
         server.add_user("alice", "pw")?;
-        let (a, b) = (Collection::open_in_memory(&clock)?, Collection::open_in_memory(&clock)?);
+        let (a, b) = (
+            Collection::open_in_memory(&clock)?,
+            Collection::open_in_memory(&clock)?,
+        );
         let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
         let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
 
         // A device with nothing yet still learns what the server holds.
-        assert_eq!(cb.sync_study_days(&mut server, &b)?, StudyDaysOutcome::Exchanged { changed: false });
+        assert_eq!(
+            cb.sync_study_days(&mut server, &b)?,
+            StudyDaysOutcome::Exchanged { changed: false }
+        );
         a.sidecar().merge_study_days(&sighting(19_670, 4)?)?;
         b.sidecar().merge_study_days(&sighting(19_670, 0)?)?;
         b.sidecar().merge_study_days(&sighting(19_674, 2)?)?;
-        assert_eq!(ca.sync_study_days(&mut server, &a)?, StudyDaysOutcome::Exchanged { changed: false });
-        assert_eq!(cb.sync_study_days(&mut server, &b)?, StudyDaysOutcome::Exchanged { changed: false });
-        assert_eq!(ca.sync_study_days(&mut server, &a)?, StudyDaysOutcome::Exchanged { changed: true });
+        assert_eq!(
+            ca.sync_study_days(&mut server, &a)?,
+            StudyDaysOutcome::Exchanged { changed: false }
+        );
+        assert_eq!(
+            cb.sync_study_days(&mut server, &b)?,
+            StudyDaysOutcome::Exchanged { changed: false }
+        );
+        assert_eq!(
+            ca.sync_study_days(&mut server, &a)?,
+            StudyDaysOutcome::Exchanged { changed: true }
+        );
         let held = a.sidecar().study_days()?;
         assert_eq!(held, b.sidecar().study_days()?);
-        assert_eq!(held.map(|d| d.records.iter().map(|r| (r.day.0, r.cards_left)).collect::<Vec<_>>()), Some(vec![(19_670, 0), (19_674, 2)]));
+        assert_eq!(
+            held.map(|d| d
+                .records
+                .iter()
+                .map(|r| (r.day.0, r.cards_left))
+                .collect::<Vec<_>>()),
+            Some(vec![(19_670, 0), (19_674, 2)])
+        );
         Ok(())
     }
 
@@ -497,10 +547,16 @@ mod tests {
         let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
         // UTC+14 is already on UTC's tomorrow; the day after has not started anywhere.
         col.sidecar().merge_study_days(&sighting(19_676, 1)?)?;
-        assert_eq!(client.sync_study_days(&mut server, &col)?, StudyDaysOutcome::Exchanged { changed: false });
+        assert_eq!(
+            client.sync_study_days(&mut server, &col)?,
+            StudyDaysOutcome::Exchanged { changed: false }
+        );
         col.sidecar().merge_study_days(&sighting(19_677, 1)?)?;
         let refused = client.sync_study_days(&mut server, &col);
-        assert!(matches!(refused, Err(ClientError::Http { status: 400, .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(ClientError::Http { status: 400, .. })),
+            "{refused:?}"
+        );
         Ok(())
     }
 
@@ -509,8 +565,13 @@ mod tests {
 
     impl SyncTransport for AnkiServer {
         fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
-            if matches!(request.endpoint, SyncEndpoint::StudyDays | SyncEndpoint::Layer) {
-                return Ok(SyncResponse::error(&SyncError::NotFound("route".to_string())));
+            if matches!(
+                request.endpoint,
+                SyncEndpoint::StudyDays | SyncEndpoint::Layer
+            ) {
+                return Ok(SyncResponse::error(&SyncError::NotFound(
+                    "route".to_string(),
+                )));
             }
             self.0.send(request)
         }
@@ -524,7 +585,10 @@ mod tests {
         let col = Collection::open_in_memory(&clock)?;
         col.sidecar().merge_study_days(&sighting(19_670, 0)?)?;
         let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
-        assert_eq!(client.sync_study_days(&mut server, &col)?, StudyDaysOutcome::Unsupported);
+        assert_eq!(
+            client.sync_study_days(&mut server, &col)?,
+            StudyDaysOutcome::Unsupported
+        );
         Ok(())
     }
 
@@ -535,7 +599,10 @@ mod tests {
         server.0.add_user("alice", "pw")?;
         let col = Collection::open_in_memory(&clock)?;
         let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
-        assert_eq!(client.sync_layer(&mut server, &col, "anki", &clock)?, LayerOutcome::Unsupported);
+        assert_eq!(
+            client.sync_layer(&mut server, &col, "anki", &clock)?,
+            LayerOutcome::Unsupported
+        );
         Ok(())
     }
 
@@ -551,7 +618,11 @@ mod tests {
         let nt = a.create_notetype(
             "Basic",
             &["Front".to_string(), "Back".to_string()],
-            &[TemplateSpec { name: "Card 1".to_string(), qfmt: "{{Front}}".to_string(), afmt: "{{Back}}".to_string() }],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
             &clock,
         )?;
         let shared = note(&mut a, nt.id, "one", &clock, &mut rng);
@@ -568,28 +639,58 @@ mod tests {
         b.update_note_fields(shared, &["one".to_string(), "back (b)".to_string()], &clock)?;
 
         let srv = "mem";
-        assert!(matches!(ca.sync_layer(&mut server, &a, srv, &clock)?, LayerOutcome::Exchanged { schema_in_sync: true, .. }));
-        assert!(matches!(ca.sync(&mut server, &mut a, &clock, &mut rng)?, SyncOutcome::Normal { .. } | SyncOutcome::NoChanges));
+        assert!(matches!(
+            ca.sync_layer(&mut server, &a, srv, &clock)?,
+            LayerOutcome::Exchanged {
+                schema_in_sync: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ca.sync(&mut server, &mut a, &clock, &mut rng)?,
+            SyncOutcome::Normal { .. } | SyncOutcome::NoChanges
+        ));
 
         // Without the layer, b would be told to full-sync.
-        assert!(matches!(cb.sync(&mut server, &mut b, &clock, &mut rng), Err(ClientError::FullSyncRequired { .. })));
+        assert!(matches!(
+            cb.sync(&mut server, &mut b, &clock, &mut rng),
+            Err(ClientError::FullSyncRequired { .. })
+        ));
         assert!(matches!(
             cb.sync_layer(&mut server, &b, srv, &clock)?,
-            LayerOutcome::Exchanged { ops_replayed: 1, schema_in_sync: true, .. }
+            LayerOutcome::Exchanged {
+                ops_replayed: 1,
+                schema_in_sync: true,
+                ..
+            }
         ));
-        assert!(matches!(cb.sync(&mut server, &mut b, &clock, &mut rng)?, SyncOutcome::Normal { .. }));
+        assert!(matches!(
+            cb.sync(&mut server, &mut b, &clock, &mut rng)?,
+            SyncOutcome::Normal { .. }
+        ));
         ca.sync(&mut server, &mut a, &clock, &mut rng)?;
         cb.sync_layer(&mut server, &b, srv, &clock)?;
         ca.sync_layer(&mut server, &a, srv, &clock)?;
 
         for col in [&a, &b] {
-            let n = col.get_note(shared)?.ok_or_else(|| MataError::NotFound("note".to_string()))?;
-            assert_eq!(n.fields, vec!["one".to_string(), "back (b)".to_string(), String::new()]);
+            let n = col
+                .get_note(shared)?
+                .ok_or_else(|| MataError::NotFound("note".to_string()))?;
+            assert_eq!(
+                n.fields,
+                vec!["one".to_string(), "back (b)".to_string(), String::new()]
+            );
             assert_eq!(col.get_notetype(nt.id)?.map(|t| t.fields.len()), Some(3));
         }
-        assert!(compute_sanity_counts(&a, &clock)?.matches_remote(&compute_sanity_counts(&b, &clock)?));
+        assert!(
+            compute_sanity_counts(&a, &clock)?.matches_remote(&compute_sanity_counts(&b, &clock)?)
+        );
         // b's edit replaced the version a had: a now holds it in history too.
-        assert!(a.note_history(shared)?.iter().any(|r| r.fields[1] == "back"));
+        assert!(
+            a.note_history(shared)?
+                .iter()
+                .any(|r| r.fields[1] == "back")
+        );
         Ok(())
     }
 
@@ -622,7 +723,11 @@ mod tests {
         let nt = a.create_notetype(
             "Basic",
             &["Front".to_string(), "Back".to_string()],
-            &[TemplateSpec { name: "Card 1".to_string(), qfmt: "{{Front}}".to_string(), afmt: "{{Back}}".to_string() }],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
             &clock,
         )?;
         let shared = note(&mut a, nt.id, "one", &clock, &mut rng);
@@ -638,26 +743,42 @@ mod tests {
         a.update_note_fields(shared, &edited, &clock)?;
         ca.sync(&mut server, &mut a, &clock, &mut rng)?;
         let fields = |col: &Collection| -> Result<Vec<String>, ClientError> {
-            Ok(col.get_note(shared)?.ok_or_else(|| MataError::NotFound("note".to_string()))?.fields)
+            Ok(col
+                .get_note(shared)?
+                .ok_or_else(|| MataError::NotFound("note".to_string()))?
+                .fields)
         };
 
-        assert!(matches!(cb.sync(&mut DuplicatesChunks(&mut server), &mut b, &clock, &mut rng)?, SyncOutcome::Normal { .. }));
+        assert!(matches!(
+            cb.sync(&mut DuplicatesChunks(&mut server), &mut b, &clock, &mut rng)?,
+            SyncOutcome::Normal { .. }
+        ));
         assert_ne!(fields(&b)?, edited, "the duplicated chunk went unnoticed");
-        let LayerOutcome::Exchanged { rows_repaired, .. } = cb.sync_layer_after_sync(&mut server, &b, "mem", &clock)?
+        let LayerOutcome::Exchanged { rows_repaired, .. } =
+            cb.sync_layer_after_sync(&mut server, &b, "mem", &clock)?
         else {
             return Err(ClientError::Refused("not a Mata server".to_string()));
         };
         assert!(rows_repaired > 0);
-        assert!(matches!(cb.sync(&mut server, &mut b, &clock, &mut rng)?, SyncOutcome::Normal { .. }));
+        assert!(matches!(
+            cb.sync(&mut server, &mut b, &clock, &mut rng)?,
+            SyncOutcome::Normal { .. }
+        ));
         assert_eq!(fields(&b)?, edited);
         // Both sides agree again: the next check repairs nothing.
         assert!(matches!(
             cb.sync_layer_after_sync(&mut server, &b, "mem", &clock)?,
-            LayerOutcome::Exchanged { rows_repaired: 0, .. }
+            LayerOutcome::Exchanged {
+                rows_repaired: 0,
+                ..
+            }
         ));
         assert!(matches!(
             ca.sync_layer_after_sync(&mut server, &a, "mem", &clock)?,
-            LayerOutcome::Exchanged { rows_repaired: 0, .. }
+            LayerOutcome::Exchanged {
+                rows_repaired: 0,
+                ..
+            }
         ));
         Ok(())
     }

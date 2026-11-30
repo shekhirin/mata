@@ -8,7 +8,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::collection::{
-    ANKI_FIELD_SEPARATOR, CardRecord, Collection, card_from_row, read_sort_field, validate_card_state,
+    ANKI_FIELD_SEPARATOR, CardRecord, Collection, card_from_row, read_sort_field,
+    validate_card_state,
 };
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
@@ -197,8 +198,9 @@ pub fn compute_sanity_counts(col: &Collection, clock: &dyn Clock) -> MataResult<
     let col_crt: i64 = conn.query_row("SELECT crt FROM col WHERE id = 1", [], |r| r.get(0))?;
     let today_day = (clock.now_epoch_secs() - col_crt).div_euclid(86_400);
 
-    let new_due: i64 =
-        conn.query_row("SELECT COUNT(*) FROM cards WHERE queue = 0", [], |r| r.get(0))?;
+    let new_due: i64 = conn.query_row("SELECT COUNT(*) FROM cards WHERE queue = 0", [], |r| {
+        r.get(0)
+    })?;
     let lrn_due: i64 = conn.query_row(
         "SELECT COUNT(*) FROM cards WHERE queue = 1 OR queue = 3",
         [],
@@ -235,7 +237,9 @@ pub fn extract_graves_since_usn(col: &Collection, min_usn: i64) -> MataResult<Gr
     let mut stmt = conn.prepare(
         "SELECT oid, type FROM graves WHERE usn = -1 OR usn > ?1 ORDER BY type ASC, oid ASC",
     )?;
-    let rows = stmt.query_map([min_usn], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+    let rows = stmt.query_map([min_usn], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    })?;
 
     let mut batch = GraveBatch::default();
     for row in rows {
@@ -254,10 +258,7 @@ pub fn extract_graves_since_usn(col: &Collection, min_usn: i64) -> MataResult<Gr
     Ok(batch)
 }
 
-pub fn extract_changes_since_usn(
-    col: &Collection,
-    min_usn: i64,
-) -> MataResult<CollectionChanges> {
+pub fn extract_changes_since_usn(col: &Collection, min_usn: i64) -> MataResult<CollectionChanges> {
     let conn = col.anki_connection();
     let mut changes = CollectionChanges::default();
     let mut changed_ntids = BTreeSet::new();
@@ -665,16 +666,25 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
 
     for deck in &changes.decks {
         let existing_mtime: Option<i64> = tx
-            .query_row("SELECT mtime_secs FROM decks WHERE id = ?1", [deck.id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT mtime_secs FROM decks WHERE id = ?1",
+                [deck.id],
+                |r| r.get(0),
+            )
             .optional()?;
         if existing_mtime.is_none_or(|m| m <= deck.mtime_secs) {
             let name = unique_name(&tx, "decks", deck.id, &deck.name)?;
             tx.execute(
                 "INSERT OR REPLACE INTO decks (id, name, mtime_secs, usn, common, kind)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (deck.id, &name, deck.mtime_secs, deck.usn, &deck.common, &deck.kind),
+                (
+                    deck.id,
+                    &name,
+                    deck.mtime_secs,
+                    deck.usn,
+                    &deck.common,
+                    &deck.kind,
+                ),
             )?;
         }
     }
@@ -682,8 +692,11 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
     for nt in &changes.notetypes {
         let incoming_fields: Vec<&SyncFieldRow> =
             changes.fields.iter().filter(|f| f.ntid == nt.id).collect();
-        let incoming_templates: Vec<&SyncTemplateRow> =
-            changes.templates.iter().filter(|t| t.ntid == nt.id).collect();
+        let incoming_templates: Vec<&SyncTemplateRow> = changes
+            .templates
+            .iter()
+            .filter(|t| t.ntid == nt.id)
+            .collect();
         let existing_mtime: Option<i64> = tx
             .query_row(
                 "SELECT mtime_secs FROM notetypes WHERE id = ?1",
@@ -732,7 +745,14 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
             tx.execute(
                 "INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (tpl.ntid, tpl.ord, &tpl.name, tpl.mtime_secs, tpl.usn, &tpl.config),
+                (
+                    tpl.ntid,
+                    tpl.ord,
+                    &tpl.name,
+                    tpl.mtime_secs,
+                    tpl.usn,
+                    &tpl.config,
+                ),
             )?;
         }
     }
@@ -844,8 +864,12 @@ pub fn apply_chunk_merging_pending(col: &mut Collection, chunk: &SyncChunkData) 
             continue;
         };
         let local = crate::format::conflicts::note_content_from_raw(mid, &flds, &tags, mod_secs);
-        let remote =
-            crate::format::conflicts::note_content_from_raw(note.mid, &note.flds, &note.tags, note.mod_secs);
+        let remote = crate::format::conflicts::note_content_from_raw(
+            note.mid,
+            &note.flds,
+            &note.tags,
+            note.mod_secs,
+        );
         let merge = crate::format::conflicts::merge_pending_note(&tx, note.id, &local, &remote)?;
         if merge.equals(&remote) {
             plain.notes.push(note.clone());
@@ -878,7 +902,17 @@ pub fn apply_chunk_merging_pending(col: &mut Collection, chunk: &SyncChunkData) 
         let remote = card_record_from_sync(card);
         validate_card_state(&remote)?;
         let merge = crate::format::conflicts::merge_pending_card(&tx, &local, &remote)?;
-        let same = |a: &CardRecord, b: &CardRecord| CardRecord { mod_secs: 0, usn: 0, ..a.clone() } == CardRecord { mod_secs: 0, usn: 0, ..b.clone() };
+        let same = |a: &CardRecord, b: &CardRecord| {
+            CardRecord {
+                mod_secs: 0,
+                usn: 0,
+                ..a.clone()
+            } == CardRecord {
+                mod_secs: 0,
+                usn: 0,
+                ..b.clone()
+            }
+        };
         if same(&merge.merged, &remote) {
             plain.cards.push(card.clone());
         } else {
@@ -899,7 +933,8 @@ pub fn apply_chunk_merging_pending(col: &mut Collection, chunk: &SyncChunkData) 
         let supersedes = merged.mod_secs > remote.mod_secs;
         merged.mod_secs = merged.mod_secs.max(remote.mod_secs + 1);
         if !keep_local || !supersedes {
-            let keys = crate::collection::derive_note_keys(&tx, merged.notetype_id, &merged.fields)?;
+            let keys =
+                crate::collection::derive_note_keys(&tx, merged.notetype_id, &merged.fields)?;
             tx.execute(
                 "UPDATE notes SET mid = ?1, flds = ?2, sfld = ?3, csum = ?4, tags = ?5, mod = ?6,
                      flags = ?7, data = ?8, usn = -1
@@ -935,9 +970,21 @@ pub fn apply_chunk_merging_pending(col: &mut Collection, chunk: &SyncChunkData) 
                      odid = ?12, flags = ?13, data = ?14
                  WHERE id = ?15",
                 rusqlite::params![
-                    merged.deck_id, merged.mod_secs, merged.card_type, merged.queue, merged.due,
-                    merged.ivl, merged.factor, merged.reps, merged.lapses, merged.left,
-                    merged.odue, merged.odid, merged.flags, &merged.data, merged.id,
+                    merged.deck_id,
+                    merged.mod_secs,
+                    merged.card_type,
+                    merged.queue,
+                    merged.due,
+                    merged.ivl,
+                    merged.factor,
+                    merged.reps,
+                    merged.lapses,
+                    merged.left,
+                    merged.odue,
+                    merged.odid,
+                    merged.flags,
+                    &merged.data,
+                    merged.id,
                 ],
             )?;
         }
@@ -1153,7 +1200,11 @@ pub fn prepare_full_upload(col: &mut Collection) -> MataResult<()> {
 pub fn record_graves(col: &mut Collection, graves: &GraveBatch) -> MataResult<()> {
     let tx = col.anki_connection_mut().unchecked_transaction()?;
     // Grave `type` codes follow Anki: 0 = card, 1 = note, 2 = deck.
-    for (kind, ids) in [(0i64, &graves.cards), (1, &graves.notes), (2, &graves.decks)] {
+    for (kind, ids) in [
+        (0i64, &graves.cards),
+        (1, &graves.notes),
+        (2, &graves.decks),
+    ] {
         for &oid in ids {
             tx.execute(
                 "INSERT OR IGNORE INTO graves (oid, type, usn) VALUES (?1, ?2, -1)",
@@ -1189,7 +1240,10 @@ pub fn mark_synced_as_server(
         "tags",
         "graves",
     ] {
-        tx.execute(&format!("UPDATE {table} SET usn = ?1 WHERE usn = -1"), [new_usn])?;
+        tx.execute(
+            &format!("UPDATE {table} SET usn = ?1 WHERE usn = -1"),
+            [new_usn],
+        )?;
     }
     tx.execute(
         "UPDATE col SET usn = ?1, ls = ?2, mod = ?2, dty = 0 WHERE id = 1",
@@ -1284,19 +1338,29 @@ pub fn export_layer_file(col: &Collection, path: &Path) -> MataResult<()> {
 /// Puts back a snapshot written by [`export_sqlite_file`] and [`export_layer_file`], as
 /// [`CollectionSnapshot::restore`] does from bytes. The Anki database is validated
 /// before either part is written, so a corrupt snapshot leaves the collection as it was.
-pub fn restore_from_files(col: &mut Collection, anki_path: &Path, layer_path: &Path) -> MataResult<()> {
+pub fn restore_from_files(
+    col: &mut Collection,
+    anki_path: &Path,
+    layer_path: &Path,
+) -> MataResult<()> {
     let anki = open_replacement_file(anki_path)?;
     validate_replacement(&anki)?;
     let layer = open_sqlite_file(layer_path)?;
     let integrity: String = layer.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" {
-        return Err(MataError::SchemaViolation(format!("Mata layer integrity check: {integrity}")));
+        return Err(MataError::SchemaViolation(format!(
+            "Mata layer integrity check: {integrity}"
+        )));
     }
     // The layer first: installing the Anki database re-runs conversion, which must see
     // the bases and history the snapshot had.
     {
-        let backup =
-            Backup::new_with_names(&layer, rusqlite::MAIN_DB, col.anki_connection_mut(), c"mata")?;
+        let backup = Backup::new_with_names(
+            &layer,
+            rusqlite::MAIN_DB,
+            col.anki_connection_mut(),
+            c"mata",
+        )?;
         backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None)?;
     }
     install_replacement(col, &anki)
@@ -1311,9 +1375,9 @@ fn not_sqlite() -> MataError {
 }
 
 fn vacuum_into(conn: &Connection, schema: &str, path: &Path) -> MataResult<()> {
-    let target = path
-        .to_str()
-        .ok_or_else(|| MataError::InvalidInput(format!("export path is not UTF-8: {}", path.display())))?;
+    let target = path.to_str().ok_or_else(|| {
+        MataError::InvalidInput(format!("export path is not UTF-8: {}", path.display()))
+    })?;
     conn.execute(&format!("VACUUM {schema} INTO ?1"), [target])?;
     Ok(())
 }
@@ -1335,7 +1399,9 @@ fn open_replacement_file(path: &Path) -> MataResult<Connection> {
     // it the pages are complete; a rollback journal reads them without creating one.
     let mode: String = src.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
     if mode != "delete" {
-        return Err(MataError::SchemaViolation(format!("upload refused journal_mode = DELETE (is {mode})")));
+        return Err(MataError::SchemaViolation(format!(
+            "upload refused journal_mode = DELETE (is {mode})"
+        )));
     }
     Ok(src)
 }
@@ -1473,7 +1539,10 @@ mod tests {
         mark_synced(&mut local, 6, clock.now_epoch_ms())?;
         mark_synced(&mut remote, 6, clock.now_epoch_ms())?;
 
-        assert!(compute_sanity_counts(&local, &clock)?.matches_remote(&compute_sanity_counts(&remote, &clock)?));
+        assert!(
+            compute_sanity_counts(&local, &clock)?
+                .matches_remote(&compute_sanity_counts(&remote, &clock)?)
+        );
         Ok(())
     }
 
@@ -1621,7 +1690,13 @@ mod tests {
         )?;
         let fields = vec![front.to_string(), "back".to_string()];
         let (note, _) = col.add_note(
-            &NewNote { deck_id: 1, notetype_id: nt.id, fields: &fields, tags: &[], allow_duplicate: false },
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &fields,
+                tags: &[],
+                allow_duplicate: false,
+            },
             clock,
             &mut rng,
         )?;
@@ -1638,7 +1713,11 @@ mod tests {
     fn layer_marker(col: &Collection) -> MataResult<Option<i64>> {
         Ok(col
             .anki_connection()
-            .query_row("SELECT lusn FROM mata.layer_servers WHERE server = 'marker'", [], |r| r.get(0))
+            .query_row(
+                "SELECT lusn FROM mata.layer_servers WHERE server = 'marker'",
+                [],
+                |r| r.get(0),
+            )
             .optional()?)
     }
 
@@ -1665,7 +1744,10 @@ mod tests {
         // Same rows as the in-memory export, which the sync path used before.
         let mut via_bytes = Collection::open_in_memory(&clock)?;
         replace_from_sqlite_bytes(&mut via_bytes, &export_sqlite_bytes(&src)?)?;
-        assert!(compute_sanity_counts(&dst, &clock)?.matches_remote(&compute_sanity_counts(&via_bytes, &clock)?));
+        assert!(
+            compute_sanity_counts(&dst, &clock)?
+                .matches_remote(&compute_sanity_counts(&via_bytes, &clock)?)
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -1693,7 +1775,10 @@ mod tests {
             let (mut dst, kept) = basic_collection(&clock, "kept")?;
             let bad = dir.join(name);
             std::fs::write(&bad, bytes)?;
-            assert!(matches!(replace_from_sqlite_file(&mut dst, &bad), Err(MataError::InvalidInput(_))));
+            assert!(matches!(
+                replace_from_sqlite_file(&mut dst, &bad),
+                Err(MataError::InvalidInput(_))
+            ));
             assert_eq!(sort_field(&dst, kept)?, "kept");
         }
         std::fs::remove_dir_all(&dir)?;
@@ -1710,7 +1795,8 @@ mod tests {
         export_sqlite_file(&col, &anki)?;
         export_layer_file(&col, &layer)?;
 
-        col.anki_connection().execute("UPDATE notes SET sfld = 'now' WHERE id = ?1", [note])?;
+        col.anki_connection()
+            .execute("UPDATE notes SET sfld = 'now' WHERE id = ?1", [note])?;
         set_layer_marker(&col, 2)?;
         restore_from_files(&mut col, &anki, &layer)?;
         assert_eq!(sort_field(&col, note)?, "then");
@@ -1727,4 +1813,3 @@ mod tests {
         Ok(())
     }
 }
-

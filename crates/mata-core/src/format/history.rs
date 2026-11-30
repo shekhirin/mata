@@ -16,7 +16,9 @@ pub const COMPONENT: Component = Component {
     synced: &[SyncedTable {
         table: "note_revisions",
         key: &["key"],
-        columns: &["key", "note_id", "guid", "mid", "mod", "usn", "tags", "flds", "deleted"],
+        columns: &[
+            "key", "note_id", "guid", "mid", "mod", "usn", "tags", "flds", "deleted",
+        ],
         policy: MergePolicy::AppendOnly,
     }],
     adopt: |_| Ok(()),
@@ -223,7 +225,10 @@ fn revision_from_row(row: &Row<'_>) -> rusqlite::Result<NoteRevision> {
         mod_secs: row.get(4)?,
         usn: row.get(5)?,
         tags: parse_anki_tags(&tags),
-        fields: flds.split(ANKI_FIELD_SEPARATOR).map(str::to_string).collect(),
+        fields: flds
+            .split(ANKI_FIELD_SEPARATOR)
+            .map(str::to_string)
+            .collect(),
         deleted: row.get::<_, i64>(8)? == 1,
     })
 }

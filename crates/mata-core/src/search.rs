@@ -343,7 +343,11 @@ impl Plan {
             let next = match op {
                 RpnOp::Pred(pred) => {
                     let runs = indexed_runs(pred);
-                    if runs.is_empty() { Plan::Any } else { Plan::Lookup(runs) }
+                    if runs.is_empty() {
+                        Plan::Any
+                    } else {
+                        Plan::Lookup(runs)
+                    }
                 }
                 RpnOp::Not => {
                     stack.pop()?;
@@ -1487,8 +1491,9 @@ mod tests {
     /// Field text and query terms share an alphabet, so terms hit and miss often. It
     /// has case pairs inside and outside ASCII (only ASCII folds in `LIKE`), HTML, a
     /// decomposable letter for `nc:`, and wildcard characters.
-    const PREFILTER_ALPHABET: &[&str] =
-        &["a", "b", "c", "ab", "abc", "A", "B", "é", "É", "ß", "1", "<b>", "</b>", "_", "*", " "];
+    const PREFILTER_ALPHABET: &[&str] = &[
+        "a", "b", "c", "ab", "abc", "A", "B", "é", "É", "ß", "1", "<b>", "</b>", "_", "*", " ",
+    ];
     const TERM_ALPHABET: &[&str] = &[
         "a", "b", "c", "ab", "abc", "bc", "A", "B", "é", "É", "ß", "1", "<b>", "*", "_", r"\*",
         r"\_",
@@ -1505,12 +1510,20 @@ mod tests {
     }
 
     fn random_text(rng: &mut DeterministicRng, max_parts: u64) -> String {
-        (0..below(rng, max_parts + 1)).map(|_| pick(rng, PREFILTER_ALPHABET)).collect()
+        (0..below(rng, max_parts + 1))
+            .map(|_| pick(rng, PREFILTER_ALPHABET))
+            .collect()
     }
 
     fn random_term(rng: &mut DeterministicRng) -> String {
-        let word: String = (0..1 + below(rng, 4)).map(|_| pick(rng, TERM_ALPHABET)).collect();
-        let word = if word.contains(' ') { format!("\"{word}\"") } else { word };
+        let word: String = (0..1 + below(rng, 4))
+            .map(|_| pick(rng, TERM_ALPHABET))
+            .collect();
+        let word = if word.contains(' ') {
+            format!("\"{word}\"")
+        } else {
+            word
+        };
         match below(rng, 10) {
             0 => format!("front:*{word}*"),
             1 => format!("back:{word}"),
@@ -1569,9 +1582,16 @@ mod tests {
         )?;
         let mut notes = Vec::new();
         for _ in 0..PREFILTER_NOTES {
-            let notetype = if below(&mut rng, 2) == 0 { &basic } else { &three };
-            let mut fields: Vec<String> =
-                notetype.fields.iter().map(|_| random_text(&mut rng, 6)).collect();
+            let notetype = if below(&mut rng, 2) == 0 {
+                &basic
+            } else {
+                &three
+            };
+            let mut fields: Vec<String> = notetype
+                .fields
+                .iter()
+                .map(|_| random_text(&mut rng, 6))
+                .collect();
             fields[0] = format!("{}{}", pick(&mut rng, PREFILTER_ALPHABET), fields[0]);
             let (note, _) = col.add_note(
                 &NewNote {
@@ -1644,7 +1664,10 @@ mod tests {
         }
         // The comparison is only as strong as the queries the index narrows and the
         // broken index it would catch.
-        assert!(narrowed > PREFILTER_SEEDS * PREFILTER_QUERIES / 8, "narrowed {narrowed}");
+        assert!(
+            narrowed > PREFILTER_SEEDS * PREFILTER_QUERIES / 8,
+            "narrowed {narrowed}"
+        );
         assert!(canary_caught > 0, "canary caught {canary_caught}");
         Ok(())
     }
@@ -1653,8 +1676,8 @@ mod tests {
     fn raw_index_is_bypassed_after_another_connection_writes() -> MataResult<()> {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let mut rng = DeterministicRng::from_seed(7);
-        let dir = std::env::temp_dir()
-            .join(format!("mata-search-prefilter-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mata-search-prefilter-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let anki_path = dir.join("collection.anki2");
         let mut col = Collection::open_files(&anki_path, &dir.join("mata_state.db"), &clock)?;
@@ -1680,7 +1703,9 @@ mod tests {
             &clock,
             &mut rng,
         )?;
-        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(crate::format::search::raw_index_is_current(
+            col.anki_connection()
+        )?);
         assert_eq!(col.find_notes("apple", &clock)?, vec![note.id]);
 
         // Anki itself, writing the same file without the layer's triggers.
@@ -1691,12 +1716,16 @@ mod tests {
         )?;
         drop(other);
 
-        assert!(!crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(!crate::format::search::raw_index_is_current(
+            col.anki_connection()
+        )?);
         assert_eq!(col.find_notes("banana", &clock)?, vec![note.id]);
         assert!(col.find_notes("apple", &clock)?.is_empty());
 
         crate::format::convert(col.anki_connection())?;
-        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(crate::format::search::raw_index_is_current(
+            col.anki_connection()
+        )?);
         assert_eq!(col.find_notes("banana", &clock)?, vec![note.id]);
         drop(col);
         std::fs::remove_dir_all(&dir)?;
@@ -1710,27 +1739,38 @@ mod tests {
         let before = crate::sync_support::CollectionSnapshot::take(&col)?;
         let anki_before = crate::sync_support::export_sqlite_bytes(&col)?;
         let layer_before = crate::format::export_layer_bytes(col.anki_connection())?;
-        col.anki_connection().execute("UPDATE notes SET flds = 'zebra' || char(31)", [])?;
+        col.anki_connection()
+            .execute("UPDATE notes SET flds = 'zebra' || char(31)", [])?;
         let all = find_notes_with(&col, "", &clock, Prefilter::Off)?;
         assert_eq!(col.find_notes("zebra", &clock)?, all);
-        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(crate::format::search::raw_index_is_current(
+            col.anki_connection()
+        )?);
 
         // Each half of a snapshot restore on its own, without the adopt that follows.
         crate::format::restore_layer_bytes(col.anki_connection_mut(), &layer_before)?;
-        assert!(!crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(!crate::format::search::raw_index_is_current(
+            col.anki_connection()
+        )?);
         assert_eq!(col.find_notes("zebra", &clock)?, all);
         crate::format::convert(col.anki_connection())?;
-        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(crate::format::search::raw_index_is_current(
+            col.anki_connection()
+        )?);
         {
             let source = crate::schema::open_anki_image(&anki_before)?;
             let backup = rusqlite::backup::Backup::new(&source, col.anki_connection_mut())?;
             backup.run_to_completion(1024, std::time::Duration::ZERO, None)?;
         }
-        assert!(!crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(!crate::format::search::raw_index_is_current(
+            col.anki_connection()
+        )?);
         assert!(col.find_notes("zebra", &clock)?.is_empty());
 
         before.restore(&mut col)?;
-        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(crate::format::search::raw_index_is_current(
+            col.anki_connection()
+        )?);
         assert!(col.find_notes("zebra", &clock)?.is_empty());
         Ok(())
     }
@@ -1749,10 +1789,16 @@ mod tests {
         };
         assert_eq!(runs("ABcd")?, vec![vec!["abcd".to_string()]]);
         assert_eq!(runs("ab")?, vec![Vec::<String>::new()]);
-        assert_eq!(runs("abc*de_fgh")?, vec![vec!["abc".to_string(), "fgh".to_string()]]);
+        assert_eq!(
+            runs("abc*de_fgh")?,
+            vec![vec!["abc".to_string(), "fgh".to_string()]]
+        );
         assert_eq!(runs(r"ab\*c")?, vec![vec!["ab*c".to_string()]]);
         assert_eq!(runs("front:ÉCOLE")?, vec![vec!["École".to_string()]]);
-        assert_eq!(runs("nc:abcd re:abcd w:abcd")?, vec![Vec::<String>::new(); 3]);
+        assert_eq!(
+            runs("nc:abcd re:abcd w:abcd")?,
+            vec![Vec::<String>::new(); 3]
+        );
         Ok(())
     }
 

@@ -211,7 +211,10 @@ impl MediaStore for FsMediaStore {
         }
 
         self.write_seq = self.write_seq.wrapping_add(1);
-        let staging_name = format!("{TEMP_STAGING_PREFIX}{}{}", self.staging_tag, self.write_seq);
+        let staging_name = format!(
+            "{TEMP_STAGING_PREFIX}{}{}",
+            self.staging_tag, self.write_seq
+        );
         let staging_path = self.root.join(staging_name);
 
         let write_result = (|| -> MataResult<()> {
@@ -318,7 +321,10 @@ fn stamp_of(meta: &fs::Metadata) -> MataResult<MediaStamp> {
         Err(before) => i64::try_from(before.duration().as_nanos()).map(|n| -n),
     }
     .map_err(|_| MataError::InvalidInput("media file time outside 1678..2262".to_string()))?;
-    Ok(MediaStamp { len: meta.len(), modified: nanos })
+    Ok(MediaStamp {
+        len: meta.len(),
+        modified: nanos,
+    })
 }
 
 #[cfg(test)]
@@ -343,9 +349,21 @@ mod tests {
     #[test]
     fn rejects_path_traversal_and_unsafe_filenames() {
         let mut store = InMemoryMediaStore::new();
-        for bad in ["", "   ", ".", "..", "../evil.png", "dir/file.png", "dir\\file.png", "a\0b"] {
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../evil.png",
+            "dir/file.png",
+            "dir\\file.png",
+            "a\0b",
+        ] {
             let res = store.put_media(bad, b"data");
-            assert!(matches!(res, Err(MataError::InvalidInput(_))), "expected InvalidInput for {bad:?}, got {res:?}");
+            assert!(
+                matches!(res, Err(MataError::InvalidInput(_))),
+                "expected InvalidInput for {bad:?}, got {res:?}"
+            );
         }
     }
 
@@ -371,13 +389,17 @@ mod tests {
 
     #[test]
     fn fs_media_stamps_move_on_every_write() -> MataResult<()> {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_tmp_fs_media_stamps");
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_tmp_fs_media_stamps");
         let _ = fs::remove_dir_all(&dir);
         let mut store = FsMediaStore::open_dir(&dir)?;
         store.put_media("a.mp3", b"aaaa")?;
         store.put_media("b.mp3", b"bb")?;
         let listed = store.list_media_stamped()?;
-        assert_eq!(listed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a.mp3", "b.mp3"]);
+        assert_eq!(
+            listed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["a.mp3", "b.mp3"]
+        );
         let before = store.media_stamp("a.mp3")?;
         assert_eq!(before, Some(listed[0].1));
         assert_eq!(before.map(|s| s.len), Some(4));

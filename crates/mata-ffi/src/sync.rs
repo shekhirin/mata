@@ -14,12 +14,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mata_core::format::media::scan as scan_media;
-use mata_core::{DiskFile, MataError, MediaApplied, MediaScan, MediaStamp, ServerSupport, StudyDaysServer};
+use mata_core::{
+    DiskFile, MataError, MediaApplied, MediaScan, MediaStamp, ServerSupport, StudyDaysServer,
+};
 use mata_sync::client::{ClientError, ClientMediaState, ClientVersion, ScannedMedia};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::{
-    LayerOutcome, SYNC_DB_BYTES_MAX, StudyDaysOutcome, SyncClient, SyncEndpoint, SyncOutcome, SyncRequest,
-    SyncResponse, SyncTransport, TransportError,
+    LayerOutcome, SYNC_DB_BYTES_MAX, StudyDaysOutcome, SyncClient, SyncEndpoint, SyncOutcome,
+    SyncRequest, SyncResponse, SyncTransport, TransportError,
 };
 
 use crate::error::{FfiResult, MataFfiError};
@@ -175,7 +177,9 @@ pub enum StudyDaysSync {
     /// The collection synced but the study days did not; the next sync retries. Not an
     /// error of the whole sync, whose collection changes are already committed on both
     /// sides.
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 /// What the sync server offers beyond Anki's protocol, as its last answers showed.
@@ -207,7 +211,10 @@ pub(crate) fn study_days(state: &State) -> FfiResult<Option<StudyDaysInfo>> {
         records: days
             .records
             .iter()
-            .map(|r| StudyDayInfo { day: r.day.0, cards_left: r.cards_left })
+            .map(|r| StudyDayInfo {
+                day: r.day.0,
+                cards_left: r.cards_left,
+            })
             .collect(),
     }))
 }
@@ -477,8 +484,7 @@ impl SyncTransport for Transport<'_> {
     }
 
     fn redirect(&mut self, endpoint: &str) -> Result<(), TransportError> {
-        let target =
-            base_url(endpoint).map_err(|err| TransportError::Redirect(err.to_string()))?;
+        let target = base_url(endpoint).map_err(|err| TransportError::Redirect(err.to_string()))?;
         // The host key travels with every request: never let a redirect downgrade TLS.
         if self.base.starts_with("https://") && !target.starts_with("https://") {
             return Err(TransportError::Redirect(format!(
@@ -535,12 +541,10 @@ pub(crate) fn http_summary(status: u16, body: &str) -> String {
     if (500..600).contains(&status) {
         return format!("Server error {status} — try again later");
     }
-    let title = body
-        .find("<title>")
-        .and_then(|start| {
-            let rest = &body[start + "<title>".len()..];
-            rest.find("</title>").map(|end| &rest[..end])
-        });
+    let title = body.find("<title>").and_then(|start| {
+        let rest = &body[start + "<title>".len()..];
+        rest.find("</title>").map(|end| &rest[..end])
+    });
     let mut text = String::new();
     let mut in_tag = false;
     for ch in title.unwrap_or(body).chars() {
@@ -556,7 +560,11 @@ pub(crate) fn http_summary(status: u16, body: &str) -> String {
     }
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let reason: String = collapsed.chars().take(HTTP_SUMMARY_CHARS_MAX).collect();
-    let ellipsis = if collapsed.chars().count() > HTTP_SUMMARY_CHARS_MAX { "…" } else { "" };
+    let ellipsis = if collapsed.chars().count() > HTTP_SUMMARY_CHARS_MAX {
+        "…"
+    } else {
+        ""
+    };
     if reason.is_empty() {
         format!("Server answered {status}")
     } else if reason.starts_with(&status.to_string()) {
@@ -587,19 +595,34 @@ fn load_media_state(state: &State) -> FfiResult<ClientMediaState> {
                 serde_json::from_value(raw.clone()).map_err(MataError::from)?;
             rows.into_iter()
                 .map(|(fname, (len, modified, sha1))| {
-                    (fname, ScannedMedia { stamp: MediaStamp { len, modified }, sha1 })
+                    (
+                        fname,
+                        ScannedMedia {
+                            stamp: MediaStamp { len, modified },
+                            sha1,
+                        },
+                    )
                 })
                 .collect()
         }
     };
-    Ok(ClientMediaState { last_usn, synced, scanned })
+    Ok(ClientMediaState {
+        last_usn,
+        synced,
+        scanned,
+    })
 }
 
 pub(crate) fn store_media_state(state: &State, media: &ClientMediaState) -> FfiResult<()> {
     let scanned: BTreeMap<&str, (u64, i64, &str)> = media
         .scanned
         .iter()
-        .map(|(fname, s)| (fname.as_str(), (s.stamp.len, s.stamp.modified, s.sha1.as_str())))
+        .map(|(fname, s)| {
+            (
+                fname.as_str(),
+                (s.stamp.len, s.stamp.modified, s.sha1.as_str()),
+            )
+        })
         .collect();
     let value = serde_json::json!({
         "last_usn": media.last_usn,
@@ -713,7 +736,10 @@ pub(crate) fn sync_media_detached(
     if let MediaIndexWork::Unscanned(base) = &mut plan.index {
         let scan = scan_media(std::mem::take(base), &media)?;
         plan.state.adopt_scan(&scan.on_disk);
-        plan.index = MediaIndexWork::Scanned { scan, applied: Vec::new() };
+        plan.index = MediaIndexWork::Scanned {
+            scan,
+            applied: Vec::new(),
+        };
     }
     let mut applied = Vec::new();
     let client = SyncClient::from_host_key(&settings.host_key, client_version());
@@ -755,8 +781,12 @@ fn exchange_study_days(
 ) -> FfiResult<StudyDaysSync> {
     let sidecar = state.col.sidecar();
     let (support, result) = match client.sync_study_days(t, &state.col) {
-        Ok(StudyDaysOutcome::Exchanged { .. }) => (ServerSupport::Supported, StudyDaysSync::Exchanged),
-        Ok(StudyDaysOutcome::Unsupported) => (ServerSupport::Unsupported, StudyDaysSync::Unsupported),
+        Ok(StudyDaysOutcome::Exchanged { .. }) => {
+            (ServerSupport::Supported, StudyDaysSync::Exchanged)
+        }
+        Ok(StudyDaysOutcome::Unsupported) => {
+            (ServerSupport::Unsupported, StudyDaysSync::Unsupported)
+        }
         Err(err) => {
             let message = map_client_error(err, cancel, t.failure.take()).to_string();
             let Some(held) = sidecar.study_days_server()? else {
@@ -796,11 +826,18 @@ fn exchange_layer(
 ) -> FfiResult<LayerSync> {
     let outcome = match check {
         LayerCheck::Skip => client.sync_layer(t, &state.col, server, state.clock.as_ref()),
-        LayerCheck::AfterSync => client.sync_layer_after_sync(t, &state.col, server, state.clock.as_ref()),
+        LayerCheck::AfterSync => {
+            client.sync_layer_after_sync(t, &state.col, server, state.clock.as_ref())
+        }
     };
     Ok(match outcome {
         Ok(LayerOutcome::Unsupported) => LayerSync::Unsupported,
-        Ok(LayerOutcome::Exchanged { ops_replayed, rows_changed, rows_repaired, schema_in_sync }) => {
+        Ok(LayerOutcome::Exchanged {
+            ops_replayed,
+            rows_changed,
+            rows_repaired,
+            schema_in_sync,
+        }) => {
             if ops_replayed > 0 {
                 // Notes were re-laid out under the app's caches.
                 after_collection_change(state)?;
@@ -820,19 +857,27 @@ fn exchange_layer(
 
 /// `later` with `earlier`'s counts added: one sync's exchanges reported as one.
 fn add_layer(earlier: LayerSync, later: LayerSync) -> LayerSync {
-    let LayerSync::Exchanged { schema_changes_applied: ops, rows_received: rows, rows_repaired: repaired, .. } = earlier
+    let LayerSync::Exchanged {
+        schema_changes_applied: ops,
+        rows_received: rows,
+        rows_repaired: repaired,
+        ..
+    } = earlier
     else {
         return later;
     };
     match later {
-        LayerSync::Exchanged { schema_changes_applied, rows_received, rows_repaired, schema_in_sync } => {
-            LayerSync::Exchanged {
-                schema_changes_applied: ops + schema_changes_applied,
-                rows_received: rows + rows_received,
-                rows_repaired: repaired + rows_repaired,
-                schema_in_sync,
-            }
-        }
+        LayerSync::Exchanged {
+            schema_changes_applied,
+            rows_received,
+            rows_repaired,
+            schema_in_sync,
+        } => LayerSync::Exchanged {
+            schema_changes_applied: ops + schema_changes_applied,
+            rows_received: rows + rows_received,
+            rows_repaired: repaired + rows_repaired,
+            schema_in_sync,
+        },
         other => other,
     }
 }
@@ -860,16 +905,43 @@ pub(crate) fn sync(
     let mut t = Transport::new(&http, &settings.endpoint, cancel, listener)?;
     t.report(SyncStage::Connecting);
     let client = SyncClient::from_host_key(&settings.host_key, client_version());
-    let mut outcome = client.sync(&mut t, &mut state.col, state.clock.as_ref(), state.rng.as_mut());
+    let mut outcome = client.sync(
+        &mut t,
+        &mut state.col,
+        state.clock.as_ref(),
+        state.rng.as_mut(),
+    );
     // Anki answers a schema change on either side with a full sync. A Mata server can
     // replay the change instead: exchange the layer and, if that brought both schemas
     // together, sync again. Only on this path, so Anki servers see exactly Anki's
     // request sequence.
     let mut layer = None;
-    if let Err(ClientError::FullSyncRequired { server_empty: false, local_empty: false }) = outcome {
-        let exchanged = exchange_layer(state, &client, &mut t, &settings.endpoint, cancel, LayerCheck::Skip)?;
-        if matches!(exchanged, LayerSync::Exchanged { schema_in_sync: true, .. }) {
-            outcome = client.sync(&mut t, &mut state.col, state.clock.as_ref(), state.rng.as_mut());
+    if let Err(ClientError::FullSyncRequired {
+        server_empty: false,
+        local_empty: false,
+    }) = outcome
+    {
+        let exchanged = exchange_layer(
+            state,
+            &client,
+            &mut t,
+            &settings.endpoint,
+            cancel,
+            LayerCheck::Skip,
+        )?;
+        if matches!(
+            exchanged,
+            LayerSync::Exchanged {
+                schema_in_sync: true,
+                ..
+            }
+        ) {
+            outcome = client.sync(
+                &mut t,
+                &mut state.col,
+                state.clock.as_ref(),
+                state.rng.as_mut(),
+            );
         }
         layer = Some(exchanged);
     }
@@ -906,12 +978,30 @@ pub(crate) fn sync(
     // After the Anki sync, so history recorded while merging it reaches the server. A
     // server already found not to be Mata's is not asked twice.
     if !matches!(layer, LayerSync::Unsupported) {
-        layer = add_layer(layer, exchange_layer(state, &client, &mut t, &settings.endpoint, cancel, LayerCheck::AfterSync)?);
+        layer = add_layer(
+            layer,
+            exchange_layer(
+                state,
+                &client,
+                &mut t,
+                &settings.endpoint,
+                cancel,
+                LayerCheck::AfterSync,
+            )?,
+        );
         // Repaired rows wait in Anki's own sync state (pending here, re-stamped there):
         // one more sync carries them, and its layer exchange what that merge recorded.
         // Unchecked, so a sync is at most this one extra round.
-        if let LayerSync::Exchanged { rows_repaired: 1.., .. } = layer {
-            match client.sync(&mut t, &mut state.col, state.clock.as_ref(), state.rng.as_mut()) {
+        if let LayerSync::Exchanged {
+            rows_repaired: 1.., ..
+        } = layer
+        {
+            match client.sync(
+                &mut t,
+                &mut state.col,
+                state.clock.as_ref(),
+                state.rng.as_mut(),
+            ) {
                 Ok(SyncOutcome::NoChanges) => {}
                 Ok(SyncOutcome::Normal { usn }) => {
                     after_collection_change(state)?;
@@ -919,7 +1009,17 @@ pub(crate) fn sync(
                 }
                 Err(err) => return Err(map_client_error(err, cancel, t.failure.take())),
             }
-            layer = add_layer(layer, exchange_layer(state, &client, &mut t, &settings.endpoint, cancel, LayerCheck::Skip)?);
+            layer = add_layer(
+                layer,
+                exchange_layer(
+                    state,
+                    &client,
+                    &mut t,
+                    &settings.endpoint,
+                    cancel,
+                    LayerCheck::Skip,
+                )?,
+            );
         }
     }
     let media = media_plan(state, settings, &t)?;
@@ -958,7 +1058,14 @@ pub(crate) fn full_sync(
     after_collection_change(state)?;
     let study_days = exchange_study_days(state, &client, &mut t, cancel)?;
     // Both sides hold the same collection now; the layer catches up on history.
-    let layer = exchange_layer(state, &client, &mut t, &settings.endpoint, cancel, LayerCheck::Skip)?;
+    let layer = exchange_layer(
+        state,
+        &client,
+        &mut t,
+        &settings.endpoint,
+        cancel,
+        LayerCheck::Skip,
+    )?;
     let media = media_plan(state, settings, &t)?;
     if media.is_none() {
         t.report(SyncStage::Finished);

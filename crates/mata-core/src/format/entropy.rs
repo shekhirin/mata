@@ -117,9 +117,9 @@ impl AnkiTable {
     fn check_key(self, key: &RowKey) -> MataResult<()> {
         match (self, key) {
             (AnkiTable::Tags, RowKey::Name(_)) => Ok(()),
-            (AnkiTable::Tags, RowKey::Id(_)) | (_, RowKey::Name(_)) => {
-                Err(MataError::InvalidInput(format!("{key:?} is not a key of {}", self.name())))
-            }
+            (AnkiTable::Tags, RowKey::Id(_)) | (_, RowKey::Name(_)) => Err(
+                MataError::InvalidInput(format!("{key:?} is not a key of {}", self.name())),
+            ),
             (_, RowKey::Id(_)) => Ok(()),
         }
     }
@@ -297,8 +297,9 @@ fn notetype_parts(conn: &Connection) -> MataResult<BTreeMap<i64, NotetypeParts>>
             feed(&mut part.hasher, row.get_ref(i)?);
         }
     }
-    let mut stmt =
-        conn.prepare("SELECT ntid, ord, name, mtime_secs, config, usn FROM templates ORDER BY ntid, ord")?;
+    let mut stmt = conn.prepare(
+        "SELECT ntid, ord, name, mtime_secs, config, usn FROM templates ORDER BY ntid, ord",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let part = parts.entry(row.get(0)?).or_default();
@@ -314,7 +315,11 @@ fn notetype_parts(conn: &Connection) -> MataResult<BTreeMap<i64, NotetypeParts>>
 }
 
 fn load(conn: &Connection, table: AnkiTable) -> MataResult<Vec<Row>> {
-    let parts = if table == AnkiTable::Notetypes { notetype_parts(conn)? } else { BTreeMap::new() };
+    let parts = if table == AnkiTable::Notetypes {
+        notetype_parts(conn)?
+    } else {
+        BTreeMap::new()
+    };
     let mut stmt = conn.prepare(table.select())?;
     let columns = stmt.column_count();
     let mut rows = stmt.query([])?;
@@ -336,16 +341,27 @@ fn load(conn: &Connection, table: AnkiTable) -> MataResult<Vec<Row>> {
             && let Some(part) = parts.get(&id)
         {
             hasher.update(&truncated(&part.hasher));
-            usn = if part.pending || usn == PENDING { PENDING } else { usn.max(part.usn) };
+            usn = if part.pending || usn == PENDING {
+                PENDING
+            } else {
+                usn.max(part.usn)
+            };
         }
-        out.push(Row { key, modified: row.get(1)?, usn, hash: truncated(&hasher) });
+        out.push(Row {
+            key,
+            modified: row.get(1)?,
+            usn,
+            hash: truncated(&hasher),
+        });
     }
     Ok(out)
 }
 
 /// Graves of the table's kind, as `(key, usn)`.
 fn load_graves(conn: &Connection, table: AnkiTable) -> MataResult<Vec<(RowKey, i64)>> {
-    let Some(kind) = table.grave_kind() else { return Ok(Vec::new()) };
+    let Some(kind) = table.grave_kind() else {
+        return Ok(Vec::new());
+    };
     let mut stmt = conn.prepare("SELECT oid, usn FROM graves WHERE type = ?1")?;
     let rows = stmt.query_map([kind], |r| Ok((RowKey::Id(r.get(0)?), r.get(1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -356,12 +372,19 @@ fn load_graves(conn: &Connection, table: AnkiTable) -> MataResult<Vec<(RowKey, i
 /// entries, the least the pair can cost together.
 fn bucket_count(rows: usize) -> usize {
     let root = rows.isqrt();
-    if root * root < rows { root + 1 } else { root.max(1) }
+    if root * root < rows {
+        root + 1
+    } else {
+        root.max(1)
+    }
 }
 
 fn check_buckets(buckets: usize, table: AnkiTable) -> MataResult<()> {
     if buckets == 0 {
-        return Err(MataError::InvalidInput(format!("no buckets for {}", table.name())));
+        return Err(MataError::InvalidInput(format!(
+            "no buckets for {}",
+            table.name()
+        )));
     }
     Ok(())
 }
@@ -393,7 +416,10 @@ pub fn digest(conn: &Connection) -> MataResult<Digest> {
     for table in ANKI_TABLES {
         let rows = load(conn, table)?;
         let buckets = bucket_count(rows.len());
-        tables.push(TableDigest { table, buckets: bucket_hashes(rows.iter().filter(|r| r.usn != PENDING), buckets) });
+        tables.push(TableDigest {
+            table,
+            buckets: bucket_hashes(rows.iter().filter(|r| r.usn != PENDING), buckets),
+        });
     }
     Ok(Digest { since, tables })
 }
@@ -403,12 +429,18 @@ pub fn digest(conn: &Connection) -> MataResult<Digest> {
 pub fn diverging(conn: &Connection, digest: &Digest, budget: usize) -> MataResult<Divergence> {
     let settled = |usn: i64| usn != PENDING && usn < digest.since;
     let mut seen = BTreeSet::new();
-    let mut out = Divergence { tables: Vec::new(), complete: true };
+    let mut out = Divergence {
+        tables: Vec::new(),
+        complete: true,
+    };
     let mut used = serde_json::to_vec(&out)?.len();
     for theirs in &digest.tables {
         let table = theirs.table;
         if !seen.insert(table) {
-            return Err(MataError::InvalidInput(format!("{} digested twice", table.name())));
+            return Err(MataError::InvalidInput(format!(
+                "{} digested twice",
+                table.name()
+            )));
         }
         let buckets = theirs.buckets.len();
         check_buckets(buckets, table)?;
@@ -416,7 +448,17 @@ pub fn diverging(conn: &Connection, digest: &Digest, budget: usize) -> MataResul
         let ours = bucket_hashes(rows.iter().filter(|r| settled(r.usn)), buckets);
         let mut differing: BTreeMap<usize, BucketListing> = (0..buckets)
             .filter(|&b| ours[b] != theirs.buckets[b])
-            .map(|bucket| (bucket, BucketListing { bucket, rows: Vec::new(), graves: Vec::new(), recent: Vec::new() }))
+            .map(|bucket| {
+                (
+                    bucket,
+                    BucketListing {
+                        bucket,
+                        rows: Vec::new(),
+                        graves: Vec::new(),
+                        recent: Vec::new(),
+                    },
+                )
+            })
             .collect();
         if differing.is_empty() {
             continue;
@@ -424,7 +466,11 @@ pub fn diverging(conn: &Connection, digest: &Digest, budget: usize) -> MataResul
         for row in &rows {
             if let Some(entry) = differing.get_mut(&row.key.bucket(buckets)) {
                 if settled(row.usn) {
-                    entry.rows.push(RowState { key: row.key.clone(), modified: row.modified, hash: hex(&row.hash) });
+                    entry.rows.push(RowState {
+                        key: row.key.clone(),
+                        modified: row.modified,
+                        hash: hex(&row.hash),
+                    });
                 } else {
                     entry.recent.push(row.key.clone());
                 }
@@ -439,7 +485,11 @@ pub fn diverging(conn: &Connection, digest: &Digest, budget: usize) -> MataResul
                 }
             }
         }
-        let mut listing = TableListing { table, buckets, listed: Vec::new() };
+        let mut listing = TableListing {
+            table,
+            buckets,
+            listed: Vec::new(),
+        };
         // The table's envelope is paid once, with its first bucket.
         let mut cost = serde_json::to_vec(&listing)?.len() + ",".len();
         for entry in differing.into_values() {
@@ -447,7 +497,10 @@ pub fn diverging(conn: &Connection, digest: &Digest, budget: usize) -> MataResul
             if used + cost + len > budget {
                 if out.tables.is_empty() && listing.listed.is_empty() {
                     // Not even one bucket fits: no number of exchanges could list it.
-                    return Err(MataError::BoundExceeded { name: "entropy_bucket_bytes", limit: budget });
+                    return Err(MataError::BoundExceeded {
+                        name: "entropy_bucket_bytes",
+                        limit: budget,
+                    });
                 }
                 out.complete = false;
                 break;
@@ -469,12 +522,17 @@ pub fn diverging(conn: &Connection, digest: &Digest, budget: usize) -> MataResul
 /// The device's side, with the server's [`Divergence`]: marks pending the rows it
 /// holds the winning copy of (moving `col.mod` past `now_ms`, as any change does), and
 /// returns those the server must re-stamp.
-pub fn reconcile(conn: &Connection, divergence: &Divergence, now_ms: i64) -> MataResult<Reconciled> {
+pub fn reconcile(
+    conn: &Connection,
+    divergence: &Divergence,
+    now_ms: i64,
+) -> MataResult<Reconciled> {
     let mut out = Reconciled::default();
     for listing in &divergence.tables {
         let table = listing.table;
         check_buckets(listing.buckets, table)?;
-        let listed: BTreeMap<usize, &BucketListing> = listing.listed.iter().map(|b| (b.bucket, b)).collect();
+        let listed: BTreeMap<usize, &BucketListing> =
+            listing.listed.iter().map(|b| (b.bucket, b)).collect();
         let mut local: BTreeMap<RowKey, Row> = BTreeMap::new();
         for row in load(conn, table)? {
             if listed.contains_key(&row.key.bucket(listing.buckets)) {
@@ -482,8 +540,11 @@ pub fn reconcile(conn: &Connection, divergence: &Divergence, now_ms: i64) -> Mat
             }
         }
         // A deletion not yet synced: the row is gone here and the next sync sends that.
-        let deleting: BTreeSet<RowKey> =
-            load_graves(conn, table)?.into_iter().filter(|(_, usn)| *usn == PENDING).map(|(k, _)| k).collect();
+        let deleting: BTreeSet<RowKey> = load_graves(conn, table)?
+            .into_iter()
+            .filter(|(_, usn)| *usn == PENDING)
+            .map(|(k, _)| k)
+            .collect();
         let mut rows: BTreeMap<&RowKey, &RowState> = BTreeMap::new();
         let mut graves: BTreeSet<&RowKey> = BTreeSet::new();
         let mut recent: BTreeSet<&RowKey> = BTreeSet::new();
@@ -492,13 +553,21 @@ pub fn reconcile(conn: &Connection, divergence: &Divergence, now_ms: i64) -> Mat
             graves.extend(theirs.graves.iter());
             recent.extend(theirs.recent.iter());
         }
-        let keys: BTreeSet<&RowKey> = local.keys().chain(rows.keys().copied()).chain(graves.iter().copied()).collect();
+        let keys: BTreeSet<&RowKey> = local
+            .keys()
+            .chain(rows.keys().copied())
+            .chain(graves.iter().copied())
+            .collect();
         for key in keys {
             table.check_key(key)?;
             if recent.contains(key) || deleting.contains(key) {
                 continue;
             }
-            let restamp = |grave| RowRef { table, key: key.clone(), grave };
+            let restamp = |grave| RowRef {
+                table,
+                key: key.clone(),
+                grave,
+            };
             match (local.get(key), rows.get(key)) {
                 (Some(mine), _) if mine.usn == PENDING => {}
                 (Some(mine), Some(server)) => {
@@ -520,14 +589,21 @@ pub fn reconcile(conn: &Connection, divergence: &Divergence, now_ms: i64) -> Mat
         }
     }
     if out.marked_pending > 0 {
-        conn.execute("UPDATE col SET mod = MAX(mod + 1, ?1) WHERE id = 1", [now_ms])?;
+        conn.execute(
+            "UPDATE col SET mod = MAX(mod + 1, ?1) WHERE id = 1",
+            [now_ms],
+        )?;
     }
     Ok(out)
 }
 
 fn mark_pending(conn: &Connection, table: AnkiTable, key: &RowKey) -> MataResult<usize> {
     Ok(conn.execute(
-        &format!("UPDATE {} SET usn = ?1 WHERE {} = ?2 AND usn != ?1", table.name(), table.key_column()),
+        &format!(
+            "UPDATE {} SET usn = ?1 WHERE {} = ?2 AND usn != ?1",
+            table.name(),
+            table.key_column()
+        ),
         (PENDING, key.sql()),
     )?)
 }
@@ -561,7 +637,10 @@ pub fn restamp(conn: &Connection, refs: &[RowRef], now_ms: i64) -> MataResult<us
         };
     }
     if changed > 0 {
-        conn.execute("UPDATE col SET mod = MAX(mod + 1, ?1) WHERE id = 1", [now_ms])?;
+        conn.execute(
+            "UPDATE col SET mod = MAX(mod + 1, ?1) WHERE id = 1",
+            [now_ms],
+        )?;
     }
     Ok(changed)
 }

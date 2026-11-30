@@ -5,15 +5,17 @@
 //! the worker that owns that user's collection and media folder.
 
 use mata_core::format::exchange::{self, LayerRequest};
-use mata_core::{Clock, Collection, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX, StudyDay, StudyDays, mark_modified};
+use mata_core::{
+    Clock, Collection, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX, StudyDay, StudyDays, mark_modified,
+};
 use serde_json::Value;
 
 use crate::collection::{CollectionSyncServer, UploadOutcome, change_counter};
 use crate::error::{SyncError, SyncResult};
 use crate::framing::{SyncEndpoint, SyncHeader, SyncResponse, decode_body};
 use crate::media::{
-    MEDIA_FILES_PER_ZIP_MAX, MEDIA_ZIP_TARGET_BYTES, MediaIndex, unzip_uploaded_changes, validate_sync_media_filename,
-    zip_files_for_download,
+    MEDIA_FILES_PER_ZIP_MAX, MEDIA_ZIP_TARGET_BYTES, MediaIndex, unzip_uploaded_changes,
+    validate_sync_media_filename, zip_files_for_download,
 };
 use crate::protocol::{
     MEDIA_SANITY_FAILED, MEDIA_SANITY_OK, MediaBeginData, MediaBeginRequest, MediaBeginResponse,
@@ -141,7 +143,9 @@ impl UserSyncState {
             }
             SyncEndpoint::ApplyChanges => {
                 let req: ApplyChangesRequest = parse_json(&body)?;
-                let theirs = self.collection.apply_changes(skey, req.changes, ctx.clock)?;
+                let theirs = self
+                    .collection
+                    .apply_changes(skey, req.changes, ctx.clock)?;
                 SyncResponse::ok_json(&theirs)
             }
             SyncEndpoint::Chunk => {
@@ -195,9 +199,9 @@ impl UserSyncState {
                     .ok_or_else(|| SyncError::BadRequest("missing lastUsn".to_string()))?;
                 // Upstream's media USNs are `i32` on the wire; one past that range
                 // names no position it could have handed out, and it answers 400.
-                let last_usn = i32::try_from(last_usn)
-                    .map(i64::from)
-                    .map_err(|_| SyncError::BadRequest(format!("lastUsn {last_usn} is not an i32")))?;
+                let last_usn = i32::try_from(last_usn).map(i64::from).map_err(|_| {
+                    SyncError::BadRequest(format!("lastUsn {last_usn} is not an i32"))
+                })?;
                 self.media_index.reconcile(ctx.media)?;
                 let changes = self.media_index.changes_since(last_usn)?;
                 SyncResponse::ok_json(&MediaChangesResponse {
@@ -227,7 +231,8 @@ impl UserSyncState {
                     // Upstream answers a file it has no entry for with 409, which its
                     // client reads as "media changed under me, resync". A name that
                     // fails validation can have no entry either.
-                    let missing = || SyncError::Conflict(format!("missing/empty file entry: {fname}"));
+                    let missing =
+                        || SyncError::Conflict(format!("missing/empty file entry: {fname}"));
                     validate_sync_media_filename(&fname).map_err(|_| missing())?;
                     let data = ctx.media.get_media(&fname)?.ok_or_else(missing)?;
                     bytes += data.len();
@@ -249,8 +254,12 @@ impl UserSyncState {
             }
             SyncEndpoint::Layer => {
                 let req: LayerRequest = parse_json(&body)?;
-                let (resp, changed) =
-                    exchange::serve(col.anki_connection(), &req, SYNC_CHUNK_BYTES_MAX, ctx.clock.now_epoch_ms())?;
+                let (resp, changed) = exchange::serve(
+                    col.anki_connection(),
+                    &req,
+                    SYNC_CHUNK_BYTES_MAX,
+                    ctx.clock.now_epoch_ms(),
+                )?;
                 if changed {
                     // A replayed schema change rewrote notes under any session in flight.
                     self.collection.abort();
@@ -268,8 +277,9 @@ impl UserSyncState {
                     .ok_or_else(|| SyncError::BadRequest("missing local file count".to_string()))?;
                 // Upstream reads the count as `u32` and answers 400 outside it,
                 // rather than reporting a mismatch for a count no client can hold.
-                let local = u32::try_from(local)
-                    .map_err(|_| SyncError::BadRequest(format!("local file count {local} is not a u32")))?;
+                let local = u32::try_from(local).map_err(|_| {
+                    SyncError::BadRequest(format!("local file count {local} is not a u32"))
+                })?;
                 self.media_index.reconcile(ctx.media)?;
                 let ok = u64::from(local) == self.media_index.nonempty_count()?;
                 SyncResponse::ok_json(&MediaSanityResponse {
@@ -319,8 +329,9 @@ fn reject_future_days(days: &StudyDays, clock: &dyn Clock) -> SyncResult<()> {
 #[cfg(test)]
 mod tests {
     use mata_core::{
-        DeterministicClock, DeterministicRng, GraveBatch, InMemoryMediaStore, NewNote, TemplateSpec,
-        compute_sanity_counts, export_sqlite_bytes, record_graves, replace_from_sqlite_bytes,
+        DeterministicClock, DeterministicRng, GraveBatch, InMemoryMediaStore, NewNote,
+        TemplateSpec, compute_sanity_counts, export_sqlite_bytes, record_graves,
+        replace_from_sqlite_bytes,
     };
 
     use super::*;
@@ -342,24 +353,43 @@ mod tests {
         let nt = col.create_notetype(
             "Basic",
             &["Front".to_string(), "Back".to_string()],
-            &[TemplateSpec { name: "Card 1".to_string(), qfmt: "{{Front}}".to_string(), afmt: "{{Back}}".to_string() }],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
             clock,
         )?;
         for word in ["one", "two"] {
             let fields = vec![word.to_string(), "back".to_string()];
             col.add_note(
-                &NewNote { deck_id: 1, notetype_id: nt.id, fields: &fields, tags: &[], allow_duplicate: false },
+                &NewNote {
+                    deck_id: 1,
+                    notetype_id: nt.id,
+                    fields: &fields,
+                    tags: &[],
+                    allow_duplicate: false,
+                },
                 clock,
                 &mut rng,
             )?;
         }
         // A grave, which a full download must leave out.
-        record_graves(&mut col, &GraveBatch { cards: vec![], notes: vec![1], decks: vec![] })?;
+        record_graves(
+            &mut col,
+            &GraveBatch {
+                cards: vec![],
+                notes: vec![1],
+                decks: vec![],
+            },
+        )?;
         Ok(col)
     }
 
     fn graves(col: &Collection) -> SyncResult<i64> {
-        Ok(col.anki_connection().query_row("SELECT COUNT(*) FROM graves", [], |r| r.get(0))?)
+        Ok(col
+            .anki_connection()
+            .query_row("SELECT COUNT(*) FROM graves", [], |r| r.get(0))?)
     }
 
     #[test]
@@ -373,16 +403,29 @@ mod tests {
         let cases = [
             (SyncEndpoint::MediaChanges, r#"{"lastUsn":-5}"#, 200),
             (SyncEndpoint::MediaChanges, r#"{"lastUsn":2147483648}"#, 400),
-            (SyncEndpoint::MediaChanges, r#"{"lastUsn":9223372036854775807}"#, 400),
+            (
+                SyncEndpoint::MediaChanges,
+                r#"{"lastUsn":9223372036854775807}"#,
+                400,
+            ),
             (SyncEndpoint::MediaSanity, r#"{"local":4294967295}"#, 200),
             (SyncEndpoint::MediaSanity, r#"{"local":4294967296}"#, 400),
             (SyncEndpoint::MediaSanity, r#"{"local":-1}"#, 400),
             (SyncEndpoint::MediaDownloadFiles, r#"{"files":[]}"#, 200),
-            (SyncEndpoint::MediaDownloadFiles, r#"{"files":["nope.png"]}"#, 409),
+            (
+                SyncEndpoint::MediaDownloadFiles,
+                r#"{"files":["nope.png"]}"#,
+                409,
+            ),
             (SyncEndpoint::MediaDownloadFiles, r#"{"files":[""]}"#, 409),
         ];
         for (endpoint, body, status) in cases {
-            let ctx = UserContext { col: &mut col, media: &mut media, clock: &clock, rng: &mut rng };
+            let ctx = UserContext {
+                col: &mut col,
+                media: &mut media,
+                clock: &clock,
+                rng: &mut rng,
+            };
             let resp = state.handle(ctx, endpoint, &header, &encode_body(body.as_bytes())?);
             assert_eq!(resp.status, status, "{endpoint:?} {body}");
         }
@@ -395,46 +438,85 @@ mod tests {
         let clock = DeterministicClock::new(1_700_000_000_000);
         let source = uploaded(&clock)?;
         let framed = encode_body(&export_sqlite_bytes(&source)?)?;
-        let (mut by_bytes, mut by_file) = (Collection::open_in_memory(&clock)?, Collection::open_in_memory(&clock)?);
-        let (mut bytes_state, mut file_state) =
-            (UserSyncState::new(MediaIndex::open_in_memory()?), UserSyncState::new(MediaIndex::open_in_memory()?));
+        let (mut by_bytes, mut by_file) = (
+            Collection::open_in_memory(&clock)?,
+            Collection::open_in_memory(&clock)?,
+        );
+        let (mut bytes_state, mut file_state) = (
+            UserSyncState::new(MediaIndex::open_in_memory()?),
+            UserSyncState::new(MediaIndex::open_in_memory()?),
+        );
         let mut rng = DeterministicRng::from_seed(1);
         let mut media = InMemoryMediaStore::new();
         let header = SyncHeader::parse(r#"{"v":11,"k":"key","c":"test","s":"s"}"#)?;
 
-        let ctx = UserContext { col: &mut by_bytes, media: &mut media, clock: &clock, rng: &mut rng };
+        let ctx = UserContext {
+            col: &mut by_bytes,
+            media: &mut media,
+            clock: &clock,
+            rng: &mut rng,
+        };
         let expected = bytes_state.handle(ctx, SyncEndpoint::Upload, &header, &framed);
         let spool = dir.join("upload");
-        let mut file = std::fs::File::create(&spool).map_err(|e| SyncError::Internal(e.to_string()))?;
+        let mut file =
+            std::fs::File::create(&spool).map_err(|e| SyncError::Internal(e.to_string()))?;
         let spooled = spool_body(&framed[..], &mut file, SYNC_DB_BYTES_MAX);
         drop(file);
-        let got = file_state.handle_spooled_upload(&mut by_file, spooled, &spool, SYNC_DB_BYTES_MAX);
+        let got =
+            file_state.handle_spooled_upload(&mut by_file, spooled, &spool, SYNC_DB_BYTES_MAX);
         assert_eq!(got, expected);
         assert_eq!(expected.payload(SYNC_DB_BYTES_MAX)?, b"OK");
 
         // The bound is the caller's: at it, the upload is refused as upstream refuses it.
-        let len = u64::try_from(export_sqlite_bytes(&source)?.len()).map_err(|e| SyncError::Internal(e.to_string()))?;
+        let len = u64::try_from(export_sqlite_bytes(&source)?.len())
+            .map_err(|e| SyncError::Internal(e.to_string()))?;
         let limit = usize::try_from(len).map_err(|e| SyncError::Internal(e.to_string()))?;
         let refused = file_state.handle_spooled_upload(&mut by_file, Ok(len), &spool, limit);
-        assert_eq!(refused.payload(SYNC_DB_BYTES_MAX)?, crate::collection::UPLOAD_TOO_LARGE_MESSAGE.as_bytes());
+        assert_eq!(
+            refused.payload(SYNC_DB_BYTES_MAX)?,
+            crate::collection::UPLOAD_TOO_LARGE_MESSAGE.as_bytes()
+        );
         std::fs::write(&spool, b"not sqlite").map_err(|e| SyncError::Internal(e.to_string()))?;
-        let corrupt = file_state.handle_spooled_upload(&mut by_file, Ok(10), &spool, SYNC_DB_BYTES_MAX);
-        assert_eq!(corrupt.payload(SYNC_DB_BYTES_MAX)?, crate::collection::CORRUPT_UPLOAD_MESSAGE.as_bytes());
-        let failed = file_state.handle_spooled_upload(&mut by_file, Err(SyncError::PayloadTooLarge { limit: 1 }), &spool, 1);
+        let corrupt =
+            file_state.handle_spooled_upload(&mut by_file, Ok(10), &spool, SYNC_DB_BYTES_MAX);
+        assert_eq!(
+            corrupt.payload(SYNC_DB_BYTES_MAX)?,
+            crate::collection::CORRUPT_UPLOAD_MESSAGE.as_bytes()
+        );
+        let failed = file_state.handle_spooled_upload(
+            &mut by_file,
+            Err(SyncError::PayloadTooLarge { limit: 1 }),
+            &spool,
+            1,
+        );
         assert_eq!(failed.status, 413);
 
         let empty = encode_body(b"{}")?;
-        let ctx = UserContext { col: &mut by_bytes, media: &mut media, clock: &clock, rng: &mut rng };
+        let ctx = UserContext {
+            col: &mut by_bytes,
+            media: &mut media,
+            clock: &clock,
+            rng: &mut rng,
+        };
         let in_memory = bytes_state.handle(ctx, SyncEndpoint::Download, &header, &empty);
         let download = dir.join("download");
         let len = file_state.handle_file_download(&mut by_file, &clock, &empty, &download)?;
         let streamed = std::fs::read(&download).map_err(|e| SyncError::Internal(e.to_string()))?;
-        assert_eq!(u64::try_from(streamed.len()).map_err(|e| SyncError::Internal(e.to_string()))?, len);
+        assert_eq!(
+            u64::try_from(streamed.len()).map_err(|e| SyncError::Internal(e.to_string()))?,
+            len
+        );
 
-        let (mut from_memory, mut from_file) = (Collection::open_in_memory(&clock)?, Collection::open_in_memory(&clock)?);
+        let (mut from_memory, mut from_file) = (
+            Collection::open_in_memory(&clock)?,
+            Collection::open_in_memory(&clock)?,
+        );
         replace_from_sqlite_bytes(&mut from_memory, &in_memory.payload(SYNC_DB_BYTES_MAX)?)?;
         replace_from_sqlite_bytes(&mut from_file, &streamed)?;
-        assert_eq!(compute_sanity_counts(&from_file, &clock)?, compute_sanity_counts(&from_memory, &clock)?);
+        assert_eq!(
+            compute_sanity_counts(&from_file, &clock)?,
+            compute_sanity_counts(&from_memory, &clock)?
+        );
         assert_eq!((graves(&from_file)?, graves(&from_memory)?), (0, 0));
         // Both bumped the server's usn and stamp identically.
         let (m, f) = (read_markers(&from_memory)?, read_markers(&from_file)?);

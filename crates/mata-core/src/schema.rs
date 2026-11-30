@@ -295,8 +295,15 @@ const DEFAULT_CONFIG: &[(&str, &str)] = &[
     ("timeLim", "0"),
 ];
 
-pub fn init_schema_v18(conn: &Connection, created_epoch_secs: i64, now_epoch_ms: i64) -> MataResult<()> {
-    assert!(created_epoch_secs >= 0, "created_epoch_secs must be non-negative");
+pub fn init_schema_v18(
+    conn: &Connection,
+    created_epoch_secs: i64,
+    now_epoch_ms: i64,
+) -> MataResult<()> {
+    assert!(
+        created_epoch_secs >= 0,
+        "created_epoch_secs must be non-negative"
+    );
     assert!(now_epoch_ms >= 0, "now_epoch_ms must be non-negative");
 
     conn.execute_batch(SCHEMA_V18_DDL)?;
@@ -364,14 +371,8 @@ pub fn verify_schema_v18(conn: &Connection) -> MataResult<()> {
         .collect();
 
     if actual != expected {
-        let extra: Vec<&str> = actual
-            .difference(&expected)
-            .map(String::as_str)
-            .collect();
-        let missing: Vec<&str> = expected
-            .difference(&actual)
-            .map(String::as_str)
-            .collect();
+        let extra: Vec<&str> = actual.difference(&expected).map(String::as_str).collect();
+        let missing: Vec<&str> = expected.difference(&actual).map(String::as_str).collect();
         return Err(MataError::SchemaViolation(format!(
             "Anki Schema v18 mismatch: extra={extra:?}, missing={missing:?}"
         )));
@@ -427,10 +428,11 @@ pub fn verify_schema_v18(conn: &Connection) -> MataResult<()> {
         )));
     }
 
-    let (col_count, version): (i64, i64) =
-        conn.query_row("SELECT COUNT(*), COALESCE(MAX(ver), 0) FROM col", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+    let (col_count, version): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(ver), 0) FROM col",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
 
     if col_count != 1 {
         return Err(MataError::SchemaViolation(format!(
@@ -555,11 +557,17 @@ mod tests {
             true,
         )?;
         let naive_read = naive.query_row("SELECT count(*) FROM col", [], |r| r.get::<_, i64>(0));
-        assert!(naive_read.is_err(), "WAL image unexpectedly readable without the fix");
+        assert!(
+            naive_read.is_err(),
+            "WAL image unexpectedly readable without the fix"
+        );
 
         let fixed = open_anki_image(&image)?;
         verify_schema_v18(&fixed)?;
-        assert_eq!(fixed.query_row("SELECT count(*) FROM col", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(
+            fixed.query_row("SELECT count(*) FROM col", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
         Ok(())
     }
 
@@ -572,7 +580,8 @@ mod tests {
         // Extra column on an Anki table must fail Schema v18 check
         let extra_col_conn = open_anki_in_memory()?;
         init_schema_v18(&extra_col_conn, 1_700_000_000, 1_700_000_000_000)?;
-        extra_col_conn.execute_batch("ALTER TABLE notes ADD COLUMN mata_extra TEXT NOT NULL DEFAULT '';")?;
+        extra_col_conn
+            .execute_batch("ALTER TABLE notes ADD COLUMN mata_extra TEXT NOT NULL DEFAULT '';")?;
         assert!(matches!(
             verify_schema_v18(&extra_col_conn),
             Err(MataError::SchemaViolation(msg)) if msg.contains("column mismatch")

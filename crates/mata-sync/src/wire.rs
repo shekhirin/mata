@@ -710,7 +710,8 @@ mod tests {
 
     #[test]
     fn apply_changes_requires_models_decks_and_tags_like_upstream() -> SyncResult<()> {
-        let whole: UnchunkedChanges = serde_json::from_str(r#"{"models":[],"decks":[[],[]],"tags":[]}"#)?;
+        let whole: UnchunkedChanges =
+            serde_json::from_str(r#"{"models":[],"decks":[[],[]],"tags":[]}"#)?;
         assert_eq!(whole, UnchunkedChanges::default());
         for partial in [
             r#"{}"#,
@@ -718,7 +719,10 @@ mod tests {
             r#"{"models":[],"tags":[]}"#,
             r#"{"models":[],"decks":[[],[]]}"#,
         ] {
-            assert!(serde_json::from_str::<UnchunkedChanges>(partial).is_err(), "{partial}");
+            assert!(
+                serde_json::from_str::<UnchunkedChanges>(partial).is_err(),
+                "{partial}"
+            );
         }
         Ok(())
     }

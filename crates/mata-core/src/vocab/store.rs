@@ -58,15 +58,24 @@ impl Collection {
         {
             return Ok(Some(stored.model_json));
         }
-        store(self, note_id, notetype.id, hash, &parse_note(kind, &notetype.fields, &note.fields)).map(Some)
+        store(
+            self,
+            note_id,
+            notetype.id,
+            hash,
+            &parse_note(kind, &notetype.fields, &note.fields),
+        )
+        .map(Some)
     }
 
     /// [`Self::vocab_model_json`], decoded.
     pub fn vocab_model(&self, note_id: i64) -> MataResult<Option<VocabNote>> {
-        let Some(json) = self.vocab_model_json(note_id)? else { return Ok(None) };
-        serde_json::from_str(&json)
-            .map(Some)
-            .map_err(|e| MataError::InvalidInput(format!("stored vocab model of note {note_id}: {e}")))
+        let Some(json) = self.vocab_model_json(note_id)? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&json).map(Some).map_err(|e| {
+            MataError::InvalidInput(format!("stored vocab model of note {note_id}: {e}"))
+        })
     }
 
     /// Brings stored models up to date: parses notes of recognised notetypes whose model
@@ -76,7 +85,9 @@ impl Collection {
         let mut report = VocabRefresh::default();
         let mut live = BTreeSet::new();
         for notetype in self.list_notetypes()? {
-            let Some(kind) = VocabNotetype::recognise(&notetype.name, &notetype.fields) else { continue };
+            let Some(kind) = VocabNotetype::recognise(&notetype.name, &notetype.fields) else {
+                continue;
+            };
             let mut stmt = self
                 .anki_connection()
                 .prepare("SELECT id FROM notes WHERE mid = ?1 ORDER BY id")?;
@@ -88,7 +99,9 @@ impl Collection {
                 if report.remaining {
                     continue;
                 }
-                let Some(note) = self.get_note(note_id)? else { continue };
+                let Some(note) = self.get_note(note_id)? else {
+                    continue;
+                };
                 let hash = fields_hash(&notetype, &note.fields);
                 let current = self
                     .sidecar()
@@ -101,7 +114,13 @@ impl Collection {
                     report.remaining = true;
                     continue;
                 }
-                store(self, note_id, notetype.id, hash, &parse_note(kind, &notetype.fields, &note.fields))?;
+                store(
+                    self,
+                    note_id,
+                    notetype.id,
+                    hash,
+                    &parse_note(kind, &notetype.fields, &note.fields),
+                )?;
                 report.parsed += 1;
             }
         }
@@ -115,10 +134,18 @@ impl Collection {
 }
 
 fn is_current(stored: &VocabModelRecord, notetype_id: i64, hash: &[u8; 32]) -> bool {
-    stored.parser_version == PARSER_VERSION && stored.notetype_id == notetype_id && stored.fields_hash == *hash
+    stored.parser_version == PARSER_VERSION
+        && stored.notetype_id == notetype_id
+        && stored.fields_hash == *hash
 }
 
-fn store(col: &Collection, note_id: i64, notetype_id: i64, fields_hash: [u8; 32], model: &VocabNote) -> MataResult<String> {
+fn store(
+    col: &Collection,
+    note_id: i64,
+    notetype_id: i64,
+    fields_hash: [u8; 32],
+    model: &VocabNote,
+) -> MataResult<String> {
     let model_json = serde_json::to_string(model)
         .map_err(|e| MataError::InvalidInput(format!("vocab model of note {note_id}: {e}")))?;
     col.sidecar().put_vocab_model(&VocabModelRecord {
@@ -138,15 +165,40 @@ mod tests {
     use crate::platform::{DeterministicClock, DeterministicRng};
 
     fn lapis(col: &mut Collection, clock: &DeterministicClock) -> MataResult<NotetypeRecord> {
-        let fields: Vec<String> = ["Expression", "MainDefinition", "Sentence"].iter().map(|s| s.to_string()).collect();
-        let templates = [TemplateSpec { name: "Card".into(), qfmt: "{{Expression}}".into(), afmt: "{{MainDefinition}}".into() }];
+        let fields: Vec<String> = ["Expression", "MainDefinition", "Sentence"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let templates = [TemplateSpec {
+            name: "Card".into(),
+            qfmt: "{{Expression}}".into(),
+            afmt: "{{MainDefinition}}".into(),
+        }];
         col.create_notetype("Lapis", &fields, &templates, clock)
     }
 
-    fn add(col: &mut Collection, nt: &NotetypeRecord, word: &str, clock: &DeterministicClock, rng: &mut DeterministicRng) -> MataResult<i64> {
-        let fields = vec![word.to_string(), format!(r#"<li data-dictionary="J"><ul data-sc-content="glossary"><li>{word}-gloss</li></ul></li>"#), String::new()];
+    fn add(
+        col: &mut Collection,
+        nt: &NotetypeRecord,
+        word: &str,
+        clock: &DeterministicClock,
+        rng: &mut DeterministicRng,
+    ) -> MataResult<i64> {
+        let fields = vec![
+            word.to_string(),
+            format!(
+                r#"<li data-dictionary="J"><ul data-sc-content="glossary"><li>{word}-gloss</li></ul></li>"#
+            ),
+            String::new(),
+        ];
         let (note, _) = col.add_note(
-            &NewNote { deck_id: 1, notetype_id: nt.id, fields: &fields, tags: &[], allow_duplicate: false },
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &fields,
+                tags: &[],
+                allow_duplicate: false,
+            },
             clock,
             rng,
         )?;
@@ -167,20 +219,50 @@ mod tests {
         let b = add(&mut col, &nt, "猫", &clock, &mut rng)?;
 
         let report = col.refresh_vocab_models(1)?;
-        assert_eq!(report, VocabRefresh { parsed: 1, pruned: 0, remaining: true });
-        assert_eq!(col.refresh_vocab_models(10)?, VocabRefresh { parsed: 1, pruned: 0, remaining: false });
+        assert_eq!(
+            report,
+            VocabRefresh {
+                parsed: 1,
+                pruned: 0,
+                remaining: true
+            }
+        );
+        assert_eq!(
+            col.refresh_vocab_models(10)?,
+            VocabRefresh {
+                parsed: 1,
+                pruned: 0,
+                remaining: false
+            }
+        );
         assert_eq!(col.refresh_vocab_models(10)?, VocabRefresh::default());
-        let Some(model) = col.vocab_model(a)? else { panic!("Lapis note has a model") };
+        let Some(model) = col.vocab_model(a)? else {
+            panic!("Lapis note has a model")
+        };
         assert_eq!(gloss(&model), "犬-gloss");
 
         // An edit makes the stored model stale; reading reparses it.
-        let edited = vec!["犬".to_string(), r#"<li data-dictionary="J"><ul data-sc-content="glossary"><li>dog</li></ul></li>"#.to_string(), String::new()];
+        let edited = vec![
+            "犬".to_string(),
+            r#"<li data-dictionary="J"><ul data-sc-content="glossary"><li>dog</li></ul></li>"#
+                .to_string(),
+            String::new(),
+        ];
         col.update_note_fields(a, &edited, &clock)?;
-        let Some(model) = col.vocab_model(a)? else { panic!("still a vocab note") };
+        let Some(model) = col.vocab_model(a)? else {
+            panic!("still a vocab note")
+        };
         assert_eq!(gloss(&model), "dog");
 
         col.delete_notes(&[b], &clock)?;
-        assert_eq!(col.refresh_vocab_models(10)?, VocabRefresh { parsed: 0, pruned: 1, remaining: false });
+        assert_eq!(
+            col.refresh_vocab_models(10)?,
+            VocabRefresh {
+                parsed: 0,
+                pruned: 1,
+                remaining: false
+            }
+        );
         assert_eq!(col.sidecar().vocab_model_note_ids()?, vec![a]);
         Ok(())
     }
@@ -193,11 +275,23 @@ mod tests {
         let mut col = Collection::open_in_memory(&clock)?;
         let nt = lapis(&mut col, &clock)?;
         let a = add(&mut col, &nt, "犬", &clock, &mut rng)?;
-        let Some(real) = col.vocab_model_json(a)? else { panic!("model") };
-        let mut forged = col.sidecar().get_vocab_model(a)?.ok_or_else(|| MataError::NotFound("row".into()))?;
+        let Some(real) = col.vocab_model_json(a)? else {
+            panic!("model")
+        };
+        let mut forged = col
+            .sidecar()
+            .get_vocab_model(a)?
+            .ok_or_else(|| MataError::NotFound("row".into()))?;
         forged.model_json = real.replace("犬-gloss", "forged");
-        for (version, hash) in [(PARSER_VERSION + 1, forged.fields_hash), (PARSER_VERSION, [0; 32])] {
-            col.sidecar().put_vocab_model(&VocabModelRecord { parser_version: version, fields_hash: hash, ..forged.clone() })?;
+        for (version, hash) in [
+            (PARSER_VERSION + 1, forged.fields_hash),
+            (PARSER_VERSION, [0; 32]),
+        ] {
+            col.sidecar().put_vocab_model(&VocabModelRecord {
+                parser_version: version,
+                fields_hash: hash,
+                ..forged.clone()
+            })?;
             assert_eq!(col.vocab_model_json(a)?.as_deref(), Some(real.as_str()));
         }
         Ok(())
@@ -209,10 +303,20 @@ mod tests {
         let mut rng = DeterministicRng::from_seed(9);
         let mut col = Collection::open_in_memory(&clock)?;
         let fields: Vec<String> = vec!["Front".into(), "Back".into()];
-        let templates = [TemplateSpec { name: "Card".into(), qfmt: "{{Front}}".into(), afmt: "{{Back}}".into() }];
+        let templates = [TemplateSpec {
+            name: "Card".into(),
+            qfmt: "{{Front}}".into(),
+            afmt: "{{Back}}".into(),
+        }];
         let nt = col.create_notetype("Vocab", &fields, &templates, &clock)?;
         let (note, _) = col.add_note(
-            &NewNote { deck_id: 1, notetype_id: nt.id, fields: &["a".to_string(), "b".to_string()], tags: &[], allow_duplicate: false },
+            &NewNote {
+                deck_id: 1,
+                notetype_id: nt.id,
+                fields: &["a".to_string(), "b".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
             &clock,
             &mut rng,
         )?;

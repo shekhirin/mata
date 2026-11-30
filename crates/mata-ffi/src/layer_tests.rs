@@ -4,9 +4,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use mata_core::sync_support::{SyncChunkData, SyncNoteRow, apply_chunk_merging_pending, mark_synced};
 use mata_core::Clock;
 use mata_core::collection::ANKI_FIELD_SEPARATOR;
+use mata_core::sync_support::{
+    SyncChunkData, SyncNoteRow, apply_chunk_merging_pending, mark_synced,
+};
 
 use crate::collection::MataCollection;
 use crate::error::MataFfiError;
@@ -62,7 +64,12 @@ fn fixture(name: &str) -> Result<Fixture, MataFfiError> {
     let dir = TempDir::new(name);
     let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
     let col = MataCollection::open_with(dir.0.clone(), Box::new(clock.clone()))?;
-    Ok(Fixture { _dir: dir, col, clock, basic: 0 })
+    Ok(Fixture {
+        _dir: dir,
+        col,
+        clock,
+        basic: 0,
+    })
 }
 
 async fn with_basic(name: &str) -> Result<Fixture, MataFfiError> {
@@ -116,7 +123,11 @@ async fn history_lists_restores_and_undeletes() -> Result<(), MataFfiError> {
 
     let restored = f.col.restore_note_revision(history[0].id).await?;
     assert_eq!(restored.fields, strings(&["犬", "dog"]));
-    assert_eq!(f.col.note_history(note.id).await?.len(), 2, "the replaced version is kept");
+    assert_eq!(
+        f.col.note_history(note.id).await?.len(),
+        2,
+        "the replaced version is kept"
+    );
 
     let deck = f.col.create_deck("Restored".to_string()).await?;
     f.col.delete_notes(vec![note.id]).await?;
@@ -125,7 +136,11 @@ async fn history_lists_restores_and_undeletes() -> Result<(), MataFfiError> {
     assert!(deleted[0].deleted);
     let back = f.col.undelete_note(deleted[0].id, deck).await?;
     assert_ne!(back.id, note.id, "undelete adds a new note");
-    let card = f.col.card(back.card_ids[0]).await?.ok_or_else(|| MataFfiError::not_found("card"))?;
+    let card = f
+        .col
+        .card(back.card_ids[0])
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("card"))?;
     assert_eq!(card.deck_id, deck);
     Ok(())
 }
@@ -138,7 +153,10 @@ async fn retention_defaults_to_forever_and_prunes_when_set() -> Result<(), MataF
     f.edit(note.id, "木", "a tree").await?;
     f.clock.advance_ms(40 * DAY_MS);
     assert_eq!(f.col.apply_history_retention().await?, 0);
-    assert!(matches!(f.col.set_history_retention_days(Some(0)).await, Err(MataFfiError::InvalidInput { .. })));
+    assert!(matches!(
+        f.col.set_history_retention_days(Some(0)).await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
     f.col.set_history_retention_days(Some(30)).await?;
     assert_eq!(f.col.history_retention_days().await?, Some(30));
     assert_eq!(f.col.apply_history_retention().await?, 1);
@@ -157,7 +175,10 @@ async fn conflicts_show_both_sides_and_take_back_the_lost_one() -> Result<(), Ma
         .worker
         .call(move |state| {
             mark_synced(&mut state.col, 4, state.clock.now_epoch_ms())?;
-            let note = state.col.get_note(note.id)?.ok_or_else(|| MataFfiError::not_found("note"))?;
+            let note = state
+                .col
+                .get_note(note.id)?
+                .ok_or_else(|| MataFfiError::not_found("note"))?;
             Ok(note.guid)
         })
         .await?;
@@ -181,7 +202,13 @@ async fn conflicts_show_both_sides_and_take_back_the_lost_one() -> Result<(), Ma
                 flags: 0,
                 data: String::new(),
             };
-            apply_chunk_merging_pending(&mut state.col, &SyncChunkData { notes: vec![row], ..SyncChunkData::default() })?;
+            apply_chunk_merging_pending(
+                &mut state.col,
+                &SyncChunkData {
+                    notes: vec![row],
+                    ..SyncChunkData::default()
+                },
+            )?;
             Ok(())
         })
         .await?;
@@ -192,14 +219,31 @@ async fn conflicts_show_both_sides_and_take_back_the_lost_one() -> Result<(), Ma
     assert_eq!(c.subject, ConflictSubject::NoteField { ord: 1 });
     assert_eq!(c.note_id, Some(note.id));
     assert!(!c.kept_local && c.restorable);
-    assert_eq!(c.current, ConflictValue::Field { value: "theirs".to_string() });
-    assert_eq!(c.lost, ConflictValue::Field { value: "mine".to_string() });
+    assert_eq!(
+        c.current,
+        ConflictValue::Field {
+            value: "theirs".to_string()
+        }
+    );
+    assert_eq!(
+        c.lost,
+        ConflictValue::Field {
+            value: "mine".to_string()
+        }
+    );
 
     f.col.take_lost_value(c.id).await?;
     assert!(f.col.sync_conflicts().await?.is_empty());
-    let now = f.col.note(note.id).await?.ok_or_else(|| MataFfiError::not_found("note"))?;
+    let now = f
+        .col
+        .note(note.id)
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("note"))?;
     assert_eq!(now.fields[1], "mine");
-    assert!(matches!(f.col.dismiss_sync_conflict(c.id).await, Err(MataFfiError::NotFound { .. })));
+    assert!(matches!(
+        f.col.dismiss_sync_conflict(c.id).await,
+        Err(MataFfiError::NotFound { .. })
+    ));
     Ok(())
 }
 
@@ -208,29 +252,58 @@ async fn field_editor_round_trip() -> Result<(), MataFfiError> {
     let f = with_basic("fields").await?;
     let note = f.add("山", "mountain").await?;
     let fields = f.col.notetype_fields(f.basic).await?;
-    assert_eq!(fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Front", "Back"]);
+    assert_eq!(
+        fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
+        ["Front", "Back"]
+    );
     assert!(fields.iter().all(|x| x.kind == FieldKindInfo::Html));
 
     let fields = f.col.add_field(f.basic, "Reading".to_string(), 1).await?;
-    assert_eq!(fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Front", "Reading", "Back"]);
+    assert_eq!(
+        fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
+        ["Front", "Reading", "Back"]
+    );
     let reading = fields[1].field_id;
-    let fields = f.col.set_field_kind(f.basic, reading, FieldKindInfo::Furigana).await?;
+    let fields = f
+        .col
+        .set_field_kind(f.basic, reading, FieldKindInfo::Furigana)
+        .await?;
     assert_eq!(fields[1].kind, FieldKindInfo::Furigana);
-    let fields = f.col.rename_field(f.basic, reading, "Kana".to_string()).await?;
+    let fields = f
+        .col
+        .rename_field(f.basic, reading, "Kana".to_string())
+        .await?;
     assert_eq!(fields[1].name, "Kana");
     let fields = f.col.move_field(f.basic, reading, 2).await?;
-    assert_eq!(fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Front", "Back", "Kana"]);
-    assert_eq!(fields[2].kind, FieldKindInfo::Furigana, "the kind follows the field id");
-    let fields = f.col.set_field_kind(f.basic, reading, FieldKindInfo::Html).await?;
+    assert_eq!(
+        fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
+        ["Front", "Back", "Kana"]
+    );
+    assert_eq!(
+        fields[2].kind,
+        FieldKindInfo::Furigana,
+        "the kind follows the field id"
+    );
+    let fields = f
+        .col
+        .set_field_kind(f.basic, reading, FieldKindInfo::Html)
+        .await?;
     assert_eq!(fields[2].kind, FieldKindInfo::Html);
 
-    let shown = f.col.note(note.id).await?.ok_or_else(|| MataFfiError::not_found("note"))?;
+    let shown = f
+        .col
+        .note(note.id)
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("note"))?;
     assert_eq!(shown.fields, strings(&["山", "mountain", ""]));
     let fields = f.col.remove_field(f.basic, reading).await?;
     assert_eq!(fields.len(), 2);
     let front = fields[0].field_id;
     assert!(
-        matches!(f.col.remove_field(f.basic, front).await, Err(MataFfiError::InvalidInput { .. })),
+        matches!(
+            f.col.remove_field(f.basic, front).await,
+            Err(MataFfiError::InvalidInput { .. })
+        ),
         "a field a template uses cannot go"
     );
     Ok(())
@@ -241,7 +314,10 @@ async fn links_both_directions() -> Result<(), MataFfiError> {
     let f = with_basic("links").await?;
     let a = f.add("<b>雨</b>", "rain").await?;
     let b = f.add("雪", "snow").await?;
-    let link = f.col.link_notes(a.id, b.id, NoteLinkKind::Prerequisite).await?;
+    let link = f
+        .col
+        .link_notes(a.id, b.id, NoteLinkKind::Prerequisite)
+        .await?;
     assert!(link.outgoing);
     assert_eq!(link.other_note_id, b.id);
     assert_eq!(link.other_preview, "雪");
@@ -253,8 +329,17 @@ async fn links_both_directions() -> Result<(), MataFfiError> {
         f.col.link_notes(a.id, a.id, NoteLinkKind::Reference).await,
         Err(MataFfiError::InvalidInput { .. })
     ));
-    assert!(!f.col.unlink_notes(b.id, a.id, NoteLinkKind::Prerequisite).await?, "direction matters");
-    assert!(f.col.unlink_notes(a.id, b.id, NoteLinkKind::Prerequisite).await?);
+    assert!(
+        !f.col
+            .unlink_notes(b.id, a.id, NoteLinkKind::Prerequisite)
+            .await?,
+        "direction matters"
+    );
+    assert!(
+        f.col
+            .unlink_notes(a.id, b.id, NoteLinkKind::Prerequisite)
+            .await?
+    );
     assert!(f.col.note_links(a.id).await?.is_empty());
     Ok(())
 }

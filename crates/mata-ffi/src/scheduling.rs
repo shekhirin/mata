@@ -13,7 +13,9 @@ use mata_core::schema_proto::{
     DeckConfigProto, NormalDeck, deck_kind, decode_deck_config, decode_deck_kind,
 };
 use mata_core::siblings::{BuryMode, SiblingBury, StudyKind};
-use mata_core::{CardRecord, ChangeToken, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval};
+use mata_core::{
+    CardRecord, ChangeToken, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval,
+};
 use mata_scheduler::{
     ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, FsrsMemoryState,
     FsrsScheduler, ModelBundle, Rating as CoreRating, RepeatSpacing, RwkvEngine, SchedTiming,
@@ -88,7 +90,8 @@ pub(crate) struct LoadedModel {
 }
 
 /// SM98, compiled in from the pinned anki-rwkv checkout (see build.rs).
-const SM98_ARCHITECTURE: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/architecture.json"));
+const SM98_ARCHITECTURE: &[u8] =
+    include_bytes!(concat!(env!("MATA_SM98_DIR"), "/architecture.json"));
 const SM98_MANIFEST: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/manifest.json"));
 const SM98_WEIGHTS: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/weights.f32.bin"));
 /// SHA-256 of SM98's `weights.f32.bin` at the pinned commit. The manifest check alone would
@@ -588,7 +591,11 @@ pub(crate) fn answer(
     // undo removes the revlog row and the next engine sync rebuilds. Committing through
     // the engine lets it take the answer as one appended row instead of re-reading the
     // whole history at the next ranking.
-    let revlog = state.model.engine.commit_review(&mut state.col, review, &timing)?.revlog;
+    let revlog = state
+        .model
+        .engine
+        .commit_review(&mut state.col, review, &timing)?
+        .revlog;
     // The answer moved the deck, note, preset and user states that every prediction reads,
     // so other cards' recall changed too: the next queue ranks again instead of reusing.
     state.instant_ranking = None;
@@ -652,17 +659,27 @@ fn tree_cards(col: &Collection, decks: &BTreeSet<i64>) -> FfiResult<Vec<CardRow>
 }
 
 /// The bury options of a card's home deck; filtered decks have none, so bury nothing.
-fn bury_mode(configs: &mut DeckConfigs, col: &Collection, home_deck_id: i64) -> FfiResult<BuryMode> {
-    Ok(configs.for_deck(col, home_deck_id)?.map_or(BuryMode::default(), |cfg| BuryMode {
-        new: cfg.bury_new,
-        reviews: cfg.bury_reviews,
-        interday_learning: cfg.bury_interday_learning,
-    }))
+fn bury_mode(
+    configs: &mut DeckConfigs,
+    col: &Collection,
+    home_deck_id: i64,
+) -> FfiResult<BuryMode> {
+    Ok(configs
+        .for_deck(col, home_deck_id)?
+        .map_or(BuryMode::default(), |cfg| BuryMode {
+            new: cfg.bury_new,
+            reviews: cfg.bury_reviews,
+            interday_learning: cfg.bury_interday_learning,
+        }))
 }
 
 /// Sibling burying with today's answers already seen, in any deck: upstream buries a
 /// card's siblings collection-wide when it is answered.
-fn sibling_bury(col: &Collection, configs: &mut DeckConfigs, day_start_secs: i64) -> FfiResult<SiblingBury> {
+fn sibling_bury(
+    col: &Collection,
+    configs: &mut DeckConfigs,
+    day_start_secs: i64,
+) -> FfiResult<SiblingBury> {
     let mut bury = SiblingBury::new(col.study_links()?);
     let mut stmt = col
         .anki_connection()
@@ -674,7 +691,11 @@ fn sibling_bury(col: &Collection, configs: &mut DeckConfigs, day_start_secs: i64
         .map_err(MataError::from)?;
     let answered = stmt
         .query_map([day_start_secs.saturating_mul(1000)], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .map_err(MataError::from)?
         .collect::<Result<Vec<_>, _>>()
@@ -932,7 +953,11 @@ const REBUILD_ROWS_PER_CHECK: usize = 64;
 
 /// Whether the loaded model's engine is synced with the collection. Cheap cases sync on
 /// the spot; a full replay is started or advanced by one `slice` and reports not ready.
-fn rwkv_ready(state: &mut State, timing: &SchedTiming, slice: std::time::Duration) -> FfiResult<bool> {
+fn rwkv_ready(
+    state: &mut State,
+    timing: &SchedTiming,
+    slice: std::time::Duration,
+) -> FfiResult<bool> {
     Ok(advance_rwkv_rebuild_with(state, timing, slice)?.is_none())
 }
 
@@ -964,7 +989,10 @@ fn advance_rwkv_rebuild_with(
         },
     };
     loop {
-        if model.engine.continue_rebuild(&mut rebuild, REBUILD_ROWS_PER_CHECK)? {
+        if model
+            .engine
+            .continue_rebuild(&mut rebuild, REBUILD_ROWS_PER_CHECK)?
+        {
             model.engine.finish_rebuild(col, rebuild)?;
             return Ok(None);
         }
@@ -993,7 +1021,13 @@ pub(crate) struct RankingCache {
 }
 
 impl RankingCache {
-    fn valid_for(&self, token: ChangeToken, timing: SchedTiming, now_ms: i64, window_ms: i64) -> bool {
+    fn valid_for(
+        &self,
+        token: ChangeToken,
+        timing: SchedTiming,
+        now_ms: i64,
+        window_ms: i64,
+    ) -> bool {
         self.token == token
             && self.timing == timing
             && (self.built_at_ms..self.built_at_ms.saturating_add(window_ms)).contains(&now_ms)
@@ -1012,7 +1046,8 @@ impl QueueCounts {
     pub(crate) fn of(queue: &[QueuedCard]) -> FfiResult<Self> {
         let count = |kind: QueueKind| -> FfiResult<u32> {
             let n = queue.iter().filter(|q| q.kind == kind).count();
-            u32::try_from(n).map_err(|_| MataFfiError::invalid(format!("{n} queued cards exceed u32")))
+            u32::try_from(n)
+                .map_err(|_| MataFfiError::invalid(format!("{n} queued cards exceed u32")))
         };
         Ok(Self {
             new_count: count(QueueKind::New)?,
@@ -1054,7 +1089,9 @@ pub(crate) fn build_queue(
             timing.days_elapsed
         ))
     })?;
-    state.col.unbury_if_day_rolled_over(today, state.clock.as_ref())?;
+    state
+        .col
+        .unbury_if_day_rolled_over(today, state.clock.as_ref())?;
     let queue = queue_at(state, scope, now_ms, timing)?;
     if scope == StudyScope::Collection && queue.reviews_ranked {
         record_study_day(state, now_ms, &queue.cards)?;
@@ -1081,13 +1118,15 @@ fn record_study_day(state: &State, now_ms: i64, queue: &[QueuedCard]) -> FfiResu
     // time still belongs to the previous date's study day.
     let local_secs = now_ms.div_euclid(1000) + i64::from(state.utc_offset_secs);
     let since_rollover = local_secs - i64::from(rollover_hour(&state.col)?) * 3600;
-    let day = i32::try_from(since_rollover.div_euclid(86_400))
-        .map_err(|_| MataFfiError::invalid(format!("study day at {local_secs}s local is out of range")))?;
+    let day = i32::try_from(since_rollover.div_euclid(86_400)).map_err(|_| {
+        MataFfiError::invalid(format!("study day at {local_secs}s local is out of range"))
+    })?;
     // New cards are optional, so they never count against a day.
     let left = queue.iter().filter(|q| q.kind != QueueKind::New).count();
     let record = mata_core::StudyDayRecord {
         day: mata_core::StudyDay(day),
-        cards_left: u32::try_from(left).map_err(|_| MataFfiError::invalid(format!("{left} queued cards exceed u32")))?,
+        cards_left: u32::try_from(left)
+            .map_err(|_| MataFfiError::invalid(format!("{left} queued cards exceed u32")))?,
         observed_at_ms: now_ms,
     };
     sidecar.merge_study_days(&mata_core::StudyDays::observed(record)?)?;
@@ -1129,7 +1168,12 @@ struct RecentAnswers {
 }
 
 impl RecentAnswers {
-    fn read(col: &Collection, decks: &BTreeSet<i64>, window: u32, since_secs: i64) -> FfiResult<Self> {
+    fn read(
+        col: &Collection,
+        decks: &BTreeSet<i64>,
+        window: u32,
+        since_secs: i64,
+    ) -> FfiResult<Self> {
         let conn = col.anki_connection();
         let mut recent = Vec::new();
         if window > 0 {
@@ -1159,7 +1203,10 @@ impl RecentAnswers {
             .map_err(MataError::from)?;
         let last_answer_secs = stmt
             .query_map([since_secs.saturating_mul(1000)], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?.div_euclid(1000)))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?.div_euclid(1000),
+                ))
             })
             .map_err(MataError::from)?
             .collect::<Result<BTreeMap<_, _>, _>>()
@@ -1189,7 +1236,10 @@ fn repeat_spacing(
     let of = |config: Option<&DeckConfigProto>| -> FfiResult<RepeatSpacing> {
         match config {
             Some(cfg) => Ok(RepeatSpacing::from_deck_config_other(&cfg.other)?),
-            None => Ok(RepeatSpacing { min_intervening_reviews: 0, min_elapsed_secs: 0 }),
+            None => Ok(RepeatSpacing {
+                min_intervening_reviews: 0,
+                min_elapsed_secs: 0,
+            }),
         }
     };
     let mut out = BTreeMap::new();
@@ -1230,12 +1280,23 @@ fn queue_at(
             .get(&c.home_deck_id)
             .or_else(|| spacings.get(&c.deck_id))
             .copied()
-            .unwrap_or(RepeatSpacing { min_intervening_reviews: 0, min_elapsed_secs: 0 })
+            .unwrap_or(RepeatSpacing {
+                min_intervening_reviews: 0,
+                min_elapsed_secs: 0,
+            })
     };
     let same_day_reviews = config_bool(&state.col, SAME_DAY_REVIEWS_KEY, true)?;
     let day_start_secs = timing.next_day_at_secs - 86_400;
-    let window = spacings.values().map(|s| s.min_intervening_reviews).max().unwrap_or(0);
-    let max_elapsed = spacings.values().map(|s| i64::from(s.min_elapsed_secs)).max().unwrap_or(0);
+    let window = spacings
+        .values()
+        .map(|s| s.min_intervening_reviews)
+        .max()
+        .unwrap_or(0);
+    let max_elapsed = spacings
+        .values()
+        .map(|s| i64::from(s.min_elapsed_secs))
+        .max()
+        .unwrap_or(0);
     let lookback = if same_day_reviews {
         now_secs - max_elapsed
     } else {
@@ -1244,14 +1305,22 @@ fn queue_at(
     let recent = RecentAnswers::read(&state.col, &tree.ids(), window, lookback)?;
     let spaced = |c: &CardRow, relaxed: bool| -> bool {
         let spacing = spacing_of(c);
-        let spacing = if relaxed { spacing.without_intervening_reviews() } else { spacing };
+        let spacing = if relaxed {
+            spacing.without_intervening_reviews()
+        } else {
+            spacing
+        };
         recent.allows(spacing, c.id, now_secs)
     };
     let mut learning_blocked = false;
     let mut bury = sibling_bury(&state.col, &mut configs, day_start_secs)?;
     // Upstream gathers intraday learning first, so its notes bury siblings gathered later.
     for c in cards.iter().filter(|c| c.queue == QUEUE_LEARNING) {
-        bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
+        bury.record(
+            c.id,
+            c.note_id,
+            bury_mode(&mut configs, &state.col, c.home_deck_id)?,
+        );
     }
 
     // Upstream v3 presents intraday learning due *now* first, then the main queue,
@@ -1288,8 +1357,14 @@ fn queue_at(
             learning_blocked = true;
             continue;
         }
-        if bury.allows(c.id, c.note_id, StudyKind::InterdayLearning) && limits.take_review(chain(c.deck_id)) {
-            bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
+        if bury.allows(c.id, c.note_id, StudyKind::InterdayLearning)
+            && limits.take_review(chain(c.deck_id))
+        {
+            bury.record(
+                c.id,
+                c.note_id,
+                bury_mode(&mut configs, &state.col, c.home_deck_id)?,
+            );
             out.push(QueuedCard {
                 card_id: c.id,
                 kind: QueueKind::Learning,
@@ -1362,7 +1437,11 @@ fn queue_at(
                 && bury.allows(card.id, card.note_id, StudyKind::Review)
                 && limits.take_review(chain(card.deck_id))
             {
-                bury.record(card.id, card.note_id, bury_mode(&mut configs, &state.col, card.home_deck_id)?);
+                bury.record(
+                    card.id,
+                    card.note_id,
+                    bury_mode(&mut configs, &state.col, card.home_deck_id)?,
+                );
                 out.push(QueuedCard {
                     card_id: card.id,
                     kind: QueueKind::Review,
@@ -1377,8 +1456,14 @@ fn queue_at(
             .collect();
         due.sort_by_key(|c| (c.due, c.id));
         for c in due {
-            if bury.allows(c.id, c.note_id, StudyKind::Review) && limits.take_review(chain(c.deck_id)) {
-                bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
+            if bury.allows(c.id, c.note_id, StudyKind::Review)
+                && limits.take_review(chain(c.deck_id))
+            {
+                bury.record(
+                    c.id,
+                    c.note_id,
+                    bury_mode(&mut configs, &state.col, c.home_deck_id)?,
+                );
                 out.push(QueuedCard {
                     card_id: c.id,
                     kind: QueueKind::Review,
@@ -1396,7 +1481,11 @@ fn queue_at(
             && bury.allows(c.id, c.note_id, StudyKind::New)
             && limits.take_new(chain(c.deck_id))
         {
-            bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
+            bury.record(
+                c.id,
+                c.note_id,
+                bury_mode(&mut configs, &state.col, c.home_deck_id)?,
+            );
             out.push(QueuedCard {
                 card_id: c.id,
                 kind: QueueKind::New,
@@ -1419,7 +1508,11 @@ fn queue_at(
                 && bury.allows(c.id, c.note_id, StudyKind::InterdayLearning)
                 && limits.take_review(chain(c.deck_id))
             {
-                bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
+                bury.record(
+                    c.id,
+                    c.note_id,
+                    bury_mode(&mut configs, &state.col, c.home_deck_id)?,
+                );
                 out.push(QueuedCard {
                     card_id: c.id,
                     kind: QueueKind::Learning,
@@ -1429,7 +1522,10 @@ fn queue_at(
         }
         out.extend(ahead.iter().map(learning));
     }
-    Ok(Queue { cards: out, reviews_ranked: model_ready })
+    Ok(Queue {
+        cards: out,
+        reviews_ranked: model_ready,
+    })
 }
 
 pub(crate) fn model_info(state: &State) -> ModelInfo {
