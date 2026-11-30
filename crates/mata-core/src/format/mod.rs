@@ -14,8 +14,10 @@
 
 pub mod conflicts;
 pub mod exchange;
+pub mod field_types;
 pub mod history;
 pub mod identity;
+pub mod links;
 pub mod media;
 pub mod merge;
 pub mod replicate;
@@ -67,6 +69,8 @@ pub const COMPONENTS: &[&Component] = &[
     &search::COMPONENT,
     &media::COMPONENT,
     &upstream::COMPONENT,
+    &field_types::COMPONENT,
+    &links::COMPONENT,
 ];
 
 /// Sum of all component versions: changes whenever any component's schema does, for

@@ -5,7 +5,7 @@
 //! field signature, never the name alone, so a renamed or reworked notetype is left to
 //! its own HTML rather than misread.
 
-mod dom;
+pub(crate) mod dom;
 mod jitendex;
 pub mod model;
 mod pitch;

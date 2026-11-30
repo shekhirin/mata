@@ -13,6 +13,7 @@ pub mod schema;
 pub mod schema11;
 pub mod schema_proto;
 pub mod search;
+pub mod siblings;
 pub mod sidecar;
 pub mod study_days;
 pub mod sync_support;

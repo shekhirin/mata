@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mata_core::schema_proto::{
     DeckConfigProto, NormalDeck, deck_kind, decode_deck_config, decode_deck_kind,
 };
+use mata_core::siblings::{BuryMode, SiblingBury, StudyKind};
 use mata_core::{CardRecord, ChangeToken, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval};
 use mata_scheduler::{
     ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, FsrsMemoryState,
@@ -613,6 +614,7 @@ pub struct QueuedCard {
 
 struct CardRow {
     id: i64,
+    note_id: i64,
     deck_id: i64,
     home_deck_id: i64,
     queue: i64,
@@ -622,19 +624,20 @@ struct CardRow {
 fn tree_cards(col: &Collection, decks: &BTreeSet<i64>) -> FfiResult<Vec<CardRow>> {
     let mut stmt = col
         .anki_connection()
-        .prepare("SELECT id, did, odid, queue, due FROM cards WHERE queue >= 0 ORDER BY id")
+        .prepare("SELECT id, nid, did, odid, queue, due FROM cards WHERE queue >= 0 ORDER BY id")
         .map_err(MataError::from)?;
     let rows = stmt
         .query_map([], |row| {
             Ok(CardRow {
                 id: row.get(0)?,
-                deck_id: row.get(1)?,
+                note_id: row.get(1)?,
+                deck_id: row.get(2)?,
                 home_deck_id: {
-                    let odid: i64 = row.get(2)?;
-                    if odid != 0 { odid } else { row.get(1)? }
+                    let odid: i64 = row.get(3)?;
+                    if odid != 0 { odid } else { row.get(2)? }
                 },
-                queue: row.get(3)?,
-                due: row.get(4)?,
+                queue: row.get(4)?,
+                due: row.get(5)?,
             })
         })
         .map_err(MataError::from)?;
@@ -646,6 +649,42 @@ fn tree_cards(col: &Collection, decks: &BTreeSet<i64>) -> FfiResult<Vec<CardRow>
         }
     }
     Ok(out)
+}
+
+/// The bury options of a card's home deck; filtered decks have none, so bury nothing.
+fn bury_mode(configs: &mut DeckConfigs, col: &Collection, home_deck_id: i64) -> FfiResult<BuryMode> {
+    Ok(configs.for_deck(col, home_deck_id)?.map_or(BuryMode::default(), |cfg| BuryMode {
+        new: cfg.bury_new,
+        reviews: cfg.bury_reviews,
+        interday_learning: cfg.bury_interday_learning,
+    }))
+}
+
+/// Sibling burying with today's answers already seen, in any deck: upstream buries a
+/// card's siblings collection-wide when it is answered.
+fn sibling_bury(col: &Collection, configs: &mut DeckConfigs, day_start_secs: i64) -> FfiResult<SiblingBury> {
+    let mut bury = SiblingBury::new(col.study_links()?);
+    let mut stmt = col
+        .anki_connection()
+        .prepare(&format!(
+            "SELECT r.cid, c.nid, CASE WHEN c.odid != 0 THEN c.odid ELSE c.did END \
+             FROM revlog r JOIN cards c ON c.id = r.cid WHERE r.id >= ?1 AND {ANSWER_SQL} \
+             ORDER BY r.id"
+        ))
+        .map_err(MataError::from)?;
+    let answered = stmt
+        .query_map([day_start_secs.saturating_mul(1000)], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        })
+        .map_err(MataError::from)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(MataError::from)?;
+    for (card_id, note_id, home) in answered {
+        if bury.allows(card_id, note_id, StudyKind::AnsweredToday) {
+            bury.record(card_id, note_id, bury_mode(configs, col, home)?);
+        }
+    }
+    Ok(bury)
 }
 
 /// What a study session covers.
@@ -1209,6 +1248,11 @@ fn queue_at(
         recent.allows(spacing, c.id, now_secs)
     };
     let mut learning_blocked = false;
+    let mut bury = sibling_bury(&state.col, &mut configs, day_start_secs)?;
+    // Upstream gathers intraday learning first, so its notes bury siblings gathered later.
+    for c in cards.iter().filter(|c| c.queue == QUEUE_LEARNING) {
+        bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
+    }
 
     // Upstream v3 presents intraday learning due *now* first, then the main queue,
     // and only shows cards within the learn-ahead window once the main queue is empty
@@ -1244,7 +1288,8 @@ fn queue_at(
             learning_blocked = true;
             continue;
         }
-        if limits.take_review(chain(c.deck_id)) {
+        if bury.allows(c.id, c.note_id, StudyKind::InterdayLearning) && limits.take_review(chain(c.deck_id)) {
+            bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
             out.push(QueuedCard {
                 card_id: c.id,
                 kind: QueueKind::Learning,
@@ -1314,8 +1359,10 @@ fn queue_at(
             if score.retrievability < target
                 && !(answered_today && !same_day_reviews)
                 && spaced(card, false)
+                && bury.allows(card.id, card.note_id, StudyKind::Review)
                 && limits.take_review(chain(card.deck_id))
             {
+                bury.record(card.id, card.note_id, bury_mode(&mut configs, &state.col, card.home_deck_id)?);
                 out.push(QueuedCard {
                     card_id: card.id,
                     kind: QueueKind::Review,
@@ -1330,7 +1377,8 @@ fn queue_at(
             .collect();
         due.sort_by_key(|c| (c.due, c.id));
         for c in due {
-            if limits.take_review(chain(c.deck_id)) {
+            if bury.allows(c.id, c.note_id, StudyKind::Review) && limits.take_review(chain(c.deck_id)) {
+                bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
                 out.push(QueuedCard {
                     card_id: c.id,
                     kind: QueueKind::Review,
@@ -1343,7 +1391,12 @@ fn queue_at(
     let mut new: Vec<&CardRow> = cards.iter().filter(|c| c.queue == QUEUE_NEW).collect();
     new.sort_by_key(|c| (c.due, c.id));
     for c in new {
-        if limits.take_new(chain(c.deck_id)) {
+        // A note waiting for a prerequisite is not introduced, and does not use the limit.
+        if bury.introduces(c.note_id)
+            && bury.allows(c.id, c.note_id, StudyKind::New)
+            && limits.take_new(chain(c.deck_id))
+        {
+            bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
             out.push(QueuedCard {
                 card_id: c.id,
                 kind: QueueKind::New,
@@ -1362,7 +1415,11 @@ fn queue_at(
             .partition(|c| c.due <= now_secs);
         out.extend(now_due.iter().map(learning));
         for &c in &interday {
-            if spaced(c, true) && limits.take_review(chain(c.deck_id)) {
+            if spaced(c, true)
+                && bury.allows(c.id, c.note_id, StudyKind::InterdayLearning)
+                && limits.take_review(chain(c.deck_id))
+            {
+                bury.record(c.id, c.note_id, bury_mode(&mut configs, &state.col, c.home_deck_id)?);
                 out.push(QueuedCard {
                     card_id: c.id,
                     kind: QueueKind::Learning,

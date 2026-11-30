@@ -2009,3 +2009,92 @@ async fn review_counts_follow_the_callers_day_starts() -> Result<(), MataFfiErro
     ));
     Ok(())
 }
+
+async fn set_bury_new(col: &MataCollection, bury_new: bool) -> Result<(), MataFfiError> {
+    col.worker
+        .call(move |state| {
+            let conn = state.col.anki_connection();
+            let blob: Vec<u8> = conn
+                .query_row("SELECT config FROM deck_config WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .map_err(MataError::from)?;
+            let mut cfg = mata_core::schema_proto::decode_deck_config(&blob)?;
+            cfg.bury_new = bury_new;
+            conn.execute(
+                "UPDATE deck_config SET config = ?1 WHERE id = 1",
+                [mata_core::schema_proto::encode_deck_config(&cfg)],
+            )
+            .map_err(MataError::from)?;
+            Ok(())
+        })
+        .await
+}
+
+async fn link(
+    col: &MataCollection,
+    src: i64,
+    dst: i64,
+    kind: mata_core::format::links::LinkKind,
+) -> Result<(), MataFfiError> {
+    col.worker
+        .call(move |state| {
+            state.col.link_notes(src, dst, kind, state.clock.as_ref())?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn linked_siblings_bury_and_prerequisites_hold_new_cards_back() -> Result<(), MataFfiError> {
+    use mata_core::format::links::LinkKind;
+    let dir = TempDir::new("links");
+    let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut notes = Vec::new();
+    let mut cards = Vec::new();
+    for front in ["a", "b", "c", "d"] {
+        let added = col.add_note(basic(1, basic_id, front, "x")).await?;
+        notes.push(added.id);
+        cards.push(added.card_ids[0]);
+    }
+    let [a, b, c, d] = [cards[0], cards[1], cards[2], cards[3]];
+    link(&col, notes[1], notes[0], LinkKind::Sibling).await?;
+    link(&col, notes[2], notes[3], LinkKind::Prerequisite).await?;
+    let session = col.review_session(1).await?;
+    let queued = |q: Vec<QueuedCard>| q.iter().map(|c| c.card_id).collect::<Vec<_>>();
+
+    // c waits for d; without the preset's bury option linked siblings both show.
+    assert_eq!(queued(session.queue(10).await?), vec![a, b, d]);
+    set_bury_new(&col, true).await?;
+    assert_eq!(queued(session.queue(10).await?), vec![a, d]);
+
+    // An answer buries its siblings for the rest of the day, and a prerequisite that
+    // graduates to review lets its dependant in.
+    clock.advance_ms(MINUTE_MS);
+    session.answer(a, Rating::Easy, 1_000).await?;
+    let after_a = queued(session.queue(10).await?);
+    assert!(
+        after_a.contains(&d) && !after_a.contains(&b) && !after_a.contains(&c),
+        "{after_a:?}"
+    );
+    clock.advance_ms(MINUTE_MS);
+    session.answer(d, Rating::Easy, 1_000).await?;
+    let after_d = queued(session.queue(10).await?);
+    assert!(after_d.contains(&c) && !after_d.contains(&b), "{after_d:?}");
+    assert_eq!(card(&col, d).await?.kind, CardKind::Review);
+    assert_eq!(
+        card(&col, b).await?.queue,
+        CardQueue::New,
+        "burying writes nothing Anki would sync"
+    );
+
+    // The next day a is no longer answered today, but its review shows before new cards
+    // and, as upstream's queue builder does, keeps burying its new sibling.
+    clock.advance_days(1);
+    assert_eq!(queued(session.queue(10).await?), vec![d, a, c]);
+    set_bury_new(&col, false).await?;
+    assert_eq!(queued(session.queue(10).await?), vec![d, a, b, c]);
+    Ok(())
+}
