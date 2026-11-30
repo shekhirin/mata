@@ -644,9 +644,16 @@ impl MataCollection {
 
     // ---- media -------------------------------------------------------------------------
 
+    /// Refuses (`InvalidInput`) a name that differs from an existing file only by letter
+    /// case or Unicode normalization: Apple filesystems store both as one file.
     pub async fn store_media(&self, filename: String, data: Vec<u8>) -> FfiResult<()> {
         self.worker
-            .call(move |state| Ok(state.media.put_media(&filename, &data)?))
+            .call(move |state| {
+                let State { col, media, clock, .. } = state;
+                col.store_media(media, &filename, &data, clock.as_ref())
+                    .map_err(mata_core::MataError::from)?;
+                Ok(())
+            })
             .await
     }
 
@@ -666,7 +673,11 @@ impl MataCollection {
     /// Returns whether the file existed.
     pub async fn delete_media(&self, filename: String) -> FfiResult<bool> {
         self.worker
-            .call(move |state| Ok(state.media.delete_media(&filename)?))
+            .call(move |state| {
+                let existed = state.media.delete_media(&filename)?;
+                state.col.forget_media(&filename, state.clock.as_ref())?;
+                Ok(existed)
+            })
             .await
     }
 
@@ -803,10 +814,14 @@ impl MataCollection {
             Ok((plan, result))
         })
         .await?;
-        // Persist progress even on failure: the client only advances past completed batches.
-        let media_state = plan.state;
+        // Persist progress even on failure: the client only advances past completed
+        // batches, and the folder holds whatever those batches wrote.
+        let sync::MediaPlan { state: media_state, index, .. } = plan;
         self.worker
-            .call(move |state| sync::store_media_state(state, &media_state))
+            .call(move |state| {
+                sync::record_media_index(state, &index)?;
+                sync::store_media_state(state, &media_state)
+            })
             .await?;
         result?;
         report.media_synced = true;

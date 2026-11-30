@@ -46,7 +46,7 @@ made of components (`crates/mata-core/src/format/`), each migrated on its own an
 | `conflicts` | the losing side of every three-way merge that collided | no |
 | `schema` | field add/remove/move as replayable ops, chained by `col.scm` | in the layer exchange |
 | `search` | FTS5 trigram index over folded field text, used for search and duplicates | no, derived |
-| `media` | Anki media filenames mapped to sha1, plus case/NFC collision checks | not yet |
+| `media` | Anki media filenames mapped to sha1 (refusing names that differ only by case/NFC), and what this device's folder held when last scanned | the name→sha1 map, last writer wins; the folder record no |
 | `upstream` | the last imported version of shared-deck notes, the base for three-way re-import | yes, last writer wins |
 | `field_types` | structured field kinds (audio, image, furigana, groups) | yes, last writer wins |
 | `links` | links between notes (reference, sibling, prerequisite) | yes, last writer wins |

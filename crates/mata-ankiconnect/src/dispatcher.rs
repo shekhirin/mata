@@ -199,9 +199,9 @@ impl AnkiConnectDispatcher {
             "addTags" => handle_add_tags(ctx.col, ctx.clock, params),
             "removeTags" => handle_remove_tags(ctx.col, ctx.clock, params),
             "getTags" => handle_get_tags(ctx.col),
-            "storeMediaFile" => handle_store_media_file(ctx.media, ctx.fetcher, params),
+            "storeMediaFile" => handle_store_media_file(ctx, params),
             "retrieveMediaFile" => handle_retrieve_media_file(ctx.media, params),
-            "deleteMediaFile" => handle_delete_media_file(ctx.media, params),
+            "deleteMediaFile" => handle_delete_media_file(ctx, params),
             "getMediaFilesNames" => handle_get_media_files_names(ctx.media, params),
             "multi" => handle_multi(ctx, params, origin, multi_depth),
             "guiBrowse" => handle_gui_browse(ctx, params),
@@ -863,6 +863,7 @@ fn validate_note_candidate(
 
     let staged_media = if stage_media {
         prepare_note_attachments(
+            ctx.col,
             ctx.media,
             ctx.fetcher,
             &notetype,
@@ -913,7 +914,7 @@ fn add_single_note_input(
     note: NoteInput,
 ) -> Result<i64, AnkiConnectError> {
     let candidate = validate_note_candidate(ctx, note, true)?;
-    apply_note_attachments(ctx.media, candidate.staged_media)?;
+    apply_note_attachments(ctx.col, ctx.media, ctx.clock, candidate.staged_media)?;
 
     let new_note = NewNote {
         deck_id: candidate.deck_id,
@@ -1323,6 +1324,7 @@ fn handle_update_note_fields(
     }
 
     let staged_media = prepare_note_attachments(
+        ctx.col,
         ctx.media,
         ctx.fetcher,
         &notetype,
@@ -1332,7 +1334,7 @@ fn handle_update_note_fields(
         &mut merged,
     )?;
 
-    apply_note_attachments(ctx.media, staged_media)?;
+    apply_note_attachments(ctx.col, ctx.media, ctx.clock, staged_media)?;
     let _ = ctx
         .col
         .update_note_fields(existing.id, &merged, ctx.clock)?;
@@ -1367,8 +1369,7 @@ fn handle_get_tags(col: &Collection) -> Result<Value, AnkiConnectError> {
 }
 
 fn handle_store_media_file(
-    media: &mut dyn MediaStore,
-    fetcher: &dyn MediaSourceFetcher,
+    ctx: &mut AnkiConnectContext<'_>,
     params: Option<&Value>,
 ) -> Result<Value, AnkiConnectError> {
     let map = params_map(params)?;
@@ -1388,8 +1389,10 @@ fn handle_store_media_file(
     };
 
     let stored = store_media_file(
-        media,
-        fetcher,
+        ctx.col,
+        ctx.media,
+        ctx.clock,
+        ctx.fetcher,
         filename,
         data,
         path,
@@ -1412,11 +1415,11 @@ fn handle_retrieve_media_file(
 }
 
 fn handle_delete_media_file(
-    media: &mut dyn MediaStore,
+    ctx: &mut AnkiConnectContext<'_>,
     params: Option<&Value>,
 ) -> Result<Value, AnkiConnectError> {
     let filename = required_string(params, "filename")?;
-    delete_media_file(media, filename)?;
+    delete_media_file(ctx.col, ctx.media, ctx.clock, filename)?;
     Ok(Value::Null)
 }
 
@@ -1885,4 +1888,46 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn media_writes_are_indexed_and_case_collisions_refused() -> Result<(), String> {
+        use mata_core::MediaStore;
+        let mut w = World::new()?;
+        let store = |name: &str, data: &str, delete_existing: bool| {
+            json!({"action": "storeMediaFile", "version": 6,
+                "params": {"filename": name, "data": data, "deleteExisting": delete_existing}})
+        };
+        assert_eq!(w.call(store("dog.png", "aGk=", true))?["result"], json!("dog.png"));
+        let entry = w.col.media_entry("dog.png").map_err(|e| e.to_string())?;
+        assert_eq!(entry.map(|e| e.sha1), Some(mata_core::media_sha1(b"hi")));
+
+        let refused = w.call(store("Dog.png", "aGk=", true))?;
+        assert_eq!(
+            error(&refused),
+            "media file name \"Dog.png\" differs from existing \"dog.png\" only by letter case or Unicode normalization"
+        );
+        assert!(w.media.get_media("Dog.png").map_err(|e| e.to_string())?.is_none());
+        // Without deleteExisting a taken spelling moves to a free name, as a taken name does.
+        assert_eq!(w.call(store("Dog.png", "aGk=", false))?["result"], json!("Dog_1.png"));
+
+        // The same name within one note is one file too.
+        let add = w.call(json!({"action": "addNote", "version": 6, "params": {"note": {
+            "deckName": "Default", "modelName": "Basic", "fields": {"Front": "f", "Back": "b"},
+            "audio": [{"filename": "a.mp3", "data": "aGk=", "fields": ["Back"], "deleteExisting": true},
+                      {"filename": "A.mp3", "data": "aGk=", "fields": ["Back"], "deleteExisting": true}]}}}))?;
+        assert_eq!(
+            error(&add),
+            "media file name \"A.mp3\" differs from existing \"a.mp3\" only by letter case or Unicode normalization"
+        );
+        assert!(w.media.get_media("a.mp3").map_err(|e| e.to_string())?.is_none(), "nothing written");
+
+        assert_eq!(w.call(json!({"action": "deleteMediaFile", "version": 6,
+            "params": {"filename": "dog.png"}}))?["result"], json!(null));
+        let entry = w.col.media_entry("dog.png").map_err(|e| e.to_string())?;
+        assert_eq!(entry.map(|e| e.deleted), Some(true));
+        // A deleted name frees its spelling.
+        assert_eq!(w.call(store("DOG.png", "aGk=", true))?["result"], json!("DOG.png"));
+        Ok(())
+    }
 }
+

@@ -943,6 +943,16 @@ async fn sync_full_then_incremental_with_media() -> Result<(), MataFfiError> {
         CollectionSyncOutcome::Synced { .. }
     ));
     assert_eq!(b.find_notes("山".to_string()).await?.len(), 1);
+
+    // Edited in place by another app under the same name: the media index hashes it
+    // and media sync carries it over.
+    std::fs::write(std::path::Path::new(&a.media_directory()).join("sea.mp3"), [4, 5, 6])?;
+    clock.advance_ms(1_000);
+    a.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    assert_eq!(a.media("sea.mp3".to_string()).await?, Some(vec![4, 5, 6]));
+    clock.advance_ms(1_000);
+    b.sync(settings.clone(), Some(http.clone()), None, None).await?;
+    assert_eq!(b.media("sea.mp3".to_string()).await?, Some(vec![4, 5, 6]));
     clock.advance_ms(1_000);
     let again = b
         .sync(settings.clone(), Some(http.clone()), None, None)
@@ -1200,6 +1210,16 @@ async fn media_and_tags_roundtrip() -> Result<(), MataFfiError> {
     assert_eq!(col.media_names().await?, vec!["audio.mp3".to_string()]);
     assert!(col.delete_media("audio.mp3".to_string()).await?);
     assert!(!col.delete_media("audio.mp3".to_string()).await?);
+    col.store_media("cat.png".to_string(), vec![1]).await?;
+    // One file on APFS: refused rather than silently overwriting cat.png.
+    assert!(matches!(
+        col.store_media("Cat.png".to_string(), vec![2]).await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
+    assert_eq!(col.media("cat.png".to_string()).await?, Some(vec![1]));
+    assert!(col.delete_media("cat.png".to_string()).await?);
+    col.store_media("Cat.png".to_string(), vec![2]).await?;
+    assert!(col.delete_media("Cat.png".to_string()).await?);
     assert!(matches!(
         col.store_media("../escape.mp3".to_string(), vec![0]).await,
         Err(MataFfiError::InvalidInput { .. })

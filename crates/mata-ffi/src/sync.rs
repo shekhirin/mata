@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mata_core::{MataError, MediaStamp, ServerSupport, StudyDaysServer};
+use mata_core::format::media::scan as scan_media;
+use mata_core::{DiskFile, MataError, MediaApplied, MediaScan, MediaStamp, ServerSupport, StudyDaysServer};
 use mata_sync::client::{ClientError, ClientMediaState, ClientVersion, ScannedMedia};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::{
@@ -636,6 +637,31 @@ pub(crate) struct MediaPlan {
     /// Sync base for media: the account's host after any redirect `meta` followed.
     pub base: String,
     pub state: ClientMediaState,
+    pub index: MediaIndexWork,
+}
+
+/// The media index's part of a media sync: the folder is hashed off the collection
+/// worker together with the sync, and what both found is recorded back on it.
+pub(crate) enum MediaIndexWork {
+    /// What the folder held when the index last looked; scanning failed or has not run.
+    Unscanned(BTreeMap<String, DiskFile>),
+    Scanned {
+        scan: MediaScan,
+        /// What media sync wrote and deleted, as far as it got.
+        applied: Vec<MediaApplied>,
+    },
+}
+
+/// Records what the media phase found and did in the media index. The scan goes first:
+/// it is the folder before the sync touched it.
+pub(crate) fn record_media_index(state: &mut State, index: &MediaIndexWork) -> FfiResult<()> {
+    let MediaIndexWork::Scanned { scan, applied } = index else {
+        return Ok(());
+    };
+    let clock = state.clock.as_ref();
+    state.col.apply_media_scan(scan, clock)?;
+    state.col.apply_media_sync(applied, clock)?;
+    Ok(())
 }
 
 /// The collection part of a sync, run on the collection worker.
@@ -655,6 +681,7 @@ fn media_plan(
     Ok(Some(MediaPlan {
         base: t.base.clone(),
         state: load_media_state(state)?,
+        index: MediaIndexWork::Unscanned(state.col.media_disk_state()?),
     }))
 }
 
@@ -674,6 +701,14 @@ pub(crate) fn sync_media_detached(
     // flicker the UI between "N/M" and an indeterminate state.
     let mut t = Transport::new(&http, &plan.base, cancel, None)?;
     let mut media = mata_core::FsMediaStore::open_dir_tagged(media_root, "sync")?;
+    // The index's hashes replace the client's scan, so a file edited under the same
+    // name (which keeps Anki's size-and-mtime check guessing) is hashed and uploaded.
+    if let MediaIndexWork::Unscanned(base) = &mut plan.index {
+        let scan = scan_media(std::mem::take(base), &media)?;
+        plan.state.adopt_scan(&scan.on_disk);
+        plan.index = MediaIndexWork::Scanned { scan, applied: Vec::new() };
+    }
+    let mut applied = Vec::new();
     let client = SyncClient::from_host_key(&settings.host_key, client_version());
     let report = |stage: SyncStage, completed: u64, total: Option<u64>| {
         if let Some(listener) = listener {
@@ -686,11 +721,19 @@ pub(crate) fn sync_media_detached(
             });
         }
     };
-    client
-        .sync_media_with_progress(&mut t, &mut media, &mut plan.state, &mut |p| {
-            report(SyncStage::Media, p.done, Some(p.total));
-        })
-        .map_err(|err| map_client_error(err, cancel, t.failure.take()))?;
+    let synced = client
+        .sync_media_logged(
+            &mut t,
+            &mut media,
+            &mut plan.state,
+            &mut |p| report(SyncStage::Media, p.done, Some(p.total)),
+            &mut applied,
+        )
+        .map_err(|err| map_client_error(err, cancel, t.failure.take()));
+    if let MediaIndexWork::Scanned { applied: log, .. } = &mut plan.index {
+        log.extend(applied);
+    }
+    synced?;
     report(SyncStage::Finished, 0, None);
     Ok(())
 }

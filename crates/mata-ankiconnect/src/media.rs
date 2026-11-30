@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 
@@ -9,7 +9,11 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use mata_core::{MEDIA_FILE_BYTES_MAX, MediaStore, NotetypeRecord, validate_media_filename};
+use mata_core::format::media::fold_key;
+use mata_core::{
+    Clock, Collection, MEDIA_FILE_BYTES_MAX, MediaIndexError, MediaStore, NotetypeRecord,
+    validate_media_filename,
+};
 use md5::{Digest, Md5};
 
 use crate::error::AnkiConnectError;
@@ -255,19 +259,58 @@ fn should_skip_by_hash(bytes: &[u8], skip_hash: Option<&str>) -> bool {
     md5_hex(bytes).eq_ignore_ascii_case(trimmed)
 }
 
+/// Whether `name` would land on a file already in use: on disk, planned by this request,
+/// or (by letter case or Unicode normalization) a different indexed or planned name.
+fn name_taken(
+    col: &Collection,
+    media: &dyn MediaStore,
+    name: &str,
+    planned_folds: &BTreeMap<String, String>,
+) -> Result<bool, AnkiConnectError> {
+    if planned_folds.contains_key(&fold_key(name)) || media.get_media(name)?.is_some() {
+        return Ok(true);
+    }
+    match col.check_media_name(name) {
+        Ok(()) => Ok(false),
+        Err(MediaIndexError::NameCollision(_)) => Ok(true),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Refuses `name` if it is one file with an existing or planned name of different spelling.
+fn require_distinct_name(
+    col: &Collection,
+    name: &str,
+    planned_folds: &BTreeMap<String, String>,
+) -> Result<(), AnkiConnectError> {
+    if let Some(existing) = planned_folds.get(&fold_key(name))
+        && existing != name
+    {
+        return Err(AnkiConnectError::from(MediaIndexError::NameCollision(
+            mata_core::MediaNameCollision { name: name.to_string(), existing: existing.clone() },
+        )));
+    }
+    col.check_media_name(name)?;
+    Ok(())
+}
+
+/// The name a write lands under. With `delete_existing` the requested name is kept and a
+/// different spelling of an existing file is refused; without it any taken name,
+/// including such a spelling, moves to the first free `_N` variant.
 fn resolve_target_filename(
+    col: &Collection,
     media: &dyn MediaStore,
     requested: &str,
     delete_existing: bool,
-    planned_names: &BTreeSet<String>,
+    planned_folds: &BTreeMap<String, String>,
 ) -> Result<String, AnkiConnectError> {
     validate_media_filename(requested)?;
     if delete_existing {
+        require_distinct_name(col, requested, planned_folds)?;
         return Ok(requested.to_string());
     }
 
-    let exists = planned_names.contains(requested) || media.get_media(requested)?.is_some();
-    if !exists {
+    if !name_taken(col, media, requested, planned_folds)? {
         return Ok(requested.to_string());
     }
 
@@ -282,7 +325,7 @@ fn resolve_target_filename(
             None => format!("{stem}_{idx}"),
         };
         validate_media_filename(&candidate)?;
-        if !planned_names.contains(&candidate) && media.get_media(&candidate)?.is_none() {
+        if !name_taken(col, media, &candidate, planned_folds)? {
             return Ok(candidate);
         }
     }
@@ -321,7 +364,9 @@ pub fn require_media_basename(filename: &str) -> Result<(), AnkiConnectError> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn store_media_file(
+    col: &mut Collection,
     media: &mut dyn MediaStore,
+    clock: &dyn Clock,
     fetcher: &dyn MediaSourceFetcher,
     filename: &str,
     data: Option<&str>,
@@ -336,9 +381,8 @@ pub fn store_media_file(
     if should_skip_by_hash(&bytes, skip_hash) {
         return Ok(filename.to_string());
     }
-    let empty_planned = BTreeSet::new();
-    let target = resolve_target_filename(media, filename, delete_existing, &empty_planned)?;
-    media.put_media(&target, &bytes)?;
+    let target = resolve_target_filename(col, media, filename, delete_existing, &BTreeMap::new())?;
+    col.store_media(media, &target, &bytes, clock)?;
     Ok(target)
 }
 
@@ -357,12 +401,14 @@ pub fn retrieve_media_file(
 }
 
 pub fn delete_media_file(
+    col: &mut Collection,
     media: &mut dyn MediaStore,
+    clock: &dyn Clock,
     filename: &str,
 ) -> Result<(), AnkiConnectError> {
     require_media_basename(filename)?;
     validate_media_filename(filename)?;
-    let _ = media.delete_media(filename)?;
+    let _ = col.remove_media(media, filename, clock)?;
     Ok(())
 }
 
@@ -382,7 +428,9 @@ pub fn get_media_files_names(
 ///
 /// Updates `ordered_fields` in-place with `[sound:<name>]` (`Audio`/`Video`) or
 /// `<img src="<name>">` (`Picture`) tags for non-skipped attachments.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_note_attachments(
+    col: &Collection,
     media: &dyn MediaStore,
     fetcher: &dyn MediaSourceFetcher,
     notetype: &NotetypeRecord,
@@ -392,7 +440,9 @@ pub fn prepare_note_attachments(
     ordered_fields: &mut [String],
 ) -> Result<Vec<PreparedMediaWrite>, AnkiConnectError> {
     let mut staged = Vec::new();
-    let mut planned_names = BTreeSet::new();
+    // Fold key to planned name: a request naming one file two ways is refused like a
+    // collision with the folder.
+    let mut planned_folds = BTreeMap::new();
 
     let groups = [
         (AttachmentKind::Audio, audio),
@@ -419,9 +469,14 @@ pub fn prepare_note_attachments(
             }
 
             let delete_existing = item.delete_existing.unwrap_or(true);
-            let target_name =
-                resolve_target_filename(media, &item.filename, delete_existing, &planned_names)?;
-            planned_names.insert(target_name.clone());
+            let target_name = resolve_target_filename(
+                col,
+                media,
+                &item.filename,
+                delete_existing,
+                &planned_folds,
+            )?;
+            planned_folds.insert(fold_key(&target_name), target_name.clone());
 
             let embedded_tag = match kind {
                 AttachmentKind::Audio | AttachmentKind::Video => format!("[sound:{target_name}]"),
@@ -447,11 +502,13 @@ pub fn prepare_note_attachments(
 }
 
 pub fn apply_note_attachments(
+    col: &mut Collection,
     media: &mut dyn MediaStore,
+    clock: &dyn Clock,
     writes: Vec<PreparedMediaWrite>,
 ) -> Result<(), AnkiConnectError> {
     for write in writes {
-        media.put_media(&write.filename, &write.bytes)?;
+        col.store_media(media, &write.filename, &write.bytes, clock)?;
     }
     Ok(())
 }

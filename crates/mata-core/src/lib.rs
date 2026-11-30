@@ -31,8 +31,9 @@ pub use cardgen::cloze_numbers_in_fields;
 pub use error::{MataError, MataResult};
 pub use format::history::NoteRevision;
 pub use format::media::{
-    MediaCollisionGroup, MediaDuplicate, MediaIndexEntry, MediaIndexError, MediaNameCollision,
-    MediaRecorded, MediaReconcileReport, MediaSha1,
+    DiskFile, MediaApplied, MediaCollisionGroup, MediaDuplicate, MediaIndexEntry, MediaIndexError,
+    MediaNameCollision, MediaRecorded, MediaReconcileReport, MediaScan, MediaSha1, media_sha1,
+    media_sha1_from_hex, media_sha1_hex,
 };
 pub use format::upstream::{
     NoteUpstream, UpstreamCollision, UpstreamFieldOutcome, UpstreamFieldReport, UpstreamSource,

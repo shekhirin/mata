@@ -548,6 +548,37 @@ fn merge_source_database(
     }
 }
 
+/// Writes a package's media and indexes it in the import's transaction. Every name is
+/// checked before anything is written, so a refused import leaves the folder as it was:
+/// a name that collides with an indexed file, or with another name in the same package,
+/// would land on one file on case- or normalization-insensitive filesystems.
+fn write_imported_media(
+    tx: &Connection,
+    media: &mut dyn MediaStore,
+    validated_media: &[(String, Vec<u8>)],
+    clock: &dyn Clock,
+) -> MataResult<()> {
+    let mut folds: BTreeMap<String, &str> = BTreeMap::new();
+    for (name, _) in validated_media {
+        crate::format::media::check_name(tx, name)?;
+        if let Some(existing) = folds.insert(crate::format::media::fold_key(name), name)
+            && existing != name
+        {
+            return Err(MataError::MediaNameCollision(crate::format::media::MediaNameCollision {
+                name: name.clone(),
+                existing: existing.to_string(),
+            }));
+        }
+    }
+    let mod_secs = clock.now_epoch_secs();
+    for (name, bytes) in validated_media {
+        media.put_media(name, bytes)?;
+        let stamp = media.media_stamp(name)?;
+        crate::format::media::record_write(tx, name, bytes, stamp, mod_secs)?;
+    }
+    Ok(())
+}
+
 /// Upstream `Card::shift_collection_relative_dates`.
 fn shift_collection_relative_dates(card: &mut CardRecord, delta: i64) {
     const QUEUE_REVIEW: i64 = 2;
@@ -837,9 +868,7 @@ fn merge_v18_database(
 
     tx.execute("UPDATE col SET mod = ?1, scm = ?1 WHERE id = 1", [mod_ms])?;
     sanity_check_conn(&tx)?;
-    for (name, bytes) in validated_media {
-        media.put_media(name, bytes)?;
-    }
+    write_imported_media(&tx, media, validated_media, clock)?;
     tx.commit()?;
 
     Ok(ImportReport {
@@ -1051,9 +1080,7 @@ fn merge_v11_database(
 
     tx.execute("UPDATE col SET mod = ?1, scm = ?1 WHERE id = 1", [mod_ms])?;
     sanity_check_conn(&tx)?;
-    for (name, bytes) in validated_media {
-        media.put_media(name, bytes)?;
-    }
+    write_imported_media(&tx, media, validated_media, clock)?;
     tx.commit()?;
 
     Ok(ImportReport {
@@ -2092,4 +2119,33 @@ mod tests {
         dst2.sanity_check()?;
         Ok(())
     }
+
+    #[test]
+    fn imported_media_is_indexed_and_case_collisions_refuse_the_import() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let (src, src_media) = build_roundtrip_source(&mut clock, 5)?;
+        let pkg = export_apkg_bytes(&src, &src_media, PackageFormat::Anki21b)?;
+
+        let mut dst = Collection::open_in_memory(&clock)?;
+        let mut dst_media = InMemoryMediaStore::new();
+        import_apkg_bytes(&pkg, &mut dst, &mut dst_media, &clock)?;
+        let entry = dst.media_entry("clip.mp3")?;
+        assert_eq!(entry.map(|e| e.sha1), Some(crate::format::media::media_sha1(b"audio-5")));
+        assert!(dst.reconcile_media_index(&dst_media, &clock)?.is_empty(), "import stamped its writes");
+
+        let mut cased = Collection::open_in_memory(&clock)?;
+        let mut cased_media = InMemoryMediaStore::new();
+        cased
+            .store_media(&mut cased_media, "Clip.mp3", b"mine", &clock)
+            .map_err(MataError::from)?;
+        let err = import_apkg_bytes(&pkg, &mut cased, &mut cased_media, &clock);
+        assert!(
+            matches!(&err, Err(MataError::MediaNameCollision(c)) if c.name == "clip.mp3" && c.existing == "Clip.mp3"),
+            "{err:?}"
+        );
+        assert_eq!(cased_media.list_media()?, ["Clip.mp3"]);
+        assert!(cased.find_notes("", &clock)?.is_empty(), "the import rolled back");
+        Ok(())
+    }
 }
+

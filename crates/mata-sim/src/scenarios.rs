@@ -75,6 +75,10 @@ pub const SCENARIOS: &[Scenario] = &[
         run: crate::layer_dst::run_layer_sync,
     },
     Scenario {
+        name: "media_index_sync",
+        run: crate::media_dst::run_media_index_sync,
+    },
+    Scenario {
         name: "ankiweb_backup",
         run: crate::backup_dst::run_ankiweb_backup,
     },
@@ -168,6 +172,14 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "layer_swallowed_rows_detected",
         run: crate::layer_dst::canary_layer_swallowed_rows_detected,
+    },
+    Canary {
+        name: "media_missing_tombstoned_detected",
+        run: crate::media_dst::canary_media_missing_tombstoned_detected,
+    },
+    Canary {
+        name: "media_same_name_edit_lost_detected",
+        run: crate::media_dst::canary_media_same_name_edit_lost_detected,
     },
     Canary {
         name: "backup_unguarded_detected",

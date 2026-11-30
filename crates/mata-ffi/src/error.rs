@@ -75,9 +75,10 @@ impl From<MataError> for MataFfiError {
     fn from(err: MataError) -> Self {
         let message = err.to_string();
         match err {
-            MataError::InvalidInput(_) | MataError::SchemaViolation(_) => {
-                Self::InvalidInput { message }
-            }
+            // A colliding media name is the caller's to rename, like any other input.
+            MataError::InvalidInput(_)
+            | MataError::SchemaViolation(_)
+            | MataError::MediaNameCollision(_) => Self::InvalidInput { message },
             MataError::NotFound(_) => Self::NotFound { message },
             MataError::DuplicateNote { .. } => Self::Duplicate { message },
             MataError::BoundExceeded { .. } => Self::BoundExceeded { message },

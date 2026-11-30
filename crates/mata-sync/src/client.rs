@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::format::exchange::{self, LayerResponse};
 use mata_core::{
-    ChunkCursor, Clock, Collection, CollectionSnapshot, MataError, MediaStamp, MediaStore, Rng,
+    ChunkCursor, Clock, Collection, CollectionSnapshot, DiskFile, MataError, MediaApplied, MediaStamp,
+    MediaStore, Rng, media_sha1_from_hex, media_sha1_hex,
     SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, StudyDays, apply_changes, apply_chunk_merging_pending,
     apply_graves, clear_config_usns, compute_sanity_counts, export_sqlite_bytes,
     extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
@@ -142,6 +143,20 @@ pub struct MirrorMediaState {
     pub remote: BTreeMap<String, String>,
     /// The local folder as last hashed, as in [`ClientMediaState::scanned`].
     pub scanned: BTreeMap<String, ScannedMedia>,
+}
+
+impl ClientMediaState {
+    /// Takes the folder's hashes from a media index scan ([`mata_core::format::media::scan`]),
+    /// so a folder the index has just hashed is not read again, and a same-name edit the
+    /// index found is uploaded.
+    pub fn adopt_scan(&mut self, on_disk: &BTreeMap<String, DiskFile>) {
+        self.scanned = on_disk
+            .iter()
+            .map(|(fname, file)| {
+                (fname.clone(), ScannedMedia { stamp: file.stamp, sha1: media_sha1_hex(&file.sha1) })
+            })
+            .collect();
+    }
 }
 
 impl MirrorMediaState {
@@ -711,7 +726,21 @@ impl SyncClient {
         state: &mut ClientMediaState,
         progress: &mut dyn FnMut(MediaProgress),
     ) -> ClientResult<()> {
-        match self.media_pass(transport, media, state, progress) {
+        self.sync_media_logged(transport, media, state, progress, &mut Vec::new())
+    }
+
+    /// [`Self::sync_media_with_progress`], appending every change it makes to the local
+    /// folder to `applied` for the media index (`Collection::apply_media_sync`). Changes
+    /// are appended as they land, so a failed sync still reports what it did.
+    pub fn sync_media_logged(
+        &self,
+        transport: &mut dyn SyncTransport,
+        media: &mut dyn MediaStore,
+        state: &mut ClientMediaState,
+        progress: &mut dyn FnMut(MediaProgress),
+        applied: &mut Vec<MediaApplied>,
+    ) -> ClientResult<()> {
+        match self.media_pass(transport, media, state, progress, applied) {
             Err(ClientError::MediaSanityFailed) => {
                 // Forget what is known of the server, not the local hashes, which still
                 // describe the folder.
@@ -720,7 +749,7 @@ impl SyncClient {
                     *state = ClientMediaState { scanned, ..ClientMediaState::default() };
                 };
                 forget(state);
-                let rerun = self.media_pass(transport, media, state, progress);
+                let rerun = self.media_pass(transport, media, state, progress, applied);
                 if matches!(rerun, Err(ClientError::MediaSanityFailed)) {
                     forget(state);
                 }
@@ -870,6 +899,7 @@ impl SyncClient {
         media: &mut dyn MediaStore,
         state: &mut ClientMediaState,
         progress: &mut dyn FnMut(MediaProgress),
+        applied: &mut Vec<MediaApplied>,
     ) -> ClientResult<()> {
         let begin: MediaBeginResponse = self.call_json(
             transport,
@@ -907,11 +937,20 @@ impl SyncClient {
                     if !locally_modified && local.is_some() {
                         media.delete_media(change.fname())?;
                         state.scanned.remove(change.fname());
+                        applied.push(MediaApplied::Removed { name: change.fname().to_string() });
                     }
                     if !locally_modified {
                         state.synced.remove(change.fname());
                     }
                 } else if local.as_deref() == Some(change.sha1()) {
+                    state
+                        .synced
+                        .insert(change.fname().to_string(), change.sha1().to_string());
+                } else if known.as_deref() == Some(change.sha1()) {
+                    // The server holds what this device last synced (often its own upload
+                    // echoing back): only the local side moved, and the upload below
+                    // carries it. Downloading would silently revert a same-name edit.
+                } else if copy_local_duplicate(media, state, change.fname(), change.sha1(), applied)? {
                     state
                         .synced
                         .insert(change.fname().to_string(), change.sha1().to_string());
@@ -952,13 +991,9 @@ impl SyncClient {
                 for (fname, data) in files {
                     media.put_media(&fname, &data)?;
                     let sha1 = sha1_hex(&data);
-                    match media.media_stamp(&fname)? {
-                        Some(stamp) => {
-                            state.scanned.insert(fname.clone(), ScannedMedia { stamp, sha1: sha1.clone() });
-                        }
-                        None => {
-                            state.scanned.remove(&fname);
-                        }
+                    let stamp = record_written(media, state, &fname, &sha1, &data, applied)?;
+                    if stamp.is_none() {
+                        state.scanned.remove(&fname);
                     }
                     state.synced.insert(fname, sha1);
                 }
@@ -1048,6 +1083,69 @@ impl SyncClient {
         let raw = self.call(transport, endpoint, "", payload)?;
         Ok(serde_json::from_slice(&raw).map_err(MataError::from)?)
     }
+}
+
+/// Records a file media sync just wrote with `data` hashing to `sha1`, returning its
+/// stamp (`None` if it was deleted again before it could be read).
+fn record_written(
+    media: &dyn MediaStore,
+    state: &mut ClientMediaState,
+    fname: &str,
+    sha1: &str,
+    data: &[u8],
+    applied: &mut Vec<MediaApplied>,
+) -> ClientResult<Option<MediaStamp>> {
+    let stamp = media.media_stamp(fname)?;
+    if let Some(stamp) = stamp {
+        state
+            .scanned
+            .insert(fname.to_string(), ScannedMedia { stamp, sha1: sha1.to_string() });
+    }
+    let digest = media_sha1_from_hex(sha1)
+        .ok_or_else(|| ClientError::MediaReply(format!("{sha1:?} is not a SHA-1")))?;
+    applied.push(MediaApplied::Written {
+        name: fname.to_string(),
+        sha1: digest,
+        size_bytes: u64::try_from(data.len()).map_err(|_| {
+            ClientError::MediaReply(format!("{fname:?} is larger than this platform addresses"))
+        })?,
+        stamp,
+    });
+    Ok(stamp)
+}
+
+/// Writes `fname` from a local file already holding content `sha1` instead of downloading
+/// it again: the same image or sound added to many notes under different names is
+/// common, and media sync would otherwise fetch every copy. False if no local file
+/// still holds that content.
+fn copy_local_duplicate(
+    media: &mut dyn MediaStore,
+    state: &mut ClientMediaState,
+    fname: &str,
+    sha1: &str,
+    applied: &mut Vec<MediaApplied>,
+) -> ClientResult<bool> {
+    let sources: Vec<String> = state
+        .scanned
+        .iter()
+        .filter(|(source, scanned)| scanned.sha1 == sha1 && source.as_str() != fname)
+        .map(|(source, _)| source.clone())
+        .collect();
+    for source in sources {
+        // The scan may be stale: only bytes that still hash to `sha1` are copied.
+        let Some(data) = media.get_media(&source)? else {
+            continue;
+        };
+        if sha1_hex(&data) != sha1 {
+            continue;
+        }
+        media.put_media(fname, &data)?;
+        if record_written(media, state, fname, sha1, &data, applied)?.is_none() {
+            state.scanned.remove(fname);
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// How many leading changes go in one upload zip: upstream's file cap, and its byte
@@ -1299,6 +1397,142 @@ mod media_progress_tests {
         // The announced backlog is known before the first download lands.
         assert_eq!(down.first().map(|p| (p.done, p.total)), Some((0, FILES as u64)));
         assert_eq!(b.list_media()?.len(), FILES);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod media_index_tests {
+    use mata_core::{DeterministicClock, InMemoryMediaStore, MediaSha1, media_sha1};
+
+    use super::*;
+    use crate::memory::InMemorySyncServer;
+
+    /// Counts the files each device asks the server to send.
+    struct CountsDownloads<'a> {
+        server: &'a mut InMemorySyncServer,
+        requested: Vec<String>,
+    }
+
+    impl SyncTransport for CountsDownloads<'_> {
+        fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+            if request.endpoint == SyncEndpoint::MediaDownloadFiles {
+                let raw = crate::framing::decode_body(&request.body, usize::MAX)
+                    .map_err(|e| TransportError::Disconnected(e.to_string()))?;
+                let asked: MediaDownloadRequest = serde_json::from_slice(&raw)
+                    .map_err(|e| TransportError::Disconnected(e.to_string()))?;
+                self.requested.extend(asked.files);
+            }
+            self.server.send(request)
+        }
+    }
+
+    fn setup() -> Result<(InMemorySyncServer, SyncClient, SyncClient), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock, 9, 1);
+        server.add_user("alice", "pw")?;
+        let a = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
+        let b = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
+        Ok((server, a, b))
+    }
+
+    /// What one applied change says: the name, its new hash (none if removed), and
+    /// whether the file was stamped.
+    fn summary(applied: &[MediaApplied]) -> Vec<(&str, Option<MediaSha1>, bool)> {
+        applied
+            .iter()
+            .map(|change| match change {
+                MediaApplied::Written { name, sha1, stamp, .. } => (name.as_str(), Some(*sha1), stamp.is_some()),
+                MediaApplied::Removed { name } => (name.as_str(), None, false),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn identical_content_under_a_new_name_is_copied_not_downloaded() -> Result<(), ClientError> {
+        let (mut server, ca, cb) = setup()?;
+        let (mut ma, mut mb) = (InMemoryMediaStore::new(), InMemoryMediaStore::new());
+        let (mut sa, mut sb) = (ClientMediaState::default(), ClientMediaState::default());
+        ma.put_media("dog.png", b"woof")?;
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+
+        ma.put_media("dog copy.png", b"woof")?;
+        ma.put_media("cat.png", b"meow")?;
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        let mut applied = Vec::new();
+        let mut link = CountsDownloads { server: &mut server, requested: Vec::new() };
+        cb.sync_media_logged(&mut link, &mut mb, &mut sb, &mut |_| {}, &mut applied)?;
+        assert_eq!(link.requested, ["cat.png"]);
+        assert_eq!(mb.get_media("dog copy.png")?, Some(b"woof".to_vec()));
+        assert_eq!(mb.list_media()?, ["cat.png", "dog copy.png", "dog.png"]);
+        assert_eq!(
+            summary(&applied),
+            [("dog copy.png", Some(media_sha1(b"woof")), true), ("cat.png", Some(media_sha1(b"meow")), true)]
+        );
+
+        // A second sync finds nothing to do: the copy's hash was recorded.
+        let mut link = CountsDownloads { server: &mut server, requested: Vec::new() };
+        let mut again = Vec::new();
+        cb.sync_media_logged(&mut link, &mut mb, &mut sb, &mut |_| {}, &mut again)?;
+        assert!(link.requested.is_empty() && again.is_empty(), "{again:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_copy_source_is_not_trusted() -> Result<(), ClientError> {
+        let (mut server, ca, cb) = setup()?;
+        let (mut ma, mut mb) = (InMemoryMediaStore::new(), InMemoryMediaStore::new());
+        let (mut sa, mut sb) = (ClientMediaState::default(), ClientMediaState::default());
+        ma.put_media("dog.png", b"woof")?;
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+        ma.put_media("dog copy.png", b"woof")?;
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+
+        // Edited behind the scan's back: the recorded hash no longer describes it.
+        mb.put_media("dog.png", b"WOOF")?;
+        let stamp = mb.media_stamp("dog.png")?.ok_or(ClientError::MediaSanityFailed)?;
+        sb.scanned.insert("dog.png".into(), ScannedMedia { stamp, sha1: sha1_hex(b"woof") });
+        let mut link = CountsDownloads { server: &mut server, requested: Vec::new() };
+        cb.sync_media_logged(&mut link, &mut mb, &mut sb, &mut |_| {}, &mut Vec::new())?;
+        assert_eq!(link.requested, ["dog copy.png"]);
+        assert_eq!(mb.get_media("dog copy.png")?, Some(b"woof".to_vec()));
+        Ok(())
+    }
+
+    /// The media index finds a same-name edit; adopting its scan makes media sync upload it,
+    /// and the other device's index records the download as matching the shared entry.
+    #[test]
+    fn a_same_name_edit_found_by_the_index_is_uploaded() -> Result<(), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let (mut server, ca, cb) = setup()?;
+        let (mut col_a, mut col_b) = (Collection::open_in_memory(&clock)?, Collection::open_in_memory(&clock)?);
+        let (mut ma, mut mb) = (InMemoryMediaStore::new(), InMemoryMediaStore::new());
+        let (mut sa, mut sb) = (ClientMediaState::default(), ClientMediaState::default());
+        col_a
+            .store_media(&mut ma, "a.mp3", b"take 1", &clock)
+            .map_err(|e| ClientError::MediaReply(e.to_string()))?;
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        let mut applied = Vec::new();
+        cb.sync_media_logged(&mut server, &mut mb, &mut sb, &mut |_| {}, &mut applied)?;
+        col_b.apply_media_sync(&applied, &clock)?;
+
+        // Edited in place by another app.
+        ma.put_media("a.mp3", b"take 2")?;
+        let report = col_a.reconcile_media_index(&ma, &clock)?;
+        assert_eq!(report.changed, ["a.mp3"]);
+        sa.adopt_scan(&col_a.media_disk_state()?);
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        assert_eq!(ma.get_media("a.mp3")?, Some(b"take 2".to_vec()), "its own upload echoing back is no news");
+
+        let mut applied = Vec::new();
+        cb.sync_media_logged(&mut server, &mut mb, &mut sb, &mut |_| {}, &mut applied)?;
+        assert_eq!(mb.get_media("a.mp3")?, Some(b"take 2".to_vec()));
+        col_b.apply_media_sync(&applied, &clock)?;
+        assert_eq!(col_b.media_entry("a.mp3")?.map(|e| e.sha1), Some(media_sha1(b"take 2")));
+        let report = col_b.reconcile_media_index(&mb, &clock)?;
+        assert!(report.is_empty() && report.stale.is_empty(), "{report:?}");
         Ok(())
     }
 }
