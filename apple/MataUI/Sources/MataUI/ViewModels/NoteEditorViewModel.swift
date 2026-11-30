@@ -45,6 +45,10 @@ public final class NoteEditorViewModel {
 
     public private(set) var notetypeID: NotetypeID?
     public var deckID: DeckID?
+    /// Fields offering "Find Audio", by index. Empty when the client cannot look up audio.
+    public private(set) var audioFields: Set<Int> = []
+    /// Where "Find Audio" looks, in order.
+    public var audioSources: [WordAudioSource] = WordAudioSource.defaults
 
     public let target: NoteEditorTarget
     private let client: any MataCoreClient
@@ -116,9 +120,50 @@ public final class NoteEditorViewModel {
             }
             originalFields = fields.map(\.value)
             phase = .editing
+            await refreshAudioFields()
         } catch {
             phase = .failed(String(describing: error))
         }
+    }
+
+    private var wordAudio: (any WordAudioClient)? { client as? any WordAudioClient }
+
+    private func refreshAudioFields() async {
+        guard let wordAudio, let notetypeID else {
+            audioFields = []
+            return
+        }
+        do {
+            let targets = try await wordAudio.wordAudioTargets(notetypeID: notetypeID, fields: fields.map(\.value))
+            guard notetypeID == self.notetypeID else { return }
+            audioFields = Set(targets.map(\.fieldIndex))
+        } catch {
+            audioFields = []
+        }
+    }
+
+    /// A picker for the word as the note says it now, unsaved edits included; nil with
+    /// `lastError` set when there is no word to look up yet.
+    public func audioPicker(forField index: Int) async -> WordAudioPickerModel? {
+        guard let wordAudio, let notetypeID, audioFields.contains(index) else { return nil }
+        do {
+            let targets = try await wordAudio.wordAudioTargets(notetypeID: notetypeID, fields: fields.map(\.value))
+            guard let target = targets.first(where: { $0.fieldIndex == index }), let term = target.term else {
+                lastError = "Fill in the word first, then find its audio."
+                return nil
+            }
+            lastError = nil
+            return WordAudioPickerModel(client: wordAudio, term: term, reading: target.reading, sources: audioSources)
+        } catch {
+            lastError = String(describing: error)
+            return nil
+        }
+    }
+
+    /// Puts a picked clip in the field, replacing what it held.
+    public func setAudio(_ value: String, forField index: Int) {
+        guard fields.indices.contains(index) else { return }
+        fields[index].value = value
     }
 
     /// Switching notetype only makes sense for a new note; field values carry over by name.
@@ -126,6 +171,7 @@ public final class NoteEditorViewModel {
         guard isNew, id != notetypeID else { return }
         notetypeID = id
         resetFieldsForNotetype()
+        Task { await refreshAudioFields() }
     }
 
     private func resetFieldsForNotetype() {

@@ -11,7 +11,7 @@ public actor FakeMataCoreClient: MataCoreClient {
     var notes: [NoteID: Note]
     /// The Mata layer (`FakeMataCoreClient+Layer.swift`); actors keep stored state here.
     var layer = FakeLayerState()
-    private var media: [String: Data]
+    var media: [String: Data]
     private var answered: [(card: StudyCard, deckID: DeckID, revlogID: Int64)] = []
     /// Cards out of their queue, by id; restoring puts them back at its end.
     private var hidden: [CardID: (card: StudyCard, visibility: CardVisibility)] = [:]

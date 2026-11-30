@@ -457,6 +457,16 @@ public final class AudioPlaybackController {
                 lastError = "Audio \(filename) is not downloaded yet"
                 return
             }
+            play(data, named: filename)
+        } catch {
+            lastError = "Could not play \(filename): \(error.localizedDescription)"
+        }
+    }
+
+    /// Plays audio that is not in the collection yet, e.g. a clip offered by "Find Audio".
+    public func play(_ data: Data, named filename: String) {
+        lastError = nil
+        do {
             Self.activatePlaybackSession()
             player?.stop()
             let player = try AVAudioPlayer(data: data)

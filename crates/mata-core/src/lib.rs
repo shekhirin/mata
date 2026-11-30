@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod cardgen;
 mod cloze;
 pub mod collection;

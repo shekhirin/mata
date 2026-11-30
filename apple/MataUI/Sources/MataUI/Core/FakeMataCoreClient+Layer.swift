@@ -10,6 +10,8 @@ struct FakeLayerState {
     var links: [(id: String, src: NoteID, dst: NoteID, kind: NoteLinkKind)] = []
     var retention = HistoryRetention.forever
     var nextID: Int64 = 1
+    /// Word audio (`FakeMataCoreClient+Audio.swift`).
+    var audio = FakeAudioState()
 
     mutating func allocate() -> Int64 {
         defer { nextID += 1 }

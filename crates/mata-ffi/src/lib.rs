@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 mod ankiconnect;
+mod audio;
 mod backup;
 mod clock;
 mod collection;
@@ -19,6 +20,7 @@ mod sync;
 mod types;
 mod worker;
 
+pub use audio::{AudioCandidate, AudioHttpFetch, AudioSourceConfig, AudioSourceResult, WordAudioTarget, find_word_audio};
 pub use ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectServer, AnkiConnectSettings};
 pub use backup::{
     BackupCounts, BackupDeckShrink, BackupDecision, BackupFinding, BackupInfo, BackupPhase, BackupReport,

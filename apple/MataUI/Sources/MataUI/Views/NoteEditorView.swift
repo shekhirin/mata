@@ -7,6 +7,7 @@ public struct NoteEditorView: View {
     @State private var model: NoteEditorViewModel
     private let onFinish: (NoteID?) -> Void
     @State private var links: NoteLinksModel?
+    @State private var audioPick: AudioPick?
     @Environment(\.mataTheme) private var theme
 
     public init(model: NoteEditorViewModel, onFinish: @escaping (NoteID?) -> Void) {
@@ -36,9 +37,26 @@ public struct NoteEditorView: View {
                 }
             }
             Section("Fields") {
-                ForEach($model.fields) { $field in
+                ForEach(Array($model.fields.enumerated()), id: \.element.id) { index, $field in
                     VStack(alignment: .leading, spacing: Spacing.xs) {
-                        Text(field.name).font(TypeScale.caption).foregroundStyle(theme.palette.secondaryText)
+                        HStack {
+                            Text(field.name).font(TypeScale.caption).foregroundStyle(theme.palette.secondaryText)
+                            if model.audioFields.contains(index) {
+                                Spacer()
+                                Button {
+                                    Task {
+                                        if let picker = await model.audioPicker(forField: index) {
+                                            audioPick = AudioPick(field: index, model: picker)
+                                        }
+                                    }
+                                } label: {
+                                    Label("Find Audio", systemImage: "waveform.badge.magnifyingglass")
+                                        .font(TypeScale.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityIdentifier("noteEditor.findAudio.\(field.name)")
+                            }
+                        }
                         TextField(field.name, text: $field.value, axis: .vertical)
                             .lineLimit(1...8)
                             .accessibilityIdentifier("noteEditor.field.\(field.name)")
@@ -101,5 +119,21 @@ public struct NoteEditorView: View {
             }
         }
         .task { await model.load() }
+        .sheet(item: $audioPick) { pick in
+            NavigationStack {
+                WordAudioPickerView(model: pick.model) { value in
+                    model.setAudio(value, forField: pick.field)
+                    audioPick = nil
+                } onCancel: {
+                    audioPick = nil
+                }
+            }
+        }
     }
+}
+
+private struct AudioPick: Identifiable {
+    let field: Int
+    let model: WordAudioPickerModel
+    var id: Int { field }
 }

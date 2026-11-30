@@ -9,13 +9,19 @@ import MataUI
 public actor MataCoreFFIClient: MataCoreClient {
     public let collection: MataCollection
     private let transport: any SyncHttpTransport
+    let audioFetch: any AudioHttpFetch
     private var syncSettings: SyncSettings?
     private var session: (scope: MataUI.StudyScope, session: ReviewSession)?
     var notetypeCache: [NotetypeID: NotetypeInfo] = [:]
 
-    public init(collection: MataCollection, transport: any SyncHttpTransport = URLSessionSyncTransport()) {
+    public init(
+        collection: MataCollection,
+        transport: any SyncHttpTransport = URLSessionSyncTransport(),
+        audioFetch: any AudioHttpFetch = URLSessionAudioFetch()
+    ) {
         self.collection = collection
         self.transport = transport
+        self.audioFetch = audioFetch
     }
 
     /// Opens (or creates) the collection in `directory` and reports the device time zone.

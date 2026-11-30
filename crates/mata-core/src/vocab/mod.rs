@@ -9,7 +9,7 @@ pub(crate) mod dom;
 mod jitendex;
 pub mod model;
 mod pitch;
-mod ruby;
+pub(crate) mod ruby;
 mod store;
 
 use std::collections::BTreeMap;
@@ -60,6 +60,29 @@ pub fn parse_note(kind: VocabNotetype, field_names: &[String], values: &[String]
     }
 }
 
+/// The word-audio field of a note of a recognised notetype, with the word it should say
+/// (`None` until the note has one). None when the notetype has no such field.
+pub fn word_audio_field(kind: VocabNotetype, field_names: &[String], values: &[String]) -> Option<WordAudioField> {
+    let roles: &[&str] = match kind {
+        VocabNotetype::Kaishi => &["wordaudio"],
+        VocabNotetype::Lapis => &["expressionaudio", "wordaudio"],
+    };
+    let index = Roles::new(field_names).index(roles)?;
+    let word = parse_note(kind, field_names, values).word;
+    let spoken = (!word.text.is_empty()).then(|| {
+        let reading = word.reading.or_else(|| Some(ruby::reading(&word.furigana))).filter(|r| !r.is_empty() && *r != word.text);
+        (word.text, reading)
+    });
+    Some(WordAudioField { field: index, word: spoken })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordAudioField {
+    pub field: usize,
+    /// Term and kana reading.
+    pub word: Option<(String, Option<String>)>,
+}
+
 /// Field names normalised the way published notetype versions differ ("Word Reading" vs
 /// "WordReading").
 fn normalise(name: &str) -> String {
@@ -79,6 +102,10 @@ impl Roles {
 
     fn has(&self, role: &str) -> bool {
         self.0.contains_key(role)
+    }
+
+    fn index(&self, roles: &[&str]) -> Option<usize> {
+        roles.iter().find_map(|role| self.0.get(*role).copied())
     }
 }
 
@@ -380,5 +407,22 @@ mod tests {
         assert_eq!(note.notes.as_deref(), Some("Also わたくし.\nMore."));
         assert_eq!(note.frequency.and_then(|f| f.rank), Some(19));
         assert_eq!(note.pictures, vec!["i.webp"]);
+    }
+
+    #[test]
+    fn word_audio_field_takes_reading_from_furigana() {
+        let lapis = names(&["Expression", "ExpressionFurigana", "ExpressionAudio", "MainDefinition", "SentenceAudio"]);
+        let found = word_audio_field(VocabNotetype::Lapis, &lapis, &names(&["正面", "正面[しょうめん]", "", "", ""]));
+        assert_eq!(
+            found,
+            Some(WordAudioField { field: 2, word: Some(("正面".into(), Some("しょうめん".into()))) })
+        );
+        let kana = word_audio_field(VocabNotetype::Lapis, &lapis, &names(&["これ", "これ", "", "", ""]));
+        assert_eq!(kana.and_then(|f| f.word), Some(("これ".into(), None)));
+        let blank = word_audio_field(VocabNotetype::Lapis, &lapis, &names(&["", "", "", "", ""]));
+        assert_eq!(blank, Some(WordAudioField { field: 2, word: None }));
+        let kaishi = names(&["Word", "Word Reading", "Word Meaning", "Word Audio"]);
+        let found = word_audio_field(VocabNotetype::Kaishi, &kaishi, &names(&["私", "わたし", "I", ""]));
+        assert_eq!(found.map(|f| (f.field, f.word)), Some((3, Some(("私".into(), Some("わたし".into()))))));
     }
 }

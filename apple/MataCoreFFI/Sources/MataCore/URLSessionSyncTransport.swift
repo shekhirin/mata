@@ -56,7 +56,7 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable 
 }
 
 /// Hands the completion handler's values to the blocked caller.
-private final class ResultBox: @unchecked Sendable {
+final class ResultBox: @unchecked Sendable {
     // Written once by the completion handler before `signal()`, read after `wait()`; the
     // semaphore orders the accesses, the lock documents it.
     private let lock = NSLock()
