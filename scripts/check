@@ -55,6 +55,9 @@ fi
 is_darwin=0
 [ "$(uname -s)" = "Darwin" ] && is_darwin=1
 
+# A secondary jj workspace starts with an empty output/: borrow the default workspace's oracles.
+bash scripts/link-oracles || true
+
 # Exporting the reference dir turns every anki-rwkv parity check (scheduler golden vectors,
 # Metal, FFI, mata-fuzz rwkv/reference-vectors) from skip-when-absent into must-run.
 if [ "$full" -eq 1 ]; then

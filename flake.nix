@@ -95,6 +95,9 @@
               pkgs.git
               # scripts/fuzz-issues files and updates fuzz failure issues.
               pkgs.gh
+              # Without it, python3 resolves to /usr/bin/python3, an xcrun shim that fails
+              # under the dev shell's DEVELOPER_DIR. Scripts and agents use it for scratch work.
+              pkgs.python3
             ] ++ appleTools;
 
             shellHook = ''

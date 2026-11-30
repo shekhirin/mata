@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# scripts/bump-build ios|macos: set the app's CURRENT_PROJECT_VERSION to one past the highest
+# build number in either its project.yml or App Store Connect (other agents may have uploaded
+# builds main doesn't know about yet), and print the new number. Fails loudly instead of
+# leaving the old number in place. Commit the result as
+# `build(ios|macos): bump build number to N for TestFlight`.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+app_id=6839800448
+case "${1:-}" in
+  ios) yml="$root/apple/MataIOS/project.yml"; platform=IOS ;;
+  macos) yml="$root/apple/MataMac/project.yml"; platform=MAC_OS ;;
+  *) echo "usage: scripts/bump-build ios|macos" >&2; exit 2 ;;
+esac
+
+current=$(sed -n 's/^ *CURRENT_PROJECT_VERSION: "\([0-9][0-9]*\)"$/\1/p' "$yml")
+if [ "$(printf '%s\n' "$current" | grep -c .)" -ne 1 ]; then
+  echo "scripts/bump-build: expected one CURRENT_PROJECT_VERSION in $yml, found: $current" >&2
+  exit 1
+fi
+
+uploaded=$(asc builds list --app "$app_id" --platform "$platform" --processing-state all \
+  --limit 200 --sort -uploadedDate --output json |
+  jq -r '[.data[].attributes.version | tonumber] | max // 0')
+
+next=$(( (current > uploaded ? current : uploaded) + 1 ))
+perl -pi -e "s/^( *CURRENT_PROJECT_VERSION: )\"$current\"\$/\${1}\"$next\"/" "$yml"
+if ! grep -q "^ *CURRENT_PROJECT_VERSION: \"$next\"$" "$yml"; then
+  echo "scripts/bump-build: failed to write $next into $yml" >&2
+  exit 1
+fi
+echo "$1: project.yml $current, App Store Connect $uploaded -> $next" >&2
+echo "$next"

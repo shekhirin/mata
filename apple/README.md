@@ -38,7 +38,7 @@ that `scripts/fetch-oracles` installs in `output/oracles/` (or `MATA_RWKV_REFERE
 so run that once before `scripts/build-xcframework.sh`; the Rust build fails without it.
 
 `UITests/Fixtures/uitest-basic.apkg` is synthetic and exported by mata-core; regenerate
-it with `/Library/Developer/CommandLineTools/usr/bin/python3 apple/MataIOS/scripts/make-uitest-fixture.py`
+it with `python3 apple/MataIOS/scripts/make-uitest-fixture.py`
 from the repo root inside `nix develop` (the e2e driver builds with the Nix toolchain).
 
 ## Settings across devices

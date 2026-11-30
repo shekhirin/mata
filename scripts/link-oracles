@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# scripts/link-oracles: give a secondary jj workspace the default workspace's oracles.
+# A new `jj workspace add` checkout has an empty (ignored) output/, so the mata-ffi build,
+# the RWKV parity checks and mata-fuzz --differential find no upstream oracles. This links
+# output/oracles to the default workspace's install. No-op when output/oracles exists or
+# this is the default workspace. Run scripts/fetch-oracles there if it has none either.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+[ -e "$root/output/oracles" ] && exit 0
+# In a secondary workspace .jj/repo is a file holding the path (relative to .jj/) of the
+# default workspace's .jj/repo directory.
+[ -f "$root/.jj/repo" ] || exit 0
+repo=$(cd "$root/.jj" && cd "$(cat repo)" && pwd)
+default_root=$(dirname "$(dirname "$repo")")
+if [ ! -d "$default_root/output/oracles" ]; then
+  echo "scripts/link-oracles: $default_root/output/oracles is missing; run scripts/fetch-oracles there" >&2
+  exit 1
+fi
+mkdir -p "$root/output"
+ln -s "$default_root/output/oracles" "$root/output/oracles"
+echo "linked output/oracles -> $default_root/output/oracles"

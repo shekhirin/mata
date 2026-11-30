@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# scripts/new-workspace <topic>: start a task in its own jj workspace, ../mata-<topic>, on
+# main, with the default workspace's oracles linked in (see scripts/link-oracles). Every
+# coding task gets one, so concurrent agents never share a working copy.
+set -euo pipefail
+
+if [ $# -ne 1 ] || [ -z "$1" ]; then
+  echo "usage: scripts/new-workspace <topic>" >&2
+  exit 2
+fi
+root=$(cd "$(dirname "$0")/.." && pwd)
+topic=$1
+dir="$root/../mata-$topic"
+if [ -e "$dir" ]; then
+  echo "scripts/new-workspace: $dir already exists" >&2
+  exit 1
+fi
+cd "$root"
+jj workspace add "$dir" -r main --name "mata-$topic"
+dir=$(cd "$dir" && pwd)
+"$dir/scripts/link-oracles"
+echo "workspace ready: $dir"
