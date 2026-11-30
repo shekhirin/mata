@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/check: compact PASS/FAIL check gate for Mata (one line per step, GREEN/RED last).
-#   scripts/check          incremental gate: cargo check (touched crates + dependents), tidy,
+#   scripts/check          incremental gate: cargo check (touched crates + dependents), fmt, tidy,
 #                          mata-sim --seeds 8 + canaries, Metal parity / Swift tests when
 #                          shader or Apple files changed
 #   scripts/check --full   release gate: workspace check + clippy -D warnings + tests, tidy,
@@ -122,6 +122,7 @@ if [ "$plan" -eq 1 ]; then
     echo "PLAN  clippy       (workspace --all-targets -D warnings)"
     echo "PLAN  test         (cargo test --workspace)"
   fi
+  echo "PLAN  fmt          (cargo fmt --all --check)"
   echo "PLAN  tidy         (mata-sim --tidy)"
   if [ "$no_sim" -eq 0 ]; then
     echo "PLAN  sim          (mata-sim --seeds $seeds)"
@@ -225,6 +226,8 @@ if [ "$full" -eq 1 ]; then
   run_step clippy cargo clippy ${locked_flag[@]+"${locked_flag[@]}"} --workspace --all-targets --profile fast -- -D warnings
   run_step test cargo test ${locked_flag[@]+"${locked_flag[@]}"} --workspace --profile fast
 fi
+
+run_step fmt cargo fmt --all --check
 
 run_step build-sim cargo build ${locked_flag[@]+"${locked_flag[@]}"} --profile fast -p mata-sim
 
