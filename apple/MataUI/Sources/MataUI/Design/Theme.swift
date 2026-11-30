@@ -135,6 +135,16 @@ extension View {
     public func mataAppearance(_ appearance: Appearance) -> some View {
         modifier(AppearanceModifier(appearance: appearance))
     }
+
+    /// Mata keeps every iOS title small in the navigation bar, never a large title over the
+    /// content, so pages and sheets start at the same height.
+    public func inlineNavigationTitle() -> some View {
+        #if os(iOS)
+        navigationBarTitleDisplayMode(.inline)
+        #else
+        self
+        #endif
+    }
 }
 
 private struct AnswerButtonsKey: EnvironmentKey {

@@ -156,6 +156,7 @@ struct DeckPage: View {
             }
         }
         .navigationTitle(title)
+        .inlineNavigationTitle()
         .modifier(SyncProgressSubtitle(text: isRoot ? app.sync?.progressText : nil))
         .toolbar { toolbar }
     }

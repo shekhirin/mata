@@ -109,6 +109,7 @@ struct SettingsScreen: View {
             }
         }
         .navigationTitle("Settings")
+        .inlineNavigationTitle()
         .task(id: app.isLoggedIn) { await app.refreshBackup() }
         .sheet(isPresented: $reviewingBackup) {
             if let client = app.client {

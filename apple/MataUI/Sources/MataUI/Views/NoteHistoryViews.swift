@@ -178,6 +178,7 @@ public struct DeletedNotesView: View {
                 }
                 .formStyle(.grouped)
                 .navigationTitle("Restore Note")
+                .inlineNavigationTitle()
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Cancel") { restoring = nil }

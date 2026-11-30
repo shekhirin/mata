@@ -43,5 +43,6 @@ struct BrowseScreen: View {
         BrowserView(client: client)
             .id(app.collectionVersion)
             .navigationTitle("Browse")
+            .inlineNavigationTitle()
     }
 }

@@ -80,6 +80,7 @@ public struct NoteEditorView: View {
             }
         }
         .navigationTitle(model.isNew ? "Add Note" : "Edit Note")
+        .inlineNavigationTitle()
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { onFinish(nil) }

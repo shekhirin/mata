@@ -75,6 +75,7 @@ struct NoteLinkPicker: View {
         .searchable(text: $model.query, prompt: "Search notes")
         .onSubmit(of: .search) { Task { await model.search() } }
         .navigationTitle("Link Note")
+        .inlineNavigationTitle()
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: done) }
         }

@@ -130,6 +130,7 @@ public struct BackupReviewView: View {
             }
         }
         .navigationTitle("Backup Review")
+        .inlineNavigationTitle()
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Done") { dismiss() }
