@@ -9,6 +9,8 @@
 //! Invariants:
 //! - throughout: a device tombstones only names it once had on disk; a file another
 //!   device shared but this one has not downloaded is never taken for a deletion;
+//! - throughout: every file media sync reports removing is gone from the folder, so a
+//!   server deletion never stays behind to be uploaded again (issue #69);
 //! - throughout: Mata refuses a new name exactly when a live entry folds to it;
 //! - once every device has synced without loss: every folder equals the server's, so a
 //!   same-name edit reached every device, and every device's index describes its folder
@@ -18,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::format::media::{fold_key, scan};
 use mata_core::{
-    Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MediaApplied, MediaIndexError, MediaStore,
-    Rng, media_sha1,
+    Collection, DeterministicClock, DeterministicRng, InMemoryMediaStore, MataResult, MediaApplied, MediaIndexError,
+    MediaStamp, MediaStore, Rng, media_sha1,
 };
 use mata_sync::client::{ClientError, ClientMediaState};
 use mata_sync::memory::InMemorySyncServer;
@@ -51,6 +53,40 @@ enum Fault {
     /// Media sync trusts its own size-and-mtime cache instead of the index's hashes, as
     /// Anki does, so an in-place edit is never uploaded.
     StaleClientScan,
+    /// Media sync's deletions report success but leave the file, as Anki's client does
+    /// for a batch whose first file is already gone (issue #69).
+    DeletionsLeftOnDisk,
+}
+
+/// The folder media sync writes to, which loses its deletions under
+/// `Fault::DeletionsLeftOnDisk`.
+struct SyncFolder<'a> {
+    media: &'a mut InMemoryMediaStore,
+    keeps_deleted: bool,
+}
+
+impl MediaStore for SyncFolder<'_> {
+    fn put_media(&mut self, filename: &str, bytes: &[u8]) -> MataResult<()> {
+        self.media.put_media(filename, bytes)
+    }
+    fn get_media(&self, filename: &str) -> MataResult<Option<Vec<u8>>> {
+        self.media.get_media(filename)
+    }
+    fn list_media(&self) -> MataResult<Vec<String>> {
+        self.media.list_media()
+    }
+    fn delete_media(&mut self, filename: &str) -> MataResult<bool> {
+        if self.keeps_deleted {
+            return Ok(self.media.get_media(filename)?.is_some());
+        }
+        self.media.delete_media(filename)
+    }
+    fn list_media_stamped(&self) -> MataResult<Vec<(String, MediaStamp)>> {
+        self.media.list_media_stamped()
+    }
+    fn media_stamp(&self, filename: &str) -> MataResult<Option<MediaStamp>> {
+        self.media.media_stamp(filename)
+    }
 }
 
 struct LossyLink<'a> {
@@ -170,7 +206,9 @@ fn sync_device(
                 }
             }
         }
-        Fault::None | Fault::TombstoneMissing => dev.media_state.adopt_scan(&scanned.on_disk),
+        Fault::None | Fault::TombstoneMissing | Fault::DeletionsLeftOnDisk => {
+            dev.media_state.adopt_scan(&scanned.on_disk)
+        }
     }
 
     let synced = tolerate(client.sync(transport, &mut dev.col, clock, rng), "sync", faults)?;
@@ -179,10 +217,18 @@ fn sync_device(
     }
 
     let mut applied: Vec<MediaApplied> = Vec::new();
-    let media = client.sync_media_logged(transport, &mut dev.media, &mut dev.media_state, &mut |_| {}, &mut applied);
+    let mut folder = SyncFolder { media: &mut dev.media, keeps_deleted: fault == Fault::DeletionsLeftOnDisk };
+    let media = client.sync_media_logged(transport, &mut folder, &mut dev.media_state, &mut |_| {}, &mut applied);
     for change in &applied {
-        if let MediaApplied::Written { name, .. } = change {
-            dev.materialized.insert(name.clone());
+        match change {
+            MediaApplied::Written { name, .. } => {
+                dev.materialized.insert(name.clone());
+            }
+            MediaApplied::Removed { name } => {
+                if dev.media.get_media(name).map_err(s)?.is_some() {
+                    return Err(format!("media sync removed {name:?} but it is still on disk"));
+                }
+            }
         }
     }
     dev.col.apply_media_sync(&applied, clock).map_err(s)?;
@@ -333,6 +379,11 @@ fn canary(name: &str, fault: Fault, what: &str) -> Result<(), String> {
 /// An index that takes a file not yet downloaded for a deleted one must be caught.
 pub fn canary_media_missing_tombstoned_detected() -> Result<(), String> {
     canary("canary_media_missing_tombstoned_detected", Fault::TombstoneMissing, "tombstoning undownloaded files")
+}
+
+/// Media sync that reports a deletion it left on disk must be caught.
+pub fn canary_media_deletion_left_on_disk_detected() -> Result<(), String> {
+    canary("canary_media_deletion_left_on_disk_detected", Fault::DeletionsLeftOnDisk, "leaving a server deletion on disk")
 }
 
 /// Media sync that never sees an in-place edit must be caught.

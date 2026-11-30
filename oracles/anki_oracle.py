@@ -13,6 +13,7 @@ import json
 import time
 import os
 import shutil
+import sqlite3
 import sys
 import traceback
 from pathlib import Path
@@ -277,6 +278,19 @@ def op_media(req):
     return {p.name: base64.b64encode(p.read_bytes()).decode() for p in sorted(folder.iterdir()) if p.is_file()}
 
 
+def op_media_tracked(req):
+    """Names upstream's media DB holds a file for. A folder file missing here is one its
+    media sync recorded as deleted but left on disk: `remove_files` returns at the first
+    file of a batch that is already gone, skipping the rest (rslib media/files.rs)."""
+    path = Path(col().path)
+    db = path.with_name(path.stem + '.media.db2')
+    conn = sqlite3.connect(f'{db.as_uri()}?mode=ro', uri=True)
+    try:
+        return sorted(name for (name,) in conn.execute('SELECT fname FROM media WHERE csum IS NOT NULL'))
+    finally:
+        conn.close()
+
+
 def op_check_database(req):
     return list(col()._backend.check_database())
 
@@ -315,6 +329,7 @@ OPS = {
     'import_apkg': op_import_apkg,
     'export_apkg': op_export_apkg,
     'media': op_media,
+    'media_tracked': op_media_tracked,
     'check_database': op_check_database,
     'sync': op_sync,
 }

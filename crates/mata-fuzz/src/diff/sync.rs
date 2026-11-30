@@ -567,6 +567,27 @@ fn upstream_state(up: &mut Pylib, work: &Path) -> Result<(Value, Value), String>
     ))
 }
 
+/// Drops from upstream's folder listing the files its media DB holds no file for and Mata
+/// does not have; returns their names. Anki's media sync removes a batch of server
+/// deletions with `remove_files`, which returns at the first file already gone from the
+/// folder (one the user deleted too) and leaves the rest on disk while recording them all
+/// deleted (rslib `media/files.rs`, issue #69). Upstream then holds them deleted as Mata
+/// does, until a later folder rescan uploads them again.
+fn without_upstream_orphans(umedia: &mut Value, mmedia: &Value, tracked: &BTreeSet<String>) -> Vec<String> {
+    let Some(files) = umedia.as_object_mut() else {
+        return Vec::new();
+    };
+    let orphans: Vec<String> = files
+        .keys()
+        .filter(|name| !tracked.contains(*name) && mmedia.get(name.as_str()).is_none())
+        .cloned()
+        .collect();
+    for name in &orphans {
+        files.remove(name);
+    }
+    orphans
+}
+
 fn media_json(media: &dyn MediaStore) -> Result<Value, String> {
     let mut out = serde_json::Map::new();
     for name in media.list_media().map_err(|e| e.to_string())? {
@@ -1166,7 +1187,15 @@ pub fn run_seed(env: &OracleEnv, seed: u64, fault: Fault) -> Result<SeedReport, 
     let converging = !injecting && collided.is_empty();
     if converging {
         let (mdump, mmedia) = mata_state(&devs[0])?;
-        let (udump, umedia) = upstream_state(up.pylib, &work)?;
+        let (udump, mut umedia) = upstream_state(up.pylib, &work)?;
+        let tracked = up.pylib.ok(json!({"op": "media_tracked"}))?;
+        let tracked: BTreeSet<String> =
+            serde_json::from_value(tracked).map_err(|e| format!("media_tracked: {e}"))?;
+        log.extend(
+            without_upstream_orphans(&mut umedia, &mmedia, &tracked)
+                .into_iter()
+                .map(|name| format!("upstream left deleted media {name} on disk (Anki's remove_files)")),
+        );
         let (diffs, ties) = split_same_second_conflicts(canon::diff(&mdump, &udump));
         log.extend(
             ties.into_iter()
@@ -1515,5 +1544,28 @@ mod tests {
         assert!(failures(&exchange(path, Origin::Injected, 400)).is_empty());
         assert_eq!(failures(&exchange(path, Origin::Client, 400)).len(), 1, "a device's own request refused");
         assert_eq!(failures(&exchange(path, Origin::Injected, 500)).len(), 1, "a mutation broke the server");
+    }
+
+    /// Issue #69: upstream's folder still holds `fuzz_1.png`, deleted by Mata and by
+    /// upstream's own media DB; only a file upstream tracks and Mata lacks is a finding.
+    #[test]
+    fn only_untracked_upstream_media_mata_lacks_is_set_aside() -> Result<(), String> {
+        let mmedia = json!({"kept.txt": "a2VwdA==", "both.png": "Ym90aA=="});
+        let mut umedia = json!({
+            "kept.txt": "a2VwdA==",
+            "both.png": "Ym90aA==",
+            "fuzz_1.png": "wolQTkcgNjE5ODI=",
+            "tracked.mp3": "dHJhY2tlZA==",
+        });
+        let tracked: BTreeSet<String> = ["kept.txt", "tracked.mp3"].map(String::from).into();
+        let orphans = without_upstream_orphans(&mut umedia, &mmedia, &tracked);
+        if orphans != ["fuzz_1.png"] {
+            return Err(format!("set aside {orphans:?}"));
+        }
+        let left = canon::diff(&mmedia, &umedia);
+        if left.len() != 1 || !left[0].starts_with("tracked.mp3") {
+            return Err(format!("left {left:?}"));
+        }
+        Ok(())
     }
 }

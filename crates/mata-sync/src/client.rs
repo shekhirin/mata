@@ -1568,4 +1568,37 @@ mod media_index_tests {
         assert!(report.is_empty() && report.stale.is_empty(), "{report:?}");
         Ok(())
     }
+
+    /// Issue #69: Anki's client stops removing a batch of server deletions at the first
+    /// file it already deleted itself, leaving the rest on disk. Every deletion in the
+    /// batch must land, and the one this device made too must not be sent back.
+    #[test]
+    fn a_deletion_batch_past_a_file_already_gone_removes_every_file() -> Result<(), ClientError> {
+        let (mut server, ca, cb) = setup()?;
+        let (mut ma, mut mb) = (InMemoryMediaStore::new(), InMemoryMediaStore::new());
+        let (mut sa, mut sb) = (ClientMediaState::default(), ClientMediaState::default());
+        ma.put_media("fuzz_0.mp3", b"ID3 audio")?;
+        ma.put_media("fuzz_1.png", b"PNG image")?;
+        ma.put_media("kept.txt", b"kept")?;
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+
+        mb.delete_media("fuzz_0.mp3")?;
+        ma.delete_media("fuzz_0.mp3")?;
+        ma.delete_media("fuzz_1.png")?;
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        let mut applied = Vec::new();
+        cb.sync_media_logged(&mut server, &mut mb, &mut sb, &mut |_| {}, &mut applied)?;
+        assert_eq!(mb.list_media()?, ["kept.txt"]);
+        assert_eq!(summary(&applied), [("fuzz_1.png", None, false)]);
+        assert!(!sb.synced.contains_key("fuzz_0.mp3"), "its own deletion is settled");
+        assert!(!sb.synced.contains_key("fuzz_1.png"));
+
+        // Nothing is left to send either way: both devices hold the server's folder.
+        ca.sync_media(&mut server, &mut ma, &mut sa)?;
+        cb.sync_media(&mut server, &mut mb, &mut sb)?;
+        assert_eq!(ma.list_media()?, ["kept.txt"]);
+        assert_eq!(mb.list_media()?, ["kept.txt"]);
+        Ok(())
+    }
 }
