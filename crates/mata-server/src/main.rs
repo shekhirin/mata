@@ -1,10 +1,3 @@
-mod accounts;
-mod admin;
-mod backup;
-mod http;
-mod platform;
-mod users;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,11 +9,12 @@ use mata_sync::auth::normalize_username;
 use mata_sync::backup::ShrinkLimit;
 use tokio::net::TcpListener;
 
-use crate::accounts::Accounts;
-use crate::backup::{Backups, Policy, Retention};
-use crate::http::AppState;
-use crate::platform::SystemClock;
-use crate::users::{AnkiConnectUser, Users};
+use mata_server::accounts::Accounts;
+use mata_server::admin;
+use mata_server::backup::{self, Backups, Policy, Retention};
+use mata_server::http::{self, AppState};
+use mata_server::platform::SystemClock;
+use mata_server::users::{AnkiConnectUser, Seeds, Users};
 
 struct Args {
     bind: SocketAddr,
@@ -173,6 +167,8 @@ async fn run(args: Args) -> Result<(), String> {
         args.data_dir.clone(),
         Arc::clone(&accounts),
         ankiconnect_user,
+        Arc::new(SystemClock),
+        Seeds::Os,
     ));
 
     let sync_listener = TcpListener::bind(args.bind)

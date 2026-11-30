@@ -21,8 +21,30 @@ use mata_sync::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::accounts::Accounts;
-use crate::platform::{OsRng, SystemClock};
+use crate::platform::OsRng;
 use mata_core::Rng;
+
+/// The clock every user worker reads, shared so a simulation can drive them all.
+pub type SharedClock = Arc<dyn Clock + Send + Sync>;
+
+/// Where each user worker's generator seed comes from. Session keys and note GUIDs
+/// need uniqueness, not secrecy, so one seed per worker is enough.
+#[derive(Debug, Clone, Copy)]
+pub enum Seeds {
+    /// From the kernel, once per worker: the server process.
+    Os,
+    /// Every worker starts from this seed: simulations replay identically.
+    Fixed(u64),
+}
+
+impl Seeds {
+    fn next(self) -> Result<u64, String> {
+        match self {
+            Self::Os => Ok(OsRng::open()?.next_u64()),
+            Self::Fixed(seed) => Ok(seed),
+        }
+    }
+}
 
 /// The user whose collection the headless AnkiConnect daemon serves.
 pub struct AnkiConnectUser {
@@ -149,7 +171,7 @@ struct Worker {
     col: Collection,
     media: FsMediaStore,
     sync: UserSyncState,
-    clock: SystemClock,
+    clock: SharedClock,
     rng: DeterministicRng,
     ankiconnect: Option<AnkiConnectState>,
 }
@@ -159,31 +181,30 @@ impl Worker {
         dir: &Path,
         username: &str,
         ankiconnect: Option<AnkiConnectState>,
+        clock: SharedClock,
+        seeds: Seeds,
     ) -> Result<Self, String> {
         let media_dir = dir.join("collection.media");
         std::fs::create_dir_all(&media_dir)
             .map_err(|err| format!("create {}: {err}", media_dir.display()))?;
-        let clock = SystemClock;
         let anki_db = dir.join("collection.anki2");
         let is_new = !anki_db
             .try_exists()
             .map_err(|err| format!("stat {}: {err}", anki_db.display()))?;
-        let mut col = Collection::open_files(&anki_db, &dir.join("mata_state.db"), &clock)
+        let mut col = Collection::open_files(&anki_db, &dir.join("mata_state.db"), clock.as_ref())
             .map_err(|err| format!("open collection for {username:?}: {err}"))?;
         // AnkiConnect clients (Yomitan, Hoshi Reader) assume Anki's stock
         // notetypes exist; plain sync users start empty and get theirs from
         // their first upload.
         if is_new && ankiconnect.is_some() {
-            col.add_stock_notetypes(&clock)
+            col.add_stock_notetypes(clock.as_ref())
                 .map_err(|err| format!("add stock notetypes for {username:?}: {err}"))?;
         }
         let media = FsMediaStore::open_dir(&media_dir)
             .map_err(|err| format!("open media dir {}: {err}", media_dir.display()))?;
         let index = MediaIndex::open(&dir.join("media.db"))
             .map_err(|err| format!("open media index for {username:?}: {err}"))?;
-        // Session keys and note GUIDs need uniqueness, not secrecy; seed a fast
-        // generator once from the kernel.
-        let seed = OsRng::open()?.next_u64();
+        let seed = seeds.next()?;
         Ok(Self {
             col,
             media,
@@ -206,7 +227,7 @@ impl Worker {
                     let ctx = UserContext {
                         col: &mut self.col,
                         media: &mut self.media,
-                        clock: &self.clock,
+                        clock: self.clock.as_ref(),
                         rng: &mut self.rng,
                     };
                     let _ = reply.send(self.sync.handle(ctx, endpoint, &header, &body));
@@ -218,7 +239,7 @@ impl Worker {
                         }
                         Some(ac) => {
                             let media = &mut self.media;
-                            let clock = &self.clock;
+                            let clock = self.clock.as_ref();
                             let rng = &mut self.rng;
                             let outcome = self.sync.run_local_op(&mut self.col, clock, |col| {
                                 let mut ctx = AnkiConnectContext {
@@ -268,6 +289,8 @@ pub struct Users {
     data_dir: PathBuf,
     accounts: Arc<Accounts>,
     ankiconnect_user: Option<AnkiConnectUser>,
+    clock: SharedClock,
+    seeds: Seeds,
     handles: Mutex<BTreeMap<String, UserHandle>>,
 }
 
@@ -276,11 +299,15 @@ impl Users {
         data_dir: PathBuf,
         accounts: Arc<Accounts>,
         ankiconnect_user: Option<AnkiConnectUser>,
+        clock: SharedClock,
+        seeds: Seeds,
     ) -> Self {
         Self {
             data_dir,
             accounts,
             ankiconnect_user,
+            clock,
+            seeds,
             handles: Mutex::new(BTreeMap::new()),
         }
     }
@@ -314,7 +341,8 @@ impl Users {
                     username: username.clone(),
                 },
             });
-        thread::spawn(move || match Worker::open(&dir, &username, ankiconnect) {
+        let (clock, seeds) = (Arc::clone(&self.clock), self.seeds);
+        thread::spawn(move || match Worker::open(&dir, &username, ankiconnect, clock, seeds) {
             Ok(worker) => worker.run(rx),
             Err(reason) => {
                 eprintln!("mata-server: {reason}");
