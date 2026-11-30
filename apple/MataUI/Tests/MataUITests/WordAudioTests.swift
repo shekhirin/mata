@@ -29,7 +29,7 @@ import Testing
 
         // The lookup sees unsaved edits.
         editor.fields[0].value = "犬"
-        let picker = try #require(await editor.audioPicker(forField: 1))
+        let picker = try #require(await editor.audioPicker(forField: 1, sources: [.japanesePod101]))
         #expect(picker.term == "犬")
         await picker.search()
         guard case .found(let results) = picker.phase else { Issue.record("no results"); return }
@@ -50,9 +50,37 @@ import Testing
         let editor = NoteEditorViewModel(target: .existing(10), client: client)
         await editor.load()
         editor.fields[0].value = "  "
-        #expect(await editor.audioPicker(forField: 1) == nil)
+        #expect(await editor.audioPicker(forField: 1, sources: [.japanesePod101]) == nil)
         #expect(editor.lastError != nil)
-        #expect(await editor.audioPicker(forField: 0) == nil)
+        #expect(await editor.audioPicker(forField: 0, sources: [.japanesePod101]) == nil)
         #expect(await client.audioLookups.isEmpty)
+    }
+
+    @Test func withoutSourcesNothingIsAsked() async throws {
+        let client = await makeClient()
+        let editor = NoteEditorViewModel(target: .existing(10), client: client)
+        await editor.load()
+        let picker = try #require(await editor.audioPicker(forField: 1, sources: []))
+        await picker.search()
+        guard case .failed = picker.phase else { Issue.record("searched without sources"); return }
+        #expect(await client.audioLookups.isEmpty)
+    }
+
+    @Test func sourcesRoundTripAsOneJSONString() throws {
+        let sources = WordAudioSources([
+            .json(name: "Local", template: "http://box:5050/?term={term}&reading={reading}"),
+            .japanesePod101,
+            .url(name: "Mine", template: "https://a.example/{term}.mp3"),
+        ])
+        #expect(WordAudioSources(rawValue: sources.rawValue) == sources)
+        #expect(WordAudioSources(rawValue: "not json") == nil)
+        #expect(WordAudioSources().sources == [.japanesePod101])
+    }
+
+    @Test func customSourceNeedsANameAnHTTPURLAndAPlaceholder() {
+        #expect(WordAudioSource.problem(name: "Local", template: "http://box:5050/?term={term}") == nil)
+        #expect(WordAudioSource.problem(name: " ", template: "https://a/{term}") != nil)
+        #expect(WordAudioSource.problem(name: "x", template: "file:///{term}") != nil)
+        #expect(WordAudioSource.problem(name: "x", template: "https://a/b.mp3") != nil)
     }
 }

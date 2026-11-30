@@ -47,8 +47,6 @@ public final class NoteEditorViewModel {
     public var deckID: DeckID?
     /// Fields offering "Find Audio", by index. Empty when the client cannot look up audio.
     public private(set) var audioFields: Set<Int> = []
-    /// Where "Find Audio" looks, in order.
-    public var audioSources: [WordAudioSource] = WordAudioSource.defaults
 
     public let target: NoteEditorTarget
     private let client: any MataCoreClient
@@ -144,7 +142,7 @@ public final class NoteEditorViewModel {
 
     /// A picker for the word as the note says it now, unsaved edits included; nil with
     /// `lastError` set when there is no word to look up yet.
-    public func audioPicker(forField index: Int) async -> WordAudioPickerModel? {
+    public func audioPicker(forField index: Int, sources: [WordAudioSource]) async -> WordAudioPickerModel? {
         guard let wordAudio, let notetypeID, audioFields.contains(index) else { return nil }
         do {
             let targets = try await wordAudio.wordAudioTargets(notetypeID: notetypeID, fields: fields.map(\.value))
@@ -153,7 +151,7 @@ public final class NoteEditorViewModel {
                 return nil
             }
             lastError = nil
-            return WordAudioPickerModel(client: wordAudio, term: term, reading: target.reading, sources: audioSources)
+            return WordAudioPickerModel(client: wordAudio, term: term, reading: target.reading, sources: sources)
         } catch {
             lastError = String(describing: error)
             return nil

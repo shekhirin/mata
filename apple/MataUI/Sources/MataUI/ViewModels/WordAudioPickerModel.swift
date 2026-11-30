@@ -38,6 +38,10 @@ public final class WordAudioPickerModel {
     }
 
     public func search() async {
+        guard !sources.isEmpty else {
+            phase = .failed("No audio sources. Add one in Settings ▸ Word Audio.")
+            return
+        }
         phase = .searching
         do {
             let results = try await client.findWordAudio(term: term, reading: reading, sources: sources)

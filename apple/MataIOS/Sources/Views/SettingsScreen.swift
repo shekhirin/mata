@@ -91,10 +91,12 @@ struct SettingsScreen: View {
                         }
                     }
                     .accessibilityIdentifier("settings.fields")
+                    NavigationLink("Word Audio") { WordAudioSourceSettings() }
+                        .accessibilityIdentifier("settings.wordAudio")
                 } header: {
                     Text("Cards")
                 } footer: {
-                    Text("What Mata's vocabulary cards show. Note Types switches a note type to its own HTML; Fields adds, renames, reorders and types its fields.")
+                    Text("What Mata's vocabulary cards show. Note Types switches a note type to its own HTML; Fields adds, renames, reorders and types its fields. Word Audio picks where Find Audio looks.")
                 }
             }
 

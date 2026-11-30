@@ -9,13 +9,61 @@ public enum WordAudioSource: Sendable, Hashable, Codable {
     /// Audio Server, or a Mata server.
     case json(name: String, template: String)
 
-    public static let defaults: [WordAudioSource] = [.japanesePod101]
-
     public var name: String {
         switch self {
         case .japanesePod101: "JapanesePod101"
         case .url(let name, _), .json(let name, _): name
         }
+    }
+
+    /// The template of a custom source.
+    public var template: String? {
+        switch self {
+        case .japanesePod101: nil
+        case .url(_, let template), .json(_, let template): template
+        }
+    }
+
+    /// Why a custom source would not work, or nil when it can be saved.
+    public static func problem(name: String, template: String) -> String? {
+        let name = name.trimmingCharacters(in: .whitespaces)
+        let template = template.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { return "Give the source a name." }
+        guard let scheme = URL(string: template.replacingOccurrences(of: "{term}", with: "x")
+            .replacingOccurrences(of: "{reading}", with: "x"))?.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return "The URL must start with https:// or http://."
+        }
+        if !template.contains("{term}") && !template.contains("{reading}") {
+            return "The URL needs {term} or {reading} where the word goes."
+        }
+        return nil
+    }
+}
+
+/// The user's word-audio sources in lookup order, kept by `@AppStorage` as one JSON
+/// string under `key` and shared across devices like the other card settings.
+public struct WordAudioSources: Sendable, Hashable {
+    public static let key = "wordAudioSources"
+    public var sources: [WordAudioSource]
+
+    public init(_ sources: [WordAudioSource] = [.japanesePod101]) {
+        self.sources = sources
+    }
+}
+
+extension WordAudioSources: RawRepresentable {
+    public init?(rawValue: String) {
+        guard let sources = try? JSONDecoder().decode([WordAudioSource].self, from: Data(rawValue.utf8)) else {
+            return nil
+        }
+        self.sources = sources
+    }
+
+    public var rawValue: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return (try? encoder.encode(sources)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
     }
 }
 

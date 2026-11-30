@@ -42,13 +42,15 @@ public enum SharedSetting: Hashable, Sendable {
     case answerButtons
     /// The native vocab card toggles (`VocabDisplayOptions`, one JSON string).
     case vocabDisplay
+    /// Where "Find Audio" looks (`WordAudioSources`, one JSON string).
+    case wordAudioSources
     case syncAccount
     /// Whether a notetype shows its own HTML. One key per notetype so two devices
     /// changing different notetypes never overwrite each other.
     case notetypeHTML(NotetypeID)
 
     /// Settings the apps keep under the same `UserDefaults` key and raw values.
-    public static let preferences: [SharedSetting] = [.theme, .answerButtons, .vocabDisplay]
+    public static let preferences: [SharedSetting] = [.theme, .answerButtons, .vocabDisplay, .wordAudioSources]
 
     private static let notetypePrefix = "notetype."
     private static let htmlSuffix = ".html"
@@ -58,6 +60,7 @@ public enum SharedSetting: Hashable, Sendable {
         case .theme: "theme"
         case .answerButtons: "answerButtons"
         case .vocabDisplay: "vocabDisplay"
+        case .wordAudioSources: WordAudioSources.key
         case .syncAccount: "syncAccount"
         case .notetypeHTML(let id): "\(Self.notetypePrefix)\(id)\(Self.htmlSuffix)"
         }
@@ -81,6 +84,7 @@ public enum SharedSetting: Hashable, Sendable {
         case .theme: Appearance(rawValue: raw) != nil
         case .answerButtons: AnswerButtons(rawValue: raw) != nil
         case .vocabDisplay: VocabDisplayOptions(rawValue: raw) != nil
+        case .wordAudioSources: WordAudioSources(rawValue: raw) != nil
         case .syncAccount, .notetypeHTML: false
         }
     }

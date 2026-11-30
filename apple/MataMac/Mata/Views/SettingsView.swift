@@ -188,6 +188,7 @@ struct CardSettingsTab: View {
                                 Task { await model.refresh() }
                             }
                         }
+                        NavigationLink("Word Audio") { WordAudioSourceSettings() }
                     }
                     Section {
                         HistoryRetentionPicker(layer: model.layer, client: client)

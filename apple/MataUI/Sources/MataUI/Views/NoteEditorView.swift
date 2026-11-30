@@ -8,6 +8,7 @@ public struct NoteEditorView: View {
     private let onFinish: (NoteID?) -> Void
     @State private var links: NoteLinksModel?
     @State private var audioPick: AudioPick?
+    @AppStorage(WordAudioSources.key) private var audioSources = WordAudioSources()
     @Environment(\.mataTheme) private var theme
 
     public init(model: NoteEditorViewModel, onFinish: @escaping (NoteID?) -> Void) {
@@ -45,7 +46,7 @@ public struct NoteEditorView: View {
                                 Spacer()
                                 Button {
                                     Task {
-                                        if let picker = await model.audioPicker(forField: index) {
+                                        if let picker = await model.audioPicker(forField: index, sources: audioSources.sources) {
                                             audioPick = AudioPick(field: index, model: picker)
                                         }
                                     }

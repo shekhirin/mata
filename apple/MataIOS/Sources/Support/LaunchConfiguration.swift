@@ -27,6 +27,11 @@ struct LaunchConfiguration {
             try? fileManager.removeItem(at: dir)
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
             let fixture = env["MATA_UITEST_IMPORT_B64"].flatMap { Data(base64Encoded: $0) }
+            // `@AppStorage` keeps preferences in the standard defaults whatever the suite,
+            // so a setting one test changed would greet the next: start from defaults.
+            for setting in SharedSetting.preferences {
+                UserDefaults.standard.removeObject(forKey: setting.key)
+            }
             return LaunchConfiguration(
                 collectionDirectory: dir.appending(path: "collection", directoryHint: .isDirectory),
                 isUITest: true,
