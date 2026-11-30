@@ -372,6 +372,32 @@ fn schema_ops_replay_to_identical_collections() -> MataResult<()> {
 }
 
 #[test]
+fn replayed_schema_ops_keep_the_notetype_mtime() -> MataResult<()> {
+    use crate::format::schema::{self, NotetypeUsn};
+    let mut f = fixture()?;
+    f.sync_at(4)?;
+    let server = twin(&f)?;
+    let notetype = f.notetype;
+    let mtime = |col: &Collection| -> MataResult<i64> {
+        Ok(col.anki_connection().query_row("SELECT mtime_secs FROM notetypes WHERE id = ?1", [notetype], |r| r.get(0))?)
+    };
+    let before = mtime(&server)?;
+    f.tick();
+    f.col.add_field(f.notetype, "Notes", 1, &f.clock, &mut f.rng)?;
+    let made = mtime(&f.col)?;
+    assert!(made > before);
+    for op in f.col.pending_schema_ops()? {
+        schema::replay(server.anki_connection(), &op, NotetypeUsn::Server, 7, f.clock.now_epoch_ms())?;
+    }
+    // The author's upload, stamped `made`, must be strictly newer than the server's
+    // copy, or Anki's sync swaps the two (each end takes the other's on a tie).
+    assert_eq!(mtime(&server)?, before);
+    assert_eq!(server.get_notetype(f.notetype)?.must("nt")?.fields, strings(&["Front", "Notes", "Back"]));
+    server.sanity_check()?;
+    Ok(())
+}
+
+#[test]
 fn a_schema_op_that_does_not_advance_the_stamp_is_refused() -> MataResult<()> {
     use crate::format::schema::{self, NotetypeUsn, SchemaOp, SchemaOpRecord};
     let f = fixture()?;

@@ -225,9 +225,9 @@ pub fn rename_field(conn: &Connection, notetype_id: i64, field_id: i64, name: &s
 /// moves to; callers making a new op pass a fresh one, replays pass the op's.
 fn apply(conn: &Connection, op: &SchemaOp, notetype_usn: NotetypeUsn, mod_secs: i64) -> MataResult<()> {
     let notetype_id = op.notetype_id();
-    let (nt_config, nt_usn): (Vec<u8>, i64) = conn
-        .query_row("SELECT config, usn FROM notetypes WHERE id = ?1", [notetype_id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+    let (nt_config, nt_usn, nt_mtime): (Vec<u8>, i64, i64) = conn
+        .query_row("SELECT config, usn, mtime_secs FROM notetypes WHERE id = ?1", [notetype_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?
         .ok_or_else(|| MataError::NotFound(format!("notetype {notetype_id}")))?;
@@ -328,9 +328,19 @@ fn apply(conn: &Connection, op: &SchemaOp, notetype_usn: NotetypeUsn, mod_secs: 
         NotetypeUsn::Server => conn.query_row("SELECT usn FROM col WHERE id = 1", [], |r| r.get(0))?,
         NotetypeUsn::Keep => nt_usn,
     };
+    // A replay keeps the notetype's mtime. The device that made the op uploads its
+    // notetype, stamped with the op's time, in its next Anki sync, and Anki settles
+    // notetypes by mtime, taking the incoming copy unless its own is strictly newer, on
+    // both ends of a sync. Had the server's replay stamped its copy with that same
+    // time, a rename made on the device just before the op would tie with the server's
+    // copy, and each end would take the other's, swapping their names for good.
+    let mtime = match notetype_usn {
+        NotetypeUsn::Pending => mod_secs,
+        NotetypeUsn::Server | NotetypeUsn::Keep => nt_mtime,
+    };
     conn.execute(
         "UPDATE notetypes SET config = ?1, mtime_secs = ?2, usn = ?3 WHERE id = ?4",
-        (encode_notetype_config(&cfg), mod_secs, usn, notetype_id),
+        (encode_notetype_config(&cfg), mtime, usn, notetype_id),
     )?;
     // Templates are unchanged, but re-encoding keeps their bytes canonical on every peer.
     for (ord, (_, blob)) in templates.iter().enumerate() {
