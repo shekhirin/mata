@@ -104,46 +104,38 @@ struct StudyWidgetView: View {
 
     private func content(_ day: WidgetDay) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            due(day.due)
             ReviewHeatmap(activity: day.activity)
-            HStack(alignment: .firstTextBaseline) {
-                Text("\(day.activity.today) done")
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                due(day.due)
                 Spacer(minLength: 4)
                 Text("\(day.activity.currentStreak)d streak")
+                    .foregroundStyle(.secondary)
             }
             .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
             .monospacedDigit()
             .lineLimit(1)
+            .minimumScaleFactor(0.8)
         }
     }
 
     @ViewBuilder
     private func due(_ counts: StudyCounts?) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            switch counts {
-            case .some(let counts) where counts.total > 0:
-                Text("\(counts.total) due")
-                    .font(.headline)
-                    .monospacedDigit()
-                    .widgetAccentable()
-                if family != .systemSmall {
-                    Spacer(minLength: 4)
-                    StudyCountsView(counts)
-                }
-            case .some:
-                Label("Done for today", systemImage: "checkmark.circle.fill")
-                    .font(.headline)
-                    .widgetAccentable()
-            case .none:
-                // Two study days on, reviews have come due that only the app can count.
-                Text("Open Mata for today's cards")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        switch counts {
+        case .some(let counts) where counts.total > 0:
+            Text("\(counts.total) due")
+                .widgetAccentable()
+            if family != .systemSmall {
+                StudyCountsView(counts)
+                    .padding(.leading, 4)
             }
+        case .some:
+            Label("Done", systemImage: "checkmark.circle.fill")
+                .widgetAccentable()
+        case .none:
+            // Two study days on, reviews have come due that only the app can count.
+            Text("Open Mata")
+                .foregroundStyle(.secondary)
         }
-        .lineLimit(1)
-        .minimumScaleFactor(0.8)
     }
 
     private func message(_ text: String) -> some View {
