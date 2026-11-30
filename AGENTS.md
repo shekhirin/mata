@@ -7,7 +7,7 @@ An Anki replacement built on a shared Rust core, a standalone Rust sync server, 
 - Keep domain, storage, protocol, and scheduling crates platform-agnostic:
   - `crates/mata-core` — Anki Schema v18 SQLite engine, `mata_state.db` sidecar, template renderer, search parser, `.apkg`/`.colpkg` codec.
   - `crates/mata-scheduler` — `anki-rwkv` `RWKV-Instant` on upstream's Small Instant-Only model (SM98, `f32` weights; `mata-ffi` compiles it in from the pinned oracle checkout) with pluggable `ComputeBackend` (Metal GPU on Apple targets, pure-Rust CPU fallback on server/CI). It is the only scheduler; FSRS-5 survives only to write the shadow `due`/`ivl` that Anki clients read after sync.
-  - `crates/mata-sync` — Anki Sync v11 (`/sync/*`) and Media Sync (`/msync/*`) client and server protocol codecs and state machines.
+  - `crates/mata-sync` — Anki Sync v11 (`/sync/*`) and Media Sync (`/msync/*`) client and server protocol codecs and state machines, plus Mata-server-only extensions under `/mata/v1/*` (study days) that Anki servers answer 404.
   - `crates/mata-ankiconnect` — AnkiConnect v5/v6 HTTP JSON-RPC server (`127.0.0.1:8765`, CORS-ready for Yomitan and browser extensions).
   - `crates/mata-server` — Standalone multi-user Rust sync server (+ optional headless AnkiConnect daemon).
   - `crates/mata-ffi` — UniFFI bridge producing `MataCoreFFI.xcframework` for macOS and iOS.

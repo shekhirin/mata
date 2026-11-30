@@ -133,7 +133,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::client::{ClientError, ClientMediaState, SyncClient, SyncOutcome};
+    use mata_core::{MataError, StudyDay, StudyDayRecord, StudyDays};
+
+    use crate::client::{ClientError, ClientMediaState, StudyDaysOutcome, SyncClient, SyncOutcome};
     use crate::collection::read_markers;
 
     fn note(
@@ -458,6 +460,74 @@ mod tests {
         let mut mb = InMemoryMediaStore::new();
         cb.sync_media(&mut server, &mut mb, &mut sb)?;
         assert_eq!(mb.list_media()?, ["a.mp3", "b.mp3", "c.mp3"]);
+        Ok(())
+    }
+
+    fn sighting(day: i32, cards_left: u32) -> Result<StudyDays, MataError> {
+        StudyDays::observed(StudyDayRecord { day: StudyDay(day), cards_left, observed_at_ms: i64::from(day) * 86_400_000 })
+    }
+
+    #[test]
+    fn study_days_meet_on_the_server() -> Result<(), ClientError> {
+        // 2023-11-14 UTC: day 19_675.
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
+        let (a, b) = (Collection::open_in_memory(&clock)?, Collection::open_in_memory(&clock)?);
+        let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
+        let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
+
+        // A device with nothing yet still learns what the server holds.
+        assert_eq!(cb.sync_study_days(&mut server, &b)?, StudyDaysOutcome::Exchanged { changed: false });
+        a.sidecar().merge_study_days(&sighting(19_670, 4)?)?;
+        b.sidecar().merge_study_days(&sighting(19_670, 0)?)?;
+        b.sidecar().merge_study_days(&sighting(19_674, 2)?)?;
+        assert_eq!(ca.sync_study_days(&mut server, &a)?, StudyDaysOutcome::Exchanged { changed: false });
+        assert_eq!(cb.sync_study_days(&mut server, &b)?, StudyDaysOutcome::Exchanged { changed: false });
+        assert_eq!(ca.sync_study_days(&mut server, &a)?, StudyDaysOutcome::Exchanged { changed: true });
+        let held = a.sidecar().study_days()?;
+        assert_eq!(held, b.sidecar().study_days()?);
+        assert_eq!(held.map(|d| d.records.iter().map(|r| (r.day.0, r.cards_left)).collect::<Vec<_>>()), Some(vec![(19_670, 0), (19_674, 2)]));
+        Ok(())
+    }
+
+    #[test]
+    fn study_days_from_the_future_are_refused() -> Result<(), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
+        let col = Collection::open_in_memory(&clock)?;
+        let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
+        // UTC+14 is already on UTC's tomorrow; the day after has not started anywhere.
+        col.sidecar().merge_study_days(&sighting(19_676, 1)?)?;
+        assert_eq!(client.sync_study_days(&mut server, &col)?, StudyDaysOutcome::Exchanged { changed: false });
+        col.sidecar().merge_study_days(&sighting(19_677, 1)?)?;
+        let refused = client.sync_study_days(&mut server, &col);
+        assert!(matches!(refused, Err(ClientError::Http { status: 400, .. })), "{refused:?}");
+        Ok(())
+    }
+
+    /// Answers like an Anki server, which routes only `/sync` and `/msync`.
+    struct AnkiServer(InMemorySyncServer);
+
+    impl SyncTransport for AnkiServer {
+        fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+            if request.endpoint == SyncEndpoint::StudyDays {
+                return Ok(SyncResponse::error(&SyncError::NotFound("route".to_string())));
+            }
+            self.0.send(request)
+        }
+    }
+
+    #[test]
+    fn anki_servers_do_not_take_study_days() -> Result<(), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = AnkiServer(InMemorySyncServer::new(clock.clone(), 9, 1));
+        server.0.add_user("alice", "pw")?;
+        let col = Collection::open_in_memory(&clock)?;
+        col.sidecar().merge_study_days(&sighting(19_670, 0)?)?;
+        let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
+        assert_eq!(client.sync_study_days(&mut server, &col)?, StudyDaysOutcome::Unsupported);
         Ok(())
     }
 }

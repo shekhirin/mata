@@ -1,4 +1,4 @@
-//! `/sync/*` and `/msync/*` HTTP front end: framing, authentication, routing
+//! `/sync/*`, `/msync/*` and Mata's own `/mata/v1/*` HTTP front end: framing, authentication, routing
 //! to the user's worker. Collection and media work happens on that worker.
 
 use std::sync::Arc;
@@ -26,6 +26,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/sync/{method}", post(sync_handler))
         .route("/msync/{method}", post(media_handler))
+        .route("/mata/v1/{method}", post(mata_handler))
         .route("/health", get(|| async { StatusCode::OK }))
         // A full upload may carry an uncompressed collection of the maximum size.
         .layer(DefaultBodyLimit::max(SYNC_DB_BYTES_MAX))
@@ -48,6 +49,15 @@ async fn media_handler(
     body: Bytes,
 ) -> Response {
     handle(state, &format!("msync/{method}"), &headers, body).await
+}
+
+async fn mata_handler(
+    State(state): State<AppState>,
+    Path(method): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(state, &format!("mata/v1/{method}"), &headers, body).await
 }
 
 fn to_http(resp: SyncResponse) -> Response {

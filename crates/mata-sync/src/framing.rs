@@ -84,10 +84,13 @@ pub enum SyncEndpoint {
     MediaUploadChanges,
     MediaDownloadFiles,
     MediaSanity,
+    /// Mata's own extension, beside the Anki protocol: exchanges the study days devices
+    /// recorded (`mata_core::study_days`). Anki servers answer it 404.
+    StudyDays,
 }
 
 impl SyncEndpoint {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::HostKey,
         Self::Meta,
         Self::Start,
@@ -105,6 +108,7 @@ impl SyncEndpoint {
         Self::MediaUploadChanges,
         Self::MediaDownloadFiles,
         Self::MediaSanity,
+        Self::StudyDays,
     ];
 
     /// URL path relative to the server root, e.g. `sync/meta`.
@@ -127,6 +131,7 @@ impl SyncEndpoint {
             Self::MediaUploadChanges => "msync/uploadChanges",
             Self::MediaDownloadFiles => "msync/downloadFiles",
             Self::MediaSanity => "msync/mediaSanity",
+            Self::StudyDays => "mata/v1/study-days",
         }
     }
 

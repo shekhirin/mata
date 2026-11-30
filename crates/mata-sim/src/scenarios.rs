@@ -67,6 +67,10 @@ pub const SCENARIOS: &[Scenario] = &[
         run: crate::study_days_dst::run_study_days,
     },
     Scenario {
+        name: "study_days_sync",
+        run: crate::study_days_dst::run_study_days_sync,
+    },
+    Scenario {
         name: "repeat_spacing",
         run: crate::spacing_dst::run_repeat_spacing,
     },
@@ -144,6 +148,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "study_days_first_write_wins_detected",
         run: crate::study_days_dst::canary_study_days_first_write_wins_detected,
+    },
+    Canary {
+        name: "study_days_swallowed_update_detected",
+        run: crate::study_days_dst::canary_study_days_swallowed_update_detected,
     },
     Canary {
         name: "repeat_spacing_off_by_one_detected",

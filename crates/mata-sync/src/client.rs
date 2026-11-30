@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::{
     ChunkCursor, Clock, Collection, MataError, MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX,
-    SYNC_DB_BYTES_MAX, apply_changes, apply_chunk_from_peer, apply_graves,
+    SYNC_DB_BYTES_MAX, StudyDays, apply_changes, apply_chunk_from_peer, apply_graves,
     compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
     extract_graves_since_usn, mark_synced, replace_from_sqlite_bytes,
 };
@@ -90,6 +90,16 @@ pub enum ClientError {
 }
 
 pub type ClientResult<T> = Result<T, ClientError>;
+
+/// What [`SyncClient::sync_study_days`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudyDaysOutcome {
+    /// The server is not a Mata server (AnkiWeb, upstream's sync server), so devices have
+    /// nowhere to share study days and should not record them.
+    Unsupported,
+    /// Both sides now hold the merge of what each held; `changed` says whether ours did.
+    Exchanged { changed: bool },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncOutcome {
@@ -545,6 +555,28 @@ impl SyncClient {
             .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
         mark_synced(col, next_usn, finished_ms)?;
         Ok(SyncOutcome::Normal { usn: next_usn })
+    }
+
+    /// Sends every study day this device holds to a Mata sync server and merges back what
+    /// the server holds, which then includes ours. The whole set travels each time: it
+    /// grows by one small record a day, and resending makes a lost reply harmless.
+    pub fn sync_study_days(
+        &self,
+        transport: &mut dyn SyncTransport,
+        col: &Collection,
+    ) -> ClientResult<StudyDaysOutcome> {
+        let ours = col.sidecar().study_days()?;
+        let theirs: Option<StudyDays> = match self.call_json(transport, SyncEndpoint::StudyDays, "", &ours) {
+            // Anki servers route only /sync and /msync, and Mata's never answers this
+            // endpoint 404, so 404 means no Mata server is there.
+            Err(ClientError::Http { status: 404, .. }) => return Ok(StudyDaysOutcome::Unsupported),
+            other => other?,
+        };
+        let changed = match theirs {
+            Some(theirs) => col.sidecar().merge_study_days(&theirs)?,
+            None => false,
+        };
+        Ok(StudyDaysOutcome::Exchanged { changed })
     }
 
     /// Replaces the server collection with ours.

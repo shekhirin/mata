@@ -4,7 +4,7 @@
 //! host key, then hand the framed request to the user's [`UserSyncState`] on
 //! the worker that owns that user's collection and media folder.
 
-use mata_core::{Clock, Collection, MediaStore, Rng, mark_modified};
+use mata_core::{Clock, Collection, MediaStore, Rng, StudyDay, StudyDays, mark_modified};
 use serde_json::Value;
 
 use crate::collection::{CollectionSyncServer, UploadOutcome, change_counter};
@@ -197,6 +197,14 @@ impl UserSyncState {
                 }
                 SyncResponse::ok(&zip_files_for_download(&files)?)
             }
+            SyncEndpoint::StudyDays => {
+                let theirs: Option<StudyDays> = parse_json(&body)?;
+                if let Some(theirs) = theirs {
+                    reject_future_days(&theirs, ctx.clock)?;
+                    col.sidecar().merge_study_days(&theirs)?;
+                }
+                SyncResponse::ok_json(&col.sidecar().study_days()?)
+            }
             SyncEndpoint::MediaSanity => {
                 let req = parse_object(&body)?;
                 let local = integer_field(&req, &["local", "count", "local_count"])?
@@ -215,4 +223,26 @@ impl UserSyncState {
             }
         })
     }
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// A study day is named by its local civil date, and no time zone is more than a day
+/// ahead of UTC (UTC+14 is the furthest), so a day after UTC's tomorrow cannot have
+/// started anywhere: the device's clock or data is wrong, and storing it would win that
+/// day for good under the merge.
+fn reject_future_days(days: &StudyDays, clock: &dyn Clock) -> SyncResult<()> {
+    let utc_today = clock.now_epoch_ms().div_euclid(DAY_MS);
+    let tomorrow = i32::try_from(utc_today + 1)
+        .map(StudyDay)
+        .map_err(|_| SyncError::Internal("server clock is past the last study day".to_string()))?;
+    let latest = days.records.last().map_or(days.since, |record| record.day);
+    if days.since > tomorrow || latest > tomorrow {
+        return Err(SyncError::BadRequest(format!(
+            "study day {} has not started anywhere yet (latest possible is {})",
+            latest.max(days.since).0,
+            tomorrow.0
+        )));
+    }
+    Ok(())
 }

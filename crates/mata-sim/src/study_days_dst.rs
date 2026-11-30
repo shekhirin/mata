@@ -1,6 +1,8 @@
 //! Study-day records (`mata_core::study_days`) exchanged between three devices and a Mata
-//! sync server over a network that drops, duplicates and reorders messages, with skewed
-//! device clocks and full-sync replacement of a device's Anki DB.
+//! sync server, with skewed device clocks and full-sync replacement of a device's Anki DB:
+//! `study_days` passes whole snapshots over a network that drops, duplicates and reorders
+//! them; `study_days_sync` runs the real `/mata/v1/study-days` client and server over a
+//! link that loses requests and replies, replays them, and restarts the server.
 //!
 //! Invariants: a replica only ever holds sightings some device made, and each day it holds
 //! only improves; once every device has exchanged with the server without loss, every
@@ -9,6 +11,8 @@
 
 use std::collections::BTreeMap;
 
+use mata_sync::memory::InMemorySyncServer;
+use mata_sync::{SyncClient, SyncRequest, SyncResponse, SyncTransport, TransportError};
 use mata_core::{
     Clock, Collection, DeterministicClock, DeterministicRng, MataResult, Rng, SidecarStore, StudyDay,
     StudyDayRecord, StudyDays, export_sqlite_bytes, replace_from_sqlite_bytes,
@@ -99,7 +103,7 @@ fn simulate(seed: u64, merge: Merge) -> Result<(), String> {
             }
             _ => {}
         }
-        check_step(&replicas, &sightings, &mut held, &label)?;
+        check_step(&replicas.iter().collect::<Vec<_>>(), &sightings, &mut held, &label)?;
     }
 
     // Heal the network: every device exchanges with the server without loss, twice, so
@@ -115,7 +119,7 @@ fn simulate(seed: u64, merge: Merge) -> Result<(), String> {
             }
         }
     }
-    check_converged(&replicas, &sightings, &format!("seed {seed} healed"))
+    check_converged(&replicas.iter().collect::<Vec<_>>(), &sightings, &format!("seed {seed} healed"))
 }
 
 /// The server answers every snapshot with its own merged one.
@@ -130,7 +134,7 @@ fn deliver(replicas: &mut [Collection], in_flight: &mut Vec<Message>, msg: Messa
 }
 
 fn check_step(
-    replicas: &[Collection],
+    replicas: &[&Collection],
     sightings: &[StudyDayRecord],
     held: &mut [BTreeMap<StudyDay, StudyDayRecord>],
     label: &str,
@@ -158,7 +162,7 @@ fn check_step(
     Ok(())
 }
 
-fn check_converged(replicas: &[Collection], sightings: &[StudyDayRecord], label: &str) -> Result<(), String> {
+fn check_converged(replicas: &[&Collection], sightings: &[StudyDayRecord], label: &str) -> Result<(), String> {
     let mut best: BTreeMap<StudyDay, StudyDayRecord> = BTreeMap::new();
     for s in sightings {
         let merged = match best.get(&s.day) {
@@ -196,5 +200,129 @@ pub fn canary_study_days_first_write_wins_detected() -> Result<(), String> {
         Ok(())
     } else {
         Err("canary_study_days_first_write_wins_detected: a first-write-wins merge went unnoticed".into())
+    }
+}
+
+const USER: &str = "alice";
+const PASSWORD: &str = "pw";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Faithful,
+    /// Answers 200 with the server's set but never hands the server the device's: a lost
+    /// update the client cannot see.
+    SwallowUpdates,
+}
+
+/// The device's connection to the server: each request may be lost before or after the
+/// server handles it, or arrive twice.
+struct LossyLink<'a> {
+    server: &'a mut InMemorySyncServer,
+    rng: &'a mut DeterministicRng,
+    faults: bool,
+    link: Link,
+}
+
+impl SyncTransport for LossyLink<'_> {
+    fn send(&mut self, mut request: SyncRequest) -> Result<SyncResponse, TransportError> {
+        if self.link == Link::SwallowUpdates && request.endpoint == mata_sync::SyncEndpoint::StudyDays {
+            request.body = b"null".to_vec();
+        }
+        let fault = if self.faults { self.rng.next_range_u64(8) } else { 7 };
+        match fault {
+            0 => Err(TransportError::Disconnected("request lost".into())),
+            1 => {
+                self.server.handle(request);
+                Err(TransportError::Disconnected("reply lost".into()))
+            }
+            2 => {
+                self.server.handle(SyncRequest { endpoint: request.endpoint, header: request.header.clone(), body: request.body.clone() });
+                Ok(self.server.handle(request))
+            }
+            3 => {
+                self.server.restart();
+                Ok(self.server.handle(request))
+            }
+            _ => Ok(self.server.handle(request)),
+        }
+    }
+}
+
+pub fn run_study_days_sync(seed: u64) -> Result<(), String> {
+    simulate_sync(seed, Link::Faithful)
+}
+
+fn simulate_sync(seed: u64, link: Link) -> Result<(), String> {
+    let e = |what: &'static str| move |err: mata_sync::client::ClientError| format!("{what}: {err}");
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x57D7_DA75_0000_0002);
+    let mut clock = DeterministicClock::new(1_790_000_000_000);
+    let mut server = InMemorySyncServer::new(clock.clone(), seed, 1);
+    server.add_user(USER, PASSWORD).map_err(|err| err.to_string())?;
+    let mut devices: Vec<Collection> = (0..DEVICES)
+        .map(|_| Collection::open_in_memory(&clock).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let clients: Vec<SyncClient> = (0..DEVICES)
+        .map(|i| SyncClient::login(&mut server, USER, PASSWORD, format!("device-{i}").as_str()).map_err(e("login")))
+        .collect::<Result<_, _>>()?;
+    // Within a day either way, so every sighting is a day that has started somewhere and
+    // the server takes it.
+    let skew: Vec<i64> = (0..DEVICES).map(|_| rng.next_range_u64(2 * DAY_MS as u64 - 1) as i64 - DAY_MS + 1).collect();
+    let mut sightings: Vec<StudyDayRecord> = Vec::new();
+    let mut held: Vec<BTreeMap<StudyDay, StudyDayRecord>> = vec![BTreeMap::new(); SERVER + 1];
+    let mut anki_snapshot: Option<Vec<u8>> = None;
+
+    for step in 0..120 {
+        clock.advance_ms(rng.next_range_u64(DAY_MS as u64 / 3) as i64);
+        server.clock = clock.clone();
+        let label = format!("seed {seed} step {step}");
+        let device = rng.next_range_u64(DEVICES as u64) as usize;
+        match rng.next_range_u64(8) {
+            0..=3 => {
+                let now = clock.now_epoch_ms() + skew[device];
+                let record = StudyDayRecord {
+                    day: StudyDay(now.div_euclid(DAY_MS) as i32),
+                    cards_left: rng.next_range_u64(6) as u32,
+                    observed_at_ms: now,
+                };
+                sightings.push(record);
+                devices[device]
+                    .sidecar()
+                    .merge_study_days(&StudyDays::observed(record).map_err(|e| e.to_string())?)
+                    .map_err(|e| format!("{label}: {e}"))?;
+            }
+            4..=6 => {
+                let mut transport = LossyLink { server: &mut server, rng: &mut rng, faults: true, link };
+                match clients[device].sync_study_days(&mut transport, &devices[device]) {
+                    Ok(_) | Err(mata_sync::client::ClientError::Transport(_)) => {}
+                    Err(err) => return Err(format!("{label}: device {device}: {err}")),
+                }
+            }
+            _ => match anki_snapshot.take() {
+                Some(bytes) => replace_from_sqlite_bytes(&mut devices[device], &bytes).map_err(|e| e.to_string())?,
+                None => anki_snapshot = Some(export_sqlite_bytes(&devices[device]).map_err(|e| e.to_string())?),
+            },
+        }
+        let server_col = &server.user_mut(USER).map_err(|e| e.to_string())?.col;
+        let replicas: Vec<&Collection> = devices.iter().chain([server_col]).collect();
+        check_step(&replicas, &sightings, &mut held, &label)?;
+    }
+
+    for _ in 0..2 {
+        for (client, col) in clients.iter().zip(&devices) {
+            let mut transport = LossyLink { server: &mut server, rng: &mut rng, faults: false, link };
+            client.sync_study_days(&mut transport, col).map_err(e("healed exchange"))?;
+        }
+    }
+    let server_col = &server.user_mut(USER).map_err(|e| e.to_string())?.col;
+    let replicas: Vec<&Collection> = devices.iter().chain([server_col]).collect();
+    check_converged(&replicas, &sightings, &format!("seed {seed} healed"))
+}
+
+/// A link that acknowledges study days without delivering them must be caught.
+pub fn canary_study_days_swallowed_update_detected() -> Result<(), String> {
+    if (0..16).any(|seed| simulate_sync(seed, Link::SwallowUpdates).is_err()) {
+        Ok(())
+    } else {
+        Err("canary_study_days_swallowed_update_detected: swallowed study days went unnoticed".into())
     }
 }
