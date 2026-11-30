@@ -372,6 +372,28 @@ fn schema_ops_replay_to_identical_collections() -> MataResult<()> {
 }
 
 #[test]
+fn a_schema_op_that_does_not_advance_the_stamp_is_refused() -> MataResult<()> {
+    use crate::format::schema::{self, NotetypeUsn, SchemaOp, SchemaOpRecord};
+    let f = fixture()?;
+    let peer = twin(&f)?;
+    let scm = schema::current_scm(peer.anki_connection())?;
+    for after_scm in [scm, scm - 1] {
+        let op = SchemaOpRecord {
+            id: format!("stuck-{after_scm}"),
+            before_scm: scm,
+            after_scm,
+            op: SchemaOp::AddField { notetype_id: f.notetype, field_id: 1, name: "Stuck".into(), ord: 2 },
+            mod_secs: 0,
+        };
+        assert!(schema::replay(peer.anki_connection(), &op, NotetypeUsn::Keep, 7, 0).is_err());
+        assert_eq!(schema::current_scm(peer.anki_connection())?, scm);
+        assert_eq!(peer.get_notetype(f.notetype)?.must("nt")?.fields, strings(&["Front", "Back"]));
+    }
+    peer.sanity_check()?;
+    Ok(())
+}
+
+#[test]
 fn removing_a_used_field_is_refused_and_rename_rewrites_templates() -> MataResult<()> {
     let mut f = fixture()?;
     let ids = f.col.get_notetype(f.notetype)?.must("nt")?.field_ids;

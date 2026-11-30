@@ -431,6 +431,14 @@ pub(crate) fn replay_in_transaction(
     lusn: i64,
     now_ms: i64,
 ) -> MataResult<()> {
+    // A chain is walked by growing stamps (`chain_from`); an op that does not advance
+    // the stamp would leave every device behind it unable to catch up but by full sync.
+    if rec.after_scm <= rec.before_scm {
+        return Err(MataError::InvalidInput(format!(
+            "schema op {} moves the stamp from {} to {}, which is not forward",
+            rec.id, rec.before_scm, rec.after_scm
+        )));
+    }
     apply(conn, &rec.op, notetype_usn, rec.mod_secs)?;
     conn.execute("UPDATE col SET scm = ?1, mod = MAX(mod, ?2) WHERE id = 1", (rec.after_scm, now_ms))?;
     record(conn, rec, lusn)
