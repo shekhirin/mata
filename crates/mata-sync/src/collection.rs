@@ -95,6 +95,18 @@ struct ActiveSession {
     started_empty: bool,
     cursor: ChunkCursor,
     sanity: SanityState,
+    /// Notes and cards whose newer server copy beat the client's (upstream's merge
+    /// rule) although the client pushed an older one: it never received ours, e.g.
+    /// because a `chunk` reply was lost or a request duplicated. Upstream leaves
+    /// them at their old usn, so that client never gets them and the two copies
+    /// stay apart for good; they are re-stamped at `finish` so its next sync does.
+    resend: StaleRows,
+}
+
+#[derive(Default)]
+struct StaleRows {
+    notes: BTreeSet<i64>,
+    cards: BTreeSet<i64>,
 }
 
 enum SessionSlot {
@@ -245,6 +257,7 @@ impl CollectionSyncServer {
             started_empty: !markers.has_cards,
             cursor: ChunkCursor::default(),
             sanity: SanityState::Unchecked,
+            resend: StaleRows::default(),
         }));
         self.last_opened_key = Some(session_key.to_string());
         Ok(graves.into())
@@ -331,8 +344,19 @@ impl CollectionSyncServer {
             // client's last sync (by another device, or locally and stamped at
             // start) is one this client never saw, so it competes by `mod`;
             // anything older the client has already seen, so its copy wins.
-            apply_chunk_from_peer(&mut s.working, &rows, LocalPending::AfterUsn(s.since_usn))
-                .map_err(SyncError::from_peer_data)?;
+            let pending = LocalPending::AfterUsn(s.since_usn);
+            let conn = s.working.anki_connection();
+            for note in &rows.notes {
+                if server_copy_is_newer(conn, "notes", note.id, note.mod_secs, s.since_usn)? {
+                    s.resend.notes.insert(note.id);
+                }
+            }
+            for card in &rows.cards {
+                if server_copy_is_newer(conn, "cards", card.id, card.mod_secs, s.since_usn)? {
+                    s.resend.cards.insert(card.id);
+                }
+            }
+            apply_chunk_from_peer(&mut s.working, &rows, pending).map_err(SyncError::from_peer_data)?;
             s.sanity = SanityState::Unchecked;
             Ok(())
         })
@@ -390,10 +414,15 @@ impl CollectionSyncServer {
             .pending_usn
             .checked_add(1)
             .ok_or_else(|| SyncError::Internal("server usn overflow".to_string()))?;
-        session
-            .working
-            .anki_connection()
-            .execute("UPDATE col SET usn = ?1 WHERE id = 1", [next_usn])?;
+        let conn = session.working.anki_connection();
+        conn.execute("UPDATE col SET usn = ?1 WHERE id = 1", [next_usn])?;
+        // Stamped as if written after this session, so every client whose last
+        // sync predates the next one, including this session's, receives them.
+        for (table, ids) in [("notes", &session.resend.notes), ("cards", &session.resend.cards)] {
+            for id in ids {
+                conn.execute(&format!("UPDATE {table} SET usn = ?1 WHERE id = ?2"), (next_usn, id))?;
+            }
+        }
         let bytes = export_sqlite_bytes(&session.working)?;
         replace_from_sqlite_bytes(col, &bytes).map_err(SyncError::from_peer_data)?;
         Ok(now_ms)
@@ -620,6 +649,23 @@ fn validate_changes(working: &Collection, changes: &CollectionChanges) -> SyncRe
 
 /// Rows from a peer become pending on the server so `finish` assigns them the
 /// session's usn and other devices pick them up.
+/// Whether the server's copy of a row is one the pushing client never saw
+/// (stamped after its last sync) and strictly newer than what it pushed.
+fn server_copy_is_newer(
+    conn: &rusqlite::Connection,
+    table: &str,
+    id: i64,
+    incoming_mod: i64,
+    since_usn: i64,
+) -> SyncResult<bool> {
+    let existing: Option<(i64, i64)> = conn
+        .query_row(&format!("SELECT usn, mod FROM {table} WHERE id = ?1"), [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    Ok(existing.is_some_and(|(usn, mod_secs)| usn > since_usn && mod_secs > incoming_mod))
+}
+
 fn stamp_pending(changes: &mut CollectionChanges, usn: i64) {
     let stamp = |r: &mut i64| {
         if *r == -1 {
