@@ -110,11 +110,41 @@ final class FakeBackground {
         let client = ScriptedSyncClient()
         client.syncScript = [.connecting, .collection(sentChunks: 2, receivedChunks: 1), .media(transferred: 1, total: 3), .finished(.synced)]
         var notified = 0
-        let sync = SyncCoordinator(client: client) { notified += 1 }
+        let finishedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let sync = SyncCoordinator(client: client, onFinished: { notified += 1 }, now: { finishedAt })
         await sync.sync()
         #expect(sync.phase == .done(.synced))
-        #expect(sync.statusText == "Synced")
         #expect(notified == 1)
+        // Success is silent: nothing stays on screen after the sync ends.
+        #expect(sync.progressText == nil)
+        #expect(sync.issueText == nil)
+        #expect(sync.lastSynced == finishedAt)
+    }
+
+    @Test func upToDateIsAlsoSilent() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [.connecting, .finished(.noChanges)]
+        let sync = SyncCoordinator(client: client)
+        await sync.sync()
+        #expect(sync.phase == .done(.noChanges))
+        #expect(sync.progressText == nil)
+        #expect(sync.issueText == nil)
+        #expect(sync.lastSynced != nil)
+    }
+
+    @Test func failureIsAnIssueUntilALaterSyncWorks() async {
+        let client = ScriptedSyncClient()
+        client.syncScript = [.connecting]
+        client.syncError = .sync("offline")
+        let sync = SyncCoordinator(client: client)
+        await sync.sync()
+        #expect(sync.issueText == "Sync failed: offline")
+        #expect(sync.lastSynced == nil)
+
+        client.syncScript = [.connecting, .finished(.synced)]
+        client.syncError = nil
+        await sync.sync()
+        #expect(sync.issueText == nil)
     }
 
     @Test func fullSyncRequiredAsksAndRunsChosenDirection() async {
@@ -184,7 +214,7 @@ final class FakeBackground {
         let sync = SyncCoordinator(client: client, background: background.execution)
         await sync.sync()
         #expect(sync.phase == .interrupted(.user))
-        #expect(sync.statusText == "Sync paused in background")
+        #expect(sync.issueText == "Sync paused in background")
         #expect(background.released == background.begun)
 
         client.syncScript = [.connecting, .finished(.synced)]

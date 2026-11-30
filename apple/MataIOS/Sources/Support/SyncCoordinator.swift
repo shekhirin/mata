@@ -19,6 +19,9 @@ final class SyncCoordinator {
     }
 
     private(set) var phase: Phase = .idle
+    /// When a sync last ended with both sides in agreement; in memory only, since every
+    /// launch syncs again when automatic sync is on.
+    private(set) var lastSynced: Date?
     /// Whether the server's last answer asked for a full sync. Kept apart from `phase`
     /// because SwiftUI may dismiss the choice dialog (resetting what it shows) before
     /// the tapped button's action runs; only an explicit cancel or a new sync withdraws it.
@@ -26,14 +29,18 @@ final class SyncCoordinator {
     private let client: any MataCoreClient
     private let background: BackgroundExecution
     private let onFinished: @MainActor () async -> Void
+    private let now: @MainActor () -> Date
 
     init(
         client: any MataCoreClient,
         background: BackgroundExecution = .foregroundOnly,
-        onFinished: @escaping @MainActor () async -> Void = {}
+        onFinished: @escaping @MainActor () async -> Void = {},
+        // Last, so a trailing closure still binds to `onFinished`.
+        now: @escaping @MainActor () -> Date = { Date() }
     ) {
         self.client = client
         self.background = background
+        self.now = now
         self.onFinished = onFinished
     }
 
@@ -48,19 +55,26 @@ final class SyncCoordinator {
         return min(1, Double(done) / Double(total))
     }
 
-    var statusText: String? {
+    /// What a running sync is doing. Nil once it ends: a routine sync that worked needs no
+    /// announcement, so success leaves nothing on screen.
+    var progressText: String? {
+        guard case .running(let progress) = phase else { return nil }
+        return switch progress {
+        case .connecting: "Connecting…"
+        case .collection(let sent, let received): "Syncing collection (\(sent)↑ \(received)↓)"
+        case .media(let done, let total): total > 0 ? "Syncing media \(done)/\(total)" : "Syncing media…"
+        case .finished: "Finishing…"
+        }
+    }
+
+    /// An ended sync that left the collection out of step with the server, shown until a
+    /// later sync settles it. The full-sync choice has its own dialog.
+    var issueText: String? {
         switch phase {
-        case .idle: nil
-        case .running(.connecting): "Connecting…"
-        case .running(.collection(let sent, let received)): "Syncing collection (\(sent)↑ \(received)↓)"
-        case .running(.media(let done, let total)): total > 0 ? "Syncing media \(done)/\(total)" : "Syncing media…"
-        case .running(.finished): "Finishing…"
-        case .needsFullSyncChoice: "Full sync required"
-        case .done(.noChanges): "Already up to date"
-        case .done(.synced): "Synced"
-        case .done(.fullSyncRequired): "Full sync required"
         case .failed(let message): "Sync failed: \(message)"
         case .interrupted: "Sync paused in background"
+        case .done(.fullSyncRequired): "Full sync required"
+        case .idle, .running, .needsFullSyncChoice, .done(.synced), .done(.noChanges): nil
         }
     }
 
@@ -111,6 +125,7 @@ final class SyncCoordinator {
                     phase = .needsFullSyncChoice
                 case .finished(let outcome):
                     phase = .done(outcome)
+                    lastSynced = now()
                 default:
                     phase = .running(progress)
                     report(to: lease)
@@ -138,7 +153,7 @@ final class SyncCoordinator {
     /// move the reported count. Collection chunks have no known total: each may be the
     /// last, so one more is always outstanding.
     private func report(to lease: BackgroundExecution.Lease) {
-        guard case .running(let progress) = phase, let subtitle = statusText else { return }
+        guard case .running(let progress) = phase, let subtitle = progressText else { return }
         switch progress {
         case .connecting:
             lease.report(subtitle, 0, 1)

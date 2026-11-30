@@ -85,16 +85,30 @@ struct DeckPage: View {
 
     private var list: some View {
         List {
-            if isRoot, let status = app.sync?.statusText {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(status)
-                        .font(TypeScale.caption)
-                        .foregroundStyle(theme.palette.secondaryText)
-                        .accessibilityIdentifier("sync.status")
-                    // Media can take minutes after a full download; studying stays possible.
-                    if let fraction = app.sync?.mediaFraction {
-                        ProgressView(value: fraction)
-                            .accessibilityIdentifier("sync.mediaProgress")
+            if isRoot, let sync = app.sync {
+                if let issue = sync.issueText {
+                    HStack {
+                        Label(issue, systemImage: "exclamationmark.icloud")
+                            .font(TypeScale.caption)
+                            .foregroundStyle(theme.palette.secondaryText)
+                            .accessibilityIdentifier("sync.issue")
+                        Spacer()
+                        Button("Retry") { Task { await sync.sync() } }
+                            .font(TypeScale.caption)
+                            .disabled(sync.isRunning)
+                            .accessibilityIdentifier("sync.retry")
+                    }
+                } else if !Self.showsProgressAsSubtitle, let status = sync.progressText {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(status)
+                            .font(TypeScale.caption)
+                            .foregroundStyle(theme.palette.secondaryText)
+                            .accessibilityIdentifier("sync.status")
+                        // Media can take minutes after a full download; studying stays possible.
+                        if let fraction = sync.mediaFraction {
+                            ProgressView(value: fraction)
+                                .accessibilityIdentifier("sync.mediaProgress")
+                        }
                     }
                 }
             }
@@ -142,7 +156,14 @@ struct DeckPage: View {
             }
         }
         .navigationTitle(title)
+        .modifier(SyncProgressSubtitle(text: isRoot ? app.sync?.progressText : nil))
         .toolbar { toolbar }
+    }
+
+    /// iOS 26 can put progress under the title, where it shows without pushing the decks
+    /// down; earlier systems get a list row while the sync runs.
+    private static var showsProgressAsSubtitle: Bool {
+        if #available(iOS 26.0, *) { true } else { false }
     }
 
     private func loadActivity() async {
@@ -284,6 +305,7 @@ struct DeckPage: View {
                         Task { await sync.sync() }
                     } label: {
                         Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                            .modifier(SpinsWhile(active: sync.isRunning))
                     }
                     .disabled(sync.isRunning)
                     .accessibilityIdentifier("decks.sync")
@@ -408,6 +430,31 @@ struct StudyHeader: View {
             Text(label)
                 .font(TypeScale.caption)
                 .foregroundStyle(theme.palette.secondaryText)
+        }
+    }
+}
+
+private struct SyncProgressSubtitle: ViewModifier {
+    let text: String?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.navigationSubtitle(text ?? "")
+        } else {
+            content
+        }
+    }
+}
+
+/// The sync button spinning is the whole signal that a sync is under way, as in Mail.
+private struct SpinsWhile: ViewModifier {
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.symbolEffect(.rotate, isActive: active)
+        } else {
+            content
         }
     }
 }

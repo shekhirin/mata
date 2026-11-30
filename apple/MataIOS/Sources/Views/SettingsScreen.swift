@@ -103,8 +103,14 @@ private struct SyncAccountView: View {
     var body: some View {
         if app.isLoggedIn, let endpoint = app.syncEndpoint {
             LabeledContent("Server", value: endpoint.host() ?? endpoint.absoluteString)
-            if let status = app.sync?.statusText {
-                Text(status).font(.footnote).foregroundStyle(.secondary)
+            if let sync = app.sync {
+                if let status = sync.progressText ?? sync.issueText {
+                    Text(status).font(.footnote).foregroundStyle(.secondary)
+                } else if let lastSynced = sync.lastSynced {
+                    Text("Last synced \(lastSynced, format: .relative(presentation: .named))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
             Button("Sync Now") { Task { await app.sync?.sync() } }
                 .disabled(app.sync?.isRunning ?? true)
