@@ -609,6 +609,31 @@ impl MataCollection {
             .await
     }
 
+    /// As `review_counts`, for one deck and its subdecks: answers on cards that live there
+    /// now (a filtered deck's cards count in their home deck). Deleted cards' answers are
+    /// gone from every deck.
+    pub async fn deck_review_counts(&self, deck_id: i64, day_starts: Vec<i64>) -> FfiResult<Vec<u32>> {
+        validate_day_starts(&day_starts)?;
+        self.worker
+            .call(move |state| {
+                let cards = deck_cards(&state.col, deck_id, false)?;
+                deck_daily_review_counts(&state.col, &cards, &day_starts)
+            })
+            .await
+    }
+
+    /// As `cards_left`, for one deck and its subdecks. Recorded days count the whole
+    /// collection, so every day here is rebuilt from the review log.
+    pub async fn deck_cards_left(&self, deck_id: i64, day_starts: Vec<i64>) -> FfiResult<Vec<u32>> {
+        validate_day_starts(&day_starts)?;
+        self.worker
+            .call(move |state| {
+                let cards = deck_cards(&state.col, deck_id, true)?;
+                Ok(mata_core::replay_cards_left(&day_starts, logged_reviews(&state.col)?, &cards)?)
+            })
+            .await
+    }
+
     /// The built-in model (SM98) and the backend it runs on: Metal when the device has it,
     /// the CPU reference otherwise.
     pub async fn model(&self) -> FfiResult<ModelInfo> {
@@ -833,22 +858,7 @@ fn daily_cards_left(col: &Collection, day_starts: &[i64], civil_days: &[i32]) ->
         let ids = stmt.query_map([], |row| row.get::<_, i64>(0)).map_err(MataError::from)?;
         ids.collect::<Result<BTreeSet<i64>, _>>().map_err(MataError::from)?
     };
-    let mut stmt = conn
-        .prepare("SELECT id, cid, type, ivl FROM revlog ORDER BY id")
-        .map_err(MataError::from)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(mata_core::LoggedReview {
-                id_ms: row.get(0)?,
-                card_id: row.get(1)?,
-                kind: row.get(2)?,
-                interval: row.get(3)?,
-            })
-        })
-        .map_err(MataError::from)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(MataError::from)?;
-    let replayed = mata_core::replay_cards_left(day_starts, rows, &eligible)?;
+    let replayed = mata_core::replay_cards_left(day_starts, logged_reviews(col)?, &eligible)?;
     let tracked = col.sidecar().study_days()?;
     Ok(civil_days
         .iter()
@@ -862,6 +872,95 @@ fn daily_cards_left(col: &Collection, day_starts: &[i64], civil_days: &[i32]) ->
             _ => Some(replayed),
         })
         .collect())
+}
+
+fn validate_day_starts(day_starts: &[i64]) -> FfiResult<()> {
+    if day_starts.len() < 2 {
+        return Err(MataFfiError::invalid("daily statistics need the start and end of at least one day"));
+    }
+    if let Some(pair) = day_starts.windows(2).find(|pair| pair[0] >= pair[1]) {
+        return Err(MataFfiError::invalid(format!(
+            "day starts must increase, but {} is followed by {}",
+            pair[0], pair[1]
+        )));
+    }
+    Ok(())
+}
+
+fn logged_reviews(col: &Collection) -> FfiResult<Vec<mata_core::LoggedReview>> {
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT id, cid, type, ivl FROM revlog ORDER BY id")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(mata_core::LoggedReview {
+                id_ms: row.get(0)?,
+                card_id: row.get(1)?,
+                kind: row.get(2)?,
+                interval: row.get(3)?,
+            })
+        })
+        .map_err(MataError::from)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>().map_err(MataError::from)?)
+}
+
+/// The cards whose home deck is `deck_id` or one of its subdecks; a card in a filtered
+/// deck belongs to the deck it came from (`odid`). `unsuspended_only` leaves out cards
+/// suspended now, which owe nothing.
+fn deck_cards(col: &Collection, deck_id: i64, unsuspended_only: bool) -> FfiResult<BTreeSet<i64>> {
+    let decks = col.list_decks()?;
+    let root = decks
+        .iter()
+        .find(|deck| deck.id == deck_id)
+        .ok_or_else(|| MataFfiError::not_found(format!("deck {deck_id}")))?;
+    let prefix = format!("{}::", root.name);
+    let subtree: BTreeSet<i64> = decks
+        .iter()
+        .filter(|deck| deck.id == deck_id || deck.name.starts_with(&prefix))
+        .map(|deck| deck.id)
+        .collect();
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT id, CASE WHEN odid != 0 THEN odid ELSE did END, queue FROM cards")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
+        .map_err(MataError::from)?;
+    let mut cards = BTreeSet::new();
+    for row in rows {
+        let (id, home, queue) = row.map_err(MataError::from)?;
+        if subtree.contains(&home) && !(unsuspended_only && queue == -1) {
+            cards.insert(id);
+        }
+    }
+    Ok(cards)
+}
+
+fn deck_daily_review_counts(col: &Collection, cards: &BTreeSet<i64>, day_starts: &[i64]) -> FfiResult<Vec<u32>> {
+    let to_id = |secs: i64| {
+        secs.checked_mul(1000)
+            .ok_or_else(|| MataFfiError::invalid(format!("day start {secs} is out of range")))
+    };
+    let (first, last) = (to_id(day_starts[0])?, to_id(day_starts[day_starts.len() - 1])?);
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT id, cid FROM revlog WHERE id >= ?1 AND id < ?2 AND ease > 0")
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([first, last], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(MataError::from)?;
+    let mut counts = vec![0u32; day_starts.len() - 1];
+    for row in rows {
+        let (id_ms, card) = row.map_err(MataError::from)?;
+        if !cards.contains(&card) {
+            continue;
+        }
+        let secs = id_ms.div_euclid(1000);
+        let day = day_starts.partition_point(|&start| start <= secs) - 1;
+        counts[day] += 1;
+    }
+    Ok(counts)
 }
 
 /// Styling for `notetype_id`, loading every notetype config once per cache generation.

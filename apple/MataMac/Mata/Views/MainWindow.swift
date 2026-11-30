@@ -201,6 +201,10 @@ struct DeckOverview: View {
     var deck: DeckSummary
     @Environment(AppModel.self) private var model
     @Environment(\.mataTheme) private var theme
+    @State private var activity: ReviewActivityLoad = .loading
+
+    /// A year of weeks, as much as the heatmap fits in any window.
+    private static let activityDays: UInt32 = 53 * 7
 
     var body: some View {
         VStack(spacing: Spacing.l) {
@@ -219,9 +223,24 @@ struct DeckOverview: View {
             Text(model.modelStatus)
                 .font(.caption)
                 .foregroundStyle(theme.palette.secondaryText)
+            ReviewActivityView(load: activity, height: 120)
+                .frame(maxWidth: 720)
+                .padding(.horizontal, Spacing.xl)
+                .accessibilityIdentifier("deck.activity")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.palette.background)
+        // The deck's counts change with every answer and sync, and so may its history.
+        .task(id: deck) { await loadActivity() }
+    }
+
+    private func loadActivity() async {
+        guard let client = model.client else { return }
+        do {
+            activity = .loaded(try await client.reviewActivity(.deck(deck.id), days: Self.activityDays))
+        } catch {
+            activity = .failed(AppModel.describe(error))
+        }
     }
 
     private func stat(_ title: String, _ value: Int, _ color: Color) -> some View {

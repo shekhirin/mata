@@ -76,16 +76,18 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     // MARK: Statistics
 
-    /// Answers on each of the last `days` study days, today last, with the streak over the
-    /// whole history. Study days follow `calendar`'s time zone rules, DST changes included.
+    /// Answers on each of the last `days` study days in `scope`, today last, with the
+    /// streak over the whole history. Study days follow `calendar`'s time zone rules, DST
+    /// changes included. A deck counts its own cards, and rebuilds every day's cards left
+    /// from the review log (recorded days count the whole collection).
     public func reviewActivity(
-        days: UInt32, now: Date = .now, calendar: Calendar = .current
+        _ scope: MataUI.StudyScope = .collection, days: UInt32, now: Date = .now, calendar: Calendar = .current
     ) async throws -> MataUI.ReviewActivity {
         let days = Int(days)
         let rolloverHour = Int(try await mapped { try await collection.rolloverHour() })
         let study = StudyCalendar(calendar: calendar, rolloverHour: rolloverHour)
         let todayStart = try study.dayStart(containing: now)
-        let window = try await reviewCounts(study, days: days, endingWith: todayStart)
+        let window = try await reviewCounts(scope, study, days: days, endingWith: todayStart)
         var streak = 0
         var history = window.dropLast()
         var historyStart = try study.dayStart(todayStart, offsetBy: 1 - days)
@@ -96,22 +98,28 @@ public actor MataCoreFFIClient: MataCoreClient {
             streak += studied
             if studied < history.count { break }
             let previous = try study.dayStart(historyStart, offsetBy: -1)
-            history = try await reviewCounts(study, days: days, endingWith: previous)[...]
+            history = try await reviewCounts(scope, study, days: days, endingWith: previous)[...]
             historyStart = try study.dayStart(historyStart, offsetBy: -days)
         }
         return try MataUI.ReviewActivity(
             todayStart: todayStart,
             rolloverHour: rolloverHour,
             dailyReviews: window,
-            dailyCardsLeft: try await cardsLeft(study, days: days, endingWith: todayStart),
+            dailyCardsLeft: try await cardsLeft(scope, study, days: days, endingWith: todayStart),
             streakBeforeToday: streak
         )
     }
 
     /// Cards left at the end of the `days` study days ending with the one starting at
     /// `lastStart`, each named by its start's local date as the core records days.
-    private func cardsLeft(_ study: StudyCalendar, days: Int, endingWith lastStart: Date) async throws -> [Int?] {
+    private func cardsLeft(
+        _ scope: MataUI.StudyScope, _ study: StudyCalendar, days: Int, endingWith lastStart: Date
+    ) async throws -> [Int?] {
         let starts = try (0...days).map { day in try study.dayStart(lastStart, offsetBy: day + 1 - days) }
+        let bounds = starts.map { Int64($0.timeIntervalSince1970) }
+        if case .deck(let deckID) = scope {
+            return try await mapped { try await collection.deckCardsLeft(deckId: deckID, dayStarts: bounds) }.map(Int.init)
+        }
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = .gmt
         let civilDays = try starts.dropLast().map { start in
@@ -120,17 +128,24 @@ public actor MataCoreFFIClient: MataCoreClient {
             return Int32(midnight.timeIntervalSince1970 / 86_400)
         }
         let left = try await mapped {
-            try await collection.cardsLeft(dayStarts: starts.map { Int64($0.timeIntervalSince1970) }, civilDays: civilDays)
+            try await collection.cardsLeft(dayStarts: bounds, civilDays: civilDays)
         }
         return left.map { $0.map(Int.init) }
     }
 
     /// Answers on the `days` study days ending with the one starting at `lastStart`.
-    private func reviewCounts(_ study: StudyCalendar, days: Int, endingWith lastStart: Date) async throws -> [Int] {
+    private func reviewCounts(
+        _ scope: MataUI.StudyScope, _ study: StudyCalendar, days: Int, endingWith lastStart: Date
+    ) async throws -> [Int] {
         let starts = try (0...days).map { day in
             Int64(try study.dayStart(lastStart, offsetBy: day + 1 - days).timeIntervalSince1970)
         }
-        return try await mapped { try await collection.reviewCounts(dayStarts: starts) }.map(Int.init)
+        switch scope {
+        case .collection:
+            return try await mapped { try await collection.reviewCounts(dayStarts: starts) }.map(Int.init)
+        case .deck(let deckID):
+            return try await mapped { try await collection.deckReviewCounts(deckId: deckID, dayStarts: starts) }.map(Int.init)
+        }
     }
 
     // MARK: Decks & notetypes

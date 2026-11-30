@@ -1942,6 +1942,34 @@ async fn cards_left_prefer_recorded_days_and_rebuild_the_rest() -> Result<(), Ma
     Ok(())
 }
 
+/// A deck counts only its own cards' answers and what they still owe.
+#[tokio::test]
+async fn deck_statistics_cover_only_the_decks_cards() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("deck-stats");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let kanji = col.create_deck("Kanji".into()).await?;
+    let sub = col.create_deck("Kanji::N5".into()).await?;
+    let other = col.create_deck("Other".into()).await?;
+    let in_sub = col.add_note(basic(sub, basic_id, "一", "n")).await?.card_ids[0];
+    let elsewhere = col.add_note(basic(other, basic_id, "二", "n")).await?.card_ids[0];
+    let session = col.review_session(1).await?;
+    session.answer(in_sub, Rating::Again, 1_000).await?;
+    session.answer(elsewhere, Rating::Again, 1_000).await?;
+    session.answer(elsewhere, Rating::Again, 1_000).await?;
+    clock.advance_days(1);
+    let start = START_MS / 1000;
+    let starts: Vec<i64> = (0..=2).map(|n| start - 3600 + n * DAY_SECS).collect();
+    assert_eq!(col.review_counts(starts.clone()).await?, vec![3, 0]);
+    assert_eq!(col.deck_review_counts(kanji, starts.clone()).await?, vec![1, 0]);
+    assert_eq!(col.deck_review_counts(other, starts.clone()).await?, vec![2, 0]);
+    // Each deck's card is still in its learning step at the day's end.
+    assert_eq!(col.deck_cards_left(kanji, starts.clone()).await?[0], 1);
+    assert_eq!(col.deck_cards_left(other, starts.clone()).await?[0], 1);
+    assert!(matches!(col.deck_review_counts(-5, starts).await, Err(MataFfiError::NotFound { .. })));
+    Ok(())
+}
+
 #[tokio::test]
 async fn review_counts_follow_the_callers_day_starts() -> Result<(), MataFfiError> {
     let dir = TempDir::new("activity");

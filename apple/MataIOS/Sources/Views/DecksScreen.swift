@@ -53,6 +53,10 @@ struct DeckPage: View {
     @State private var newDeckName: String?
     @State private var pendingEdit: PendingDeckEdit?
     @State private var showingOptions = false
+    @State private var activity: ReviewActivityLoad = .loading
+
+    /// A year of weeks, as much as the heatmap fits on any screen.
+    private static let activityDays: UInt32 = 53 * 7
 
     private var deck: DeckSummary? { deckID.flatMap(decks.deck) }
     private var scope: StudyScope { deckID.map(StudyScope.deck) ?? .collection }
@@ -70,6 +74,7 @@ struct DeckPage: View {
                 await decks.loadOverview(scope)
             }
             .task(id: app.collectionVersion) { await decks.loadOverview(scope) }
+            .task(id: app.collectionVersion) { await loadActivity() }
             // A deck deleted (here or by sync) takes its page with it.
             .onChange(of: decks.decks) {
                 if deckID != nil && deck == nil { dismiss() }
@@ -116,6 +121,12 @@ struct DeckPage: View {
                     LabeledContent("Cards", value: deck.cardCount.formatted())
                 }
             }
+            if !(isRoot && decks.decks.isEmpty) {
+                Section("Activity") {
+                    ReviewActivityView(load: activity)
+                        .accessibilityIdentifier("deck.activity")
+                }
+            }
         }
         .overlay {
             if isRoot && decks.decks.isEmpty {
@@ -130,6 +141,14 @@ struct DeckPage: View {
         }
         .navigationTitle(title)
         .toolbar { toolbar }
+    }
+
+    private func loadActivity() async {
+        do {
+            activity = .loaded(try await client.reviewActivity(scope, days: Self.activityDays))
+        } catch {
+            activity = .failed(SyncCoordinator.describe(error))
+        }
     }
 
     private func sheets(_ content: some View) -> some View {

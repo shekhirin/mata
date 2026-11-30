@@ -3,7 +3,7 @@ import SwiftUI
 /// GitHub-style contribution grid of answers per study day: one column per week (the
 /// current week rightmost), one row per weekday starting at the calendar's first weekday.
 /// A past day that left cards is painted by how far it got: red after a single answer,
-/// otherwise from orange (little done) through yellow toward green (nearly done).
+/// otherwise from red (little done) through orange to green (nearly done).
 /// Fits as many whole weeks of square cells as the proposed size allows.
 public struct ReviewHeatmap: View {
     public var activity: ReviewActivity
@@ -52,28 +52,35 @@ public struct ReviewHeatmap: View {
     }
 
     /// One hue at rising opacity, so the system's tinted and monochrome widget modes keep
-    /// the intensity ramp: green for finished (or unknown) days, orange blending to green
-    /// with the share done, and solid red for a single answer.
+    /// the intensity ramp: green for finished (or unknown) days, red through orange to
+    /// green with the share done, and solid red for a single answer.
     private static func color(level: Int, mark: DayMark?) -> Color {
         let opacity: [Double] = [0, 0.3, 0.5, 0.75, 1]
         guard level > 0 else { return Color.primary.opacity(0.08) }
         switch mark {
         case .oneCard?:
-            return red
+            return red.color
         case .unfinished(let completion)?:
-            return orange.blended(toward: green, by: completion).color.opacity(opacity[level])
+            return progress(completion).color.opacity(opacity[level])
         case nil:
             return green.color.opacity(opacity[level])
         }
     }
 
+    /// Red at nothing done, orange halfway, green at done.
+    static func progress(_ completion: Double) -> HSB {
+        completion < 0.5
+            ? red.blended(toward: orange, by: completion * 2)
+            : orange.blended(toward: green, by: (completion - 0.5) * 2)
+    }
+
     private static let green = HSB(hue: 0.385, saturation: 0.78, brightness: 0.73)
     private static let orange = HSB(hue: 0.09, saturation: 1, brightness: 1)
-    private static let red = Color(red: 0.93, green: 0.2, blue: 0.2)
+    private static let red = HSB(hue: 0, saturation: 0.78, brightness: 0.93)
 }
 
-/// Blended by hue so the way from orange to green runs through yellow; blending sRGB
-/// channels muddies the middle into olive. (SwiftUI's `Color.mix` needs iOS 18.)
+/// Blended by hue, which keeps every step vivid; blending sRGB channels muddies the
+/// way from orange to green into olive. (SwiftUI's `Color.mix` needs iOS 18.)
 struct HSB: Equatable {
     var hue: Double
     var saturation: Double
