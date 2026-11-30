@@ -95,8 +95,14 @@ const ANKI_TABLES: &[&str] = &[
     "tags",
 ];
 
-/// The sidecar database: the one place Mata-only tables are created.
+/// The sidecar database: device-local Mata-only tables.
 const SIDECAR_FILE: &str = "crates/mata-core/src/sidecar.rs";
+
+/// The Mata layer (`collection.mata`, attached as schema `mata`): Mata-only tables
+/// that sync between Mata devices. Every table there is created qualified as `mata.`,
+/// so none can land in `collection.anki2`.
+const MATA_LAYER_DIR: &str = "crates/mata-core/src/format/";
+const MATA_LAYER_SCHEMA: &str = "mata.";
 
 pub fn check_workspace(root: &Path) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
@@ -324,7 +330,8 @@ fn check_unsafe(root: &Path, violations: &mut Vec<String>) {
 }
 
 /// Mata must never add tables or columns to Anki's database: every `CREATE TABLE` in
-/// mata-core outside the sidecar names an Anki table, and nothing alters Anki tables.
+/// mata-core outside the sidecar and the Mata layer names an Anki table, every one in the
+/// Mata layer is qualified `mata.`, and nothing alters Anki tables.
 fn check_schema_purity(root: &Path, violations: &mut Vec<String>) {
     for file in collect_rs_files(&root.join("crates/mata-core/src")) {
         if relative(root, &file) == SIDECAR_FILE {
@@ -342,6 +349,16 @@ fn check_schema_purity(root: &Path, violations: &mut Vec<String>) {
                     .or_else(|| rest.strip_prefix("if not exists"))
                     .unwrap_or(rest)
                     .trim_start();
+                if relative(root, &file).starts_with(MATA_LAYER_DIR) {
+                    if !rest.starts_with(MATA_LAYER_SCHEMA) {
+                        violations.push(format!(
+                            "{}:{}: Mata layer tables must be created as `{MATA_LAYER_SCHEMA}<name>` so they never land in collection.anki2",
+                            file.display(),
+                            line_idx + 1
+                        ));
+                    }
+                    continue;
+                }
                 let table: String = rest
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -444,5 +461,15 @@ mod tests {
             v[0].contains("mata_extra") && v[1].contains("ADD COLUMN"),
             "{v:?}"
         );
+    }
+
+    #[test]
+    fn mata_layer_tables_must_be_schema_qualified() {
+        let v = violations(&[(
+            "crates/mata-core/src/format/history.rs",
+            "\"CREATE TABLE mata.note_revisions (id)\";\n\"CREATE TABLE note_revisions (id)\";\n",
+        )]);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("history.rs:2"), "{v:?}");
     }
 }

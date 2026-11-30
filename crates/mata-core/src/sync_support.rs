@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::collection::{
-    CardRecord, Collection, card_from_row, read_sort_field, validate_card_state,
+    ANKI_FIELD_SEPARATOR, CardRecord, Collection, card_from_row, read_sort_field, validate_card_state,
 };
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
@@ -773,6 +773,160 @@ pub fn apply_chunk_from_peer(
     })
 }
 
+/// What a client applies from its sync server: rows it has not changed since the last
+/// sync are replaced, and rows it has are merged three-way with the incoming ones
+/// ([`crate::format::merge`]). A merge that differs from the incoming row stays pending
+/// (usn -1), so the client's upload carries the merged row to the server; the incoming
+/// row becomes its new base. Collisions are recorded in [`crate::format::conflicts`].
+pub fn apply_chunk_merging_pending(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()> {
+    let mut plain = SyncChunkData {
+        done: chunk.done,
+        revlog: chunk.revlog.clone(),
+        ..SyncChunkData::default()
+    };
+    let conn = col.anki_connection();
+    let tx = conn.unchecked_transaction()?;
+    let mut merged_notes = Vec::new();
+    for note in &chunk.notes {
+        let local: Option<(String, i64, String, String, i64, i64, String)> = tx
+            .query_row(
+                "SELECT guid, mid, flds, tags, mod, flags, data FROM notes WHERE id = ?1 AND usn = -1",
+                [note.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?;
+        let Some((_, mid, flds, tags, mod_secs, flags, data)) = local else {
+            plain.notes.push(note.clone());
+            continue;
+        };
+        let local = crate::format::conflicts::note_content_from_raw(mid, &flds, &tags, mod_secs);
+        let remote =
+            crate::format::conflicts::note_content_from_raw(note.mid, &note.flds, &note.tags, note.mod_secs);
+        let merge = crate::format::conflicts::merge_pending_note(&tx, note.id, &local, &remote)?;
+        if merge.equals(&remote) {
+            plain.notes.push(note.clone());
+        } else {
+            let local_newer = mod_secs > note.mod_secs;
+            let keep_local = merge.equals(&local);
+            merged_notes.push((
+                note.clone(),
+                merge.merged,
+                if local_newer { flags } else { note.flags },
+                if local_newer { data } else { note.data.clone() },
+                keep_local,
+            ));
+        }
+    }
+    let mut merged_cards = Vec::new();
+    for card in &chunk.cards {
+        let local = tx
+            .query_row(
+                "SELECT id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data
+                 FROM cards WHERE id = ?1 AND usn = -1",
+                [card.id],
+                card_from_row,
+            )
+            .optional()?;
+        let Some(local) = local else {
+            plain.cards.push(card.clone());
+            continue;
+        };
+        let remote = card_record_from_sync(card);
+        validate_card_state(&remote)?;
+        let merge = crate::format::conflicts::merge_pending_card(&tx, &local, &remote)?;
+        let same = |a: &CardRecord, b: &CardRecord| CardRecord { mod_secs: 0, usn: 0, ..a.clone() } == CardRecord { mod_secs: 0, usn: 0, ..b.clone() };
+        if same(&merge.merged, &remote) {
+            plain.cards.push(card.clone());
+        } else {
+            merged_cards.push((remote, merge.merged.clone(), same(&merge.merged, &local)));
+        }
+    }
+    tx.commit()?;
+
+    // Plain rows replace whatever is there, as for an unchanged local row.
+    apply_chunk_with(col, &plain, |_, _, _| true)?;
+
+    let tx = col.anki_connection().unchecked_transaction()?;
+    for (remote, merged, flags, data, keep_local) in merged_notes {
+        if !keep_local {
+            let keys = crate::collection::derive_note_keys(&tx, merged.notetype_id, &merged.fields)?;
+            tx.execute(
+                "UPDATE notes SET mid = ?1, flds = ?2, sfld = ?3, csum = ?4, tags = ?5, mod = ?6,
+                     flags = ?7, data = ?8, usn = -1
+                 WHERE id = ?9",
+                rusqlite::params![
+                    merged.notetype_id,
+                    merged.fields.join(&ANKI_FIELD_SEPARATOR.to_string()),
+                    &keys.sort_field,
+                    keys.checksum,
+                    crate::collection::format_anki_tags(&merged.tags),
+                    merged.mod_secs,
+                    flags,
+                    &data,
+                    remote.id,
+                ],
+            )?;
+        }
+        // The server now holds the incoming row: that is what both sides agree on.
+        tx.execute(
+            "INSERT INTO mata.note_revisions (note_id, guid, mid, mod, usn, tags, flds, deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            (remote.id, &remote.guid, remote.mid, remote.mod_secs, remote.usn, &remote.tags, &remote.flds),
+        )?;
+    }
+    for (remote, merged, keep_local) in merged_cards {
+        if !keep_local {
+            tx.execute(
+                "UPDATE cards SET did = ?1, mod = ?2, usn = -1, type = ?3, queue = ?4, due = ?5,
+                     ivl = ?6, factor = ?7, reps = ?8, lapses = ?9, left = ?10, odue = ?11,
+                     odid = ?12, flags = ?13, data = ?14
+                 WHERE id = ?15",
+                rusqlite::params![
+                    merged.deck_id, merged.mod_secs, merged.card_type, merged.queue, merged.due,
+                    merged.ivl, merged.factor, merged.reps, merged.lapses, merged.left,
+                    merged.odue, merged.odid, merged.flags, &merged.data, merged.id,
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO mata.card_bases
+                 (card_id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses,
+                  left, odue, odid, flags, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            rusqlite::params![
+                remote.id, remote.note_id, remote.deck_id, remote.ord, remote.mod_secs, remote.usn,
+                remote.card_type, remote.queue, remote.due, remote.ivl, remote.factor, remote.reps,
+                remote.lapses, remote.left, remote.odue, remote.odid, remote.flags, &remote.data,
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn card_record_from_sync(card: &SyncCardRow) -> CardRecord {
+    CardRecord {
+        id: card.id,
+        note_id: card.nid,
+        deck_id: card.did,
+        ord: card.ord,
+        mod_secs: card.mod_secs,
+        usn: card.usn,
+        card_type: card.card_type,
+        queue: card.queue,
+        due: card.due,
+        ivl: card.ivl,
+        factor: card.factor,
+        reps: card.reps,
+        lapses: card.lapses,
+        left: card.left,
+        odue: card.odue,
+        odid: card.odid,
+        flags: card.flags,
+        data: card.data.clone(),
+    }
+}
+
 fn apply_chunk_with(
     col: &mut Collection,
     chunk: &SyncChunkData,
@@ -892,6 +1046,7 @@ fn apply_chunk_with(
 
 pub fn mark_synced(col: &mut Collection, new_usn: i64, synced_mod_ms: i64) -> MataResult<()> {
     let tx = col.anki_connection_mut().unchecked_transaction()?;
+    crate::format::clear_card_bases(&tx)?;
     tx.execute("UPDATE notes SET usn = ?1 WHERE usn = -1", [new_usn])?;
     tx.execute("UPDATE cards SET usn = ?1 WHERE usn = -1", [new_usn])?;
     tx.execute("UPDATE revlog SET usn = ?1 WHERE usn = -1", [new_usn])?;
@@ -982,6 +1137,29 @@ pub fn export_sqlite_bytes(col: &Collection) -> MataResult<Vec<u8>> {
     Ok(data.to_vec())
 }
 
+/// The whole collection, Anki database and Mata layer, as one rollback point.
+#[derive(Debug, Clone)]
+pub struct CollectionSnapshot {
+    anki: Vec<u8>,
+    layer: Vec<u8>,
+}
+
+impl CollectionSnapshot {
+    pub fn take(col: &Collection) -> MataResult<Self> {
+        Ok(Self {
+            anki: export_sqlite_bytes(col)?,
+            layer: crate::format::export_layer_bytes(col.anki_connection())?,
+        })
+    }
+
+    pub fn restore(&self, col: &mut Collection) -> MataResult<()> {
+        // The layer first: restoring the Anki database re-runs conversion, which must
+        // see the bases and history the snapshot had.
+        crate::format::restore_layer_bytes(col.anki_connection_mut(), &self.layer)?;
+        replace_from_sqlite_bytes(col, &self.anki)
+    }
+}
+
 pub fn replace_from_sqlite_bytes(col: &mut Collection, sqlite_bytes: &[u8]) -> MataResult<()> {
     if sqlite_bytes.len() > SYNC_DB_BYTES_MAX {
         return Err(MataError::BoundExceeded {
@@ -1014,6 +1192,9 @@ pub fn replace_from_sqlite_bytes(col: &mut Collection, sqlite_bytes: &[u8]) -> M
         let backup = Backup::new(&mem_src, col.anki_connection_mut())?;
         backup.run_to_completion(1024, Duration::ZERO, None)?;
     }
+    // The copied header carries the uploader's journal mode; see `format::attach`.
+    crate::format::pin_rollback_journal(col.anki_connection())?;
+    crate::format::convert(col.anki_connection())?;
 
     col.clear_undo_checkpoints()?;
     col.refresh_id_floor()?;

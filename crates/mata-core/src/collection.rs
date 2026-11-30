@@ -7,6 +7,8 @@ use sha1::{Digest, Sha1};
 
 use crate::cardgen::{CardGenRequest, GeneratedCard, generate_cards};
 use crate::error::{MataError, MataResult};
+use crate::format::{self, MataDbLocation};
+use crate::format::history::{self, NoteRevision};
 use crate::platform::{Clock, DeterministicClock, IdGenerator, MonotonicIdGenerator, Rng};
 use crate::revlog::{ReviewKind, RevlogInterval, current_step_delay_secs};
 use crate::schema::{init_schema_v18, open_anki_file, open_anki_in_memory, sanity_check_conn};
@@ -296,6 +298,8 @@ impl Collection {
     pub fn open_in_memory(clock: &dyn Clock) -> MataResult<Self> {
         let anki_conn = open_anki_in_memory()?;
         init_schema_v18(&anki_conn, clock.now_epoch_secs(), clock.now_epoch_ms())?;
+        format::attach(&anki_conn, MataDbLocation::Memory)?;
+        format::convert(&anki_conn)?;
         let sidecar = SidecarStore::open_in_memory()?;
         let mut col = Self {
             anki_conn,
@@ -307,6 +311,8 @@ impl Collection {
         Ok(col)
     }
 
+    /// Opens (creating when absent) the collection at `anki_db_path`, its Mata layer at
+    /// [`format::mata_db_path`] and device-local state at `sidecar_db_path`.
     pub fn open_files(
         anki_db_path: &Path,
         sidecar_db_path: &Path,
@@ -314,6 +320,11 @@ impl Collection {
     ) -> MataResult<Self> {
         let anki_conn = open_anki_file(anki_db_path)?;
         init_schema_v18(&anki_conn, clock.now_epoch_secs(), clock.now_epoch_ms())?;
+        let mata_db = format::mata_db_path(anki_db_path);
+        format::attach(&anki_conn, MataDbLocation::File(&mata_db))?;
+        // Every adopt step is incremental, so a collection last written by Anki (or by an
+        // older Mata) is brought up to date on open.
+        format::convert(&anki_conn)?;
         let sidecar = SidecarStore::open_file(sidecar_db_path)?;
         let mut col = Self {
             anki_conn,
@@ -1710,6 +1721,128 @@ impl Collection {
         self.sidecar.clear_undo_checkpoints()
     }
 
+    /// Earlier versions of a note, oldest first (see [`crate::format::history`]).
+    pub fn note_history(&self, note_id: i64) -> MataResult<Vec<NoteRevision>> {
+        history::note_revisions(&self.anki_conn, note_id)
+    }
+
+    /// Notes that were deleted, with their last content, most recently deleted first.
+    pub fn deleted_notes(&self) -> MataResult<Vec<NoteRevision>> {
+        history::deleted_notes(&self.anki_conn)
+    }
+
+    /// Puts an earlier version's fields and tags back as a new edit of the note, so the
+    /// version being replaced is itself kept in history and the change syncs as usual.
+    pub fn restore_note_revision(
+        &mut self,
+        revision_id: i64,
+        clock: &dyn Clock,
+    ) -> MataResult<NoteRecord> {
+        let revision = history::note_revision(&self.anki_conn, revision_id)?
+            .ok_or_else(|| MataError::NotFound(format!("note revision {revision_id}")))?;
+        let current = self
+            .get_note(revision.note_id)?
+            .ok_or_else(|| MataError::NotFound(format!("note {}", revision.note_id)))?;
+        if current.notetype_id != revision.notetype_id {
+            return Err(MataError::InvalidInput(format!(
+                "revision {revision_id} is of notetype {}, the note is now {}",
+                revision.notetype_id, current.notetype_id
+            )));
+        }
+        let expected_fields = self.get_notetype(current.notetype_id)?.map_or(0, |nt| nt.fields.len());
+        if revision.fields.len() != expected_fields {
+            return Err(MataError::InvalidInput(format!(
+                "revision {revision_id} has {} fields, notetype {} now has {expected_fields}",
+                revision.fields.len(),
+                current.notetype_id
+            )));
+        }
+        let keys = derive_note_keys(&self.anki_conn, current.notetype_id, &revision.fields)?;
+        let mod_secs = clock.now_epoch_secs();
+        let tx = self.anki_conn.unchecked_transaction()?;
+        let tags = crate::tags::canonify_tags(&tx, &revision.tags, -1)?;
+        // One write, so the version it replaces is recorded once.
+        tx.execute(
+            "UPDATE notes SET flds = ?1, sfld = ?2, csum = ?3, tags = ?4, mod = ?5, usn = -1
+             WHERE id = ?6",
+            (
+                revision.fields.join(&ANKI_FIELD_SEPARATOR.to_string()),
+                &keys.sort_field,
+                keys.checksum,
+                format_anki_tags(&tags),
+                mod_secs,
+                current.id,
+            ),
+        )?;
+        generate_cards(
+            &tx,
+            &mut self.id_gen,
+            clock,
+            &CardGenRequest {
+                note_id: current.id,
+                notetype_id: current.notetype_id,
+                fields: &revision.fields,
+                has_tags: !tags.is_empty(),
+                target_deck_id: None,
+                mod_secs,
+            },
+        )?;
+        tx.execute("UPDATE col SET mod = ?1 WHERE id = 1", [clock.now_epoch_ms()])?;
+        tx.commit()?;
+        self.get_note(current.id)?
+            .ok_or_else(|| MataError::NotFound(format!("note {}", current.id)))
+    }
+
+    /// Re-adds a deleted note's last content as a new note in `deck_id`. It gets new ids
+    /// and new cards: the old ids are in Anki's graves, which every client applies.
+    pub fn undelete_note(
+        &mut self,
+        revision_id: i64,
+        deck_id: i64,
+        clock: &dyn Clock,
+        rng: &mut dyn Rng,
+    ) -> MataResult<(NoteRecord, Vec<CardRecord>)> {
+        let revision = history::note_revision(&self.anki_conn, revision_id)?
+            .ok_or_else(|| MataError::NotFound(format!("note revision {revision_id}")))?;
+        if !revision.deleted {
+            return Err(MataError::InvalidInput(format!(
+                "revision {revision_id} is not a deleted note"
+            )));
+        }
+        if self.get_note(revision.note_id)?.is_some() {
+            return Err(MataError::InvalidInput(format!(
+                "note {} exists again",
+                revision.note_id
+            )));
+        }
+        self.add_note_with_scope(
+            &NewNote {
+                deck_id,
+                notetype_id: revision.notetype_id,
+                fields: &revision.fields,
+                tags: &revision.tags,
+                allow_duplicate: true,
+            },
+            DuplicateScope::Collection { check_all_models: false },
+            clock,
+            rng,
+        )
+    }
+
+    /// What syncs merged with a collision, newest first; see [`crate::format::conflicts`].
+    pub fn sync_conflicts(&self) -> MataResult<Vec<crate::format::conflicts::SyncConflict>> {
+        crate::format::conflicts::list(&self.anki_conn)
+    }
+
+    pub fn dismiss_sync_conflict(&self, conflict_id: i64) -> MataResult<()> {
+        crate::format::conflicts::dismiss(&self.anki_conn, conflict_id)
+    }
+
+    /// Forgets history older than `before_mod_secs`; see [`history::prune_note_revisions`].
+    pub fn prune_note_history(&self, before_mod_secs: i64) -> MataResult<usize> {
+        history::prune_note_revisions(&self.anki_conn, before_mod_secs)
+    }
+
     pub fn find_notes(&self, query: &str, clock: &dyn Clock) -> MataResult<Vec<i64>> {
         crate::search::find_notes(self, query, clock)
     }
@@ -1839,7 +1972,7 @@ fn generate_guid(rng: &mut dyn Rng) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum SchemaIdKind {
+pub(crate) enum SchemaIdKind {
     Field = 1,
     Template = 2,
 }
@@ -1848,7 +1981,7 @@ enum SchemaIdKind {
 /// `CardTemplate::new`) so they can be matched across renames and package imports.
 /// Mata derives it from the notetype id and position instead: equally unique within a
 /// collection, and deterministic without an injected `Rng` in the notetype APIs.
-fn stable_schema_id(notetype_id: i64, kind: SchemaIdKind, ord: usize) -> i64 {
+pub(crate) fn stable_schema_id(notetype_id: i64, kind: SchemaIdKind, ord: usize) -> i64 {
     // splitmix64: a bijective mix, so distinct inputs never collide.
     let mut z = (notetype_id as u64)
         .wrapping_mul(16)
@@ -3054,3 +3187,5 @@ mod tests {
         Ok(())
     }
 }
+
+

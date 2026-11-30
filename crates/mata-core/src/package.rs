@@ -137,6 +137,7 @@ pub fn import_apkg_bytes(
     let mut report =
         merge_source_database(&src_conn, dst, format, clock, &validated_media, media)?;
     report.media_imported = validated_media.len();
+    crate::format::convert(dst.anki_connection())?;
 
     dst.refresh_id_floor()?;
     dst.sanity_check()?;

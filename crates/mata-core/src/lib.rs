@@ -2,6 +2,7 @@ pub mod cardgen;
 mod cloze;
 pub mod collection;
 pub mod error;
+pub mod format;
 pub mod html_text;
 mod import_merge;
 pub mod media;
@@ -27,6 +28,8 @@ pub use collection::{
 };
 pub use cardgen::cloze_numbers_in_fields;
 pub use error::{MataError, MataResult};
+pub use format::history::NoteRevision;
+pub use format::{MATA_DB_EXTENSION, MATA_FORMAT_VERSION, mata_db_path};
 pub use media::{
     FsMediaStore, InMemoryMediaStore, MEDIA_FILE_BYTES_MAX, MEDIA_FILENAME_BYTES_MAX, MediaStamp, MediaStore,
     validate_media_filename,
@@ -60,7 +63,7 @@ pub use sync_support::{
     ChunkCursor, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
     SanityCheckCounts, SyncCardRow, SyncChunkData, SyncConfigRow, SyncDeckConfigRow, SyncDeckRow,
     SyncFieldRow, SyncNoteRow, SyncNotetypeRow, SyncRevlogRow, SyncTagRow, SyncTemplateRow,
-    apply_changes, apply_chunk, apply_chunk_from_peer, apply_graves, compute_sanity_counts, export_sqlite_bytes,
+    CollectionSnapshot, apply_changes, apply_chunk, apply_chunk_from_peer, apply_chunk_merging_pending, apply_graves, compute_sanity_counts, export_sqlite_bytes,
     extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
     mark_modified, mark_synced_as_server, record_graves, replace_from_sqlite_bytes,
 };

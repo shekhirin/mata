@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::{
     ChunkCursor, Clock, Collection, MataError, MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX,
-    SYNC_DB_BYTES_MAX, StudyDays, apply_changes, apply_chunk_from_peer, apply_graves,
+    SYNC_DB_BYTES_MAX, CollectionSnapshot, StudyDays, apply_changes, apply_chunk_merging_pending, apply_graves,
     compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
     extract_graves_since_usn, mark_synced, replace_from_sqlite_bytes,
 };
@@ -437,7 +437,7 @@ impl SyncClient {
             return Ok(SyncOutcome::NoChanges);
         }
 
-        let snapshot = export_sqlite_bytes(col)?;
+        let snapshot = CollectionSnapshot::take(col)?;
         let skey = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
         match self.sync_session(transport, col, clock, &skey, &local, &remote) {
             Ok(outcome) => Ok(outcome),
@@ -447,7 +447,7 @@ impl SyncClient {
                 // Upstream's client also forces the next sync to be a full one
                 // after a sanity failure; Mata leaves that to the caller, because
                 // a retry is safe and a full sync discards one side's changes.
-                replace_from_sqlite_bytes(col, &snapshot)?;
+                snapshot.restore(col)?;
                 let _ = self.call(transport, SyncEndpoint::Abort, &skey, b"{}");
                 Err(err)
             }
@@ -513,8 +513,8 @@ impl SyncClient {
             let done = chunk.done;
             let mut rows = chunk_to_rows(chunk);
             normalize_peer_chunk(col, &mut rows)?;
-            // Rows still pending locally (usn -1) keep priority only if newer.
-            apply_chunk_from_peer(col, &rows, &[-1])?;
+            // Rows pending locally (usn -1) are merged with the server's three-way.
+            apply_chunk_merging_pending(col, &rows)?;
             if done {
                 break;
             }
