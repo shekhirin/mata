@@ -52,18 +52,23 @@ private func london() throws -> Calendar {
     }
 
     @Test func pointsPickTheDayUnderThem() throws {
-        // 7 rows of 10pt cells with 2pt gaps fill 82pt; 3 weeks (34pt) fit 40pt, centred.
-        let geometry = try #require(HeatmapGeometry(size: CGSize(width: 40, height: 82), spacing: 2, todayRow: 2))
+        // A 2pt margin, then 7 rows of 10pt cells with 2pt gaps: 86pt tall. 3 weeks (34pt)
+        // fit 42pt, centred at x 4.
+        let geometry = try #require(HeatmapGeometry(size: CGSize(width: 42, height: 86), spacing: 2, todayRow: 2))
         #expect(geometry.layout.weeks == 3)
-        #expect(geometry.originX == 3)
+        #expect((geometry.originX, geometry.originY) == (4, 2))
+        // The outline reaches into the gaps but not past the margin, even on the edge rows.
+        let top = geometry.rect(column: 0, row: 0).insetBy(dx: -geometry.outlineWidth, dy: -geometry.outlineWidth)
+        let bottom = geometry.rect(column: 0, row: 6).insetBy(dx: -geometry.outlineWidth, dy: -geometry.outlineWidth)
+        #expect(top.minY >= 0 && bottom.maxY <= 86)
         // Rightmost column, today's row: today. One row up: yesterday.
-        #expect(geometry.daysAgo(at: CGPoint(x: 30, y: 29)) == 0)
-        #expect(geometry.daysAgo(at: CGPoint(x: 30, y: 17)) == 1)
+        #expect(geometry.daysAgo(at: CGPoint(x: 31, y: 31)) == 0)
+        #expect(geometry.daysAgo(at: CGPoint(x: 31, y: 19)) == 1)
         // The rest of this week is not drawn, and nothing lies outside the grid.
-        #expect(geometry.daysAgo(at: CGPoint(x: 30, y: 41)) == nil)
-        #expect(geometry.daysAgo(at: CGPoint(x: 1, y: 5)) == nil)
-        #expect(geometry.daysAgo(at: CGPoint(x: 5, y: 5)) == 2 * 7 + 2)
-        #expect(HeatmapGeometry(size: CGSize(width: 40, height: 5), spacing: 2, todayRow: 0) == nil)
+        #expect(geometry.daysAgo(at: CGPoint(x: 31, y: 43)) == nil)
+        #expect(geometry.daysAgo(at: CGPoint(x: 2, y: 7)) == nil)
+        #expect(geometry.daysAgo(at: CGPoint(x: 7, y: 7)) == 2 * 7 + 2)
+        #expect(HeatmapGeometry(size: CGSize(width: 40, height: 9), spacing: 2, todayRow: 0) == nil)
     }
 
     @Test func pastDaysThatLeftCardsAreMarked() throws {

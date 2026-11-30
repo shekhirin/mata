@@ -202,6 +202,7 @@ struct DeckOverview: View {
     @Environment(AppModel.self) private var model
     @Environment(\.mataTheme) private var theme
     @State private var activity: ReviewActivityLoad = .loading
+    @State private var pickedDay: Int?
 
     /// A year of weeks, as much as the heatmap fits in any window.
     private static let activityDays: UInt32 = 53 * 7
@@ -223,7 +224,7 @@ struct DeckOverview: View {
             Text(model.modelStatus)
                 .font(.caption)
                 .foregroundStyle(theme.palette.secondaryText)
-            ReviewActivityView(load: activity, height: 120)
+            ReviewActivityView(load: activity, picked: $pickedDay, height: 120)
                 .frame(maxWidth: 720)
                 .padding(.horizontal, Spacing.xl)
                 .accessibilityIdentifier("deck.activity")

@@ -54,6 +54,7 @@ struct DeckPage: View {
     @State private var pendingEdit: PendingDeckEdit?
     @State private var showingOptions = false
     @State private var activity: ReviewActivityLoad = .loading
+    @State private var pickedDay: Int?
 
     /// A year of weeks, as much as the heatmap fits on any screen.
     private static let activityDays: UInt32 = 53 * 7
@@ -68,6 +69,7 @@ struct DeckPage: View {
 
     var body: some View {
         prompts(sheets(list))
+            .clearsHeatmapPick($pickedDay)
             .refreshable {
                 if app.isLoggedIn { await app.sync?.sync() }
                 await decks.load()
@@ -123,7 +125,7 @@ struct DeckPage: View {
             }
             if !(isRoot && decks.decks.isEmpty) {
                 Section("Activity") {
-                    ReviewActivityView(load: activity)
+                    ReviewActivityView(load: activity, picked: $pickedDay)
                         .accessibilityIdentifier("deck.activity")
                 }
             }

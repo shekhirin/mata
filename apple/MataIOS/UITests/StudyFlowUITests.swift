@@ -164,6 +164,33 @@ final class StudyFlowUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH 'Paused'")).firstMatch.exists)
     }
 
+    /// Tapping a heatmap day shows its numbers, holding and sliding scrubs across days, and
+    /// a tap outside the heatmap goes back to today's summary.
+    func testHeatmapPicksDays() throws {
+        let alert = app.alerts["Import complete"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 30), "import did not complete")
+        alert.buttons["OK"].tap()
+        let heatmap = app.otherElements["activity.heatmap"]
+        let caption = app.staticTexts["activity.caption"]
+        XCTAssertTrue(heatmap.waitForExistence(timeout: 10))
+        if !heatmap.isHittable { app.swipeUp() }
+        XCTAssertTrue(caption.label.contains("today"), caption.label)
+
+        heatmap.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let picked = caption.label
+        XCTAssertTrue(picked.contains("review") && !picked.contains("today"), picked)
+        XCTAssertFalse(picked.contains("Mon") || picked.contains("Sat"), "no weekday: \(picked)")
+
+        heatmap.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 0.6, thenDragTo: heatmap.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)))
+        XCTAssertNotEqual(caption.label, picked, "sliding should move the pick to an earlier week")
+        XCTAssertFalse(caption.label.contains("today"), caption.label)
+        snapshot("07-heatmap-scrub")
+
+        app.staticTexts["study.dueCount"].tap()
+        XCTAssertTrue(caption.label.contains("today"), "a tap outside should clear the pick: \(caption.label)")
+    }
+
     /// The question side of the fixture is one CJK character from the Front field.
     private func currentCardText() -> String? {
         for candidate in ["猫", "犬", "山"] where app.staticTexts[candidate].waitForExistence(timeout: 2) {

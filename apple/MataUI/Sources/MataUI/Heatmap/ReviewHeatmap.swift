@@ -49,9 +49,9 @@ public struct ReviewHeatmap: View {
                         with: .color(Self.color(level: levels.level(count), mark: activity.mark(daysAgo: ago)))
                     )
                     if ago == picked {
-                        let width = max(1, geometry.cell * 0.12)
+                        let width = geometry.outlineWidth
                         context.stroke(
-                            Path(roundedRect: rect.insetBy(dx: -width, dy: -width), cornerRadius: radius + width),
+                            Path(roundedRect: rect.insetBy(dx: -width / 2, dy: -width / 2), cornerRadius: radius + width / 2),
                             with: .color(.primary),
                             lineWidth: width
                         )
@@ -107,11 +107,15 @@ struct HSB: Equatable {
     var color: Color { Color(hue: hue, saturation: saturation, brightness: brightness) }
 }
 
-/// Hover (pointer) and tap (touch) both pick a day; a tap on the picked day or off the
-/// grid clears it. Taps, not drags, so a heatmap inside a list still scrolls.
+/// Hover (pointer), tap, and press-and-hold-then-slide (touch) pick a day. The hold
+/// comes first so a quick swipe still scrolls the list the heatmap sits in; a tap off the
+/// grid clears the pick, as does a tap outside the heatmap (`clearsHeatmapPick`).
 private struct PickDay: ViewModifier {
     var geometry: HeatmapGeometry?
     var selection: Binding<Int?>?
+
+    /// Long enough that a scroll starting on the grid is not taken for a scrub.
+    private static let holdBeforeScrub = 0.25
 
     func body(content: Content) -> some View {
         if let selection, let geometry {
@@ -123,10 +127,21 @@ private struct PickDay: ViewModifier {
                     case .ended: selection.wrappedValue = nil
                     }
                 }
-                .gesture(SpatialTapGesture().onEnded { tap in
-                    let day = geometry.daysAgo(at: tap.location)
-                    selection.wrappedValue = day == selection.wrappedValue ? nil : day
+                .gesture(
+                    LongPressGesture(minimumDuration: Self.holdBeforeScrub)
+                        .sequenced(before: DragGesture(minimumDistance: 0))
+                        .onChanged { value in
+                            guard case .second(true, let drag?) = value,
+                                  let day = geometry.daysAgo(at: drag.location) else { return }
+                            selection.wrappedValue = day
+                        }
+                )
+                .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                    selection.wrappedValue = geometry.daysAgo(at: tap.location)
                 })
+                #if os(iOS)
+                .sensoryFeedback(.selection, trigger: selection.wrappedValue) { _, new in new != nil }
+                #endif
         } else {
             content
         }
@@ -134,28 +149,35 @@ private struct PickDay: ViewModifier {
 }
 
 /// Where the cells sit in a given size: as many whole weeks of square cells as fit,
-/// centred horizontally.
+/// centred, inside a margin of one cell gap so the picked day's outline, which reaches
+/// into the gaps around it, is never clipped at the grid's edge.
 struct HeatmapGeometry: Equatable {
     var cell: CGFloat
     var spacing: CGFloat
     var originX: CGFloat
+    var originY: CGFloat
     var layout: HeatmapLayout
 
     /// `nil` when the size has no room for a cell.
     init?(size: CGSize, spacing: CGFloat, todayRow: Int) {
-        let cell = (size.height - spacing * CGFloat(HeatmapLayout.rows - 1)) / CGFloat(HeatmapLayout.rows)
+        let rows = CGFloat(HeatmapLayout.rows)
+        let cell = (size.height - spacing * (rows - 1) - 2 * spacing) / rows
         guard cell > 0 else { return nil }
-        let weeks = max(1, Int((size.width + spacing) / (cell + spacing)))
+        let weeks = max(1, Int((size.width - 2 * spacing + spacing) / (cell + spacing)))
         self.cell = cell
         self.spacing = spacing
         self.layout = HeatmapLayout(weeks: weeks, todayRow: todayRow)
         self.originX = (size.width - (CGFloat(weeks) * (cell + spacing) - spacing)) / 2
+        self.originY = spacing
     }
+
+    /// Outside the cell and within the gap, so neighbours stay unobscured.
+    var outlineWidth: CGFloat { spacing * 0.7 }
 
     func rect(column: Int, row: Int) -> CGRect {
         CGRect(
             x: originX + CGFloat(column) * (cell + spacing),
-            y: CGFloat(row) * (cell + spacing),
+            y: originY + CGFloat(row) * (cell + spacing),
             width: cell,
             height: cell
         )
@@ -166,9 +188,10 @@ struct HeatmapGeometry: Equatable {
     func daysAgo(at point: CGPoint) -> Int? {
         let pitch = cell + spacing
         let x = point.x - originX
-        guard x >= 0, point.y >= 0 else { return nil }
+        let y = point.y - originY
+        guard x >= 0, y >= 0 else { return nil }
         let column = Int(x / pitch)
-        let row = Int(point.y / pitch)
+        let row = Int(y / pitch)
         guard column < layout.weeks, row < HeatmapLayout.rows else { return nil }
         return layout.daysAgo(column: column, row: row)
     }
