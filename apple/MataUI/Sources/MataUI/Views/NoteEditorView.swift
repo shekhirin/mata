@@ -6,11 +6,13 @@ import SwiftUI
 public struct NoteEditorView: View {
     @State private var model: NoteEditorViewModel
     private let onFinish: (NoteID?) -> Void
+    @State private var links: NoteLinksModel?
     @Environment(\.mataTheme) private var theme
 
     public init(model: NoteEditorViewModel, onFinish: @escaping (NoteID?) -> Void) {
         self._model = State(initialValue: model)
         self.onFinish = onFinish
+        self._links = State(initialValue: model.layer.map { NoteLinksModel(noteID: $0.noteID, client: $0.client) })
     }
 
     public var body: some View {
@@ -50,6 +52,21 @@ public struct NoteEditorView: View {
                     .textInputAutocapitalization(.never)
                     #endif
                     .autocorrectionDisabled()
+            }
+            if let links {
+                NoteLinksSection(model: links)
+            }
+            if let layer = model.layer {
+                Section {
+                    NavigationLink {
+                        NoteHistoryView(model: NoteHistoryModel(noteID: layer.noteID, client: layer.client)) {
+                            Task { await model.load() }
+                        }
+                    } label: {
+                        Label("History", systemImage: "clock.arrow.circlepath")
+                    }
+                    .accessibilityIdentifier("noteEditor.history")
+                }
             }
             if let error = model.lastError {
                 Section { Text(error).foregroundStyle(.red) }

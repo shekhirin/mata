@@ -39,6 +39,14 @@ struct MainWindow: View {
         .toolbar {
             ToolbarItemGroup {
                 Button { ImportPanel.present(model: model) } label: { Label("Import", systemImage: "square.and.arrow.down") }
+                if model.layer.conflicts.count > 0 {
+                    Button { model.reviewingConflicts = true } label: {
+                        Label("\(model.layer.conflicts.count) Sync Conflicts", systemImage: "arrow.triangle.branch")
+                    }
+                    .badge(model.layer.conflicts.count)
+                    .help("A sync replaced changes made on this device; review them")
+                    .accessibilityIdentifier("toolbar.conflicts")
+                }
                 SyncToolbarButton()
             }
         }
@@ -47,6 +55,19 @@ struct MainWindow: View {
             if let client = model.client {
                 NavigationStack { BackupReviewView(model: model.backup, client: client) }
                     .frame(minWidth: 460, minHeight: 420)
+            }
+        }
+        .sheet(isPresented: $model.reviewingConflicts) {
+            if let client = model.client {
+                NavigationStack {
+                    SyncConflictsView(model: model.layer.conflicts, client: client) { Task { await model.refresh() } }
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { model.reviewingConflicts = false }
+                            }
+                        }
+                }
+                .frame(minWidth: 520, minHeight: 420)
             }
         }
         .dropDestination(for: URL.self) { urls, _ in

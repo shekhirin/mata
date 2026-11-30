@@ -40,6 +40,8 @@ final class AppModel {
     private(set) var rendering: RenderingSettings?
     /// The sync server's backup of this account (Mata sync servers only).
     let backup: BackupModel
+    /// History retention and the sync conflicts that badge Settings.
+    let layer = LayerModel()
 
     let configuration: LaunchConfiguration
     /// Settings that follow the user to their other devices.
@@ -92,10 +94,12 @@ final class AppModel {
                 await self?.adoptMovedSyncEndpoint()
                 await self?.refreshServerFeatures()
                 await self?.refreshBackup()
+                await self?.refreshLayer()
                 // A sync can bring notetypes another device chose a rendering for.
                 await self?.rendering?.load()
                 self?.collectionChanged()
             }
+            await refreshLayer()
             await restoreSyncAccount()
             syncAutomatically()
             await refreshWidgets()
@@ -237,6 +241,13 @@ final class AppModel {
         guard let client else { return }
         // Unreadable features show as not checked; the next sync rewrites them.
         serverFeatures = try? await client.serverFeatures()
+    }
+
+    /// On launch and after each sync: prunes history past the retention setting (a sync may
+    /// bring old versions from another device) and rereads the conflicts it left.
+    func refreshLayer() async {
+        guard let client else { return }
+        await layer.refresh(client)
     }
 
     /// After each sync and when Settings opens: the server may have held a backup back.

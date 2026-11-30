@@ -67,6 +67,12 @@ public final class NoteEditorViewModel {
         return false
     }
 
+    /// The Mata layer (history, links) of an existing note, when the client has one.
+    public var layer: (noteID: NoteID, client: any MataLayerClient)? {
+        guard case .existing(let id) = target, let layer = client as? any MataLayerClient else { return nil }
+        return (id, layer)
+    }
+
     public var currentNotetype: Notetype? {
         notetypes.first { $0.id == notetypeID }
     }

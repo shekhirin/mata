@@ -6,9 +6,11 @@ import Foundation
 /// re-queues it at the back) — real scheduling lives in `mata-scheduler`.
 public actor FakeMataCoreClient: MataCoreClient {
     public private(set) var deckList: [DeckSummary]
-    public private(set) var notetypeList: [Notetype]
+    public internal(set) var notetypeList: [Notetype]
     private var queues: [DeckID: [StudyCard]]
-    private var notes: [NoteID: Note]
+    var notes: [NoteID: Note]
+    /// The Mata layer (`FakeMataCoreClient+Layer.swift`); actors keep stored state here.
+    var layer = FakeLayerState()
     private var media: [String: Data]
     private var answered: [(card: StudyCard, deckID: DeckID, revlogID: Int64)] = []
     /// Cards out of their queue, by id; restoring puts them back at its end.
@@ -247,6 +249,7 @@ public actor FakeMataCoreClient: MataCoreClient {
             }
             note.fields[index] = value
         }
+        if let previous = notes[noteID], previous != note { layer.record(previous) }
         notes[noteID] = note
     }
 

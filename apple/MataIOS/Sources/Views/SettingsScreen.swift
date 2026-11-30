@@ -60,6 +60,28 @@ struct SettingsScreen: View {
                 }
             }
 
+            if let client = app.client {
+                Section {
+                    NavigationLink {
+                        SyncConflictsView(model: app.layer.conflicts, client: client) { app.collectionChanged() }
+                    } label: {
+                        LabeledContent("Sync Conflicts") {
+                            if app.layer.conflicts.count > 0 { Text("\(app.layer.conflicts.count)") }
+                        }
+                    }
+                    .accessibilityIdentifier("settings.conflicts")
+                    NavigationLink("Recently Deleted") {
+                        DeletedNotesView(model: DeletedNotesModel(client: client)) { app.collectionChanged() }
+                    }
+                    .accessibilityIdentifier("settings.deleted")
+                    HistoryRetentionPicker(layer: app.layer, client: client)
+                } header: {
+                    Text("History")
+                } footer: {
+                    Text("Every edit keeps the version it replaces, on this device. Sync conflicts list what a sync replaced with another device's change.")
+                }
+            }
+
             if let client = app.client, let rendering = app.rendering {
                 Section {
                     VocabDisplaySettings(options: $vocabDisplay)
@@ -67,10 +89,16 @@ struct SettingsScreen: View {
                         NotetypeSettingsView(client: client, settings: rendering)
                     }
                     .accessibilityIdentifier("settings.notetypes")
+                    NavigationLink("Fields") {
+                        NotetypeFieldEditorList(client: client, mataServer: app.serverFeatures?.studyDays) {
+                            app.collectionChanged()
+                        }
+                    }
+                    .accessibilityIdentifier("settings.fields")
                 } header: {
                     Text("Cards")
                 } footer: {
-                    Text("What Mata's vocabulary cards show. Note Types switches a note type to its own HTML.")
+                    Text("What Mata's vocabulary cards show. Note Types switches a note type to its own HTML; Fields adds, renames, reorders and types its fields.")
                 }
             }
 

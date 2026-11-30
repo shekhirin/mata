@@ -183,6 +183,18 @@ struct CardSettingsTab: View {
                         NavigationLink("Note Types") {
                             NotetypeSettingsView(client: client, settings: rendering)
                         }
+                        NavigationLink("Fields") {
+                            NotetypeFieldEditorList(client: client, mataServer: model.serverFeatures?.studyDays) {
+                                Task { await model.refresh() }
+                            }
+                        }
+                    }
+                    Section {
+                        HistoryRetentionPicker(layer: model.layer, client: client)
+                    } header: {
+                        Text("Note history")
+                    } footer: {
+                        Text("Every edit keeps the version it replaces, on this Mac. Open a note's history from its editor; deleted notes are under Collection ▸ Recently Deleted.")
                     }
                 }
                 .formStyle(.grouped)

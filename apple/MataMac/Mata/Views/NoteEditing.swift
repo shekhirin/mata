@@ -65,16 +65,24 @@ struct NoteEditorSheet: View {
     @State private var draft = NoteDraft()
     @State private var original: Note?
     @State private var error: String?
+    @State private var links: NoteLinksModel?
+    @State private var showingHistory = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.m) {
             Text(draft.notetype.map { "Edit \($0.name) note" } ?? "Edit note").font(.headline)
-            Form { FieldEditors(draft: draft) }
-                .formStyle(.grouped)
+            Form {
+                FieldEditors(draft: draft)
+                if let links { NoteLinksSection(model: links) }
+            }
+            .formStyle(.grouped)
             if let error {
                 Text(error).foregroundStyle(.red).font(.caption)
             }
             HStack {
+                Button("History…", systemImage: "clock.arrow.circlepath") { showingHistory = true }
+                    .disabled(model.client == nil)
+                    .accessibilityIdentifier("noteEditor.history")
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -86,6 +94,21 @@ struct NoteEditorSheet: View {
         .padding(Spacing.m)
         .frame(minWidth: 480, minHeight: 360)
         .task { await load() }
+        .sheet(isPresented: $showingHistory) {
+            if let client = model.client {
+                NavigationStack {
+                    NoteHistoryView(model: NoteHistoryModel(noteID: noteID, client: client)) {
+                        // The restored version replaces whatever the draft holds.
+                        Task { await load() }
+                        onSave()
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Close") { showingHistory = false } }
+                    }
+                }
+                .frame(minWidth: 480, minHeight: 420)
+            }
+        }
     }
 
     private func load() async {
@@ -98,6 +121,7 @@ struct NoteEditorSheet: View {
             }
             original = note
             draft.reset(to: notetype, values: note.fields, tags: note.tags)
+            if links == nil { links = NoteLinksModel(noteID: noteID, client: client) }
         } catch {
             self.error = String(describing: error)
         }

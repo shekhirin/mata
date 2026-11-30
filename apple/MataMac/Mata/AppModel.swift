@@ -25,7 +25,7 @@ enum SyncPhase: Sendable, Hashable {
 /// A window the app wants opened. Views own `openWindow`, so the model publishes requests
 /// and a long-lived view (the menu bar label) performs them.
 struct WindowRequest: Identifiable, Equatable {
-    enum Target: String { case main, browser, addNote = "add-note" }
+    enum Target: String { case main, browser, addNote = "add-note", deleted }
     let id = UUID()
     let target: Target
 }
@@ -88,6 +88,10 @@ final class AppModel {
     let backup: BackupModel
     /// Set to show the backup review sheet in the main window.
     var reviewingBackup = false
+    /// History retention and the sync conflicts the toolbar badges.
+    let layer = LayerModel()
+    /// Set to show the sync conflicts sheet in the main window.
+    var reviewingConflicts = false
 
     init(preferences: Preferences = Preferences()) {
         self.preferences = preferences
@@ -99,6 +103,13 @@ final class AppModel {
     func refreshBackup() async {
         guard isLoggedIn, let client else { return }
         await backup.refresh(client)
+    }
+
+    /// On launch and after each sync: prunes history past the retention setting (a sync may
+    /// bring old versions from another device) and rereads the conflicts it left.
+    func refreshLayer() async {
+        guard let client else { return }
+        await layer.refresh(client)
     }
 
     func reviewBackup() {
@@ -147,6 +158,7 @@ final class AppModel {
             modelStatus = "\(info.label) on \(info.backend)"
             log.notice("ready (model: \(self.modelStatus, privacy: .public))")
             launchState = .ready
+            await refreshLayer()
             await refresh()
             await syncAutomatically()
         } catch {
@@ -437,6 +449,7 @@ final class AppModel {
         await adoptMovedSyncEndpoint()
         await refreshServerFeatures()
         await refreshBackup()
+        await refreshLayer()
         // A sync can bring notetypes another device chose a rendering for.
         await rendering?.load()
         await refresh()

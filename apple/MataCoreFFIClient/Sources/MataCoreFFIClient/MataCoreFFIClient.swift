@@ -11,7 +11,7 @@ public actor MataCoreFFIClient: MataCoreClient {
     private let transport: any SyncHttpTransport
     private var syncSettings: SyncSettings?
     private var session: (scope: MataUI.StudyScope, session: ReviewSession)?
-    private var notetypeCache: [NotetypeID: NotetypeInfo] = [:]
+    var notetypeCache: [NotetypeID: NotetypeInfo] = [:]
 
     public init(collection: MataCollection, transport: any SyncHttpTransport = URLSessionSyncTransport()) {
         self.collection = collection
@@ -587,7 +587,7 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     // MARK: Errors
 
-    private func mapped<T: Sendable>(_ body: () async throws -> T) async throws -> T {
+    func mapped<T: Sendable>(_ body: () async throws -> T) async throws -> T {
         do {
             return try await body()
         } catch {

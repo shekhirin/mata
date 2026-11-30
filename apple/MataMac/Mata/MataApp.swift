@@ -29,6 +29,12 @@ struct MataApp: App {
                 .mataAppearance(model.preferences.theme)
         }
 
+        Window("Recently Deleted", id: WindowRequest.Target.deleted.rawValue) {
+            DeletedNotesWindow()
+                .environment(model)
+                .mataAppearance(model.preferences.theme)
+        }
+
         Settings {
             SettingsView()
                 .environment(model)
@@ -91,6 +97,11 @@ struct MataCommands: Commands {
         }
         CommandMenu("Collection") {
             Button("Browse") { openWindow(id: WindowRequest.Target.browser.rawValue) }
+            Button("Sync Conflicts…") {
+                model.reviewingConflicts = true
+                openWindow(id: WindowRequest.Target.main.rawValue)
+            }
+            Button("Recently Deleted…") { openWindow(id: WindowRequest.Target.deleted.rawValue) }
             Button("Sync") { Task { await model.sync() } }
                 .keyboardShortcut("y", modifiers: [.command])
                 .disabled(!model.isLoggedIn || model.syncPhase.isRunning)
