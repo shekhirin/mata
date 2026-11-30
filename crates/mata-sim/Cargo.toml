@@ -14,3 +14,8 @@ mata-scheduler.workspace = true
 mata-sync.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+# Scenarios that drive the real server's HTTP router in-process (`http_server`).
+mata-server = { path = "../mata-server" }
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true

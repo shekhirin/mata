@@ -839,12 +839,16 @@ dependencies = [
 name = "mata-sim"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "mata-ankiconnect",
  "mata-core",
  "mata-scheduler",
+ "mata-server",
  "mata-sync",
  "rusqlite",
  "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

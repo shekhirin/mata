@@ -79,6 +79,14 @@ pub const SCENARIOS: &[Scenario] = &[
         run: crate::media_dst::run_media_index_sync,
     },
     Scenario {
+        name: "layer_sync_http",
+        run: crate::layer_dst::run_layer_sync_http,
+    },
+    Scenario {
+        name: "layer_hostile_http",
+        run: crate::layer_dst::run_layer_hostile_http,
+    },
+    Scenario {
         name: "ankiweb_backup",
         run: crate::backup_dst::run_ankiweb_backup,
     },
@@ -180,6 +188,14 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "media_same_name_edit_lost_detected",
         run: crate::media_dst::canary_media_same_name_edit_lost_detected,
+    },
+    Canary {
+        name: "layer_http_swallowed_rows_detected",
+        run: crate::layer_dst::canary_layer_http_swallowed_rows_detected,
+    },
+    Canary {
+        name: "layer_hostile_unmutated_detected",
+        run: crate::layer_dst::canary_layer_hostile_unmutated_detected,
     },
     Canary {
         name: "backup_unguarded_detected",

@@ -9,14 +9,24 @@
 //! every replica holds the same notes, notetype fields (by stable id), note revisions,
 //! field kinds and links; and no value any edit wrote was destroyed: each is in the
 //! server's notes or revisions, or recorded as the losing side of a sync conflict.
+//!
+//! `layer_sync` runs against `InMemorySyncServer`; `layer_sync_http` against the real
+//! `mata-server` HTTP stack in-process (`crate::http_server`), whose restarts are
+//! process restarts; `layer_hostile_http` adds an attacker replaying the devices' own
+//! layer requests mutated (`hostile`), each of which must get the typed answer its
+//! mutation calls for and leave the server's collection and layer as they were.
 
 use mata_core::collection::TemplateSpec;
 use mata_core::format::field_types::FieldKind;
 use mata_core::format::links::LinkKind;
-use mata_core::{Collection, DeterministicClock, DeterministicRng, NewNote, Rng};
+use mata_core::{Collection, DeterministicClock, DeterministicRng, NewNote, Rng, SYNC_CHUNK_BYTES_MAX};
 use mata_sync::client::ClientError;
+use mata_sync::framing::{decode_body, encode_body};
 use mata_sync::memory::InMemorySyncServer;
 use mata_sync::{LayerOutcome, SyncClient, SyncEndpoint, SyncRequest, SyncResponse, SyncTransport, TransportError};
+
+use crate::hostile::{self, Hostility};
+use crate::http_server::HttpServer;
 
 const DEVICES: usize = 3;
 const NOTES: usize = 4;
@@ -28,6 +38,88 @@ const SERVER_NAME: &str = "sim";
 /// needed.
 const SCHEMA_DEVICE: usize = 0;
 
+fn swallow_rows(body: &[u8]) -> Result<Vec<u8>, String> {
+    let json = decode_body(body, SYNC_CHUNK_BYTES_MAX).map_err(s)?;
+    let mut value: serde_json::Value = serde_json::from_slice(&json).map_err(s)?;
+    value["rows"] = serde_json::json!({ "tables": {} });
+    encode_body(&serde_json::to_vec(&value).map_err(s)?).map_err(s)
+}
+
+/// A Mata sync server the scenario can drive, restart and observe.
+pub(crate) trait SimServer {
+    fn handle(&mut self, request: SyncRequest) -> SyncResponse;
+    fn restart(&mut self);
+    fn set_now(&mut self, clock: &DeterministicClock);
+    /// Checks the server's collection is sane, then hands it to `check`.
+    fn observe(
+        &mut self,
+        clock: &DeterministicClock,
+        check: &mut dyn FnMut(&Collection) -> Result<(), String>,
+    ) -> Result<(), String>;
+}
+
+impl SimServer for InMemorySyncServer {
+    fn handle(&mut self, request: SyncRequest) -> SyncResponse {
+        InMemorySyncServer::handle(self, request)
+    }
+
+    fn restart(&mut self) {
+        InMemorySyncServer::restart(self);
+    }
+
+    fn set_now(&mut self, clock: &DeterministicClock) {
+        self.clock = clock.clone();
+    }
+
+    fn observe(
+        &mut self,
+        _clock: &DeterministicClock,
+        check: &mut dyn FnMut(&Collection) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let col = &self.user_mut(USER).map_err(s)?.col;
+        col.sanity_check().map_err(|e| format!("server collection: {e}"))?;
+        check(col)
+    }
+}
+
+impl SimServer for HttpServer {
+    fn handle(&mut self, request: SyncRequest) -> SyncResponse {
+        HttpServer::handle(self, request)
+    }
+
+    fn restart(&mut self) {
+        HttpServer::restart(self);
+    }
+
+    fn set_now(&mut self, clock: &DeterministicClock) {
+        HttpServer::set_now(self, mata_core::Clock::now_epoch_ms(clock));
+    }
+
+    /// The server's files belong to its workers; what it holds is what a new device
+    /// gets from it: its collection by full download, then its whole layer.
+    fn observe(
+        &mut self,
+        clock: &DeterministicClock,
+        check: &mut dyn FnMut(&Collection) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let client = SyncClient::login(self, USER, PASSWORD, "observer").map_err(s)?;
+        let mut col = Collection::open_in_memory(clock).map_err(s)?;
+        client.full_download(self, &mut col).map_err(|e| format!("observer download: {e}"))?;
+        match client.sync_layer(self, &col, SERVER_NAME, clock).map_err(|e| format!("observer layer: {e}"))? {
+            LayerOutcome::Exchanged { schema_in_sync: true, .. } => {}
+            other => return Err(format!("observer layer: {other:?}")),
+        }
+        col.sanity_check().map_err(|e| format!("server collection: {e}"))?;
+        check(&col)
+    }
+}
+
+impl SyncTransport for HttpServer {
+    fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+        Ok(self.handle(request))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Link {
     Faithful,
@@ -36,7 +128,7 @@ enum Link {
 }
 
 struct LossyLink<'a> {
-    server: &'a mut InMemorySyncServer,
+    server: &'a mut dyn SimServer,
     rng: &'a mut DeterministicRng,
     faults: bool,
     link: Link,
@@ -45,9 +137,9 @@ struct LossyLink<'a> {
 impl SyncTransport for LossyLink<'_> {
     fn send(&mut self, mut request: SyncRequest) -> Result<SyncResponse, TransportError> {
         if self.link == Link::SwallowLayerRows && request.endpoint == SyncEndpoint::Layer {
-            let mut value: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
-            value["rows"] = serde_json::json!({ "tables": {} });
-            request.body = serde_json::to_vec(&value).unwrap_or_default();
+            // Rewritten through the framing, so the server sees a well-formed request
+            // that merely lacks rows rather than refusing garbage.
+            request.body = swallow_rows(&request.body).map_err(TransportError::Disconnected)?;
         }
         let fault = if self.faults { self.rng.next_range_u64(10) } else { 9 };
         match fault {
@@ -115,16 +207,30 @@ fn sync_device(
 }
 
 pub fn run_layer_sync(seed: u64) -> Result<(), String> {
-    simulate(seed, Link::Faithful)
-}
-
-fn simulate(seed: u64, link: Link) -> Result<(), String> {
-    let mut rng = DeterministicRng::from_seed(seed ^ 0x1A7E_5000_0000_0001);
-    let mut clock = DeterministicClock::new(1_790_000_000_000);
+    let clock = DeterministicClock::new(START_MS);
     let mut server = InMemorySyncServer::new(clock.clone(), seed, 1);
     server.add_user(USER, PASSWORD).map_err(s)?;
+    simulate(seed, Link::Faithful, Hostility::None, &mut server)
+}
+
+pub fn run_layer_sync_http(seed: u64) -> Result<(), String> {
+    let mut server = HttpServer::start("layer_sync_http", seed, START_MS, &[(USER, PASSWORD)])?;
+    simulate(seed, Link::Faithful, Hostility::None, &mut server)
+}
+
+pub fn run_layer_hostile_http(seed: u64) -> Result<(), String> {
+    let mut server = HttpServer::start("layer_hostile_http", seed, START_MS, &[(USER, PASSWORD)])?;
+    simulate(seed, Link::Faithful, Hostility::Mutate, &mut server)
+}
+
+const START_MS: i64 = 1_790_000_000_000;
+const MS_PER_SECOND: i64 = 1_000;
+
+fn simulate(seed: u64, link: Link, hostility: Hostility, server: &mut dyn SimServer) -> Result<(), String> {
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x1A7E_5000_0000_0001);
+    let mut clock = DeterministicClock::new(START_MS);
     let clients: Vec<SyncClient> = (0..DEVICES)
-        .map(|i| SyncClient::login(&mut server, USER, PASSWORD, format!("device-{i}").as_str()).map_err(s))
+        .map(|i| SyncClient::login(&mut SimTransport(&mut *server), USER, PASSWORD, format!("device-{i}").as_str()).map_err(s))
         .collect::<Result<_, _>>()?;
 
     let mut first = Collection::open_in_memory(&clock).map_err(s)?;
@@ -151,13 +257,13 @@ fn simulate(seed: u64, link: Link) -> Result<(), String> {
         clock.advance_ms(1);
     }
     {
-        let mut t = LossyLink { server: &mut server, rng: &mut rng, faults: false, link };
+        let mut t = LossyLink { server: &mut *server, rng: &mut rng, faults: false, link };
         clients[0].full_upload(&mut t, &mut first).map_err(s)?;
     }
     let mut devices = vec![first];
     for client in &clients[1..] {
         let mut col = Collection::open_in_memory(&clock).map_err(s)?;
-        let mut t = LossyLink { server: &mut server, rng: &mut rng, faults: false, link };
+        let mut t = LossyLink { server: &mut *server, rng: &mut rng, faults: false, link };
         client.full_download(&mut t, &mut col).map_err(s)?;
         devices.push(col);
     }
@@ -165,8 +271,23 @@ fn simulate(seed: u64, link: Link) -> Result<(), String> {
     let mut written: Vec<String> = Vec::new();
     for step in 0..80 {
         clock.advance_ms(1 + rng.next_range_u64(3_000) as i64);
-        server.clock = clock.clone();
+        server.set_now(&clock);
         let label = format!("seed {seed} step {step}");
+        // Drawn only when hostile, so the other scenarios' seeds replay as before.
+        if hostility != Hostility::None && rng.next_range_u64(HOSTILE_ONE_IN) == 0 {
+            let device = rng.next_range_u64(DEVICES as u64) as usize;
+            hostile::attack(
+                &mut *server,
+                &clients[device],
+                &devices[device],
+                notetype,
+                SERVER_NAME,
+                hostility,
+                &mut rng,
+            )
+            .map_err(|e| format!("{label}: hostile request as device {device}: {e}"))?;
+            continue;
+        }
         let device = rng.next_range_u64(DEVICES as u64) as usize;
         let note = notes[rng.next_range_u64(NOTES as u64) as usize];
         let col = &mut devices[device];
@@ -182,11 +303,34 @@ fn simulate(seed: u64, link: Link) -> Result<(), String> {
             4 => {
                 col.add_tags(&[note], &[format!("t{step}")], &clock).map_err(|e| format!("{label}: {e}"))?;
             }
-            5 if device == SCHEMA_DEVICE => {
-                let len = col.get_notetype(notetype).map_err(s)?.ok_or("notetype")?.fields.len();
-                let ord = rng.next_range_u64(len as u64 + 1) as u32;
-                col.add_field(notetype, &format!("F{step}"), ord, &clock, &mut rng)
-                    .map_err(|e| format!("{label}: {e}"))?;
+            5 => {
+                // Anki settles notetypes by mtime in whole seconds and takes the incoming
+                // copy on a tie, on both ends of a sync, so two devices' notetype edits
+                // within one second trade places, between Anki clients too. Each edit
+                // gets a second of its own.
+                clock.advance_ms(MS_PER_SECOND - mata_core::Clock::now_epoch_ms(&clock) % MS_PER_SECOND);
+                server.set_now(&clock);
+                let nt = col.get_notetype(notetype).map_err(s)?.ok_or("notetype")?;
+                let ids: Vec<i64> = nt.field_ids.iter().flatten().copied().collect();
+                let id = ids[rng.next_range_u64(ids.len() as u64) as usize];
+                let len = nt.fields.len() as u64;
+                // Renames are ordinary notetype edits any device makes; only one device
+                // changes the layout, since concurrent layout changes need a full sync.
+                match rng.next_range_u64(3) {
+                    0 if device == SCHEMA_DEVICE => {
+                        let ord = rng.next_range_u64(len + 1) as u32;
+                        col.add_field(notetype, &format!("F{step}"), ord, &clock, &mut rng)
+                            .map_err(|e| format!("{label}: {e}"))?;
+                    }
+                    1 if device == SCHEMA_DEVICE => {
+                        let ord = rng.next_range_u64(len) as u32;
+                        col.move_field(notetype, id, ord, &clock, &mut rng).map_err(|e| format!("{label}: {e}"))?;
+                    }
+                    _ => {
+                        col.rename_field(notetype, id, &format!("R{device}s{step}"), &clock)
+                            .map_err(|e| format!("{label}: {e}"))?;
+                    }
+                }
             }
             6 => {
                 let ids = col.get_notetype(notetype).map_err(s)?.ok_or("notetype")?.field_ids;
@@ -203,7 +347,7 @@ fn simulate(seed: u64, link: Link) -> Result<(), String> {
             _ => {
                 // Session keys come from this: every sync draws its own.
                 let mut sync_rng = DeterministicRng::from_seed(rng.next_u64());
-                let mut t = LossyLink { server: &mut server, rng: &mut rng, faults: true, link };
+                let mut t = LossyLink { server: &mut *server, rng: &mut rng, faults: true, link };
                 sync_device(&clients[device], &mut devices[device], &mut t, &clock, &mut sync_rng)
                     .map_err(|e| format!("{label}: device {device}: {e}"))?;
             }
@@ -214,15 +358,27 @@ fn simulate(seed: u64, link: Link) -> Result<(), String> {
     for _ in 0..3 {
         for device in 0..DEVICES {
             clock.advance_ms(1_000);
-            server.clock = clock.clone();
+            server.set_now(&clock);
             let mut sync_rng = DeterministicRng::from_seed(rng.next_u64());
-            let mut t = LossyLink { server: &mut server, rng: &mut rng, faults: false, link };
+            let mut t = LossyLink { server: &mut *server, rng: &mut rng, faults: false, link };
             sync_device(&clients[device], &mut devices[device], &mut t, &clock, &mut sync_rng)
                 .map_err(|e| format!("seed {seed} heal: device {device}: {e}"))?;
         }
     }
-    let server_col = &server.user_mut(USER).map_err(s)?.col;
-    check_converged(&devices, server_col, &written, &format!("seed {seed} healed"))
+    let label = format!("seed {seed} healed");
+    server.observe(&clock, &mut |server_col| check_converged(&devices, server_col, &written, &label))
+}
+
+/// One step in this many is a hostile request in `layer_hostile_http`.
+const HOSTILE_ONE_IN: u64 = 4;
+
+/// The server as a faultless transport, for logins.
+struct SimTransport<'a>(&'a mut dyn SimServer);
+
+impl SyncTransport for SimTransport<'_> {
+    fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+        Ok(self.0.handle(request))
+    }
 }
 
 type Rows = Vec<Vec<String>>;
@@ -283,9 +439,82 @@ fn check_converged(devices: &[Collection], server: &Collection, written: &[Strin
 
 /// A link that carries layer exchanges without their rows must be caught.
 pub fn canary_layer_swallowed_rows_detected() -> Result<(), String> {
-    if (0..16).any(|seed| simulate(seed, Link::SwallowLayerRows).is_err()) {
+    canary("layer_swallowed_rows_detected", "swallowed layer rows", |seed| {
+        let clock = DeterministicClock::new(START_MS);
+        let mut server = InMemorySyncServer::new(clock, seed, 1);
+        server.add_user(USER, PASSWORD).map_err(s)?;
+        Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, &mut server))
+    })
+}
+
+/// The same through the HTTP stack: the observer, not the server's own files, must
+/// show the loss.
+pub fn canary_layer_http_swallowed_rows_detected() -> Result<(), String> {
+    canary("layer_http_swallowed_rows_detected", "swallowed layer rows", |seed| {
+        let mut server = HttpServer::start("layer_http_canary", seed, START_MS, &[(USER, PASSWORD)])?;
+        Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, &mut server))
+    })
+}
+
+/// Hostile requests sent unmutated are ordinary exchanges the server accepts; the
+/// attacker's expectations must notice they were not refused.
+pub fn canary_layer_hostile_unmutated_detected() -> Result<(), String> {
+    canary("layer_hostile_unmutated_detected", "unmutated hostile requests", |seed| {
+        let mut server = HttpServer::start("layer_hostile_canary", seed, START_MS, &[(USER, PASSWORD)])?;
+        Ok(simulate(seed, Link::Faithful, Hostility::Unmutated, &mut server))
+    })
+}
+
+/// Seeds a canary tries before declaring its fault unnoticed.
+const CANARY_SEEDS: u64 = 16;
+
+/// `run` sets a seed up (an `Err` there is the canary's own failure, not a catch)
+/// and answers what the faulty simulation returned.
+fn canary(
+    name: &str,
+    fault: &str,
+    run: impl Fn(u64) -> Result<Result<(), String>, String>,
+) -> Result<(), String> {
+    for seed in 0..CANARY_SEEDS {
+        if run(seed).map_err(|e| format!("{name}: seed {seed} setup: {e}"))?.is_err() {
+            return Ok(());
+        }
+    }
+    Err(format!("{name}: {fault} went unnoticed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first failure a faulty run reports, over the canary seeds.
+    fn first_failure(run: impl Fn(u64) -> Result<Result<(), String>, String>) -> Result<String, String> {
+        for seed in 0..CANARY_SEEDS {
+            if let Err(failure) = run(seed)? {
+                return Ok(failure);
+            }
+        }
+        Err("no seed failed".into())
+    }
+
+    /// Canaries must fail for their fault, not for a request the server could not read.
+    #[test]
+    fn swallowed_rows_are_caught_as_divergence() -> Result<(), String> {
+        let failure = first_failure(|seed| {
+            let mut server = HttpServer::start("layer_http_canary_test", seed, START_MS, &[(USER, PASSWORD)])?;
+            Ok(simulate(seed, Link::SwallowLayerRows, Hostility::None, &mut server))
+        })?;
+        assert!(failure.contains("disagrees with the server") || failure.contains("was destroyed"), "{failure}");
         Ok(())
-    } else {
-        Err("canary_layer_swallowed_rows_detected: swallowed layer rows went unnoticed".into())
+    }
+
+    #[test]
+    fn unmutated_hostile_requests_are_caught_by_their_expectations() -> Result<(), String> {
+        let failure = first_failure(|seed| {
+            let mut server = HttpServer::start("layer_hostile_canary_test", seed, START_MS, &[(USER, PASSWORD)])?;
+            Ok(simulate(seed, Link::Faithful, Hostility::Unmutated, &mut server))
+        })?;
+        assert!(failure.contains("hostile request") && failure.contains("expected"), "{failure}");
+        Ok(())
     }
 }
