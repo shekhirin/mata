@@ -38,6 +38,46 @@ final class StudyFlowUITests: XCTestCase {
         waitForExpectations(timeout: 10)
     }
 
+    /// A deck with subdecks folds under its disclosure triangle, and double-clicking the
+    /// sidebar divider puts the sidebar back at its default width.
+    @MainActor
+    func testCollapseDeckAndResetSidebarWidth() throws {
+        let fixture = try XCTUnwrap(
+            Bundle(for: Self.self).url(forResource: "uitest-basic", withExtension: "apkg"),
+            "fixture missing from the UI test bundle"
+        )
+        let app = XCUIApplication()
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
+        app.launchEnvironment["MATA_UI_TEST"] = "1"
+        app.launchEnvironment["MATA_UI_TEST_SEED_APKG"] = try Data(contentsOf: fixture).base64EncodedString()
+        app.launch()
+
+        XCTAssertTrue(app.descendants(matching: .any)["deck.UITest"].waitForExistence(timeout: 20))
+        app.buttons["New Deck"].firstMatch.click()
+        let field = app.dialogs.textFields.firstMatch.exists ? app.dialogs.textFields.firstMatch : app.sheets.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "no New Deck prompt")
+        field.click()
+        field.typeText("UITest::Sub")
+        app.buttons["Create"].firstMatch.click()
+        let child = app.descendants(matching: .any)["deck.UITest::Sub"]
+        XCTAssertTrue(child.waitForExistence(timeout: 10), "a new subdeck shows expanded")
+
+        let triangle = app.outlines.firstMatch.disclosureTriangles.firstMatch
+        XCTAssertTrue(triangle.waitForExistence(timeout: 5), "a deck with subdecks has a disclosure triangle")
+        triangle.click()
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: child)
+        waitForExpectations(timeout: 5)
+        triangle.click()
+        XCTAssertTrue(child.waitForExistence(timeout: 5), "expanding shows the subdeck again")
+
+        let window = app.windows.firstMatch
+        let splitter = app.splitters.firstMatch
+        splitter.doubleClick()
+        let width = splitter.frame.minX - window.frame.minX
+        XCTAssertEqual(width, 260, accuracy: 2, "double-clicking the divider restores the default sidebar width")
+        XCTAssertTrue(app.buttons["deck.study"].exists, "the detail pane stays visible")
+    }
+
     /// Deleting Default removes its subdecks and hides it, as Anki's deck list does.
     @MainActor
     func testDeleteDefaultDeckHidesIt() throws {

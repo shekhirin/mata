@@ -20,7 +20,7 @@ struct BrowserWindow: View {
                     CardStateBadge(flag: row.flag, visibility: row.visibility)
                 }
             }
-            TableColumn("Deck", value: \.deckName)
+            TableColumn("Deck", value: \.deckName) { Text(DeckSummary.displayName($0.deckName)) }
             TableColumn("Note Type", value: \.notetypeName)
             TableColumn("Due", value: \.due) { Text("\($0.due)").monospacedDigit() }
             TableColumn("Interval", value: \.interval) { Text(intervalText($0.interval)).monospacedDigit() }

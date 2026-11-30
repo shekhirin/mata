@@ -136,6 +136,20 @@ public struct DeckSummary: Sendable, Hashable, Codable, Identifiable {
     /// Anki separates deck hierarchy levels with `::`.
     public var pathComponents: [String] { name.components(separatedBy: "::") }
 
+    /// The full path as people read it, `日本語 › 文法 › N3` for `日本語::文法::N3`.
+    /// Typed names (rename, new deck) keep Anki's `::`.
+    public var displayName: String { Self.displayName(name) }
+
+    /// `displayName` for a raw Anki deck name, such as a browser row's.
+    public static func displayName(_ name: String) -> String {
+        name.components(separatedBy: "::").joined(separator: " › ")
+    }
+
+    /// The parents' path above `title`, or nil at the top level.
+    public var parentDisplayName: String? {
+        isTopLevel ? nil : pathComponents.dropLast().joined(separator: " › ")
+    }
+
     /// Anki's built-in deck (id 1): deleting it empties it and restores its name instead;
     /// the deck list then hides it, as Anki's does, until cards land in it again.
     public var isDefault: Bool { id == 1 }

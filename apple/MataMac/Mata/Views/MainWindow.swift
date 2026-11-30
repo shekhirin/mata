@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 import MataUI
@@ -32,7 +33,10 @@ struct MainWindow: View {
         @Bindable var model = model
         return NavigationSplitView {
             DeckSidebar()
-                .navigationSplitViewColumnWidth(min: 220, ideal: 260)
+                .navigationSplitViewColumnWidth(
+                    min: DeckSidebar.minWidth, ideal: DeckSidebar.idealWidth, max: DeckSidebar.maxWidth
+                )
+                .background(SidebarDividerReset(width: DeckSidebar.idealWidth))
         } detail: {
             detail
         }
@@ -117,28 +121,24 @@ struct MainWindow: View {
 }
 
 struct DeckSidebar: View {
+    static let minWidth: CGFloat = 220
+    static let idealWidth: CGFloat = 260
+    static let maxWidth: CGFloat = 420
+
     @Environment(AppModel.self) private var model
     @Environment(\.mataTheme) private var theme
+    @AppStorage("sidebar.collapsedDecks") private var collapsed = CollapsedDecks()
     @State private var newDeckName = ""
     @State private var isAddingDeck = false
     @State private var pendingEdit: PendingDeckEdit?
 
     var body: some View {
         @Bindable var model = model
+        let tree = DeckTree(model.decks)
         List(selection: $model.selectedDeckID) {
             Section("Decks") {
-                ForEach(model.decks) { deck in
-                    DeckSidebarRow(deck: deck)
-                        .tag(deck.id)
-                        // One element per row: without combining, macOS copies the
-                        // identifier onto every child (name and each count label).
-                        .accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("deck.\(deck.name)")
-                        .contextMenu {
-                            DeckEditMenu(deck: deck, decks: model.decks, begin: { pendingEdit = $0 }) { parent in
-                                Task { await model.moveDeck(deck, under: parent) }
-                            }
-                        }
+                ForEach(tree.roots) { deck in
+                    DeckSidebarNode(deck: deck, tree: tree, collapsed: $collapsed, pendingEdit: $pendingEdit)
                 }
             }
         }
@@ -185,15 +185,108 @@ struct DeckSidebar: View {
     }
 }
 
+/// The deck list as a tree: subdecks by parent path, each level in Anki's order.
+struct DeckTree {
+    let roots: [DeckSummary]
+    private let childrenByParent: [[String]: [DeckSummary]]
+
+    init(_ decks: [DeckSummary]) {
+        let sorted = decks.sorted { $0.pathComponents.lexicographicallyPrecedes($1.pathComponents) }
+        let paths = Set(sorted.map(\.pathComponents))
+        // A deck whose parent is not listed stays reachable at the top level.
+        roots = sorted.filter { $0.isTopLevel || !paths.contains(Array($0.pathComponents.dropLast())) }
+        childrenByParent = Dictionary(grouping: sorted.filter { !$0.isTopLevel }) { Array($0.pathComponents.dropLast()) }
+    }
+
+    func children(of deck: DeckSummary) -> [DeckSummary] {
+        childrenByParent[deck.pathComponents] ?? []
+    }
+}
+
+/// Decks folded in the sidebar, kept on this device. Anki's own collapsed flag is not
+/// written, so folding here does not change the deck list in Anki.
+struct CollapsedDecks: RawRepresentable, Hashable {
+    var ids: Set<DeckID> = []
+
+    init() {}
+
+    init?(rawValue: String) {
+        ids = Set(rawValue.split(separator: ",").compactMap { DeckID(String($0)) })
+    }
+
+    var rawValue: String { ids.sorted().map(String.init).joined(separator: ",") }
+
+    func isExpanded(_ deck: DeckSummary) -> Bool { !ids.contains(deck.id) }
+
+    mutating func setExpanded(_ expanded: Bool, _ deck: DeckSummary) {
+        if expanded { ids.remove(deck.id) } else { ids.insert(deck.id) }
+    }
+}
+
+/// A deck row and, under a disclosure triangle, its subdecks.
+struct DeckSidebarNode: View {
+    var deck: DeckSummary
+    var tree: DeckTree
+    @Binding var collapsed: CollapsedDecks
+    @Binding var pendingEdit: PendingDeckEdit?
+
+    var body: some View {
+        let children = tree.children(of: deck)
+        if children.isEmpty {
+            row
+        } else {
+            DisclosureGroup(isExpanded: expanded) {
+                ForEach(children) { child in
+                    DeckSidebarNode(deck: child, tree: tree, collapsed: $collapsed, pendingEdit: $pendingEdit)
+                }
+            } label: {
+                row
+            }
+        }
+    }
+
+    private var expanded: Binding<Bool> {
+        Binding(
+            get: { collapsed.isExpanded(deck) },
+            set: { collapsed.setExpanded($0, deck) }
+        )
+    }
+
+    private var row: some View {
+        DeckSidebarRow(deck: deck)
+            .tag(deck.id)
+            // One element per row: without combining, macOS copies the
+            // identifier onto every child (name and each count label).
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("deck.\(deck.name)")
+            .contextMenu { DeckRowMenu(deck: deck, pendingEdit: $pendingEdit) }
+    }
+}
+
+private struct DeckRowMenu: View {
+    var deck: DeckSummary
+    @Binding var pendingEdit: PendingDeckEdit?
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        DeckEditMenu(deck: deck, decks: model.decks, begin: { pendingEdit = $0 }) { parent in
+            Task { await model.moveDeck(deck, under: parent) }
+        }
+    }
+}
+
 struct DeckSidebarRow: View {
     var deck: DeckSummary
     @Environment(\.mataTheme) private var theme
 
     var body: some View {
-        HStack {
-            Text(deck.pathComponents.last ?? deck.name)
-                .padding(.leading, CGFloat(deck.pathComponents.count - 1) * Spacing.m)
-            Spacer()
+        HStack(spacing: 0) {
+            // The outline indents subdecks; the name takes the width the counts leave.
+            Text(deck.title)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(deck.displayName)
             CountText(count: deck.newCount, color: theme.palette.accent)
             CountText(count: deck.learnCount, color: theme.palette.pitchHigh)
             CountText(count: deck.reviewCount, color: .green)
@@ -206,15 +299,86 @@ struct DeckSidebarRow: View {
 struct CountText: View {
     var count: Int
     var color: Color
+    /// `.increased` on a selected row in a key window, where the tint is the accent colour.
+    @Environment(\.backgroundProminence) private var prominence
 
     var body: some View {
         ZStack(alignment: .trailing) {
             Text("0000").hidden()
             Text(verbatim: String(count))
-                .foregroundStyle(count == 0 ? Color.secondary.opacity(0.4) : color)
+                .foregroundStyle(style)
         }
         .font(.callout.monospacedDigit())
+        .fixedSize()
         .padding(.leading, Spacing.xs)
+    }
+
+    private var style: Color {
+        switch (prominence, count) {
+        case (.increased, 0): .white.opacity(0.5)
+        case (.increased, _): .white
+        case (_, 0): .secondary.opacity(0.4)
+        case (_, _): color
+        }
+    }
+}
+
+/// Double-clicking the sidebar divider puts the sidebar back at its default width.
+/// Left alone, AppKit's split view collapses the detail pane instead, which shows as the
+/// sidebar jumping to nearly the whole window.
+struct SidebarDividerReset: NSViewRepresentable {
+    var width: CGFloat
+
+    func makeNSView(context: Context) -> ProbeView { ProbeView(width: width) }
+    func updateNSView(_ view: ProbeView, context: Context) { view.width = width }
+
+    final class ProbeView: NSView {
+        var width: CGFloat
+        private var monitor: Any?
+
+        init(width: CGFloat) {
+            self.width = width
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self, event.clickCount == 2, event.window === self.window,
+                      let split = self.splitView, self.dividerHit(event, in: split) else { return event }
+                split.setPosition(self.width, ofDividerAt: 0)
+                return nil
+            }
+        }
+
+        override func removeFromSuperview() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            super.removeFromSuperview()
+        }
+
+        /// The split view holding the sidebar, found up the view tree.
+        private var splitView: NSSplitView? {
+            var view = superview
+            while let current = view {
+                if let split = current as? NSSplitView, split.isVertical { return split }
+                view = current.superview
+            }
+            return nil
+        }
+
+        /// The divider is a hairline; AppKit takes clicks a few points either side of it.
+        private func dividerHit(_ event: NSEvent, in split: NSSplitView) -> Bool {
+            guard let sidebar = split.arrangedSubviews.first, !split.isSubviewCollapsed(sidebar) else { return false }
+            let point = split.convert(event.locationInWindow, from: nil)
+            let edge = sidebar.frame.maxX + split.dividerThickness / 2
+            return abs(point.x - edge) <= 5 && point.y >= split.bounds.minY && point.y <= split.bounds.maxY
+        }
     }
 }
 
@@ -230,7 +394,14 @@ struct DeckOverview: View {
 
     var body: some View {
         VStack(spacing: Spacing.l) {
-            Text(deck.name).font(TypeScale.title)
+            VStack(spacing: Spacing.xs) {
+                if let parent = deck.parentDisplayName {
+                    Text(parent)
+                        .font(.callout)
+                        .foregroundStyle(theme.palette.secondaryText)
+                }
+                Text(deck.title).font(TypeScale.title)
+            }
             HStack(spacing: Spacing.xl) {
                 stat("New", deck.newCount, theme.palette.accent)
                 stat("Learning", deck.learnCount, theme.palette.pitchHigh)

@@ -160,7 +160,7 @@ struct AddNoteWindow: View {
             }
             .accessibilityIdentifier("add.notetype")
             Picker("Deck", selection: $deckID) {
-                ForEach(model.decks) { Text($0.name).tag(Optional($0.id)) }
+                ForEach(model.decks) { Text($0.displayName).tag(Optional($0.id)) }
             }
             .accessibilityIdentifier("add.deck")
             Section { FieldEditors(draft: draft) }

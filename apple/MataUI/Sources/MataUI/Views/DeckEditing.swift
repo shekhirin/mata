@@ -31,7 +31,7 @@ public struct DeckEditMenu: View {
                 Divider()
             }
             ForEach(deck.moveTargets(in: decks)) { target in
-                Button(target.name) { move(target) }
+                Button(target.displayName) { move(target) }
             }
         }
         Divider()
