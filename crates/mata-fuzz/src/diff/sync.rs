@@ -648,8 +648,8 @@ impl Lockstep {
                 }
                 // A never-synced account's stamps are whatever each server's empty
                 // collection was created with; a client facing one uploads regardless.
-                if m["usn"] == Value::from(0)
-                    && u["usn"] == Value::from(0)
+                if m["usn"] == 0
+                    && u["usn"] == 0
                     && m["empty"] == Value::Bool(true)
                     && u["empty"] == Value::Bool(true)
                 {
@@ -965,7 +965,6 @@ pub fn run_seed(env: &OracleEnv, seed: u64) -> Result<SeedReport, String> {
         &mut failures,
         &mut log,
     );
-    drop(t);
     settle(&mut lockstep, &mut failures);
 
     let primary = match primary {

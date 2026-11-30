@@ -66,8 +66,11 @@ const DIFF_SUITES: [Suite; 7] = [
     ("diff/canaries", diff::canaries),
 ];
 
+/// Runs one seed of a differential suite.
+type SeedRun = fn(u64) -> Result<(), String>;
+
 /// Differential suites that take arbitrary seeds.
-const SEEDED_DIFF_SUITES: [(&str, fn(u64) -> Result<(), String>); 1] =
+const SEEDED_DIFF_SUITES: [(&str, SeedRun); 1] =
     [("diff/sync", diff::sync::fuzz_seed)];
 
 enum Check {

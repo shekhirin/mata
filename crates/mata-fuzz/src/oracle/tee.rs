@@ -165,22 +165,19 @@ impl State {
             Primary::Upstream => &upstream,
             Primary::Mata => &mata,
         };
-        match primary {
-            Ok(resp) => {
-                let headers: Vec<(&str, &str)> = resp
-                    .headers
-                    .iter()
-                    .filter(|(k, _)| {
-                        FORWARDED_RESPONSE_HEADERS
-                            .iter()
-                            .any(|h| k.eq_ignore_ascii_case(h))
-                    })
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                let _ = write_response(&mut stream, resp.status, &headers, &resp.body);
-            }
-            // The client sees a dropped connection, as it would from that server.
-            Err(_) => {}
+        // On an error the client sees a dropped connection, as it would from that server.
+        if let Ok(resp) = primary {
+            let headers: Vec<(&str, &str)> = resp
+                .headers
+                .iter()
+                .filter(|(k, _)| {
+                    FORWARDED_RESPONSE_HEADERS
+                        .iter()
+                        .any(|h| k.eq_ignore_ascii_case(h))
+                })
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let _ = write_response(&mut stream, resp.status, &headers, &resp.body);
         }
         drop(stream);
         self.learn_keys(&sent, &upstream, &mata);
