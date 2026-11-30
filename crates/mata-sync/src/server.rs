@@ -205,6 +205,11 @@ impl UserSyncState {
                 }
                 SyncResponse::ok_json(&col.sidecar().study_days()?)
             }
+            SyncEndpoint::BackupStatus | SyncEndpoint::BackupResolve => {
+                // Backups belong to the server process, not to the per-user sync state;
+                // a server that does not run them is, to devices, one without them.
+                return Err(SyncError::NotFound(format!("/{}", endpoint.path())));
+            }
             SyncEndpoint::MediaSanity => {
                 let req = parse_object(&body)?;
                 let local = integer_field(&req, &["local", "count", "local_count"])?

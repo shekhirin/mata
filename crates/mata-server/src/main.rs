@@ -1,5 +1,6 @@
 mod accounts;
 mod admin;
+mod backup;
 mod http;
 mod platform;
 mod users;
@@ -8,12 +9,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mata_ankiconnect::AnkiConnectServerConfig;
 use mata_sync::auth::normalize_username;
+use mata_sync::backup::ShrinkLimit;
 use tokio::net::TcpListener;
 
 use crate::accounts::Accounts;
+use crate::backup::{Backups, Policy, Retention};
 use crate::http::AppState;
 use crate::platform::SystemClock;
 use crate::users::{AnkiConnectUser, Users};
@@ -22,7 +26,15 @@ struct Args {
     bind: SocketAddr,
     data_dir: PathBuf,
     ankiconnect: Option<AnkiConnectArgs>,
+    backup: Policy,
 }
+
+/// Backup defaults: daily, a tenth of the notes or cards before a backup waits for
+/// approval, Anki's own local backup retention, and long enough for one exchange to
+/// carry a full collection over a slow uplink.
+const BACKUP_INTERVAL_SECS: u64 = 86_400;
+const BACKUP_MAX_SHRINK_PER_MILLE: u16 = 100;
+const BACKUP_REQUEST_TIMEOUT_SECS: u64 = 900;
 
 struct AnkiConnectArgs {
     bind: SocketAddr,
@@ -32,16 +44,30 @@ struct AnkiConnectArgs {
 
 const USAGE: &str = "usage:
   mata-server --bind ADDR --data-dir DIR \
-[--ankiconnect [--ankiconnect-bind ADDR] [--ankiconnect-user NAME] [--ankiconnect-api-key KEY]]
+[--ankiconnect [--ankiconnect-bind ADDR] [--ankiconnect-user NAME] [--ankiconnect-api-key KEY]] \
+[--backup-interval SECS] [--backup-max-shrink PERCENT] [--backup-keep-daily N] \
+[--backup-keep-weekly N] [--backup-keep-monthly N] [--backup-request-timeout SECS]
   mata-server user add NAME --data-dir DIR      password read from stdin
   mata-server user passwd NAME --data-dir DIR   password read from stdin; logs out devices
   mata-server user remove NAME --data-dir DIR   keeps the user's collection on disk
   mata-server user list --data-dir DIR
+  mata-server backup set NAME --data-dir DIR [--endpoint URL]
+                                                AnkiWeb username and password read from stdin
+  mata-server backup status NAME --data-dir DIR
+  mata-server backup resolve NAME SNAPSHOT_ID upload|keep --data-dir DIR
+  mata-server backup remove NAME --data-dir DIR keeps local snapshots
 
   Sync accounts exist only once created with `user add`; /sync/hostKey never
   registers anyone. Account changes apply to a running server on its next
   request. The --ankiconnect-user owns a local collection and needs no sync
-  account (AnkiConnect `sync` reports an error until it has one).";
+  account (AnkiConnect `sync` reports an error until it has one).
+
+  Backups copy a user's collection and media one way to their backup account
+  (AnkiWeb unless --endpoint) every --backup-interval (default a day), and keep
+  dated local snapshots under users/NAME/backups. A snapshot that empties the
+  collection, loses reviews, or drops more than --backup-max-shrink percent
+  (default 10) of its notes or cards waits for approval in the Mata apps or
+  `backup resolve`. Media is never deleted from the backup.";
 
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut bind = None;
@@ -50,6 +76,10 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut ac_bind = None;
     let mut ac_user = None;
     let mut ac_api_key = None;
+    let mut interval = Duration::from_secs(BACKUP_INTERVAL_SECS);
+    let mut shrink = BACKUP_MAX_SHRINK_PER_MILLE;
+    let mut retention = Retention::ANKI;
+    let mut request_timeout = Duration::from_secs(BACKUP_REQUEST_TIMEOUT_SECS);
 
     while let Some(flag) = argv.next() {
         let mut value = |name: &str| {
@@ -63,6 +93,14 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--ankiconnect-bind" => ac_bind = Some(parse_addr(&value("--ankiconnect-bind")?)?),
             "--ankiconnect-user" => ac_user = Some(value("--ankiconnect-user")?),
             "--ankiconnect-api-key" => ac_api_key = Some(value("--ankiconnect-api-key")?),
+            "--backup-interval" => interval = parse_secs("--backup-interval", &value("--backup-interval")?)?,
+            "--backup-max-shrink" => shrink = parse_percent(&value("--backup-max-shrink")?)?,
+            "--backup-keep-daily" => retention.daily = parse_count("--backup-keep-daily", &value("--backup-keep-daily")?)?,
+            "--backup-keep-weekly" => retention.weekly = parse_count("--backup-keep-weekly", &value("--backup-keep-weekly")?)?,
+            "--backup-keep-monthly" => retention.monthly = parse_count("--backup-keep-monthly", &value("--backup-keep-monthly")?)?,
+            "--backup-request-timeout" => {
+                request_timeout = parse_secs("--backup-request-timeout", &value("--backup-request-timeout")?)?;
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
         }
@@ -80,7 +118,37 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             user: ac_user.unwrap_or_else(|| "default".to_string()),
             api_key: ac_api_key,
         }),
+        backup: Policy {
+            interval,
+            shrink: ShrinkLimit::from_per_mille(shrink).map_err(|err| format!("--backup-max-shrink: {err}"))?,
+            retention,
+            request_timeout,
+        },
     })
+}
+
+fn parse_secs(flag: &str, raw: &str) -> Result<Duration, String> {
+    match raw.parse::<u64>() {
+        Ok(0) | Err(_) => Err(format!("{flag} takes a positive number of seconds, not {raw:?}")),
+        Ok(secs) => Ok(Duration::from_secs(secs)),
+    }
+}
+
+fn parse_count(flag: &str, raw: &str) -> Result<usize, String> {
+    raw.parse().map_err(|_| format!("{flag} takes a count, not {raw:?}"))
+}
+
+/// `10`, `10%` or `2.5%`, in thousandths: the guard's precision.
+fn parse_percent(raw: &str) -> Result<u16, String> {
+    let bad = || format!("--backup-max-shrink takes a percentage like 10 or 2.5%, not {raw:?}");
+    let digits = raw.strip_suffix('%').unwrap_or(raw);
+    let (whole, tenth) = digits.split_once('.').unwrap_or((digits, "0"));
+    if tenth.len() != 1 {
+        return Err(bad());
+    }
+    let whole: u16 = whole.parse().map_err(|_| bad())?;
+    let tenth: u16 = tenth.parse().map_err(|_| bad())?;
+    whole.checked_mul(10).and_then(|w| w.checked_add(tenth)).ok_or_else(bad)
 }
 
 fn parse_addr(raw: &str) -> Result<SocketAddr, String> {
@@ -110,9 +178,11 @@ async fn run(args: Args) -> Result<(), String> {
     let sync_listener = TcpListener::bind(args.bind)
         .await
         .map_err(|err| format!("bind sync {}: {err}", args.bind))?;
+    let backups = Backups::spawn(args.data_dir.clone(), Arc::clone(&users), args.backup);
     let app = http::router(AppState {
         accounts,
         users: Arc::clone(&users),
+        backups,
     });
     // The bound address, not `--bind`: with port 0 (tests, oracles) only this says where.
     let sync_addr = sync_listener
@@ -169,6 +239,20 @@ fn main() -> ExitCode {
             }
             Err(admin::AdminError::Failed(msg)) => {
                 eprintln!("mata-server user: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if argv.peek().map(String::as_str) == Some("backup") {
+        argv.next();
+        return match backup::admin(argv, Duration::from_secs(BACKUP_REQUEST_TIMEOUT_SECS)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(backup::AdminError::Usage(msg)) => {
+                eprintln!("{msg}\n{USAGE}");
+                ExitCode::from(2)
+            }
+            Err(backup::AdminError::Failed(msg)) => {
+                eprintln!("mata-server backup: {msg}");
                 ExitCode::FAILURE
             }
         };

@@ -29,7 +29,8 @@ AnkiDroid and AnkiMobile can share it the whole time.
   Yomitan can add cards straight into the collection.
 - **`mata-server`**, a multi-user sync server. Anki desktop, AnkiDroid and AnkiMobile use
   it like any self-hosted sync server. It can also run a headless AnkiConnect, so a browser
-  can mine into the collection while no app is open.
+  can mine into the collection while no app is open, and back each collection up to
+  AnkiWeb on a schedule.
 - **A shared Rust core** (`crates/`) behind all of the above: Schema v18 storage, the
   template renderer, the search parser, `.apkg`/`.colpkg`, Sync v11 + media sync, AnkiConnect
   v5/v6 and the scheduler. The apps reach it through one UniFFI bridge.
@@ -84,9 +85,8 @@ That discipline is what makes the next part possible.
 
 `crates/mata-sim` runs whole scenarios from a seed. For example, several devices review,
 undo and sync against one server through a transport that drops, duplicates and replays
-requests and restarts the server mid-session. Another (for the AnkiWeb backup that
-`mata-sync` is growing) backs a server up over a flaky link while its collection keeps
-changing. Every seed has to converge to
+requests and restarts the server mid-session. Another backs a server up to AnkiWeb over a
+flaky link while its collection keeps changing. Every seed has to converge to
 identical state, and any failure replays exactly:
 
 ```sh
@@ -212,6 +212,20 @@ in their sync settings. Accounts exist only once created with `user add`. Add
 `--ankiconnect` (with `--ankiconnect-user` and optionally `--ankiconnect-api-key`) to serve a
 headless AnkiConnect next to it. `nix build .#mata-server-image` builds the same binary as a
 reproducible OCI image.
+
+To back a user up to AnkiWeb, give the server that AnkiWeb account once (only its login
+token is kept, never the password):
+
+```sh
+printf '%s\n%s\n' you@example.com 'ankiweb password' | mata-server backup set alice --data-dir /var/lib/mata
+```
+
+The running server then uploads the collection and mirrors media one way, daily by default
+(`--backup-interval SECS`), and keeps dated local snapshots under `users/alice/backups`.
+AnkiWeb only ever receives: media is never deleted there, and a snapshot that empties the
+collection, loses reviews, or drops more than `--backup-max-shrink` percent (default 10) of
+its notes or cards waits until someone approves it with `mata-server backup resolve`.
+`mata-server --help` lists the rest.
 
 ## License
 

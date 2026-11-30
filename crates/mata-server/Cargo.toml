@@ -13,4 +13,9 @@ mata-core.workspace = true
 mata-sync.workspace = true
 axum.workspace = true
 tokio.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+zstd.workspace = true
+# Backups reach AnkiWeb over HTTPS. Blocking, because they run on their own thread;
+# rustls with bundled roots, so the image needs no system certificate store.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }

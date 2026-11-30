@@ -10,16 +10,19 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME, decode_body};
+use mata_sync::backup::ResolveRequest;
 use mata_sync::protocol::{HostKeyRequest, HostKeyResponse, parse_json};
 use mata_sync::{SYNC_DB_BYTES_MAX, SyncEndpoint, SyncError, SyncHeader, SyncResponse};
 
 use crate::accounts::Accounts;
+use crate::backup::Backups;
 use crate::users::Users;
 
 #[derive(Clone)]
 pub struct AppState {
     pub accounts: Arc<Accounts>,
     pub users: Arc<Users>,
+    pub backups: Arc<Backups>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -97,8 +100,37 @@ async fn handle(state: AppState, path: &str, headers: &HeaderMap, body: Bytes) -
     let Some(username) = state.accounts.user_for_host_key(&header.host_key) else {
         return to_http(SyncResponse::error(&SyncError::Forbidden));
     };
+    if matches!(endpoint, SyncEndpoint::BackupStatus | SyncEndpoint::BackupResolve) {
+        return to_http(SyncResponse::from_result(backup(&state, endpoint, username, &body).await));
+    }
     let user = state.users.get(&username);
     to_http(user.sync(endpoint, header, body.to_vec()).await)
+}
+
+/// Backups live on the backup scheduler's files, not the user's sync worker, so an
+/// upload in progress never delays a device's status check or decision.
+async fn backup(
+    state: &AppState,
+    endpoint: SyncEndpoint,
+    username: String,
+    body: &[u8],
+) -> Result<SyncResponse, SyncError> {
+    let body = decode_body(body, endpoint.body_bytes_max())?;
+    let request: Option<ResolveRequest> = match endpoint {
+        SyncEndpoint::BackupResolve => Some(parse_json(&body)?),
+        _ => None,
+    };
+    let backups = Arc::clone(&state.backups);
+    let task = tokio::task::spawn_blocking(move || match request {
+        None => backups.status(&username).map(Ok),
+        Some(req) => backups.resolve(&username, &req.snapshot_id, req.resolution),
+    });
+    let outcome = task
+        .await
+        .map_err(|err| SyncError::Internal(format!("backup task failed: {err}")))?
+        .map_err(SyncError::Internal)?;
+    let status = outcome.map_err(|err| SyncError::Conflict(err.to_string()))?;
+    Ok(SyncResponse::ok_json(&status))
 }
 
 async fn host_key(state: &AppState, body: &[u8]) -> Result<SyncResponse, SyncError> {

@@ -75,6 +75,10 @@ pub const SCENARIOS: &[Scenario] = &[
         run: crate::backup_dst::run_ankiweb_backup,
     },
     Scenario {
+        name: "backup_approval",
+        run: crate::backup_approval_dst::run_backup_approval,
+    },
+    Scenario {
         name: "repeat_spacing",
         run: crate::spacing_dst::run_repeat_spacing,
     },
@@ -168,6 +172,18 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "backup_unverified_upload_detected",
         run: crate::backup_dst::canary_backup_unverified_upload_detected,
+    },
+    Canary {
+        name: "backup_stale_approval_detected",
+        run: crate::backup_approval_dst::canary_backup_stale_approval_detected,
+    },
+    Canary {
+        name: "backup_outgrown_block_detected",
+        run: crate::backup_approval_dst::canary_backup_outgrown_block_detected,
+    },
+    Canary {
+        name: "backup_second_decision_detected",
+        run: crate::backup_approval_dst::canary_backup_second_decision_detected,
     },
     Canary {
         name: "repeat_spacing_off_by_one_detected",

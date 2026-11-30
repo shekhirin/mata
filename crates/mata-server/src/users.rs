@@ -14,7 +14,7 @@ use mata_ankiconnect::{
     AnkiConnectDispatcher, AnkiConnectError, AnkiConnectRequest, AnkiConnectResponse,
     HttpMediaSourceFetcher, SyncTrigger,
 };
-use mata_core::{Clock, Collection, DeterministicRng, FsMediaStore, MediaStore};
+use mata_core::{Clock, Collection, DeterministicRng, FsMediaStore, MediaStore, export_sqlite_bytes};
 use mata_sync::{
     MediaIndex, SyncEndpoint, SyncError, SyncHeader, SyncResponse, UserContext, UserSyncState,
 };
@@ -41,6 +41,10 @@ enum Command {
         req: AnkiConnectRequest,
         origin: Option<String>,
         reply: oneshot::Sender<AnkiConnectResponse>,
+    },
+    /// The committed collection as SQLite bytes, for backups.
+    Export {
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
     },
 }
 
@@ -76,6 +80,17 @@ impl UserHandle {
             return unavailable();
         }
         rx.await.unwrap_or_else(|_| unavailable())
+    }
+
+    /// For threads outside the async runtime (the backup scheduler). Only the copy runs
+    /// on the worker; validating it is the caller's work, so syncs wait no longer.
+    pub fn export_blocking(&self) -> Result<Vec<u8>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .blocking_send(Command::Export { reply })
+            .map_err(|_| "user worker is unavailable".to_string())?;
+        rx.blocking_recv()
+            .map_err(|_| "user worker dropped the export".to_string())?
     }
 }
 
@@ -223,6 +238,9 @@ impl Worker {
                     };
                     let _ = reply.send(resp);
                 }
+                Command::Export { reply } => {
+                    let _ = reply.send(export_sqlite_bytes(&self.col).map_err(|err| err.to_string()));
+                }
             }
         }
     }
@@ -238,6 +256,9 @@ fn run_failed(reason: String, mut rx: mpsc::Receiver<Command>) {
             }
             Command::AnkiConnect { reply, .. } => {
                 let _ = reply.send(AnkiConnectResponse::err(reason.clone()));
+            }
+            Command::Export { reply } => {
+                let _ = reply.send(Err(reason.clone()));
             }
         }
     }

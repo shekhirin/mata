@@ -748,7 +748,11 @@ impl SyncClient {
             if sha1.is_none() || sha1.as_ref() == state.remote.get(fname) {
                 continue;
             }
-            if let Some(data) = media.get_media(fname)? {
+            // Upstream servers refuse empty files (and its clients never send them); one
+            // would fail every mirror without backing anything up.
+            if let Some(data) = media.get_media(fname)?
+                && !data.is_empty()
+            {
                 uploads.push(UploadedChange::AddOrReplace {
                     fname: fname.clone(),
                     data,

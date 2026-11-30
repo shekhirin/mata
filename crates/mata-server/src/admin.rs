@@ -98,7 +98,7 @@ pub fn run(mut argv: impl Iterator<Item = String>) -> Result<(), AdminError> {
 
 /// Reads one line from stdin. On a terminal the echo is turned off with
 /// `stty` so the password is not shown or left in scrollback.
-fn read_password() -> Result<String, String> {
+pub(crate) fn read_password() -> Result<String, String> {
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
     if interactive {
