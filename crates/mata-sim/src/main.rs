@@ -1,5 +1,6 @@
 mod scenarios;
 mod spacing_dst;
+mod study_days_dst;
 mod sync_dst;
 mod tidy;
 mod vocab_dst;

@@ -13,6 +13,7 @@ pub mod schema11;
 pub mod schema_proto;
 pub mod search;
 pub mod sidecar;
+pub mod study_days;
 pub mod sync_support;
 pub(crate) mod tags;
 pub mod template;
@@ -52,6 +53,7 @@ pub use sidecar::{
     RWKV_STATE_BYTES_MAX, RwkvStateBatch, RwkvStateRecord, SidecarStore, UndoCheckpoint,
     VocabModelRecord,
 };
+pub use study_days::{StudyDay, StudyDayRecord, StudyDays};
 pub use sync_support::{
     ChunkCursor, CollectionChanges, GraveBatch, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX,
     SanityCheckCounts, SyncCardRow, SyncChunkData, SyncConfigRow, SyncDeckConfigRow, SyncDeckRow,

@@ -4,6 +4,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MataError, MataResult};
+use crate::study_days::{StudyDay, StudyDayRecord, StudyDays};
+
+const STUDY_DAYS_SINCE_KEY: &str = "study_days.since";
 
 /// Upper bound on a single serialized RWKV recurrent state blob (1 MiB).
 pub const RWKV_STATE_BYTES_MAX: usize = 1024 * 1024;
@@ -50,6 +53,16 @@ CREATE TABLE IF NOT EXISTS vocab_models (
     fields_hash     BLOB NOT NULL,
     model_json      TEXT NOT NULL
 ) STRICT;
+
+-- Per study day, the fewest reviews and learning cards any device saw left in the
+-- collection study (crate::study_days). Account-level rather than collection-level: kept
+-- across full uploads and downloads, since the review history they describe survives them.
+-- The first tracked day lives in mata_meta under study_days.since.
+CREATE TABLE IF NOT EXISTS study_days (
+    day             INTEGER NOT NULL PRIMARY KEY,
+    cards_left      INTEGER NOT NULL CHECK (cards_left >= 0),
+    observed_at_ms  INTEGER NOT NULL CHECK (observed_at_ms >= 0)
+) WITHOUT ROWID, STRICT;
 
 -- Superseded by html_notetypes; held per-template layouts from an earlier build.
 DROP TABLE IF EXISTS template_renderings;
@@ -284,6 +297,68 @@ impl SidecarStore {
         Ok(out)
     }
 
+    /// Folds `update` into the stored study days: the earlier start, and per day the
+    /// record that ranks first. Returns whether anything changed. All or nothing.
+    pub fn merge_study_days(&self, update: &StudyDays) -> MataResult<bool> {
+        update.validate()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let since = tx
+            .query_row("SELECT val FROM mata_meta WHERE key = ?1", [STUDY_DAYS_SINCE_KEY], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .map(|val| parse_study_day(&val))
+            .transpose()?;
+        let mut changed = false;
+        if since.is_none_or(|since| update.since < since) {
+            tx.execute(
+                "INSERT INTO mata_meta (key, val) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+                (STUDY_DAYS_SINCE_KEY, update.since.0.to_string()),
+            )?;
+            changed = true;
+        }
+        {
+            // Must match StudyDayRecord::rank, which the merge invariant is stated in.
+            let mut upsert = tx.prepare(
+                "INSERT INTO study_days (day, cards_left, observed_at_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(day) DO UPDATE SET cards_left = excluded.cards_left,
+                     observed_at_ms = excluded.observed_at_ms
+                 WHERE (excluded.cards_left, excluded.observed_at_ms)
+                     < (study_days.cards_left, study_days.observed_at_ms)",
+            )?;
+            for record in &update.records {
+                changed |= upsert.execute((record.day.0, record.cards_left, record.observed_at_ms))? > 0;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// `None` until some device has tracked a day.
+    pub fn study_days(&self) -> MataResult<Option<StudyDays>> {
+        let Some(since) = self.get_meta(STUDY_DAYS_SINCE_KEY)? else {
+            return Ok(None);
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT day, cards_left, observed_at_ms FROM study_days ORDER BY day")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StudyDayRecord {
+                day: StudyDay(row.get(0)?),
+                cards_left: row.get(1)?,
+                observed_at_ms: row.get(2)?,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        let days = StudyDays { since: parse_study_day(&since)?, records };
+        days.validate()?;
+        Ok(Some(days))
+    }
+
     pub fn put_vocab_model(&self, record: &VocabModelRecord) -> MataResult<()> {
         self.conn.execute(
             "INSERT INTO vocab_models (note_id, notetype_id, parser_version, fields_hash, model_json)
@@ -471,6 +546,12 @@ impl RwkvStateBatch<'_> {
         self.tx.commit()?;
         Ok(())
     }
+}
+
+fn parse_study_day(val: &str) -> MataResult<StudyDay> {
+    val.parse().map(StudyDay).map_err(|_| {
+        MataError::InvalidInput(format!("{STUDY_DAYS_SINCE_KEY} is not a day number: {val:?}"))
+    })
 }
 
 fn put_rwkv_state_on(conn: &Connection, record: &RwkvStateRecord) -> MataResult<()> {
