@@ -21,8 +21,10 @@ into the card. A collection synced to Anki desktop still shows a sensible calend
 Compatibility is what all other decisions are measured against:
 
 - **The Anki database stays untouched.** `collection.anki2` is plain Schema v18, with no extra
-  tables or columns. RWKV states, undo checkpoints and sync cursors live in a sidecar,
-  `mata_state.db`, next to it. Anki's `sanityCheck2` and AnkiWeb see nothing unusual.
+  tables or columns. Mata's additions live in two files next to it: the Mata layer
+  `collection.mata` (synced between Mata devices, see below) and the device-local sidecar
+  `mata_state.db` (RWKV states, undo checkpoints, sync cursors). Anki's `sanityCheck2` and
+  AnkiWeb see nothing unusual.
 - **The wire protocol is Anki's.** `/sync/*` and `/msync/*` speak Anki's Sync v11 and media sync.
   Mata's own server extensions (such as study days shared across devices) live under
   `/mata/v1/*`. Anki's servers answer those with 404, and the apps read that 404 as "this
@@ -30,11 +32,56 @@ Compatibility is what all other decisions are measured against:
 - **AnkiConnect answers like the add-on.** Yomitan and other tools parse the response shapes,
   duplicate-detection rules and error strings, so those have to match too.
 
+## The Mata collection format
+
+A Mata collection is `collection.anki2` plus `collection.mata`. The second file is attached to
+the same SQLite connection as schema `mata`, so a write to both files commits atomically. It is
+made of components (`crates/mata-core/src/format/`), each migrated on its own and listed in
+`format::COMPONENTS`:
+
+| Component | What it holds | Synced between Mata devices |
+| --- | --- | --- |
+| `identity` | a stable id for every field and template (Schema v18's optional ids, filled in) | via Anki rows |
+| `history` | every replaced or deleted note version, and the synced base of each pending card | yes, append-only |
+| `conflicts` | the losing side of every three-way merge that collided | no |
+| `schema` | field add/remove/move as replayable ops, chained by `col.scm` | in the layer exchange |
+| `search` | FTS5 trigram index over folded field text, used for search and duplicates | no, derived |
+| `media` | Anki media filenames mapped to sha1, plus case/NFC collision checks | not yet |
+| `upstream` | the last imported version of shared-deck notes, the base for three-way re-import | yes, last writer wins |
+| `field_types` | structured field kinds (audio, image, furigana, groups) | yes, last writer wins |
+| `links` | links between notes (reference, sibling, prerequisite) | yes, last writer wins |
+
+**Converting.** Every component has an `adopt` step that picks up rows which reached
+`collection.anki2` without going through Mata. It runs on open, after `.apkg`/`.colpkg` import
+and after a full download, so an Anki collection becomes a Mata collection when it is opened or
+imported.
+
+**Syncing with an Anki server** (AnkiWeb, `anki-sync-server`) uses Anki's format only: Sync v11
+moves `collection.anki2` rows. The client is still smarter about those rows than Anki is. A row
+it changed locally is merged three-way against the recorded base instead of being overwritten
+by the newer row, so edits to different fields, tag changes, a review on one device and a flag on
+another all survive. A real collision keeps the newer value, as Anki does, and records the
+loser in `conflicts`.
+
+**Syncing with `mata-server`** runs the same Anki sync, plus `POST /mata/v1/layer`:
+
+- When Anki would demand a full sync because of a schema change, the apps exchange the layer
+  first. The server replays the device's field ops and returns the ops the device lacks. If
+  both schemas then agree, the apps retry the ordinary sync. Schema changes made on two devices
+  at once still need a full sync.
+- After every sync the layer exchange runs again and carries the synced component tables
+  (`format::replicate`), paged to fit the transport's message limit.
+
+**`mata-server` syncing with Anki clients** uses Anki's format. Revisions that Anki clients'
+uploads replace are recorded on the server like on any other replica, and they reach Mata
+devices in the next layer exchange. The server's AnkiWeb backup uploads `collection.anki2`
+only.
+
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `crates/mata-core` | Schema v18 engine, `mata_state.db` sidecar, templates, search, `.apkg`/`.colpkg` |
+| `crates/mata-core` | Schema v18 engine, Mata layer (`format/`), `mata_state.db` sidecar, templates, search, `.apkg`/`.colpkg` |
 | `crates/mata-scheduler` | RWKV-Instant (SM98), FSRS-5 shadow intervals, `ComputeBackend` trait, CPU backend |
 | `crates/mata-metal` | Metal `ComputeBackend` (stub elsewhere) |
 | `crates/mata-sync` | Sync v11 + media sync client and server, `/mata/v1` extensions |

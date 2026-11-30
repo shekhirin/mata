@@ -12,4 +12,5 @@ mata-ankiconnect.workspace = true
 mata-core.workspace = true
 mata-scheduler.workspace = true
 mata-sync.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true

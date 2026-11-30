@@ -8,6 +8,18 @@ use crate::sync_support::{
     mark_synced,
 };
 
+trait Must<T> {
+    fn must(self, what: &str) -> MataResult<T>;
+}
+
+impl<T> Must<T> for Option<T> {
+    fn must(self, what: &str) -> MataResult<T> {
+        self.ok_or_else(|| crate::error::MataError::NotFound(what.to_string()))
+    }
+}
+
+type Snapshot = (i64, Vec<(i64, String, String, i64, i64)>, Vec<(String, Vec<u8>)>);
+
 struct Fixture {
     clock: DeterministicClock,
     rng: DeterministicRng,
@@ -66,7 +78,7 @@ impl Fixture {
     }
 
     fn remote_note(&self, note_id: i64, fields: &[&str], tags: &str, mod_secs: i64, usn: i64) -> MataResult<SyncNoteRow> {
-        let note = self.col.get_note(note_id)?.expect("note");
+        let note = self.col.get_note(note_id)?.must("note")?;
         Ok(SyncNoteRow {
             id: note_id,
             guid: note.guid,
@@ -160,13 +172,13 @@ fn incoming_edit_of_another_field_merges_and_stays_pending() -> MataResult<()> {
     let remote = f.remote_note(note, &["front", "back (remote)"], " shared ", remote_mod, 5)?;
     apply_chunk_merging_pending(&mut f.col, &SyncChunkData { notes: vec![remote], ..SyncChunkData::default() })?;
 
-    let merged = f.col.get_note(note)?.expect("note");
+    let merged = f.col.get_note(note)?.must("note")?;
     assert_eq!(merged.fields, strings(&["front (local)", "back (remote)"]));
     assert_eq!(merged.tags, strings(&["mine", "shared"]));
     assert_eq!(merged.usn, -1, "the merge must be uploaded");
     assert!(f.col.sync_conflicts()?.is_empty());
     // Anki would have kept only the newer (remote) row; the base for the next merge is it.
-    let base = crate::format::history::note_base(f.col.anki_connection(), note)?.expect("base");
+    let base = crate::format::history::note_base(f.col.anki_connection(), note)?.must("base")?;
     assert_eq!(base.fields, strings(&["front", "back (remote)"]));
     Ok(())
 }
@@ -182,7 +194,7 @@ fn same_field_collision_keeps_newer_and_records_the_loser() -> MataResult<()> {
     let remote = f.remote_note(note, &["theirs", "back"], "", remote_mod, 5)?;
     apply_chunk_merging_pending(&mut f.col, &SyncChunkData { notes: vec![remote], ..SyncChunkData::default() })?;
 
-    let note_now = f.col.get_note(note)?.expect("note");
+    let note_now = f.col.get_note(note)?.must("note")?;
     assert_eq!(note_now.fields, strings(&["theirs", "back"]));
     assert_eq!(note_now.usn, 5, "the incoming row won outright: nothing to upload");
     let conflicts = f.col.sync_conflicts()?;
@@ -205,7 +217,7 @@ fn incoming_review_and_local_flag_both_survive() -> MataResult<()> {
     f.sync_at(4)?;
     f.tick();
     f.col.set_card_flag(&[card_id], CardFlag::Red, &f.clock)?;
-    let card = f.col.get_card(card_id)?.expect("card");
+    let card = f.col.get_card(card_id)?.must("card")?;
     let remote = SyncCardRow {
         id: card.id,
         nid: card.note_id,
@@ -227,7 +239,7 @@ fn incoming_review_and_local_flag_both_survive() -> MataResult<()> {
         data: String::new(),
     };
     apply_chunk_merging_pending(&mut f.col, &SyncChunkData { cards: vec![remote], ..SyncChunkData::default() })?;
-    let merged = f.col.get_card(card_id)?.expect("card");
+    let merged = f.col.get_card(card_id)?.must("card")?;
     assert_eq!((merged.card_type, merged.queue, merged.due, merged.ivl), (2, 2, 30, 4));
     assert_eq!(merged.flags & 0b111, 1);
     assert_eq!(merged.usn, -1);
@@ -250,8 +262,8 @@ fn snapshot_rolls_back_history_and_conflicts_too() -> MataResult<()> {
 
     snapshot.restore(&mut f.col)?;
     assert!(f.col.sync_conflicts()?.is_empty());
-    assert_eq!(f.col.get_note(note)?.expect("note").fields, strings(&["mine", "back"]));
-    let base = crate::format::history::note_base(f.col.anki_connection(), note)?.expect("base");
+    assert_eq!(f.col.get_note(note)?.must("note")?.fields, strings(&["mine", "back"]));
+    let base = crate::format::history::note_base(f.col.anki_connection(), note)?.must("base")?;
     assert_eq!(base.fields, strings(&["front", "back"]));
     Ok(())
 }
@@ -290,8 +302,8 @@ fn conversion_gives_every_field_and_template_a_unique_id() -> MataResult<()> {
     crate::format::convert(conn)?;
     crate::format::convert(conn)?;
 
-    let nt = f.col.get_notetype(f.notetype)?.expect("notetype");
-    let ids: Vec<i64> = nt.field_ids.iter().map(|id| id.expect("field id")).collect();
+    let nt = f.col.get_notetype(f.notetype)?.must("notetype")?;
+    let ids: Vec<i64> = nt.field_ids.iter().map(|id| id.must("field id")).collect::<MataResult<_>>()?;
     assert_eq!(ids[1], kept, "existing ids are never changed");
     assert_ne!(ids[0], ids[1]);
     let template_blob: Vec<u8> =
@@ -307,7 +319,7 @@ fn twin(f: &Fixture) -> MataResult<Collection> {
     Ok(other)
 }
 
-fn notes_and_schema(col: &Collection) -> MataResult<(i64, Vec<(i64, String, String, i64, i64)>, Vec<(String, Vec<u8>)>)> {
+fn notes_and_schema(col: &Collection) -> MataResult<Snapshot> {
     let conn = col.anki_connection();
     let scm = crate::format::schema::current_scm(conn)?;
     let mut stmt = conn.prepare("SELECT id, flds, sfld, mod, usn FROM notes ORDER BY id")?;
@@ -325,16 +337,16 @@ fn schema_ops_replay_to_identical_collections() -> MataResult<()> {
     let (note, _) = f.add(&["front", "back"], &[])?;
     f.sync_at(4)?;
     let peer = twin(&f)?;
-    let ids = f.col.get_notetype(f.notetype)?.expect("nt").field_ids;
-    let back_id = ids[1].expect("id");
+    let ids = f.col.get_notetype(f.notetype)?.must("nt")?.field_ids;
+    let back_id = ids[1].must("id")?;
 
     f.tick();
     f.col.add_field(f.notetype, "Notes", 1, &f.clock, &mut f.rng)?;
     f.tick();
     f.col.move_field(f.notetype, back_id, 0, &f.clock, &mut f.rng)?;
-    let nt = f.col.get_notetype(f.notetype)?.expect("nt");
+    let nt = f.col.get_notetype(f.notetype)?.must("nt")?;
     assert_eq!(nt.fields, strings(&["Back", "Front", "Notes"]));
-    let moved = f.col.get_note(note)?.expect("note");
+    let moved = f.col.get_note(note)?.must("note")?;
     assert_eq!(moved.fields, strings(&["back", "front", ""]));
     assert_eq!(moved.usn, 4, "a re-layout is not an edit");
     assert!(f.col.note_history(note)?.is_empty());
@@ -352,7 +364,7 @@ fn schema_ops_replay_to_identical_collections() -> MataResult<()> {
     let stale = twin(&f)?;
     let err = crate::format::schema::replay(stale.anki_connection(), &ops[0], crate::format::schema::NotetypeUsn::Keep, 7, 0);
     assert!(err.is_err());
-    let chain = crate::format::schema::chain_from(f.col.anki_connection(), ops[0].before_scm)?.expect("chain");
+    let chain = crate::format::schema::chain_from(f.col.anki_connection(), ops[0].before_scm)?.must("chain")?;
     assert_eq!(chain, ops);
     f.col.sanity_check()?;
     peer.sanity_check()?;
@@ -362,16 +374,16 @@ fn schema_ops_replay_to_identical_collections() -> MataResult<()> {
 #[test]
 fn removing_a_used_field_is_refused_and_rename_rewrites_templates() -> MataResult<()> {
     let mut f = fixture()?;
-    let ids = f.col.get_notetype(f.notetype)?.expect("nt").field_ids;
-    let back = ids[1].expect("id");
+    let ids = f.col.get_notetype(f.notetype)?.must("nt")?.field_ids;
+    let back = ids[1].must("id")?;
     assert!(f.col.remove_field(f.notetype, back, &f.clock, &mut f.rng).is_err());
     f.col.rename_field(f.notetype, back, "Answer", &f.clock)?;
-    let nt = f.col.get_notetype(f.notetype)?.expect("nt");
+    let nt = f.col.get_notetype(f.notetype)?.must("nt")?;
     assert_eq!(nt.fields, strings(&["Front", "Answer"]));
     assert_eq!(nt.templates[0].afmt, "{{Answer}}");
     assert!(f.col.rename_field(f.notetype, back, "a:b", &f.clock).is_err());
     let added = f.col.add_field(f.notetype, "Extra", 2, &f.clock, &mut f.rng)?;
-    let extra = added.field_ids[2].expect("id");
+    let extra = added.field_ids[2].must("id")?;
     let removed = f.col.remove_field(f.notetype, extra, &f.clock, &mut f.rng)?;
     assert_eq!(removed.fields, strings(&["Front", "Answer"]));
     Ok(())
@@ -469,5 +481,38 @@ fn small_budgets_page_rows_without_losing_any() -> MataResult<()> {
     for note in notes {
         assert_eq!(other.note_history(note)?.len(), 1, "note {note}");
     }
+    Ok(())
+}
+
+#[test]
+fn field_types_and_links_replicate_last_writer_wins() -> MataResult<()> {
+    use crate::format::field_types::FieldKind;
+    use crate::format::links::LinkKind;
+    let mut f = fixture()?;
+    let (a, _) = f.add(&["a", "1"], &[])?;
+    let (b, _) = f.add(&["b", "2"], &[])?;
+    f.sync_at(4)?;
+    let server = twin(&f)?;
+    let mut other = twin(&f)?;
+    let now = f.clock.now_epoch_ms();
+    let back = f.col.get_notetype(f.notetype)?.must("nt")?.field_ids[1].must("id")?;
+
+    f.tick();
+    f.col.set_field_kind(f.notetype, back, &FieldKind::Audio, &f.clock)?;
+    f.col.link_notes(a, b, LinkKind::Sibling, &f.clock)?;
+    exchange(&f.col, &server, now)?;
+    exchange(&other, &server, now)?;
+    assert_eq!(other.field_kinds(f.notetype)?, f.col.field_kinds(f.notetype)?);
+    assert_eq!(other.note_links(a)?, f.col.note_links(a)?);
+    assert_eq!(other.note_links(a)?.len(), 1);
+
+    // A later change on the other device wins on both.
+    f.tick();
+    f.tick();
+    other.set_field_kind(f.notetype, back, &FieldKind::Image, &f.clock)?;
+    exchange(&other, &server, now)?;
+    exchange(&f.col, &server, now)?;
+    assert_eq!(f.col.field_kinds(f.notetype)?, other.field_kinds(f.notetype)?);
+    assert!(format!("{:?}", f.col.field_kinds(f.notetype)?).contains("Image"));
     Ok(())
 }

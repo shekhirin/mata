@@ -71,6 +71,10 @@ pub const SCENARIOS: &[Scenario] = &[
         run: crate::study_days_dst::run_study_days_sync,
     },
     Scenario {
+        name: "layer_sync",
+        run: crate::layer_dst::run_layer_sync,
+    },
+    Scenario {
         name: "ankiweb_backup",
         run: crate::backup_dst::run_ankiweb_backup,
     },
@@ -160,6 +164,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "study_days_swallowed_update_detected",
         run: crate::study_days_dst::canary_study_days_swallowed_update_detected,
+    },
+    Canary {
+        name: "layer_swallowed_rows_detected",
+        run: crate::layer_dst::canary_layer_swallowed_rows_detected,
     },
     Canary {
         name: "backup_unguarded_detected",

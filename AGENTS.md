@@ -5,7 +5,7 @@ An Anki replacement built on a shared Rust core, a standalone Rust sync server, 
 ## Architecture & Crate Boundaries
 
 - Keep domain, storage, protocol, and scheduling crates platform-agnostic:
-  - `crates/mata-core` — Anki Schema v18 SQLite engine, `mata_state.db` sidecar, template renderer, search parser, `.apkg`/`.colpkg` codec.
+  - `crates/mata-core` — Anki Schema v18 SQLite engine, Mata layer (`collection.mata`, `format/`: history, three-way merges, schema ops, search index, …; see [docs/design.md](docs/design.md#the-mata-collection-format)), `mata_state.db` sidecar, template renderer, search parser, `.apkg`/`.colpkg` codec.
   - `crates/mata-scheduler` — `anki-rwkv` `RWKV-Instant` on upstream's Small Instant-Only model (SM98, `f32` weights; `mata-ffi` compiles it in from the pinned oracle checkout) with pluggable `ComputeBackend` (Metal GPU on Apple targets, pure-Rust CPU fallback on server/CI). It is the only scheduler; FSRS-5 survives only to write the shadow `due`/`ivl` that Anki clients read after sync.
   - `crates/mata-sync` — Anki Sync v11 (`/sync/*`) and Media Sync (`/msync/*`) client and server protocol codecs and state machines, plus Mata-server-only extensions under `/mata/v1/*` (study days, backup status/decisions) that Anki servers answer 404, and one-way backup (`backup`: guarded snapshot upload, upload-only media mirror).
   - `crates/mata-ankiconnect` — AnkiConnect v5/v6 HTTP JSON-RPC server (`127.0.0.1:8765`, CORS-ready for Yomitan and browser extensions).
@@ -15,7 +15,7 @@ An Anki replacement built on a shared Rust core, a standalone Rust sync server, 
   - `crates/mata-fuzz` — Differential fuzzing harnesses against upstream Anki, AnkiConnect, and `anki-rwkv`.
   - `apple/` — Shared `MataUI` Swift Package (native SwiftUI renderers for Kaishi 1.5k, Lapis, Basic, Cloze + sandboxed `WKWebView` Anki fallback), `MataMac`, and `MataIOS`.
 - Never leak `mata-ffi`, Metal, or Apple UI types into core/protocol crates.
-- Never pollute Anki's SQLite schema (Schema v18) with Mata-only tables or columns; all RWKV recurrent states and local metadata live in `mata_state.db` so `sanityCheck2` and AnkiWeb sync remain bit-compatible.
+- Never pollute Anki's SQLite schema (Schema v18) with Mata-only tables or columns. Synced Mata data lives in the Mata layer (`collection.mata`, tables created as `mata.<name>`, one `format::Component` each); RWKV recurrent states and device-local metadata live in `mata_state.db`. That keeps `sanityCheck2` and AnkiWeb sync bit-compatible.
 
 ## Code & TigerStyle
 

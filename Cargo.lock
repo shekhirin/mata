@@ -841,6 +841,7 @@ dependencies = [
  "mata-core",
  "mata-scheduler",
  "mata-sync",
+ "rusqlite",
  "serde_json",
 ]
 

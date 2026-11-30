@@ -17,7 +17,7 @@ Spaced repetition for iPhone and Mac on your existing Anki collection. Native Sw
   <img src="docs/screenshots/macos-study.png" width="49%" alt="Studying on the Mac, with keyboard hints under the answer buttons">
 </p>
 
-- **Still Anki.** `collection.anki2` stays plain Schema v18 and syncs with AnkiWeb, `anki-sync-server` or `mata-server`. Anki desktop, AnkiDroid and AnkiMobile share it the whole time. What Mata adds (RWKV states, undo, cards left per study day) lives in a `mata_state.db` sidecar, and study days sync only through `mata-server`.
+- **Still Anki.** `collection.anki2` stays plain Schema v18 and syncs with AnkiWeb, `anki-sync-server` or `mata-server`. Anki desktop, AnkiDroid and AnkiMobile share it the whole time. What Mata adds lives next to it: note history, sync-conflict records, field schema ops, a search index and more in `collection.mata`, and RWKV states and undo in `mata_state.db`. Against Anki servers, Mata syncs in Anki's format, merging concurrent edits field by field instead of dropping the older one. Against `mata-server` it also exchanges the Mata layer, so history and study days sync and adding a field needs no full sync.
 - **Native cards.** Kaishi 1.5k, Lapis, Basic and Cloze draw furigana, pitch and frequency in SwiftUI. Any other note type renders its own template in a sandboxed web view.
 - **Neural scheduling.** `anki-rwkv`'s RWKV-Instant puts the cards you are most likely to have forgotten first, scored on the GPU with Metal. Every answer still writes an FSRS-5 due date for other Anki clients.
 - **Yomitan.** The Mac app serves AnkiConnect on `127.0.0.1:8765`, and the server can serve one headless, so a browser mines into the collection with no app open.

@@ -79,7 +79,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> MataResult<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(MataError::InvalidInput("odd-length hex blob".to_string()));
     }
     (0..text.len())
