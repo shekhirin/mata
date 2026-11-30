@@ -25,6 +25,7 @@ use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
 
 mod card_states;
 mod decks;
+mod noop_writes;
 mod schema_ops;
 
 pub use card_states::CardFlag;
@@ -1196,6 +1197,11 @@ impl Collection {
                 ));
             }
         }
+        // Upstream `note_differs_from_db`: an unchanged note is not written, so its
+        // usn stays and the next sync does not carry it again.
+        if existing.fields == fields {
+            return Ok(existing);
+        }
 
         let joined_fields = fields.join(&ANKI_FIELD_SEPARATOR.to_string());
         let keys = derive_note_keys(&self.anki_conn, existing.notetype_id, fields)?;
@@ -1757,6 +1763,10 @@ impl Collection {
                 revision.fields.len(),
                 current.notetype_id
             )));
+        }
+        // Restoring the content the note already has would only mark it for sync.
+        if current.fields == revision.fields && current.tags == revision.tags {
+            return Ok(current);
         }
         let keys = derive_note_keys(&self.anki_conn, current.notetype_id, &revision.fields)?;
         let mod_secs = clock.now_epoch_secs();
