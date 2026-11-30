@@ -1,0 +1,102 @@
+# How Mata is built
+
+Mata promises compatibility, and a promise like that is cheap to make and hard to keep.
+Most of the engineering here is about checking it continuously against the real thing,
+rather than against our reading of the spec.
+
+## Determinism first
+
+The core crates never read the clock, the OS RNG or iteration order on their own: time,
+randomness, storage and network transport are all injected. A static check
+(`mata-sim --tidy`) bans `SystemTime::now`, `Instant::now`, `getrandom` and similar calls in
+those crates. It also bans Apple or FFI types leaking into platform-neutral crates and any
+write to the Anki schema that Anki wouldn't make.
+
+That discipline is what makes the next part possible.
+
+## Deterministic simulation
+
+`crates/mata-sim` runs whole scenarios from a seed. For example, several devices review,
+undo and sync against one server through a transport that drops, duplicates and replays
+requests and restarts the server mid-session. Another backs a server up to AnkiWeb over a
+flaky link while its collection keeps changing. Every seed has to converge to
+identical state, and any failure replays exactly:
+
+```sh
+mata-sim --list                                  # scenarios and canaries
+mata-sim --scenario multi_device_sync --seeds 1234..1235
+```
+
+A test that can't fail proves nothing, so every invariant ships with a **canary**: a
+deliberately broken variant of the code (a swallowed sync chunk, a USN that goes
+backwards, an off-by-one in repeat spacing, a backup that skips its guard) that the
+simulator has to catch. If a refactor quietly blinds a check, its canary goes red.
+
+Every hour, `scripts/fuzz` runs each scenario on random 62-bit seeds. Each new failure
+signature becomes a GitHub issue with its replay command.
+
+## Differential testing against upstream
+
+Where a reference implementation exists, Mata runs against it rather than against a
+fixture. `scripts/fetch-oracles` installs the versions pinned in `oracles/pins.json`: Anki,
+the AnkiConnect add-on, and the `anki-rwkv` model and test vectors. It is the only step that
+touches the network. `mata-fuzz --differential` then feeds identical inputs to both sides
+and compares results:
+
+- collection operations, `.apkg` export and import in both directions, template rendering
+  (cloze, furigana, conditionals), and search
+- Sync v11 and media sync through upstream's own server and through `mata-server`
+- AnkiConnect over HTTP against the real add-on, running inside offscreen Anki
+- RWKV predictions: Metal against CPU, and both against upstream's SM98 vectors, within
+  fixed floating-point tolerances
+
+Differences we keep on purpose are written down in
+[`crates/mata-fuzz/corpus/divergences.json`](../crates/mata-fuzz/corpus/divergences.json), each
+with a `why` (mostly Python `repr`s in upstream error strings that no client parses). An
+entry that stops matching anything fails the run, so the list can't rot.
+
+## One gate
+
+`scripts/check` is the single entrypoint. It prints one `PASS`/`FAIL` line per step and ends
+in `GREEN` or `RED`. Full logs go to `output/check/`.
+
+```sh
+scripts/check          # touched crates and dependents, tidy, 8 seeds per scenario, canaries,
+                       # Metal parity and Swift tests when shaders or Apple code changed
+scripts/check --full   # release gate: whole workspace, clippy, 64 seeds, fuzz corpus replay,
+                       # differential suites, Metal parity, nix flake check
+scripts/check --plan   # show what would run
+```
+
+All checks run offline. The end-to-end suite (`e2e/run`) drives the real binaries over HTTP
+and the CLI, as a client would. It covers single features, boundary and negative cases,
+pairs of features, and multi-feature workloads. The nightly CI job runs `--full` plus every
+E2E tier on a self-hosted Linux runner.
+
+## Style
+
+We follow [TigerStyle](../TIGER_STYLE.md), with safety ranked above performance and
+performance above convenience. In practice:
+
+- Lifecycles (sync sessions, card queues, undo checkpoints, GPU batches) are enums whose
+  variants carry only what that phase owns, so a state that shouldn't exist can't be
+  constructed.
+- Every limit comes from the protocol, the hardware or the caller. Invalid input becomes a
+  typed error rather than something silently clamped or truncated.
+- SQLite, media files and Metal submissions run on dedicated worker threads behind bounded
+  channels, never on async runtime threads.
+- Comments explain *why*: a protocol quirk, an invariant, a safety argument.
+
+## Who writes the code
+
+Much of Mata is written by AI coding agents (Claude) working from
+[`AGENTS.md`](../AGENTS.md), which holds the crate boundaries, the rules above and the release
+procedure. A human sets direction, reviews, and uses the apps every day. The gate is the
+same for everyone: a change lands only when `scripts/check` is green, a new invariant comes
+with its simulation and canary, and a performance claim comes with interleaved
+before/after numbers in the change description.
+
+Version control is [Jujutsu](https://jj-vcs.github.io/jj/). Changes are small and
+described with the *why*, the commands run and the seeds tried. Work counts as done only
+once it is on `main`. Verified app changes go straight to internal TestFlight, archived
+from `main`'s tip.
