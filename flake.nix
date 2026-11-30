@@ -103,6 +103,51 @@
           };
         });
 
+      # Linux container for the box deployment (box-infra kubernetes/apps/mata), built
+      # with the dev shell's pinned toolchain so the deployed binary matches what
+      # `scripts/check` tested. The image carries only the binary: the server makes no
+      # outbound TLS connections and keeps all state under --data-dir.
+      packages = forAllSystems (system:
+        let
+          pkgs = import nixpkgs { inherit system; overlays = [ (import rust-overlay) ]; };
+          lib = pkgs.lib;
+          rustToolchain = pkgs.rust-bin.stable.latest.minimal;
+          rustPlatform = pkgs.makeRustPlatform { cargo = rustToolchain; rustc = rustToolchain; };
+          mata-server = rustPlatform.buildRustPackage {
+            pname = "mata-server";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [ "--package" "mata-server" ];
+            # nixpkgs' cargo hook links SQLite and zstd from the system; the bundled copies
+            # Cargo.toml pins are what `scripts/check` and the apps run, so use those.
+            preBuild = "unset LIBSQLITE3_SYS_USE_PKG_CONFIG ZSTD_SYS_USE_PKG_CONFIG";
+            # Tests run in `scripts/check`; here they would only rebuild the workspace.
+            doCheck = false;
+            meta.mainProgram = "mata-server";
+          };
+        in
+        { inherit mata-server; default = mata-server; }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          mata-server-image = pkgs.dockerTools.buildLayeredImage {
+            name = "mata-server";
+            tag = "latest";
+            # On PATH so `kubectl exec … mata-server user add` works without a shell.
+            contents = [ mata-server ];
+            # The server creates --data-dir itself; /tmp exists for any library that
+            # assumes it.
+            extraCommands = "mkdir -m 1777 tmp";
+            config = {
+              Entrypoint = [ "${mata-server}/bin/mata-server" ];
+              User = "1000:1000";
+              ExposedPorts = { "8080/tcp" = { }; "8765/tcp" = { }; };
+            };
+          };
+        });
+
       checks = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
