@@ -140,14 +140,44 @@ enum RpnOp {
     Or,
 }
 
+/// How a search may narrow the notes it evaluates. Either way the result is the same:
+/// the raw text index only rules out notes the query cannot match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prefilter {
+    RawIndex,
+    #[cfg(test)]
+    Off,
+    /// A broken index that rules out every note, so tests prove they can see one.
+    #[cfg(test)]
+    Canary,
+}
+
 pub fn find_notes(col: &Collection, query: &str, clock: &dyn Clock) -> MataResult<Vec<i64>> {
-    let cards = evaluate_matching_cards(col, query, clock)?;
+    find_notes_with(col, query, clock, Prefilter::RawIndex)
+}
+
+pub fn find_cards(col: &Collection, query: &str, clock: &dyn Clock) -> MataResult<Vec<i64>> {
+    find_cards_with(col, query, clock, Prefilter::RawIndex)
+}
+
+fn find_notes_with(
+    col: &Collection,
+    query: &str,
+    clock: &dyn Clock,
+    prefilter: Prefilter,
+) -> MataResult<Vec<i64>> {
+    let cards = evaluate_matching_cards(col, query, clock, prefilter)?;
     let notes: BTreeSet<i64> = cards.into_iter().map(|(_, nid)| nid).collect();
     Ok(notes.into_iter().collect())
 }
 
-pub fn find_cards(col: &Collection, query: &str, clock: &dyn Clock) -> MataResult<Vec<i64>> {
-    let cards = evaluate_matching_cards(col, query, clock)?;
+fn find_cards_with(
+    col: &Collection,
+    query: &str,
+    clock: &dyn Clock,
+    prefilter: Prefilter,
+) -> MataResult<Vec<i64>> {
+    let cards = evaluate_matching_cards(col, query, clock, prefilter)?;
     let ids: BTreeSet<i64> = cards.into_iter().map(|(cid, _)| cid).collect();
     Ok(ids.into_iter().collect())
 }
@@ -212,10 +242,11 @@ fn evaluate_matching_cards(
     col: &Collection,
     query: &str,
     clock: &dyn Clock,
+    prefilter: Prefilter,
 ) -> MataResult<Vec<(i64, i64)>> {
     let tokens = lex_query(query)?;
     if tokens.is_empty() {
-        return Ok(load_all_cards_only(col)?
+        return Ok(load_all_cards_only(col, None)?
             .into_iter()
             .map(|c| (c.id, c.nid))
             .collect());
@@ -232,7 +263,14 @@ fn evaluate_matching_cards(
         .iter()
         .any(|op| matches!(op, RpnOp::Pred(Predicate::NoCombining(_))));
 
-    let snap = load_snapshot(col, clock, needs_revlog, needs_nc)?;
+    let candidates = match prefilter {
+        Prefilter::RawIndex => candidate_notes(col, &rpn)?,
+        #[cfg(test)]
+        Prefilter::Off => None,
+        #[cfg(test)]
+        Prefilter::Canary => candidate_notes(col, &rpn)?.map(|_| BTreeSet::new()),
+    };
+    let snap = load_snapshot(col, clock, needs_revlog, needs_nc, candidates.as_ref())?;
     let mut stack: Vec<bool> = Vec::with_capacity(SEARCH_DEPTH_MAX + 4);
     let mut matched = Vec::new();
 
@@ -282,12 +320,142 @@ fn evaluate_matching_cards(
     Ok(matched)
 }
 
-fn load_all_cards_only(col: &Collection) -> MataResult<Vec<CardSnap>> {
-    let mut stmt = col.anki_connection().prepare(
-        "SELECT id, nid, did, ord, type, queue, due, ivl, factor, reps, lapses, flags
-         FROM cards ORDER BY id ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
+/// The index lookups that bound one subexpression of a query, planned before any runs
+/// so that lookups whose result would be discarded never run.
+enum Plan {
+    /// Nothing: any note may match.
+    Any,
+    /// Only notes containing every run can match.
+    Lookup(Vec<String>),
+    And(Box<Plan>, Box<Plan>),
+    Or(Box<Plan>, Box<Plan>),
+}
+
+impl Plan {
+    /// Over-approximating keeps results identical: a predicate narrows only when every
+    /// note it matches contains its literal runs, `AND` narrows by either side, `OR` by
+    /// both, and `NOT` (whose complement no candidate set bounds) by neither.
+    /// `None` for a malformed expression, which is left to the full evaluation so that
+    /// it fails exactly as it always has.
+    fn from_rpn(rpn: &[RpnOp]) -> Option<Plan> {
+        let mut stack: Vec<Plan> = Vec::with_capacity(rpn.len());
+        for op in rpn {
+            let next = match op {
+                RpnOp::Pred(pred) => {
+                    let runs = indexed_runs(pred);
+                    if runs.is_empty() { Plan::Any } else { Plan::Lookup(runs) }
+                }
+                RpnOp::Not => {
+                    stack.pop()?;
+                    Plan::Any
+                }
+                RpnOp::And | RpnOp::Or => {
+                    let rhs = stack.pop()?;
+                    let lhs = stack.pop()?;
+                    match (op, lhs, rhs) {
+                        (RpnOp::And, Plan::Any, other) | (RpnOp::And, other, Plan::Any) => other,
+                        (RpnOp::And, lhs, rhs) => Plan::And(Box::new(lhs), Box::new(rhs)),
+                        (_, Plan::Any, _) | (_, _, Plan::Any) => Plan::Any,
+                        (_, lhs, rhs) => Plan::Or(Box::new(lhs), Box::new(rhs)),
+                    }
+                }
+            };
+            stack.push(next);
+        }
+        let [plan] = <[Plan; 1]>::try_from(stack).ok()?;
+        Some(plan)
+    }
+
+    /// The notes this plan admits; never called on [`Plan::Any`], which `from_rpn`
+    /// only produces at the root or as the root's whole answer.
+    fn run(&self, conn: &rusqlite::Connection) -> MataResult<BTreeSet<i64>> {
+        match self {
+            Plan::Any => unreachable!("Plan::Any is folded away below the root"),
+            Plan::Lookup(runs) => crate::format::search::notes_containing(conn, runs),
+            Plan::And(lhs, rhs) => {
+                let lhs = lhs.run(conn)?;
+                if lhs.is_empty() {
+                    return Ok(lhs);
+                }
+                let rhs = rhs.run(conn)?;
+                Ok(lhs.intersection(&rhs).copied().collect())
+            }
+            Plan::Or(lhs, rhs) => {
+                let mut lhs = lhs.run(conn)?;
+                lhs.extend(rhs.run(conn)?);
+                Ok(lhs)
+            }
+        }
+    }
+}
+
+/// The notes a query can match at most, from the raw text index, or `None` when the
+/// index cannot narrow it (see [`Plan::from_rpn`]) or may be stale.
+fn candidate_notes(col: &Collection, rpn: &[RpnOp]) -> MataResult<Option<BTreeSet<i64>>> {
+    let plan = match Plan::from_rpn(rpn) {
+        None | Some(Plan::Any) => return Ok(None),
+        Some(plan) => plan,
+    };
+    let conn = col.anki_connection();
+    if !crate::format::search::raw_index_is_current(conn)? {
+        return Ok(None);
+    }
+    Ok(Some(plan.run(conn)?))
+}
+
+/// Literal runs that every note `pred` matches contains in its
+/// [`crate::format::search::raw_text`], long enough for a trigram lookup. Unqualified
+/// terms match `sfld` or `flds` and field terms one field of `flds`, all
+/// ASCII-lowercased as the runs are, so each run is a substring of the raw text. The
+/// other text predicates see transformed text (`nc:` decomposes it, `re:` and `w:`
+/// fold Unicode case) and narrow nothing.
+fn indexed_runs(pred: &Predicate) -> Vec<String> {
+    let units = match pred {
+        Predicate::Unqualified(units) => units,
+        Predicate::FieldLike { pattern, .. } => pattern,
+        _ => return Vec::new(),
+    };
+    let mut runs = Vec::new();
+    let mut run = String::new();
+    // NUL ends a run too: a run's substrings are as valid a filter, and FTS5 query
+    // strings are not NUL-safe.
+    for unit in units.iter().chain([&PatternUnit::Star]) {
+        match unit {
+            PatternUnit::Lit(ch) if *ch != '\0' => run.push(*ch),
+            PatternUnit::Lit(_) | PatternUnit::Star | PatternUnit::Any => {
+                if run.chars().count() >= crate::format::search::TRIGRAM_CHARS {
+                    runs.push(std::mem::take(&mut run));
+                } else {
+                    run.clear();
+                }
+            }
+        }
+    }
+    runs
+}
+
+/// Ids as a JSON array, for `json_each` membership tests.
+fn ids_json(ids: &BTreeSet<i64>) -> String {
+    let joined: Vec<String> = ids.iter().map(i64::to_string).collect();
+    format!("[{}]", joined.join(","))
+}
+
+/// Every card, or only the cards of `notes`.
+fn load_all_cards_only(
+    col: &Collection,
+    notes: Option<&BTreeSet<i64>>,
+) -> MataResult<Vec<CardSnap>> {
+    let columns =
+        "SELECT id, nid, did, ord, type, queue, due, ivl, factor, reps, lapses, flags FROM cards";
+    let (sql, params) = match notes {
+        None => (format!("{columns} ORDER BY id ASC"), Vec::new()),
+        Some(ids) => (
+            format!("{columns} WHERE nid IN (SELECT value FROM json_each(?1)) ORDER BY id ASC"),
+            vec![ids_json(ids)],
+        ),
+    };
+    let mut stmt = col.anki_connection().prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
         Ok(CardSnap {
             id: r.get(0)?,
             nid: r.get(1)?,
@@ -315,6 +483,7 @@ fn load_snapshot(
     clock: &dyn Clock,
     needs_revlog: bool,
     needs_nc: bool,
+    candidates: Option<&BTreeSet<i64>>,
 ) -> MataResult<SearchSnapshot> {
     let conn = col.anki_connection();
     let col_crt: i64 = conn.query_row("SELECT crt FROM col WHERE id = 1", [], |r| r.get(0))?;
@@ -393,9 +562,16 @@ fn load_snapshot(
 
     let mut notes = BTreeMap::new();
     {
-        let mut stmt =
-            conn.prepare("SELECT id, mid, mod, tags, flds, CAST(sfld AS TEXT) FROM notes")?;
-        let rows = stmt.query_map([], |r| {
+        let columns = "SELECT id, mid, mod, tags, flds, CAST(sfld AS TEXT) FROM notes";
+        let (sql, params) = match candidates {
+            None => (columns.to_string(), Vec::new()),
+            Some(ids) => (
+                format!("{columns} WHERE id IN (SELECT value FROM json_each(?1))"),
+                vec![ids_json(ids)],
+            ),
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -438,7 +614,7 @@ fn load_snapshot(
         }
     }
 
-    let cards = load_all_cards_only(col)?;
+    let cards = load_all_cards_only(col, candidates)?;
 
     let mut revlog: BTreeMap<i64, RevlogStats> = BTreeMap::new();
     if needs_revlog {
@@ -1301,8 +1477,284 @@ fn strip_combining_marks(input: &str) -> String {
 mod tests {
     use super::*;
     use crate::collection::{NewNote, ReviewCommit, TemplateSpec};
-    use crate::platform::{DeterministicClock, DeterministicRng};
+    use crate::platform::{DeterministicClock, DeterministicRng, Rng};
     use crate::revlog::{ReviewKind, RevlogInterval};
+
+    /// Seeds of the prefilter property test; each builds its own collection.
+    const PREFILTER_SEEDS: u64 = 48;
+    const PREFILTER_NOTES: u64 = 40;
+    const PREFILTER_QUERIES: u64 = 60;
+    /// Field text and query terms share an alphabet, so terms hit and miss often. It
+    /// has case pairs inside and outside ASCII (only ASCII folds in `LIKE`), HTML, a
+    /// decomposable letter for `nc:`, and wildcard characters.
+    const PREFILTER_ALPHABET: &[&str] =
+        &["a", "b", "c", "ab", "abc", "A", "B", "é", "É", "ß", "1", "<b>", "</b>", "_", "*", " "];
+    const TERM_ALPHABET: &[&str] = &[
+        "a", "b", "c", "ab", "abc", "bc", "A", "B", "é", "É", "ß", "1", "<b>", "*", "_", r"\*",
+        r"\_",
+    ];
+
+    fn pick<'a>(rng: &mut DeterministicRng, items: &[&'a str]) -> &'a str {
+        let len = u64::try_from(items.len()).unwrap_or(u64::MAX);
+        let index = usize::try_from(rng.next_u64() % len).unwrap_or(0);
+        items[index]
+    }
+
+    fn below(rng: &mut DeterministicRng, bound: u64) -> u64 {
+        rng.next_u64() % bound
+    }
+
+    fn random_text(rng: &mut DeterministicRng, max_parts: u64) -> String {
+        (0..below(rng, max_parts + 1)).map(|_| pick(rng, PREFILTER_ALPHABET)).collect()
+    }
+
+    fn random_term(rng: &mut DeterministicRng) -> String {
+        let word: String = (0..1 + below(rng, 4)).map(|_| pick(rng, TERM_ALPHABET)).collect();
+        let word = if word.contains(' ') { format!("\"{word}\"") } else { word };
+        match below(rng, 10) {
+            0 => format!("front:*{word}*"),
+            1 => format!("back:{word}"),
+            2 => format!("nc:{word}"),
+            3 => format!("re:{word}"),
+            4 => format!("w:{word}"),
+            5 => "is:new".to_string(),
+            6 => format!("third:*{word}"),
+            _ => word,
+        }
+    }
+
+    fn random_query(rng: &mut DeterministicRng) -> String {
+        let mut query = String::new();
+        for index in 0..1 + below(rng, 3) {
+            if index > 0 {
+                query.push_str(if below(rng, 3) == 0 { " OR " } else { " " });
+            }
+            if below(rng, 5) == 0 {
+                query.push('-');
+            }
+            if below(rng, 4) == 0 {
+                query.push_str(&format!("({} OR {})", random_term(rng), random_term(rng)));
+            } else {
+                query.push_str(&random_term(rng));
+            }
+        }
+        query
+    }
+
+    /// Notes of two notetypes, then edits, deletes and a numeric sort field written
+    /// behind the collection's back, so the index has been maintained, not just built.
+    fn random_collection(
+        seed: u64,
+        clock: &DeterministicClock,
+    ) -> MataResult<(Collection, DeterministicRng)> {
+        let mut rng = DeterministicRng::from_seed(seed);
+        let mut col = Collection::open_in_memory(clock)?;
+        let deck = col.create_deck("Deck", clock)?;
+        let template = TemplateSpec {
+            name: "Card".to_string(),
+            qfmt: "{{Front}}".to_string(),
+            afmt: "{{Back}}".to_string(),
+        };
+        let basic = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            std::slice::from_ref(&template),
+            clock,
+        )?;
+        let three = col.create_notetype(
+            "Three",
+            &["Front".to_string(), "Back".to_string(), "Third".to_string()],
+            std::slice::from_ref(&template),
+            clock,
+        )?;
+        let mut notes = Vec::new();
+        for _ in 0..PREFILTER_NOTES {
+            let notetype = if below(&mut rng, 2) == 0 { &basic } else { &three };
+            let mut fields: Vec<String> =
+                notetype.fields.iter().map(|_| random_text(&mut rng, 6)).collect();
+            fields[0] = format!("{}{}", pick(&mut rng, PREFILTER_ALPHABET), fields[0]);
+            let (note, _) = col.add_note(
+                &NewNote {
+                    deck_id: deck.id,
+                    notetype_id: notetype.id,
+                    fields: &fields,
+                    tags: &[],
+                    allow_duplicate: true,
+                },
+                clock,
+                &mut rng,
+            )?;
+            notes.push((note.id, fields.len()));
+        }
+        for &(note_id, field_count) in &notes {
+            match below(&mut rng, 8) {
+                0 => {
+                    let fields: Vec<String> =
+                        (0..field_count).map(|_| random_text(&mut rng, 6)).collect();
+                    col.update_note_fields(note_id, &fields, clock)?;
+                }
+                1 => {
+                    col.delete_notes(&[note_id], clock)?;
+                }
+                2 => {
+                    col.anki_connection().execute(
+                        "UPDATE notes SET sfld = ?1 WHERE id = ?2",
+                        (i64::try_from(below(&mut rng, 200)).unwrap_or(0), note_id),
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        Ok((col, rng))
+    }
+
+    #[test]
+    fn raw_index_prefilter_never_changes_results() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut narrowed = 0u64;
+        let mut canary_caught = 0u64;
+        for seed in 0..PREFILTER_SEEDS {
+            let (col, mut rng) = random_collection(seed, &clock)?;
+            for _ in 0..PREFILTER_QUERIES {
+                let query = random_query(&mut rng);
+                let plain = find_cards_with(&col, &query, &clock, Prefilter::Off);
+                let fast = find_cards_with(&col, &query, &clock, Prefilter::RawIndex);
+                assert_eq!(
+                    format!("{fast:?}"),
+                    format!("{plain:?}"),
+                    "seed {seed} query {query:?}"
+                );
+                let plain_notes = find_notes_with(&col, &query, &clock, Prefilter::Off);
+                let fast_notes = find_notes_with(&col, &query, &clock, Prefilter::RawIndex);
+                assert_eq!(
+                    format!("{fast_notes:?}"),
+                    format!("{plain_notes:?}"),
+                    "seed {seed} query {query:?}"
+                );
+                if let Ok(rpn) = lex_query(&query).and_then(|tokens| parse_rpn(&tokens))
+                    && candidate_notes(&col, &rpn)?.is_some()
+                {
+                    narrowed += 1;
+                }
+                let canary = find_cards_with(&col, &query, &clock, Prefilter::Canary);
+                if matches!((&plain, &canary), (Ok(p), Ok(c)) if p != c) {
+                    canary_caught += 1;
+                }
+            }
+        }
+        // The comparison is only as strong as the queries the index narrows and the
+        // broken index it would catch.
+        assert!(narrowed > PREFILTER_SEEDS * PREFILTER_QUERIES / 8, "narrowed {narrowed}");
+        assert!(canary_caught > 0, "canary caught {canary_caught}");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_index_is_bypassed_after_another_connection_writes() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(7);
+        let dir = std::env::temp_dir()
+            .join(format!("mata-search-prefilter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let anki_path = dir.join("collection.anki2");
+        let mut col = Collection::open_files(&anki_path, &dir.join("mata_state.db"), &clock)?;
+        let deck = col.create_deck("Deck", &clock)?;
+        let notetype = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+        let (note, _) = col.add_note(
+            &NewNote {
+                deck_id: deck.id,
+                notetype_id: notetype.id,
+                fields: &["apple".to_string(), "pie".to_string()],
+                tags: &[],
+                allow_duplicate: false,
+            },
+            &clock,
+            &mut rng,
+        )?;
+        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert_eq!(col.find_notes("apple", &clock)?, vec![note.id]);
+
+        // Anki itself, writing the same file without the layer's triggers.
+        let other = rusqlite::Connection::open(&anki_path)?;
+        other.execute(
+            "UPDATE notes SET flds = ?1, sfld = 'banana' WHERE id = ?2",
+            ("banana\u{1f}split", note.id),
+        )?;
+        drop(other);
+
+        assert!(!crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert_eq!(col.find_notes("banana", &clock)?, vec![note.id]);
+        assert!(col.find_notes("apple", &clock)?.is_empty());
+
+        crate::format::convert(col.anki_connection())?;
+        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert_eq!(col.find_notes("banana", &clock)?, vec![note.id]);
+        drop(col);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn raw_index_is_bypassed_while_a_replaced_database_is_unadopted() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let (mut col, _) = random_collection(3, &clock)?;
+        let before = crate::sync_support::CollectionSnapshot::take(&col)?;
+        let anki_before = crate::sync_support::export_sqlite_bytes(&col)?;
+        let layer_before = crate::format::export_layer_bytes(col.anki_connection())?;
+        col.anki_connection().execute("UPDATE notes SET flds = 'zebra' || char(31)", [])?;
+        let all = find_notes_with(&col, "", &clock, Prefilter::Off)?;
+        assert_eq!(col.find_notes("zebra", &clock)?, all);
+        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+
+        // Each half of a snapshot restore on its own, without the adopt that follows.
+        crate::format::restore_layer_bytes(col.anki_connection_mut(), &layer_before)?;
+        assert!(!crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert_eq!(col.find_notes("zebra", &clock)?, all);
+        crate::format::convert(col.anki_connection())?;
+        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        {
+            let source = crate::schema::open_anki_image(&anki_before)?;
+            let backup = rusqlite::backup::Backup::new(&source, col.anki_connection_mut())?;
+            backup.run_to_completion(1024, std::time::Duration::ZERO, None)?;
+        }
+        assert!(!crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(col.find_notes("zebra", &clock)?.is_empty());
+
+        before.restore(&mut col)?;
+        assert!(crate::format::search::raw_index_is_current(col.anki_connection())?);
+        assert!(col.find_notes("zebra", &clock)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_runs_are_the_long_literal_runs() -> MataResult<()> {
+        let runs = |query: &str| -> MataResult<Vec<Vec<String>>> {
+            let rpn = parse_rpn(&lex_query(query)?)?;
+            Ok(rpn
+                .iter()
+                .filter_map(|op| match op {
+                    RpnOp::Pred(pred) => Some(indexed_runs(pred)),
+                    _ => None,
+                })
+                .collect())
+        };
+        assert_eq!(runs("ABcd")?, vec![vec!["abcd".to_string()]]);
+        assert_eq!(runs("ab")?, vec![Vec::<String>::new()]);
+        assert_eq!(runs("abc*de_fgh")?, vec![vec!["abc".to_string(), "fgh".to_string()]]);
+        assert_eq!(runs(r"ab\*c")?, vec![vec!["ab*c".to_string()]]);
+        assert_eq!(runs("front:ÉCOLE")?, vec![vec!["École".to_string()]]);
+        assert_eq!(runs("nc:abcd re:abcd w:abcd")?, vec![Vec::<String>::new(); 3]);
+        Ok(())
+    }
 
     #[test]
     fn search_qualifiers_boolean_escaping_and_bounds() -> MataResult<()> {

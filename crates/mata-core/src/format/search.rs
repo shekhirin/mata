@@ -13,13 +13,15 @@
 //! boundaries) needs. It is derived data: every device builds it from its own notes,
 //! it is never synced, and [`adopt`] rebuilds whatever is stale.
 //!
-//! It is a separate API rather than an accelerator for [`crate::search::find_notes`]:
-//! upstream's plain-text terms match raw field HTML with only ASCII case folding, so
-//! folded, HTML-stripped matches are neither a subset nor a superset of upstream's.
+//! The folded index is a separate API rather than an accelerator for
+//! [`crate::search::find_notes`]: upstream's plain-text terms match raw field HTML with
+//! only ASCII case folding, so folded, HTML-stripped matches are neither a subset nor a
+//! superset of upstream's. A second index, `note_search_raw`, holds the text those terms
+//! do see ([`raw_text`]), so it can narrow them to candidates (see [`notes_containing`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use rusqlite::functions::FunctionFlags;
 use unicode_normalization::UnicodeNormalization;
 
@@ -31,7 +33,7 @@ use crate::search::SEARCH_TOKENS_MAX;
 
 pub const COMPONENT: Component = Component {
     name: "search",
-    migrations: &[MIGRATION_1],
+    migrations: &[MIGRATION_1, MIGRATION_2],
     triggers: INDEX_TRIGGERS,
     // Derived from notes on every device; never synced.
     synced: &[],
@@ -55,21 +57,66 @@ const MIGRATION_1: &str = r#"
     );
     "#;
 
+// 2: the raw text index, which narrows `crate::search` text terms to candidate notes.
+//
+// Changing `raw_text` must ship a migration that empties `note_search_raw`.
+const MIGRATION_2: &str = r#"
+    -- One row per note, rowid = notes.id, indexing `mata_search_raw(flds, sfld)`.
+    -- Contentless: only MATCH reads the text, and `source_hash` (of that text, so equal
+    -- hashes mean equal index entries) is all adopt needs back. `case_sensitive 1`: the
+    -- text is already ASCII-lowercased, so a trigram match is exactly a substring match.
+    CREATE VIRTUAL TABLE mata.note_search_raw USING fts5(
+        raw,
+        source_hash UNINDEXED,
+        content = '',
+        contentless_delete = 1,
+        contentless_unindexed = 1,
+        tokenize = 'trigram case_sensitive 1'
+    );
+    "#;
+
 /// SQL name of [`fold_note_fields`].
 const FOLD_FUNCTION: &str = "mata_search_fold";
+/// SQL name of [`raw_text`].
+const RAW_FUNCTION: &str = "mata_search_raw";
 /// SQL name of [`source_hash`].
 const SOURCE_HASH_FUNCTION: &str = "mata_search_source_hash";
 
-/// Keeps the index in step with every write to `main.notes`. `INSERT OR REPLACE`
-/// (sync, import) deletes the old row without firing DELETE triggers, so the INSERT
-/// trigger drops any previous entry first.
+/// Keeps the indexes in step with every write to `main.notes` on this connection.
+/// `INSERT OR REPLACE` (sync, import) deletes the old row without firing DELETE
+/// triggers, so the INSERT trigger drops any previous entry first. `sfld` is read as
+/// text because search compares it so, and Schema v18 declares it `integer`.
+/// `mata_search_adopted` holds the [`ChangeStamp`] [`adopt`] last brought the index to.
 const INDEX_TRIGGERS: &str = r#"
+CREATE TEMP TABLE IF NOT EXISTS mata_search_adopted (
+    main_data_version INTEGER NOT NULL,
+    main_schema_version INTEGER NOT NULL,
+    mata_data_version INTEGER NOT NULL,
+    mata_schema_version INTEGER NOT NULL
+) STRICT;
+
 CREATE TEMP TRIGGER IF NOT EXISTS mata_search_note_inserted
 AFTER INSERT ON main.notes
 BEGIN
     DELETE FROM note_search WHERE rowid = NEW.id;
     INSERT INTO note_search (rowid, text, source_hash)
     VALUES (NEW.id, mata_search_fold(NEW.flds), mata_search_source_hash(NEW.flds));
+    DELETE FROM note_search_raw WHERE rowid = NEW.id;
+    INSERT INTO note_search_raw (rowid, raw, source_hash)
+    SELECT NEW.id, raw, mata_search_source_hash(raw)
+    FROM (SELECT mata_search_raw(NEW.flds, CAST(NEW.sfld AS TEXT)) AS raw);
+END;
+
+CREATE TEMP TRIGGER IF NOT EXISTS mata_search_note_raw_updated
+AFTER UPDATE OF id, flds, sfld ON main.notes
+WHEN OLD.id IS NOT NEW.id
+    OR OLD.flds IS NOT NEW.flds
+    OR CAST(OLD.sfld AS TEXT) IS NOT CAST(NEW.sfld AS TEXT)
+BEGIN
+    DELETE FROM note_search_raw WHERE rowid = OLD.id;
+    INSERT INTO note_search_raw (rowid, raw, source_hash)
+    SELECT NEW.id, raw, mata_search_source_hash(raw)
+    FROM (SELECT mata_search_raw(NEW.flds, CAST(NEW.sfld AS TEXT)) AS raw);
 END;
 
 CREATE TEMP TRIGGER IF NOT EXISTS mata_search_note_updated
@@ -85,12 +132,13 @@ CREATE TEMP TRIGGER IF NOT EXISTS mata_search_note_deleted
 AFTER DELETE ON main.notes
 BEGIN
     DELETE FROM note_search WHERE rowid = OLD.id;
+    DELETE FROM note_search_raw WHERE rowid = OLD.id;
 END;
 "#;
 
 /// The FTS5 trigram tokenizer indexes runs of this many characters; a shorter term has
 /// no trigram to look up and is matched by scanning the folded text instead.
-const TRIGRAM_CHARS: usize = 3;
+pub(crate) const TRIGRAM_CHARS: usize = 3;
 
 /// Start of the katakana letters (ァ) that have a hiragana counterpart; Unicode lays out
 /// both blocks in the same order, `KATAKANA_TO_HIRAGANA_OFFSET` apart.
@@ -111,6 +159,11 @@ pub(crate) fn register_functions(conn: &Connection) -> MataResult<()> {
     conn.create_scalar_function(FOLD_FUNCTION, 1, flags, |ctx| {
         let flds: String = ctx.get(0)?;
         Ok(fold_note_fields(&flds))
+    })?;
+    conn.create_scalar_function(RAW_FUNCTION, 2, flags, |ctx| {
+        let flds: String = ctx.get(0)?;
+        let sfld: String = ctx.get(1)?;
+        Ok(raw_text(&flds, &sfld))
     })?;
     conn.create_scalar_function(SOURCE_HASH_FUNCTION, 1, flags, |ctx| {
         let flds: String = ctx.get(0)?;
@@ -159,6 +212,19 @@ pub fn fold_note_fields(flds: &str) -> String {
     joined
 }
 
+/// The indexed form of a note for `crate::search`'s text terms, which compare `sfld`
+/// and `flds` as stored, folding ASCII case only (SQLite's `LIKE`): both,
+/// ASCII-lowercased, joined by the field separator. Lowercasing maps each character on
+/// its own, so a lowercased substring of either column is a substring of this.
+pub fn raw_text(flds: &str, sfld: &str) -> String {
+    let mut raw = String::with_capacity(flds.len() + ANKI_FIELD_SEPARATOR.len_utf8() + sfld.len());
+    raw.push_str(flds);
+    raw.push(ANKI_FIELD_SEPARATOR);
+    raw.push_str(sfld);
+    raw.make_ascii_lowercase();
+    raw
+}
+
 /// First eight bytes of the BLAKE3 hash of `flds`: only compared for equality with
 /// the hash of the same note's current `flds`, so a collision costs one stale row
 /// until that note is next written, never a wrong row for another note.
@@ -171,7 +237,8 @@ fn source_hash(flds: &str) -> i64 {
 
 /// Drops entries of deleted notes and refolds every note whose entry is missing or was
 /// folded from other text. Incremental: a collection already indexed costs one hash
-/// per note.
+/// per note (two with the raw index). Afterwards both indexes match `main.notes` as of
+/// the connection's current `data_version`, which [`raw_index_is_current`] relies on.
 fn adopt(conn: &Connection) -> MataResult<()> {
     conn.execute_batch(
         "DELETE FROM mata.note_search
@@ -185,9 +252,90 @@ fn adopt(conn: &Connection) -> MataResult<()> {
          INSERT INTO mata.note_search (rowid, text, source_hash)
          SELECT n.id, mata_search_fold(n.flds), mata_search_source_hash(n.flds)
          FROM main.notes AS n
-         WHERE NOT EXISTS (SELECT 1 FROM mata.note_search AS s WHERE s.rowid = n.id);",
+         WHERE NOT EXISTS (SELECT 1 FROM mata.note_search AS s WHERE s.rowid = n.id);
+
+         DELETE FROM mata.note_search_raw
+         WHERE rowid NOT IN (SELECT id FROM main.notes);
+         DELETE FROM mata.note_search_raw
+         WHERE rowid IN (
+             SELECT n.id FROM main.notes AS n
+             JOIN mata.note_search_raw AS s ON s.rowid = n.id
+             WHERE s.source_hash IS NOT
+                 mata_search_source_hash(mata_search_raw(n.flds, CAST(n.sfld AS TEXT)))
+         );
+         INSERT INTO mata.note_search_raw (rowid, raw, source_hash)
+         SELECT id, raw, mata_search_source_hash(raw)
+         FROM (
+             SELECT n.id AS id, mata_search_raw(n.flds, CAST(n.sfld AS TEXT)) AS raw
+             FROM main.notes AS n
+             WHERE NOT EXISTS (SELECT 1 FROM mata.note_search_raw AS s WHERE s.rowid = n.id)
+         );",
+    )?;
+    let stamp = ChangeStamp::read(conn)?;
+    conn.execute("DELETE FROM temp.mata_search_adopted", [])?;
+    conn.execute(
+        "INSERT INTO temp.mata_search_adopted
+             (main_data_version, main_schema_version, mata_data_version, mata_schema_version)
+         VALUES (?1, ?2, ?3, ?4)",
+        stamp.0,
     )?;
     Ok(())
+}
+
+/// Changes whenever either database file may have been written behind the triggers'
+/// back. `data_version` moves when another connection (Anki on the same file, another
+/// process) commits; the schema cookie when this connection replaces a database
+/// wholesale, which the backup API does by bumping it and `data_version` does not see
+/// (a full download into `main`, a snapshot restore into `mata`). Writes through this
+/// connection's SQL move neither data version and are what the triggers index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChangeStamp((i64, i64, i64, i64));
+
+impl ChangeStamp {
+    fn read(conn: &Connection) -> MataResult<Self> {
+        let pragma = |name: &str| -> MataResult<i64> {
+            Ok(conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
+        };
+        Ok(Self((
+            pragma("main.data_version")?,
+            pragma("main.schema_version")?,
+            pragma("mata.data_version")?,
+            pragma("mata.schema_version")?,
+        )))
+    }
+}
+
+/// Whether `note_search_raw` holds every note of `collection.anki2` as stored: [`adopt`]
+/// ran on this connection and neither file has changed outside the triggers since (see
+/// [`ChangeStamp`]). A schema change on this connection also reads as not current,
+/// which costs speed until the next adopt, never a result.
+pub(crate) fn raw_index_is_current(conn: &Connection) -> MataResult<bool> {
+    let adopted = conn
+        .query_row(
+            "SELECT main_data_version, main_schema_version, mata_data_version, mata_schema_version
+             FROM temp.mata_search_adopted",
+            [],
+            |r| Ok(ChangeStamp((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))),
+        )
+        .optional()?;
+    Ok(adopted == Some(ChangeStamp::read(conn)?))
+}
+
+/// Ids of the notes whose [`raw_text`] contains every one of `runs`, ascending. Each run
+/// must already be ASCII-lowercased and at least [`TRIGRAM_CHARS`] long, so that the
+/// trigram lookup is exactly a substring test.
+pub(crate) fn notes_containing(conn: &Connection, runs: &[String]) -> MataResult<BTreeSet<i64>> {
+    assert!(!runs.is_empty());
+    assert!(runs.iter().all(|run| run.chars().count() >= TRIGRAM_CHARS));
+    assert!(runs.iter().all(|run| !run.contains('\0')));
+    assert!(runs.iter().all(|run| !run.bytes().any(|b| b.is_ascii_uppercase())));
+    // Each run is one quoted phrase; FTS5 escapes a quote inside one by doubling it.
+    let phrases: Vec<String> =
+        runs.iter().map(|run| format!("\"{}\"", run.replace('"', "\"\""))).collect();
+    let mut stmt =
+        conn.prepare("SELECT rowid FROM mata.note_search_raw WHERE note_search_raw MATCH ?1")?;
+    let rows = stmt.query_map([phrases.join(" AND ")], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Note ids whose folded fields contain every whitespace-separated term of `query`

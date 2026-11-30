@@ -529,6 +529,18 @@ pub const SEARCH_TOKENS: &[&str] = &[
     "w:c*",
     "nc:ANGSTROM",
     "café",
+    // Literal runs of three or more characters, which the raw text index narrows:
+    // ASCII case folds, other case does not, and a run may span HTML or a field.
+    "PLAIN",
+    "ngstrÖm",
+    "ngström",
+    "Front:*bold*",
+    "Back:*lai*",
+    "-plain",
+    "line<br>break",
+    "b>bo",
+    "ain*123",
+    "12_",
 ];
 
 /// Random queries through Anki's search grammar: no panics, results deterministic and
