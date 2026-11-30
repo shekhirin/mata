@@ -159,13 +159,16 @@ public struct StudyView: View {
         self.init(scope: .deck(deckID), client: client, registry: registry, feedback: feedback)
     }
 
+    /// `initialCounts`: what the opening screen showed for `scope`, held until the first card
+    /// brings the queue's own counts (see `StudySessionViewModel.init`).
     public init(
         scope: StudyScope,
         client: any MataCoreClient,
+        initialCounts: StudyCounts = StudyCounts(),
         registry: CardRendererRegistry = CardRendererRegistry(),
         feedback: (any StudyFeedback)? = nil
     ) {
-        self._model = State(initialValue: StudySessionViewModel(scope: scope, client: client))
+        self._model = State(initialValue: StudySessionViewModel(scope: scope, client: client, initialCounts: initialCounts))
         self._audio = State(initialValue: AudioPlaybackController(client: client))
         self._feedback = State(initialValue: feedback)
         self.registry = registry

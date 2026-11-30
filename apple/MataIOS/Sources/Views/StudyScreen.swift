@@ -4,6 +4,7 @@ import SwiftUI
 
 struct StudyScreen: View {
     let client: MataCoreFFIClient
+    let decks: DeckListViewModel
     let scope: StudyScope
     let title: String
     @Environment(AppModel.self) private var app
@@ -13,6 +14,7 @@ struct StudyScreen: View {
         StudyView(
             scope: scope,
             client: client,
+            initialCounts: initialCounts,
             registry: app.rendering?.registry ?? CardRendererRegistry(),
             feedback: StudyHaptics()
         )
@@ -25,5 +27,13 @@ struct StudyScreen: View {
                 app.collectionChanged()
                 app.syncAutomatically()
             }
+    }
+
+    /// The counts the page that opened the session showed: its overview, or the deck row's
+    /// counts for a subdeck studied from its parent's list.
+    private var initialCounts: StudyCounts {
+        if let overview = decks.overviews[scope] { return overview.counts }
+        guard case .deck(let id) = scope, let deck = decks.deck(id) else { return StudyCounts() }
+        return StudyCounts(newCount: deck.newCount, learnCount: deck.learnCount, reviewCount: deck.reviewCount)
     }
 }

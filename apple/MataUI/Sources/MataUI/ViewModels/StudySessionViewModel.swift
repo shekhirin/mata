@@ -74,7 +74,7 @@ public final class StudySessionViewModel {
     public private(set) var reviewedCount = 0
     /// What is left of today's queue (the shown card included); kept while the next card
     /// loads so the counts do not flicker.
-    public private(set) var remaining = StudyCounts()
+    public private(set) var remaining: StudyCounts
     /// Reviews the last answer added to the queue, shown beside the review count.
     public private(set) var reviewJoin: ReviewJoin?
     /// Set when the user asks to edit the current note; the view presents the editor.
@@ -86,9 +86,19 @@ public final class StudySessionViewModel {
     private let now: @Sendable () -> Date
     public weak var feedback: (any StudyFeedback)?
 
-    public init(scope: StudyScope, client: any MataCoreClient, now: @escaping @Sendable () -> Date = { Date() }) {
+    /// `initialCounts` are shown until the first card arrives: the counts the screen that
+    /// opened the session already showed. The iOS 26 toolbar sizes its subtitle for the
+    /// counts it first lays out and keeps that size until the push transition ends, so
+    /// starting from zeros clips "20 3 669" to "2 3 6" for the length of the transition.
+    public init(
+        scope: StudyScope,
+        client: any MataCoreClient,
+        initialCounts: StudyCounts = StudyCounts(),
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.scope = scope
         self.client = client
+        self.remaining = initialCounts
         self.now = now
     }
 

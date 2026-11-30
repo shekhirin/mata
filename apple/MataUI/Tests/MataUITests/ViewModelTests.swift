@@ -37,6 +37,14 @@ import Testing
         #expect(model.reviewJoin == nil)
     }
 
+    @Test func initialCountsHoldUntilTheFirstCard() async {
+        let seed = StudyCounts(newCount: 20, learnCount: 3, reviewCount: 669)
+        let model = StudySessionViewModel(scope: .deck(1), client: makeClient(), initialCounts: seed)
+        #expect(model.remaining == seed, "the toolbar lays out the opening screen's counts")
+        await model.start()
+        #expect(model.remaining == StudyCounts(reviewCount: 2), "the queue's own counts replace them")
+    }
+
     @Test func questionRevealAnswerFinish() async {
         let client = makeClient()
         let model = StudySessionViewModel(deckID: 1, client: client)

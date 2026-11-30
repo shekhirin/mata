@@ -30,7 +30,7 @@ struct StudyTab: View {
                     case .deck(let id):
                         DeckPage(client: client, decks: decks, deckID: id, path: $path)
                     case .study(let scope, let title):
-                        StudyScreen(client: client, scope: scope, title: title)
+                        StudyScreen(client: client, decks: decks, scope: scope, title: title)
                     }
                 }
         }
