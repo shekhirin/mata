@@ -83,21 +83,22 @@ impl ReviewSession {
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                let mut queue = scheduling::build_queue(state, scope, now)?;
+                let mut queue = scheduling::build_queue(state, scope, now)?.cards;
                 queue.truncate(limit as usize);
                 Ok(queue)
             })
             .await
     }
 
-    /// What is left of today's queue, by kind: the whole of [`Self::queue`], counted.
-    /// Every answer re-ranks, so reviews can change by more than one.
+    /// What is left of today's queue, by kind: the whole of [`Self::queue`], counted, plus
+    /// the learning cards repeat spacing holds back until later in the session. Every
+    /// answer re-ranks, so reviews can change by more than one.
     pub async fn counts(&self) -> FfiResult<QueueCounts> {
         let scope = self.scope;
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                QueueCounts::of(&scheduling::build_queue(state, scope, now)?)
+                scheduling::build_queue(state, scope, now)?.counts()
             })
             .await
     }
@@ -110,8 +111,8 @@ impl ReviewSession {
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
                 let queue = scheduling::build_queue(state, scope, now)?;
-                let counts = QueueCounts::of(&queue)?;
-                let Some(queued) = queue.into_iter().next() else {
+                let counts = queue.counts()?;
+                let Some(queued) = queue.cards.into_iter().next() else {
                     return Ok(None);
                 };
                 let record = state

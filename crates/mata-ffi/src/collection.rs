@@ -140,7 +140,7 @@ impl MataCollection {
                         scheduling::StudyScope::Deck { deck_id: deck.id },
                         now,
                     )?;
-                    let counts = QueueCounts::of(&queue)?;
+                    let counts = queue.counts()?;
                     let prefix = format!("{}::", deck.name);
                     let cards: i64 = decks
                         .iter()
@@ -184,9 +184,10 @@ impl MataCollection {
                         state.utc_offset_secs,
                     ),
                 )?;
-                let pending = estimate::pending(&state.col, &queue)?;
+                let left: Vec<_> = queue.left().cloned().collect();
+                let pending = estimate::pending(&state.col, &left)?;
                 Ok(StudyOverview {
-                    counts: QueueCounts::of(&queue)?,
+                    counts: queue.counts()?,
                     // Whole seconds; answer times are at most Anki's 60 s cap, so the
                     // product stays far inside u64.
                     estimated_secs: estimate::expected_ms(&history, &pending)

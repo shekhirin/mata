@@ -45,7 +45,7 @@ pub use model::{
     STREAM_PRESET, STREAM_USER, SrsModel, StreamStates, TimeState,
 };
 pub use schedule::{ReviewOutcome, SchedulerConfig, query_card, rank_instant, review_card};
-pub use spacing::{RepeatSpacing, intervening_reviews};
+pub use spacing::{RepeatSpacing, SpacedLearning, intervening_reviews};
 pub use weights::{WEIGHT_FILE_BYTES_MAX, WEIGHT_FILE_NAME};
 
 use serde::{Deserialize, Serialize};

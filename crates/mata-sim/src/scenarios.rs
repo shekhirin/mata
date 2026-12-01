@@ -98,6 +98,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "repeat_spacing",
         run: crate::spacing_dst::run_repeat_spacing,
     },
+    Scenario {
+        name: "learning_count",
+        run: crate::spacing_dst::run_learning_count,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -232,6 +236,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "repeat_spacing_off_by_one_detected",
         run: crate::spacing_dst::canary_repeat_spacing_off_by_one_detected,
+    },
+    Canary {
+        name: "learning_count_skips_held_detected",
+        run: crate::spacing_dst::canary_learning_count_skips_held_detected,
     },
 ];
 

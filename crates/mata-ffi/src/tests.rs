@@ -721,6 +721,76 @@ async fn answered_card_waits_for_repeat_spacing() -> Result<(), MataFfiError> {
     Ok(())
 }
 
+/// A learning card spacing holds back is still left today, so the learning count shown
+/// with each card stays put while it waits, instead of rising after an answer to an
+/// unrelated review card once spacing releases it.
+#[tokio::test]
+async fn held_learning_card_stays_in_the_learning_count() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("held-learning-count");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut ids = Vec::new();
+    // Enough cards that some review is always offered: spacing also holds back the reviews
+    // graduated last.
+    for i in 0..12 {
+        ids.push(
+            col.add_note(basic(1, basic_id, &format!("語{i}"), "word"))
+                .await?
+                .card_ids[0],
+        );
+    }
+    let session = col.review_session(1).await?;
+    for &id in &ids {
+        session.answer(id, Rating::Easy, 2_000).await?;
+        clock.advance_ms(2_000);
+    }
+    clock.advance_ms(3 * 365 * DAY_MS);
+
+    let held = ids[0];
+    session.answer(held, Rating::Again, 2_000).await?;
+    clock.advance_ms(MINUTE_MS);
+    let mut shown = session
+        .next_card()
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("reviews are left"))?;
+    assert_ne!(shown.queued.card_id, held, "spacing holds it back");
+    assert!(
+        !session.queue(100).await?.iter().any(|q| q.card_id == held),
+        "spacing holds it back"
+    );
+    assert_eq!(
+        shown.counts.learn_count, 1,
+        "the held card is still left today"
+    );
+    // Good answers to other review cards until spacing releases the held card (after five,
+    // or sooner once no review is left to show). None moves the learning count, the one
+    // that releases it included.
+    let mut answered = 0;
+    while shown.queued.card_id != held {
+        assert_eq!(shown.queued.kind, QueueKind::Review);
+        assert!(answered < 5, "released after at most 5 other answers");
+        session
+            .answer(shown.queued.card_id, Rating::Good, 2_000)
+            .await?;
+        answered += 1;
+        clock.advance_ms(2_000);
+        shown = session
+            .next_card()
+            .await?
+            .ok_or_else(|| MataFfiError::not_found("cards are left"))?;
+        assert_eq!(shown.counts.learn_count, 1, "after {answered} Good answers");
+    }
+    assert!(answered > 0);
+    // Answered, it graduates: nothing is left in learning.
+    session.answer(held, Rating::Good, 2_000).await?;
+    let next = session
+        .next_card()
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("reviews are left"))?;
+    assert_eq!(next.counts.learn_count, 0);
+    Ok(())
+}
+
 /// A lone card answered Easy is not offered straight back: the fork's spacing waits for
 /// other answers, and with no other card to answer, a review card simply waits.
 #[tokio::test]

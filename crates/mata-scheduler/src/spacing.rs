@@ -97,6 +97,39 @@ impl RepeatSpacing {
     }
 }
 
+/// Today's due learning cards as repeat spacing splits them: those a queue offers now and
+/// those it holds back until other answers or time allow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpacedLearning<T> {
+    pub offered: Vec<T>,
+    pub held: Vec<T>,
+}
+
+impl<T> SpacedLearning<T> {
+    /// Splits `cards`, keeping their order on both sides.
+    pub fn split(cards: impl IntoIterator<Item = T>, mut allows: impl FnMut(&T) -> bool) -> Self {
+        let (offered, held) = cards.into_iter().partition(|c| allows(c));
+        Self { offered, held }
+    }
+
+    /// Learning cards left today. Held cards count: they are already due and only wait,
+    /// so this session studies them. Counting offered cards alone made the learning count
+    /// rise after an answer to an unrelated card, the one that released a held card.
+    pub fn count(&self) -> usize {
+        self.offered.len() + self.held.len()
+    }
+
+    /// Moves the held cards `allows` now permits (the fork's relaxed learning guard) out,
+    /// in order.
+    pub fn release(&mut self, mut allows: impl FnMut(&T) -> bool) -> Vec<T> {
+        let (released, held) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|c| allows(c));
+        self.held = held;
+        released
+    }
+}
+
 /// Answers to other cards since each card's last answer, from the most recent answers in
 /// the studied decks, newest first (`revlog` order, as the fork's
 /// `recent_rwkv_intervening_reviews`). Only the first `window` answers are counted, so

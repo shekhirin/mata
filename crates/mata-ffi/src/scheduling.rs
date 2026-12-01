@@ -19,7 +19,7 @@ use mata_core::{
 use mata_scheduler::{
     ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, FsrsMemoryState,
     FsrsScheduler, ModelBundle, Rating as CoreRating, RepeatSpacing, RwkvEngine, SchedTiming,
-    SchedulerConfig, SyncStart, card_history, intervening_reviews, rank_instant,
+    SchedulerConfig, SpacedLearning, SyncStart, card_history, intervening_reviews, rank_instant,
 };
 
 use crate::error::{FfiResult, MataFfiError};
@@ -1043,9 +1043,14 @@ pub struct QueueCounts {
 }
 
 impl QueueCounts {
-    pub(crate) fn of(queue: &[QueuedCard]) -> FfiResult<Self> {
+    pub(crate) fn of<'a, I>(queue: I) -> FfiResult<Self>
+    where
+        I: IntoIterator<Item = &'a QueuedCard>,
+        I::IntoIter: Clone,
+    {
+        let queue = queue.into_iter();
         let count = |kind: QueueKind| -> FfiResult<u32> {
-            let n = queue.iter().filter(|q| q.kind == kind).count();
+            let n = queue.clone().filter(|q| q.kind == kind).count();
             u32::try_from(n)
                 .map_err(|_| MataFfiError::invalid(format!("{n} queued cards exceed u32")))
         };
@@ -1054,6 +1059,27 @@ impl QueueCounts {
             learn_count: count(QueueKind::Learning)?,
             review_count: count(QueueKind::Review)?,
         })
+    }
+}
+
+/// Today's queue for a scope.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StudyQueue {
+    /// What a session may show now, in study order.
+    pub cards: Vec<QueuedCard>,
+    /// Learning cards due today that repeat spacing holds back until other answers or time
+    /// allow (see `SpacedLearning`). The session shows them later, so they are left today.
+    pub held: Vec<QueuedCard>,
+}
+
+impl StudyQueue {
+    /// Everything left today, held learning cards included.
+    pub(crate) fn left(&self) -> impl Iterator<Item = &QueuedCard> + Clone {
+        self.cards.iter().chain(&self.held)
+    }
+
+    pub(crate) fn counts(&self) -> FfiResult<QueueCounts> {
+        QueueCounts::of(self.left())
     }
 }
 
@@ -1080,7 +1106,7 @@ pub(crate) fn build_queue(
     state: &mut State,
     scope: StudyScope,
     now_ms: i64,
-) -> FfiResult<Vec<QueuedCard>> {
+) -> FfiResult<StudyQueue> {
     let timing = timing(state, now_ms)?;
     // Upstream unburies when it builds the queues for a new study day.
     let today = u32::try_from(timing.days_elapsed).map_err(|_| {
@@ -1094,14 +1120,14 @@ pub(crate) fn build_queue(
         .unbury_if_day_rolled_over(today, state.clock.as_ref())?;
     let queue = queue_at(state, scope, now_ms, timing)?;
     if scope == StudyScope::Collection && queue.reviews_ranked {
-        record_study_day(state, now_ms, &queue.cards)?;
+        record_study_day(state, now_ms, &queue.queue)?;
     }
-    Ok(queue.cards)
+    Ok(queue.queue)
 }
 
 /// A queue build, and whether RWKV-Instant ranked its reviews.
 struct Queue {
-    cards: Vec<QueuedCard>,
+    queue: StudyQueue,
     /// `false` while the model replays history and reviews come in calendar order.
     reviews_ranked: bool,
 }
@@ -1109,7 +1135,7 @@ struct Queue {
 /// Keeps the fewest cards this study day's collection study has shown, when the sync
 /// server shares them. Only queues the model ranked count: the calendar order shown while
 /// it catches up holds other cards, possibly fewer, and the fewest would stick for the day.
-fn record_study_day(state: &State, now_ms: i64, queue: &[QueuedCard]) -> FfiResult<()> {
+fn record_study_day(state: &State, now_ms: i64, queue: &StudyQueue) -> FfiResult<()> {
     let sidecar = state.col.sidecar();
     if !sidecar.records_study_days()? {
         return Ok(());
@@ -1122,7 +1148,7 @@ fn record_study_day(state: &State, now_ms: i64, queue: &[QueuedCard]) -> FfiResu
         MataFfiError::invalid(format!("study day at {local_secs}s local is out of range"))
     })?;
     // New cards are optional, so they never count against a day.
-    let left = queue.iter().filter(|q| q.kind != QueueKind::New).count();
+    let left = queue.left().filter(|q| q.kind != QueueKind::New).count();
     let record = mata_core::StudyDayRecord {
         day: mata_core::StudyDay(day),
         cards_left: u32::try_from(left)
@@ -1148,7 +1174,7 @@ pub(crate) fn forecast_next_day(
     let cached = state.instant_ranking.take();
     let queue = queue_at(state, scope, at_ms, next);
     state.instant_ranking = cached;
-    QueueCounts::of(&queue?.cards)
+    queue?.queue.counts()
 }
 
 /// Upstream's "Allow same day review for (re)learning steps" (on by default). Off, a review
@@ -1312,7 +1338,6 @@ fn queue_at(
         };
         recent.allows(spacing, c.id, now_secs)
     };
-    let mut learning_blocked = false;
     let mut bury = sibling_bury(&state.col, &mut configs, day_start_secs)?;
     // Upstream gathers intraday learning first, so its notes bury siblings gathered later.
     for c in cards.iter().filter(|c| c.queue == QUEUE_LEARNING) {
@@ -1327,18 +1352,18 @@ fn queue_at(
     // and only shows cards within the learn-ahead window once the main queue is empty
     // (`CardQueues::iter`); otherwise a card answered at a 10m step would jump ahead
     // of every waiting review and new card.
-    let mut intraday: Vec<&CardRow> = cards
+    let mut in_window: Vec<&CardRow> = cards
         .iter()
         .filter(|c| c.queue == QUEUE_LEARNING && c.due <= now_secs + learn_ahead)
         .collect();
-    intraday.sort_by_key(|c| (c.due, c.id));
+    in_window.sort_by_key(|c| (c.due, c.id));
     // Spacing holds learning cards back too, even when a step is due or learn-ahead would
     // offer it early; their due times are left alone.
-    learning_blocked |= intraday.iter().any(|c| !spaced(c, false));
+    let mut intraday = SpacedLearning::split(in_window, |c| spaced(c, false));
     let (intraday_now, intraday_ahead): (Vec<&CardRow>, Vec<&CardRow>) = intraday
+        .offered
         .iter()
         .copied()
-        .filter(|c| spaced(c, false))
         .partition(|c| c.due <= now_secs);
     let learning = |c: &&CardRow| QueuedCard {
         card_id: c.id,
@@ -1352,25 +1377,28 @@ fn queue_at(
         .filter(|c| c.queue == QUEUE_DAY_LEARNING && c.due <= timing.days_elapsed)
         .collect();
     interday.sort_by_key(|c| (c.due, c.id));
+    // A held card takes its place in the review limit now: it is studied today either way.
+    let mut interday_held: Vec<&CardRow> = Vec::new();
     for &c in &interday {
-        if !spaced(c, false) {
-            learning_blocked = true;
+        if !bury.allows(c.id, c.note_id, StudyKind::InterdayLearning)
+            || !limits.take_review(chain(c.deck_id))
+        {
             continue;
         }
-        if bury.allows(c.id, c.note_id, StudyKind::InterdayLearning)
-            && limits.take_review(chain(c.deck_id))
-        {
-            bury.record(
-                c.id,
-                c.note_id,
-                bury_mode(&mut configs, &state.col, c.home_deck_id)?,
-            );
-            out.push(QueuedCard {
-                card_id: c.id,
-                kind: QueueKind::Learning,
-                retrievability: None,
-            });
+        if !spaced(c, false) {
+            interday_held.push(c);
+            continue;
         }
+        bury.record(
+            c.id,
+            c.note_id,
+            bury_mode(&mut configs, &state.col, c.home_deck_id)?,
+        );
+        out.push(QueuedCard {
+            card_id: c.id,
+            kind: QueueKind::Learning,
+            retrievability: None,
+        });
     }
 
     let reviews: Vec<&CardRow> = cards.iter().filter(|c| c.queue == QUEUE_REVIEW).collect();
@@ -1494,36 +1522,42 @@ fn queue_at(
         }
     }
     out.extend(intraday_ahead.iter().map(learning));
-    if out.is_empty() && learning_blocked {
+    if out.is_empty() {
         // Upstream drops the intervening-answers minimum for learning cards when nothing
         // else could be shown: with no other card to answer it would never be met.
         let (now_due, ahead): (Vec<&CardRow>, Vec<&CardRow>) = intraday
-            .iter()
-            .copied()
-            .filter(|c| spaced(c, true))
+            .release(|c| spaced(c, true))
+            .into_iter()
             .partition(|c| c.due <= now_secs);
         out.extend(now_due.iter().map(learning));
-        for &c in &interday {
-            if spaced(c, true)
-                && bury.allows(c.id, c.note_id, StudyKind::InterdayLearning)
-                && limits.take_review(chain(c.deck_id))
-            {
-                bury.record(
-                    c.id,
-                    c.note_id,
-                    bury_mode(&mut configs, &state.col, c.home_deck_id)?,
-                );
-                out.push(QueuedCard {
-                    card_id: c.id,
-                    kind: QueueKind::Learning,
-                    retrievability: None,
-                });
+        let mut still_held = Vec::new();
+        for c in interday_held {
+            if !spaced(c, true) {
+                still_held.push(c);
+                continue;
             }
+            bury.record(
+                c.id,
+                c.note_id,
+                bury_mode(&mut configs, &state.col, c.home_deck_id)?,
+            );
+            out.push(QueuedCard {
+                card_id: c.id,
+                kind: QueueKind::Learning,
+                retrievability: None,
+            });
         }
+        interday_held = still_held;
         out.extend(ahead.iter().map(learning));
     }
+    let held = intraday
+        .held
+        .iter()
+        .chain(&interday_held)
+        .map(learning)
+        .collect();
     Ok(Queue {
-        cards: out,
+        queue: StudyQueue { cards: out, held },
         reviews_ranked: model_ready,
     })
 }
