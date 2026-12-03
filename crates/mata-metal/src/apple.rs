@@ -3,11 +3,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mata_scheduler::{
-    ComputeBackend, MataError, MataResult, ModelBundle, ModuleState, PROB_CLAMP, QueryOutput,
-    QueryRow, SrsModel, validate_rows,
+    ComputeBackend, CpuBackend, MataError, MataResult, ModelBundle, ModuleState, PROB_CLAMP,
+    QueryOutput, QueryRow, validate_rows,
 };
 
-use crate::ffi::{Context, ERR_BUFFER_TOO_LARGE, ERR_NO_DEVICE, Params};
+use crate::ffi::{
+    BridgeError, Context, ERR_BUFFER_TOO_LARGE, ERR_NO_DEVICE, ERR_NOT_PERMITTED, Params,
+};
 
 const SHADER_SOURCE: &str = include_str!("rwkv.metal");
 const FEATURES: usize = 92;
@@ -17,8 +19,11 @@ pub(crate) const OUT_STRIDE: usize = 5;
 const ABSENT: u32 = u32::MAX;
 
 pub struct MetalBackend {
-    model: SrsModel,
-    model_hash: String,
+    /// Scores the batches the OS refuses to run on the GPU: iOS rejects every command
+    /// buffer a backgrounded app commits, and a ranking that starts in the foreground can
+    /// still be dispatched after the user leaves the app. The CPU reference is the
+    /// computation the parity tests hold the kernel to, so the answer is the same model's.
+    cpu: CpuBackend,
     zero_features: Vec<usize>,
     context: Context,
     params: Params,
@@ -40,7 +45,8 @@ fn bridge_error(code: i32, message: String) -> MataError {
 impl MetalBackend {
     /// Compiles the kernel and uploads `bundle`'s weights once.
     pub fn new(bundle: &ModelBundle) -> MataResult<Self> {
-        let model = SrsModel::new(bundle)?;
+        let cpu = CpuBackend::new(bundle)?;
+        let model = cpu.model();
         let flat = model.flat_layout();
         // Table layout: [n_steps, steps (module, layer)…, global offsets…, layer offsets…].
         let mut tables = vec![flat.steps.len() as u32];
@@ -58,8 +64,7 @@ impl MetalBackend {
             .map_err(|e| bridge_error(e.code, e.message))?;
         Ok(Self {
             zero_features: model.spec().zero_features.clone(),
-            model,
-            model_hash: bundle.model_hash().to_string(),
+            cpu,
             context,
             params: Params {
                 cards: 0,
@@ -207,11 +212,24 @@ impl ComputeBackend for MetalBackend {
     }
 
     fn model_hash(&self) -> &str {
-        &self.model_hash
+        self.cpu.model_hash()
     }
 
     fn score(&self, rows: &[QueryRow]) -> MataResult<Vec<QueryOutput>> {
-        validate_rows(&self.model, rows)?;
+        self.score_with(rows, |params, features, index, out| {
+            self.context.query(params, features, index, out)
+        })
+    }
+}
+
+impl MetalBackend {
+    /// `dispatch` runs the kernel; tests substitute it to reproduce OS refusals.
+    fn score_with(
+        &self,
+        rows: &[QueryRow],
+        dispatch: impl FnOnce(&Params, &[f32], &[u32], &mut [f32]) -> Result<(), BridgeError>,
+    ) -> MataResult<Vec<QueryOutput>> {
+        validate_rows(self.cpu.model(), rows)?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -254,9 +272,12 @@ impl ComputeBackend for MetalBackend {
             })?,
             ..self.params
         };
-        self.context
-            .query(&params, &features, &index, &mut out)
-            .map_err(|e| bridge_error(e.code, e.message))?;
+        match dispatch(&params, &features, &index, &mut out) {
+            Ok(()) => {}
+            // Resident states stay valid: they were written by CPU copies, not the GPU.
+            Err(e) if e.code == ERR_NOT_PERMITTED => return self.cpu.score(rows),
+            Err(e) => return Err(bridge_error(e.code, e.message)),
+        }
         Ok(rows
             .iter()
             .zip(out.as_chunks::<OUT_STRIDE>().0)
@@ -266,5 +287,65 @@ impl ComputeBackend for MetalBackend {
                 button_probabilities: [o[1], o[2], o[3], o[4]],
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mata_scheduler::synthetic::synthetic_bundle;
+
+    use super::*;
+
+    fn bundle() -> ModelBundle {
+        let b = synthetic_bundle(5);
+        ModelBundle::from_parts(&b.architecture_json, &b.manifest_json, &b.weights_f32)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn rows() -> Vec<QueryRow> {
+        (0..4)
+            .map(|i| QueryRow {
+                card_id: i,
+                features: (0..FEATURES)
+                    .map(|f| (f as f32 + i as f32) / 100.0)
+                    .collect(),
+                states: [None, None, None, None, None],
+                elapsed_days: None,
+                elapsed_seconds: None,
+            })
+            .collect()
+    }
+
+    fn refuse(
+        code: i32,
+    ) -> impl FnOnce(&Params, &[f32], &[u32], &mut [f32]) -> Result<(), BridgeError> {
+        move |_, _, _, _| {
+            Err(BridgeError {
+                code,
+                message: "refused".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn background_refusal_scores_on_the_cpu() {
+        let bundle = bundle();
+        let metal = MetalBackend::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
+        let cpu = CpuBackend::new(&bundle).unwrap_or_else(|e| panic!("{e}"));
+        let rows = rows();
+        let refused = metal
+            .score_with(&rows, refuse(ERR_NOT_PERMITTED))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(refused, cpu.score(&rows).unwrap_or_else(|e| panic!("{e}")));
+        // The next foreground batch runs on the GPU again.
+        let gpu = metal.score(&rows).unwrap_or_else(|e| panic!("{e}"));
+        assert!(crate::max_abs_diff(&gpu, &refused) <= crate::METAL_CPU_TOLERANCE);
+    }
+
+    #[test]
+    fn other_dispatch_failures_stay_errors() {
+        let metal = MetalBackend::new(&bundle()).unwrap_or_else(|e| panic!("{e}"));
+        let err = metal.score_with(&rows(), refuse(5));
+        assert!(matches!(err, Err(MataError::InvalidInput(_))), "{err:?}");
     }
 }

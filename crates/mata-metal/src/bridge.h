@@ -24,6 +24,8 @@ typedef struct MataMetalParams {
 #define MATA_METAL_ERR_UPLOAD_MISMATCH 4
 #define MATA_METAL_ERR_DISPATCH 5
 #define MATA_METAL_ERR_BUFFER_TOO_LARGE 6
+// The OS refused the dispatch (iOS forbids GPU work from a backgrounded app).
+#define MATA_METAL_ERR_NOT_PERMITTED 7
 
 // Compiles `shader_source` (fast math off) and uploads the flat weights and offset tables
 // into shared-storage buffers, verifying each upload by read-back. On success stores a

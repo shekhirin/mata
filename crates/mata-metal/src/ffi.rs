@@ -18,6 +18,7 @@ pub struct Params {
 pub const OK: i32 = 0;
 pub const ERR_NO_DEVICE: i32 = 1;
 pub const ERR_BUFFER_TOO_LARGE: i32 = 6;
+pub const ERR_NOT_PERMITTED: i32 = 7;
 
 const ERR_CAP: usize = 512;
 

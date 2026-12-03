@@ -216,6 +216,11 @@ int32_t mata_metal_query(void *raw_ctx, const MataMetalParams *params,
         if (command.status != MTLCommandBufferStatusCompleted) {
             NSString *message = command.error.localizedDescription ?: @"command buffer did not complete";
             write_error(err, err_cap, message);
+            NSError *error = command.error;
+            if ([error.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+                error.code == MTLCommandBufferErrorNotPermitted) {
+                return MATA_METAL_ERR_NOT_PERMITTED;
+            }
             return MATA_METAL_ERR_DISPATCH;
         }
         memcpy(out, out_buf.contents, out_bytes);
