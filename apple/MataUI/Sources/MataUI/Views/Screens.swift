@@ -68,19 +68,20 @@ public struct StudyCountsView: View {
         HStack(spacing: Spacing.m) {
             count(counts.newCount, theme.palette.accent)
             count(counts.learnCount, theme.palette.pitchHigh)
-            count(counts.reviewCount, .green)
-                .overlay(alignment: .trailing) {
-                    // Overlaid past the count's trailing edge so the counts stay centred.
-                    if let shownJoin {
-                        Text(verbatim: "+\(shownJoin.count)")
-                            .font(TypeScale.caption.monospacedDigit())
-                            .foregroundStyle(.green.opacity(0.7))
-                            .fixedSize()
-                            .alignmentGuide(.trailing) { $0[.leading] - Spacing.xs }
-                            .transition(.opacity)
-                            .accessibilityIdentifier("study.reviewJoin")
-                    }
+            // "+N" takes its own space rather than overlaying past the count's edge: the
+            // iOS 26 toolbar subtitle ignores an overlay's alignment guide and clips to the
+            // counts' bounds, which drew "+880" on top of the review count.
+            HStack(spacing: Spacing.xs) {
+                count(counts.reviewCount, .green)
+                if let shownJoin {
+                    Text(verbatim: "+\(shownJoin.count)")
+                        .font(TypeScale.caption.monospacedDigit())
+                        .foregroundStyle(.green.opacity(0.7))
+                        .fixedSize()
+                        .transition(.opacity)
+                        .accessibilityIdentifier("study.reviewJoin")
                 }
+            }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
