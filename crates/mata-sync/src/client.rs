@@ -516,7 +516,9 @@ impl SyncClient {
             SyncEndpoint::Start,
             skey,
             &StartRequest {
-                client_usn: local.usn,
+                client_usn: i32::try_from(local.usn).map_err(|_| {
+                    SyncError::Internal(format!("local usn {} out of i32", local.usn))
+                })?,
                 local_is_newer,
                 deprecated_client_graves: None,
             },
@@ -596,7 +598,7 @@ impl SyncClient {
                 SyncEndpoint::ApplyChunk,
                 skey,
                 &ApplyChunkRequest {
-                    chunk: rows_to_chunk(&rows, Some(server_usn)),
+                    chunk: rows_to_chunk(&rows, Some(server_usn))?,
                 },
             )?;
             if done {

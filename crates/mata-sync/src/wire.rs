@@ -117,8 +117,9 @@ fn legacy_graves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Graves>, D::E
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartRequest {
+    /// Upstream's `Usn(i32)`: values outside `i32` fail JSON decoding with 400.
     #[serde(rename = "minUsn")]
-    pub client_usn: i64,
+    pub client_usn: i32,
     #[serde(rename = "lnewer")]
     pub local_is_newer: bool,
     /// Clients before the separate `applyGraves` call (AnkiDroid still) send
@@ -195,29 +196,33 @@ impl Serialize for NoteEntry {
 
 /// `[id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses,
 /// left, odue, odid, flags, data]`.
+///
+/// Unsigned/narrow wire types match upstream's `CardEntry`, so negative or
+/// out-of-range values fail JSON decoding (400) before touching an active sync
+/// session.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CardEntry {
     pub id: i64,
     pub nid: i64,
     pub did: i64,
-    pub ord: i64,
+    pub ord: u32,
     #[serde(deserialize_with = "int_from_number")]
     pub mtime: i64,
     pub usn: i64,
-    pub ctype: i64,
-    pub queue: i64,
+    pub ctype: u8,
+    pub queue: i8,
     #[serde(deserialize_with = "int_from_number")]
     pub due: i64,
     #[serde(deserialize_with = "int_from_number")]
     pub ivl: i64,
-    pub factor: i64,
-    pub reps: i64,
-    pub lapses: i64,
-    pub left: i64,
+    pub factor: u32,
+    pub reps: u32,
+    pub lapses: u32,
+    pub left: u32,
     #[serde(deserialize_with = "int_from_number")]
     pub odue: i64,
     pub odid: i64,
-    pub flags: i64,
+    pub flags: u32,
     pub data: String,
 }
 
@@ -328,20 +333,20 @@ pub fn chunk_to_rows(chunk: Chunk) -> SyncChunkData {
                 id: c.id,
                 nid: c.nid,
                 did: c.did,
-                ord: c.ord,
+                ord: i64::from(c.ord),
                 mod_secs: c.mtime,
                 usn: c.usn,
-                card_type: c.ctype,
-                queue: c.queue,
+                card_type: i64::from(c.ctype),
+                queue: i64::from(c.queue),
                 due: c.due,
                 ivl: c.ivl,
-                factor: c.factor,
-                reps: c.reps,
-                lapses: c.lapses,
-                left: c.left,
+                factor: i64::from(c.factor),
+                reps: i64::from(c.reps),
+                lapses: i64::from(c.lapses),
+                left: i64::from(c.left),
                 odue: c.odue,
                 odid: c.odid,
-                flags: c.flags,
+                flags: i64::from(c.flags),
                 data: c.data,
             })
             .collect(),
@@ -366,9 +371,44 @@ pub fn chunk_to_rows(chunk: Chunk) -> SyncChunkData {
 
 /// Mata rows → wire chunk. `usn_override` stamps every row, as an upstream
 /// client does with the server's usn when sending pending rows.
-pub fn rows_to_chunk(rows: &SyncChunkData, usn_override: Option<i64>) -> Chunk {
+pub fn rows_to_chunk(rows: &SyncChunkData, usn_override: Option<i64>) -> SyncResult<Chunk> {
     let usn = |u: i64| usn_override.unwrap_or(u);
-    Chunk {
+    let field_u32 = |field: &str, v: i64| {
+        u32::try_from(v).map_err(|_| SyncError::Internal(format!("card {field} {v} out of u32")))
+    };
+    let field_u8 = |field: &str, v: i64| {
+        u8::try_from(v).map_err(|_| SyncError::Internal(format!("card {field} {v} out of u8")))
+    };
+    let field_i8 = |field: &str, v: i64| {
+        i8::try_from(v).map_err(|_| SyncError::Internal(format!("card {field} {v} out of i8")))
+    };
+    let cards = rows
+        .cards
+        .iter()
+        .map(|c| {
+            Ok(CardEntry {
+                id: c.id,
+                nid: c.nid,
+                did: c.did,
+                ord: field_u32("ord", c.ord)?,
+                mtime: c.mod_secs,
+                usn: usn(c.usn),
+                ctype: field_u8("type", c.card_type)?,
+                queue: field_i8("queue", c.queue)?,
+                due: c.due,
+                ivl: c.ivl,
+                factor: field_u32("factor", c.factor)?,
+                reps: field_u32("reps", c.reps)?,
+                lapses: field_u32("lapses", c.lapses)?,
+                left: field_u32("left", c.left)?,
+                odue: c.odue,
+                odid: c.odid,
+                flags: field_u32("flags", c.flags)?,
+                data: c.data.clone(),
+            })
+        })
+        .collect::<SyncResult<Vec<_>>>()?;
+    Ok(Chunk {
         done: rows.done,
         revlog: rows
             .revlog
@@ -385,30 +425,7 @@ pub fn rows_to_chunk(rows: &SyncChunkData, usn_override: Option<i64>) -> Chunk {
                 kind: r.rev_type,
             })
             .collect(),
-        cards: rows
-            .cards
-            .iter()
-            .map(|c| CardEntry {
-                id: c.id,
-                nid: c.nid,
-                did: c.did,
-                ord: c.ord,
-                mtime: c.mod_secs,
-                usn: usn(c.usn),
-                ctype: c.card_type,
-                queue: c.queue,
-                due: c.due,
-                ivl: c.ivl,
-                factor: c.factor,
-                reps: c.reps,
-                lapses: c.lapses,
-                left: c.left,
-                odue: c.odue,
-                odid: c.odid,
-                flags: c.flags,
-                data: c.data.clone(),
-            })
-            .collect(),
+        cards,
         notes: rows
             .notes
             .iter()
@@ -427,7 +444,7 @@ pub fn rows_to_chunk(rows: &SyncChunkData, usn_override: Option<i64>) -> Chunk {
                 data: String::new(),
             })
             .collect(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +816,40 @@ mod tests {
         ]))?;
         assert_eq!((card.mtime, card.due, card.ivl), (9, 10, 4));
         Ok(())
+    }
+
+    #[test]
+    fn card_unsigned_wire_fields_reject_negative_values() {
+        let base = [
+            json!(2),
+            json!(5),
+            json!(1),
+            json!(0),
+            json!(9),
+            json!(3),
+            json!(2),
+            json!(-1), // queue may be negative (suspended/buried)
+            json!(10),
+            json!(4),
+            json!(2500),
+            json!(1),
+            json!(0),
+            json!(0),
+            json!(0),
+            json!(0),
+            json!(0),
+            json!(""),
+        ];
+        assert!(serde_json::from_value::<CardEntry>(Value::Array(base.to_vec())).is_ok());
+        // ord, type, factor, reps, lapses, left, flags are unsigned on the wire.
+        for idx in [3, 6, 10, 11, 12, 13, 16] {
+            let mut bad = base.to_vec();
+            bad[idx] = json!(-1);
+            assert!(
+                serde_json::from_value::<CardEntry>(Value::Array(bad)).is_err(),
+                "expected index {idx} = -1 to fail deserialization"
+            );
+        }
     }
 
     #[test]

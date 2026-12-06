@@ -112,6 +112,14 @@
       "suites": [
         "diff/sync"
       ],
+      "pattern": "seed * lockstep #* injected /sync/upload: bytes: mata \"Your upload was corrupt. Please use Check Database, or restore from backup.\" upstream \"OK\"",
+      "why": "mata-server validates a full upload's Schema v18 protobufs and card state before replacing the collection (replace_from_sqlite_file -> validate_replacement), answering corrupt uploads with upstream's corruption message. Upstream's handle_received_upload checks only SQLite integrity and accepts a mutated database with broken protobuf payloads (such as non-UTF-8 TemplateConfig.q_format) as OK. Only injected mutations corrupt an upload; real clients' uploads still must agree.",
+      "gate": false
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
       "pattern": "seed * lockstep #* injected /sync/start: status: mata 409 upstream 200 (mata \"conflict: session key already used*",
       "why": "Upstream's start_new_sync silently restarts a session under a key it already opened; a delayed or replayed start then discards what the client already pushed, and finish commits without it. mata-server rejects a reused session key with 409 (CollectionSync::start), so a real client, which mints a fresh key per sync, never sees it. Only the tee's retry mutation reuses one."
     },

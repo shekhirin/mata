@@ -29,6 +29,11 @@ use crate::wire::{
 /// beyond it upstream clients refuse to sync (`ClockIncorrect`).
 pub const CLOCK_SKEW_SECS_MAX: i64 = 300;
 
+/// Valid `col.crt` range (in seconds) accepted by upstream's scheduler timing
+/// check at `/sync/start` (`chrono` date bounds with a 1-year timezone margin).
+const CRT_SECS_MIN: i64 = -8_334_601_228_800;
+const CRT_SECS_MAX: i64 = 8_210_266_876_799;
+
 /// Anki stores note fields joined by the ASCII unit separator.
 const FIELD_SEPARATOR: char = '\x1f';
 
@@ -150,6 +155,9 @@ impl CollectionSyncServer {
     }
 
     fn session(&mut self, key: &str) -> SyncResult<&mut ActiveSession> {
+        if key.is_empty() {
+            return Err(SyncError::BadRequest("missing session key".to_string()));
+        }
         match &mut self.slot {
             SessionSlot::Idle => Err(SyncError::Conflict("no active sync".to_string())),
             SessionSlot::Active(session) if session.key == key => Ok(session),
@@ -230,11 +238,17 @@ impl CollectionSyncServer {
                 req.client_usn
             )));
         }
+        let crt = creation_stamp(col)?;
+        if !(CRT_SECS_MIN..=CRT_SECS_MAX).contains(&crt) {
+            return Err(SyncError::BadRequest(format!(
+                "invalid collection creation timestamp {crt}"
+            )));
+        }
         self.abort();
         let markers = read_markers(col)?;
         let pending_usn = markers.usn;
         // `client_usn >= 0` was checked above, so this cannot underflow.
-        let since_usn = req.client_usn - 1;
+        let since_usn = i64::from(req.client_usn) - 1;
 
         let mut working = Collection::open_in_memory(clock)?;
         replace_from_sqlite_bytes(&mut working, &export_sqlite_bytes(col)?)?;
@@ -282,11 +296,12 @@ impl CollectionSyncServer {
         changes: UnchunkedChanges,
         clock: &dyn Clock,
     ) -> SyncResult<UnchunkedChanges> {
+        // Decode schema-11 JSON before entering the session so malformed peer
+        // payloads fail with 400 without aborting an active sync (as upstream's
+        // typed JSON deserialization does).
+        let mut incoming = changes_from_wire(&changes, -1, clock.now_epoch_secs())?;
+        mark_changes_pending(&mut incoming);
         self.with_session(key, |s| {
-            // Peer objects become pending so `finish` stamps them with the
-            // session's usn and other devices pick them up.
-            let mut incoming = changes_from_wire(&changes, -1, clock.now_epoch_secs())?;
-            mark_changes_pending(&mut incoming);
             validate_changes(&s.working, &incoming)?;
             let mut ours = extract_changes_since_usn(&s.working, s.since_usn)?;
             // Rows still pending here came from this session's client (a retried
@@ -337,32 +352,48 @@ impl CollectionSyncServer {
                 SYNC_CHUNK_BYTES_MAX - reserve,
             )?;
             limit_chunk_rows(&mut rows, &before, &mut s.cursor, CHUNK_ROWS_MAX);
-            Ok(rows_to_chunk(&rows, None))
+            rows_to_chunk(&rows, None)
         })
     }
 
     pub fn apply_chunk(&mut self, key: &str, chunk: Chunk) -> SyncResult<()> {
         let mut rows = chunk_to_rows(chunk);
         self.with_session(key, |s| {
+            // Upstream `server_apply_chunk`: every server row stamped after the
+            // client's last sync (by another device, or locally and stamped at
+            // start) or already written in this session (`usn = -1`) competes
+            // by `mod`; anything older the client has already seen, so its copy
+            // wins. Drop losing rows before normalizing so skipped rows are not
+            // rejected for bad references (matching upstream's order).
+            let pending = LocalPending::AfterUsn(s.since_usn);
+            let conn = s.working.anki_connection();
+            let mut superseded_notes = BTreeSet::new();
+            for note in &rows.notes {
+                if let Some((usn, mod_secs)) = row_usn_mod(conn, "notes", note.id)? {
+                    if usn > s.since_usn && mod_secs > note.mod_secs {
+                        s.resend.notes.insert(note.id);
+                    }
+                    if (usn == -1 || usn > s.since_usn) && mod_secs >= note.mod_secs {
+                        superseded_notes.insert(note.id);
+                    }
+                }
+            }
+            rows.notes.retain(|n| !superseded_notes.contains(&n.id));
+            let mut superseded_cards = BTreeSet::new();
+            for card in &rows.cards {
+                if let Some((usn, mod_secs)) = row_usn_mod(conn, "cards", card.id)? {
+                    if usn > s.since_usn && mod_secs > card.mod_secs {
+                        s.resend.cards.insert(card.id);
+                    }
+                    if (usn == -1 || usn > s.since_usn) && mod_secs >= card.mod_secs {
+                        superseded_cards.insert(card.id);
+                    }
+                }
+            }
+            rows.cards.retain(|c| !superseded_cards.contains(&c.id));
             normalize_peer_chunk(&s.working, &mut rows)?;
             mark_chunk_pending(&mut rows);
             skip_unchanged_rows(&s.working, &mut rows)?;
-            // Upstream `server_apply_chunk`: every server row stamped after the
-            // client's last sync (by another device, or locally and stamped at
-            // start) is one this client never saw, so it competes by `mod`;
-            // anything older the client has already seen, so its copy wins.
-            let pending = LocalPending::AfterUsn(s.since_usn);
-            let conn = s.working.anki_connection();
-            for note in &rows.notes {
-                if server_copy_is_newer(conn, "notes", note.id, note.mod_secs, s.since_usn)? {
-                    s.resend.notes.insert(note.id);
-                }
-            }
-            for card in &rows.cards {
-                if server_copy_is_newer(conn, "cards", card.id, card.mod_secs, s.since_usn)? {
-                    s.resend.cards.insert(card.id);
-                }
-            }
             apply_chunk_from_peer(&mut s.working, &rows, pending)
                 .map_err(SyncError::from_peer_data)?;
             s.sanity = SanityState::Unchecked;
@@ -687,25 +718,18 @@ fn validate_changes(working: &Collection, changes: &CollectionChanges) -> SyncRe
     Ok(())
 }
 
-/// Rows from a peer become pending on the server so `finish` assigns them the
-/// session's usn and other devices pick them up.
-/// Whether the server's copy of a row is one the pushing client never saw
-/// (stamped after its last sync) and strictly newer than what it pushed.
-fn server_copy_is_newer(
+fn row_usn_mod(
     conn: &rusqlite::Connection,
     table: &str,
     id: i64,
-    incoming_mod: i64,
-    since_usn: i64,
-) -> SyncResult<bool> {
-    let existing: Option<(i64, i64)> = conn
+) -> SyncResult<Option<(i64, i64)>> {
+    Ok(conn
         .query_row(
             &format!("SELECT usn, mod FROM {table} WHERE id = ?1"),
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?;
-    Ok(existing.is_some_and(|(usn, mod_secs)| usn > since_usn && mod_secs > incoming_mod))
+        .optional()?)
 }
 
 fn stamp_pending(changes: &mut CollectionChanges, usn: i64) {

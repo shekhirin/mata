@@ -525,4 +525,178 @@ mod tests {
         std::fs::remove_dir_all(&dir).map_err(|e| SyncError::Internal(e.to_string()))?;
         Ok(())
     }
+
+    #[test]
+    fn start_rejects_out_of_range_crt_and_bad_chunk_keeps_session_alive() -> SyncResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut col = uploaded(&clock)?;
+        let mut media = InMemoryMediaStore::new();
+        let mut rng = DeterministicRng::from_seed(9);
+        let mut state = UserSyncState::new(MediaIndex::open_in_memory()?);
+        let header = SyncHeader::new("hk", "mata-test", "sess-1");
+
+        // Out-of-range col.crt fails /sync/start with 400 (as upstream's timing check).
+        col.anki_connection()
+            .execute("UPDATE col SET crt = ?1 WHERE id = 1", [i64::MAX])?;
+        let start_body = encode_body(br#"{"minUsn":0,"lnewer":true}"#)?;
+        let resp = state.handle(
+            UserContext {
+                col: &mut col,
+                media: &mut media,
+                clock: &clock,
+                rng: &mut rng,
+            },
+            SyncEndpoint::Start,
+            &header,
+            &start_body,
+        );
+        assert_eq!(resp.status, 400);
+        assert!(!state.collection.has_active_session());
+
+        // Restore a valid crt and open a session.
+        col.anki_connection()
+            .execute("UPDATE col SET crt = 1700000000 WHERE id = 1", [])?;
+        let resp = state.handle(
+            UserContext {
+                col: &mut col,
+                media: &mut media,
+                clock: &clock,
+                rng: &mut rng,
+            },
+            SyncEndpoint::Start,
+            &header,
+            &start_body,
+        );
+        assert_eq!(resp.status, 200);
+        assert!(state.collection.has_active_session());
+
+        // A card with negative flags fails JSON decoding (400) without aborting the session.
+        let bad_chunk = encode_body(
+            br#"{"chunk":{"done":true,"cards":[[1,1,1,0,1700000000,0,0,0,1,0,0,0,0,0,0,0,-1,"{}"]]}}"#,
+        )?;
+        let resp = state.handle(
+            UserContext {
+                col: &mut col,
+                media: &mut media,
+                clock: &clock,
+                rng: &mut rng,
+            },
+            SyncEndpoint::ApplyChunk,
+            &header,
+            &bad_chunk,
+        );
+        assert_eq!(resp.status, 400);
+        assert!(state.collection.has_active_session());
+
+        // An empty session key answers 400 (missing skey), not 409, and leaves the session alive.
+        let empty_skey = SyncHeader::new("hk", "mata-test", "");
+        let resp = state.handle(
+            UserContext {
+                col: &mut col,
+                media: &mut media,
+                clock: &clock,
+                rng: &mut rng,
+            },
+            SyncEndpoint::SanityCheck2,
+            &empty_skey,
+            &encode_body(br#"{"client":[[0,0,0],0,0,0,0,0,0,0]}"#)?,
+        );
+        assert_eq!(resp.status, 400);
+        assert!(state.collection.has_active_session());
+
+        // A start with minUsn outside i32 fails JSON decoding (400), not 409 on reused key.
+        let resp = state.handle(
+            UserContext {
+                col: &mut col,
+                media: &mut media,
+                clock: &clock,
+                rng: &mut rng,
+            },
+            SyncEndpoint::Start,
+            &header,
+            &encode_body(br#"{"minUsn":9223372036854775807,"lnewer":true}"#)?,
+        );
+        assert_eq!(resp.status, 400);
+        assert!(state.collection.has_active_session());
+
+        // Malformed schema-11 deck JSON in applyChanges fails with 400 without aborting.
+        let resp = state.handle(
+            UserContext {
+                col: &mut col,
+                media: &mut media,
+                clock: &clock,
+                rng: &mut rng,
+            },
+            SyncEndpoint::ApplyChanges,
+            &header,
+            &encode_body(
+                br#"{"changes":{"models":[],"decks":[[{"id":"not-a-num"}],[]],"tags":[]}}"#,
+            )?,
+        );
+        assert_eq!(resp.status, 400);
+        assert!(state.collection.has_active_session());
+
+        // A second chunk in the same session with the same mod does not overwrite a note
+        // written by an earlier chunk (usn = -1 is pending for this session), and is
+        // skipped before notetype validation even if its mid is unknown.
+        let (nid, guid, mid): (i64, String, i64) = col.anki_connection().query_row(
+            "SELECT id, guid, mid FROM notes ORDER BY id LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mod_secs = 1_700_000_500_i64;
+        let first = encode_body(
+            serde_json::json!({
+                "chunk": {
+                    "done": true,
+                    "notes": [[nid, guid, mid, mod_secs, 0, "", "first\x1fback", "", "", 0, ""]]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )?;
+        let second = encode_body(
+            serde_json::json!({
+                "chunk": {
+                    "done": true,
+                    "notes": [[nid, guid, -999_999, mod_secs, 0, "", "mutated\x1fback", "", "", 0, ""]]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )?;
+        for body in [&first, &second] {
+            let resp = state.handle(
+                UserContext {
+                    col: &mut col,
+                    media: &mut media,
+                    clock: &clock,
+                    rng: &mut rng,
+                },
+                SyncEndpoint::ApplyChunk,
+                &header,
+                body,
+            );
+            assert_eq!(resp.status, 200);
+        }
+        let finish = state.handle(
+            UserContext {
+                col: &mut col,
+                media: &mut media,
+                clock: &clock,
+                rng: &mut rng,
+            },
+            SyncEndpoint::Finish,
+            &header,
+            &encode_body(b"{}")?,
+        );
+        assert_eq!(finish.status, 200);
+        let flds: String = col.anki_connection().query_row(
+            "SELECT flds FROM notes WHERE id = ?1",
+            [nid],
+            |r| r.get(0),
+        )?;
+        assert_eq!(flds, "first\x1fback");
+        Ok(())
+    }
 }

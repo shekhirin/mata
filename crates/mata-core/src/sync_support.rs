@@ -909,8 +909,10 @@ pub fn apply_chunk(col: &mut Collection, chunk: &SyncChunkData) -> MataResult<()
 pub enum LocalPending {
     /// A client's rows not yet sent (`usn = -1`).
     Unsynced,
-    /// A server's rows stamped after the client's last sync (`usn > since_usn`):
-    /// another device wrote them, and this client has not seen them.
+    /// A server's rows stamped after the client's last sync (`usn > since_usn`),
+    /// plus rows already written during the current session (`usn = -1`):
+    /// another device or an earlier chunk in this session wrote them, so an
+    /// incoming row only wins if its `mod` is strictly newer.
     AfterUsn(i64),
 }
 
@@ -918,7 +920,7 @@ impl LocalPending {
     fn contains(self, usn: i64) -> bool {
         match self {
             Self::Unsynced => usn == -1,
-            Self::AfterUsn(since_usn) => usn > since_usn,
+            Self::AfterUsn(since_usn) => usn == -1 || usn > since_usn,
         }
     }
 }
