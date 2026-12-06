@@ -139,37 +139,115 @@ public final class DeckListViewModel {
 public final class BrowserViewModel {
     /// Smart search (folded FTS5 for plain text, Anki syntax when operators are present).
     public var query = ""
+    public var displayMode: BrowserDisplayMode = .cards
+    public var sortField: BrowserSortField = .sortField
+    public var sortOrder: BrowserSortOrder = .ascending
+
     public private(set) var rows: [BrowserRow] = []
+    public private(set) var noteRows: [NoteBrowserRow] = []
     public private(set) var totalCount = 0
     public private(set) var isSearching = false
     public var lastError: String?
 
+    public private(set) var decks: [DeckSummary] = []
+    public private(set) var tags: [String] = []
+    public private(set) var notetypes: [Notetype] = []
+    public private(set) var savedSearches: [SavedSearch] = []
+
     public let client: any MataCoreClient
+    private var debounceTask: Task<Void, Never>?
 
     public init(client: any MataCoreClient) {
         self.client = client
+        self.savedSearches = SavedSearchesStore.load()
+    }
+
+    public var suggestions: [String] {
+        BrowserQueryBuilder.suggestions(for: query, decks: decks, tags: tags, notetypes: notetypes)
+    }
+
+    public var allFieldNames: [String] {
+        Array(Set(notetypes.flatMap(\.fields))).sorted()
+    }
+
+    public func loadMetadata() async {
+        async let d = try? client.decks()
+        async let t = try? client.tags()
+        async let n = try? client.notetypes()
+        decks = await d ?? []
+        tags = await t ?? []
+        notetypes = await n ?? []
+        savedSearches = SavedSearchesStore.load()
+    }
+
+    public func scheduleSearch(debounceMs: UInt64 = 180) {
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.search()
+        }
     }
 
     public func search() async {
+        debounceTask?.cancel()
         isSearching = true
         defer { isSearching = false }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSort: BrowserSortField =
+            (sortField == .sortField && !trimmed.isEmpty && !trimmed.contains(":")) ? .relevance : sortField
         do {
-            let page = try await client.browseCards(
-                query: query,
-                mode: .smart,
-                sort: query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .sortField : .relevance,
-                order: .ascending,
-                offset: 0,
-                limit: nil
-            )
-            rows = page.rows
-            totalCount = page.totalCount
+            switch displayMode {
+            case .cards:
+                let page = try await client.browseCards(
+                    query: query,
+                    mode: .smart,
+                    sort: effectiveSort,
+                    order: sortOrder,
+                    offset: 0,
+                    limit: nil
+                )
+                rows = page.rows
+                noteRows = []
+                totalCount = page.totalCount
+            case .notes:
+                let page = try await client.browseNotes(
+                    query: query,
+                    mode: .smart,
+                    sort: effectiveSort,
+                    order: sortOrder,
+                    offset: 0,
+                    limit: nil
+                )
+                noteRows = page.rows
+                rows = []
+                totalCount = page.totalCount
+            }
             lastError = nil
         } catch {
             rows = []
+            noteRows = []
             totalCount = 0
             lastError = String(describing: error)
         }
+    }
+
+    public func applyFilter(term: String, negate: Bool = false, append: Bool = false) async {
+        query = BrowserQueryBuilder.apply(term: term, to: query, negate: negate, append: append)
+        await search()
+    }
+
+    public func saveCurrentSearch(named name: String) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedQuery.isEmpty else { return }
+        savedSearches.append(SavedSearch(name: trimmedName, query: trimmedQuery))
+        SavedSearchesStore.save(savedSearches)
+    }
+
+    public func deleteSavedSearch(_ id: UUID) {
+        savedSearches.removeAll { $0.id == id }
+        SavedSearchesStore.save(savedSearches)
     }
 
     /// Changes the cards' state, then re-runs the search, as a state can move a card out
@@ -177,6 +255,26 @@ public final class BrowserViewModel {
     public func apply(_ action: CardStateAction, to cardIDs: [CardID]) async {
         do {
             _ = try await client.apply(action, to: cardIDs)
+        } catch {
+            lastError = String(describing: error)
+            return
+        }
+        await search()
+    }
+
+    public func changeDeck(cardIDs: [CardID], to deckID: DeckID) async {
+        do {
+            _ = try await client.changeDeck(cardIDs: cardIDs, to: deckID)
+        } catch {
+            lastError = String(describing: error)
+            return
+        }
+        await search()
+    }
+
+    public func forgetCards(_ cardIDs: [CardID]) async {
+        do {
+            _ = try await client.forgetCards(cardIDs, restoreOriginalPosition: false)
         } catch {
             lastError = String(describing: error)
             return

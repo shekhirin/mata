@@ -93,6 +93,8 @@ public protocol MataCoreClient: Sendable {
         useRegex: Bool,
         ignoreCase: Bool
     ) async throws -> FindReplaceResult
+    func cardDetail(cardID: CardID) async throws -> CardDetail
+    func renderCard(cardID: CardID) async throws -> StudyCard
 
     // Media (`MediaStore::get_media`); `nil` when the file is absent.
     func mediaData(named filename: String) async throws -> Data?

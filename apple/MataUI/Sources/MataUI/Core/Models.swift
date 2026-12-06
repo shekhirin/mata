@@ -519,6 +519,118 @@ public struct FindReplaceResult: Sendable, Hashable {
     }
 }
 
+/// One chronological review log entry from Anki's `revlog` table.
+public struct CardReviewLogEntry: Sendable, Hashable, Identifiable {
+    public var id: Int64
+    public var cardID: CardID
+    public var ease: Int64
+    public var interval: Int64
+    public var lastInterval: Int64
+    public var easePermille: Int64
+    public var timeMs: Int64
+    public var reviewType: Int64
+
+    public var date: Date {
+        Date(timeIntervalSince1970: TimeInterval(id) / 1000.0)
+    }
+
+    public var ratingLabel: String {
+        switch ease {
+        case 1: "Again"
+        case 2: "Hard"
+        case 3: "Good"
+        case 4: "Easy"
+        default: "\(ease)"
+        }
+    }
+
+    public var intervalLabel: String {
+        if interval < 0 {
+            let secs = -interval
+            return secs < 60 ? "\(secs)s" : "\(secs / 60)m"
+        } else if interval == 0 {
+            return "—"
+        } else {
+            return "\(interval)d"
+        }
+    }
+
+    public var durationLabel: String {
+        let secs = Double(timeMs) / 1000.0
+        return String(format: "%.1fs", secs)
+    }
+
+    public init(
+        id: Int64,
+        cardID: CardID,
+        ease: Int64,
+        interval: Int64,
+        lastInterval: Int64,
+        easePermille: Int64,
+        timeMs: Int64,
+        reviewType: Int64
+    ) {
+        self.id = id
+        self.cardID = cardID
+        self.ease = ease
+        self.interval = interval
+        self.lastInterval = lastInterval
+        self.easePermille = easePermille
+        self.timeMs = timeMs
+        self.reviewType = reviewType
+    }
+}
+
+/// Detailed card inspector data: state, names, typed due, and chronological `revlog`.
+public struct CardDetail: Sendable, Hashable {
+    public var cardID: CardID
+    public var noteID: NoteID
+    public var deckID: DeckID
+    public var deckName: String
+    public var notetypeName: String
+    public var templateName: String
+    public var dueKind: CardDueKind
+    public var intervalDays: Int64
+    public var easePermille: Int64
+    public var reps: Int64
+    public var lapses: Int64
+    public var flag: CardFlag
+    public var visibility: CardVisibility
+    public var revlog: [CardReviewLogEntry]
+
+    public init(
+        cardID: CardID,
+        noteID: NoteID,
+        deckID: DeckID,
+        deckName: String,
+        notetypeName: String,
+        templateName: String,
+        dueKind: CardDueKind,
+        intervalDays: Int64,
+        easePermille: Int64,
+        reps: Int64,
+        lapses: Int64,
+        flag: CardFlag,
+        visibility: CardVisibility,
+        revlog: [CardReviewLogEntry]
+    ) {
+        self.cardID = cardID
+        self.noteID = noteID
+        self.deckID = deckID
+        self.deckName = deckName
+        self.notetypeName = notetypeName
+        self.templateName = templateName
+        self.dueKind = dueKind
+        self.intervalDays = intervalDays
+        self.easePermille = easePermille
+        self.reps = reps
+        self.lapses = lapses
+        self.flag = flag
+        self.visibility = visibility
+        self.revlog = revlog
+    }
+}
+
 /// One note-browser row (Notes mode).
 public struct NoteBrowserRow: Sendable, Hashable, Identifiable {
     public var id: NoteID

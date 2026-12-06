@@ -511,6 +511,8 @@ private actor PhaseProbeClient: MataCoreClient {
             ignoreCase: ignoreCase
         )
     }
+    func cardDetail(cardID: CardID) async throws -> CardDetail { try await inner.cardDetail(cardID: cardID) }
+    func renderCard(cardID: CardID) async throws -> StudyCard { try await inner.renderCard(cardID: cardID) }
     func mediaData(named filename: String) async throws -> Data? { try await inner.mediaData(named: filename) }
     nonisolated func sync() -> AsyncThrowingStream<SyncProgress, Error> { inner.sync() }
     nonisolated func fullSync(_ direction: FullSyncDirection) -> AsyncThrowingStream<SyncProgress, Error> {
@@ -602,5 +604,42 @@ private actor PhaseProbeClient: MataCoreClient {
         // A theme stored before sepia was dropped falls back to the default.
         #expect(Appearance(rawValue: "sepia") == nil)
         #expect(MataTheme.dark.isNightMode && !MataTheme.light.isNightMode)
+    }
+}
+
+@MainActor
+@Suite struct BrowserPhase2Tests {
+    @Test func queryBuilderQuotesNegatesCombinesAndSuggests() {
+        #expect(BrowserQueryBuilder.deckTerm("Japanese::Core 2k") == "deck:\"Japanese::Core 2k\"")
+        #expect(BrowserQueryBuilder.apply(term: "is:due", to: "", negate: false, append: false) == "is:due")
+        #expect(BrowserQueryBuilder.apply(term: "is:suspended", to: "is:due", negate: true, append: true) == "is:due -is:suspended")
+
+        let decks = [DeckSummary(id: 1, name: "Japanese::Core", newCount: 0, learnCount: 0, reviewCount: 0, cardCount: 0)]
+        let suggestions = BrowserQueryBuilder.suggestions(for: "deck:jap", decks: decks, tags: ["vocab"], notetypes: [])
+        #expect(suggestions == ["deck:Japanese::Core"])
+        let tagSuggestions = BrowserQueryBuilder.suggestions(for: "is:due tag:vo", decks: decks, tags: ["vocab"], notetypes: [])
+        #expect(tagSuggestions == ["is:due tag:vocab"])
+    }
+
+    @Test func autoSavePersistsAtomicallyAndStaysInEditingPhase() async throws {
+        let basic = Notetype(id: 1, name: "Basic", fields: ["Front", "Back"], templates: [])
+        let client = FakeMataCoreClient(
+            decks: [DeckSummary(id: 1, name: "Default", newCount: 1, learnCount: 0, reviewCount: 0, cardCount: 1)],
+            notetypes: [basic],
+            cards: [],
+            notes: [Note(id: 10, notetypeID: 1, fields: ["猫", "cat"], tags: ["n5"])]
+        )
+        let editor = NoteEditorViewModel(target: .existing(10), client: client)
+        await editor.load()
+        editor.fields[1].value = "cat (neko)"
+        editor.tagsText = "n5 animals"
+        let saved = await editor.autoSaveIfNeeded()
+        #expect(saved)
+        #expect(editor.phase == .editing)
+        #expect(editor.autoSaveStatus == .saved)
+        #expect(!editor.hasChanges)
+        let updated = try await client.note(id: 10)
+        #expect(updated.fields == ["猫", "cat (neko)"])
+        #expect(updated.tags == ["animals", "n5"])
     }
 }

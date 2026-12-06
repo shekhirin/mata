@@ -669,6 +669,67 @@ public actor MataCoreFFIClient: MataCoreClient {
         )
     }
 
+    public func cardDetail(cardID: CardID) async throws -> CardDetail {
+        let info = try await mapped { try await collection.cardDetail(cardId: cardID) }
+        return CardDetail(
+            cardID: info.card.id,
+            noteID: info.card.noteId,
+            deckID: info.card.deckId,
+            deckName: info.deckName,
+            notetypeName: info.notetypeName,
+            templateName: info.templateName,
+            dueKind: Self.mapDueKind(info.dueKind),
+            intervalDays: info.card.intervalDays,
+            easePermille: info.card.easePermille,
+            reps: info.card.reps,
+            lapses: info.card.lapses,
+            flag: Self.flag(of: info.card),
+            visibility: Self.visibility(of: info.card),
+            revlog: info.revlog.map {
+                CardReviewLogEntry(
+                    id: $0.id,
+                    cardID: $0.cardId,
+                    ease: $0.ease,
+                    interval: $0.interval,
+                    lastInterval: $0.lastInterval,
+                    easePermille: $0.easePermille,
+                    timeMs: $0.timeMs,
+                    reviewType: $0.reviewType
+                )
+            }
+        )
+    }
+
+    public func renderCard(cardID: CardID) async throws -> StudyCard {
+        guard let card = try await mapped({ try await collection.card(cardId: cardID) }) else {
+            throw MataCoreError.notFound("card \(cardID)")
+        }
+        let rendered = try await mapped { try await collection.renderCard(cardId: cardID) }
+        let info = try await notetype(rendered.notetypeId)
+        let studyKind: StudyCardKind = switch card.kind {
+        case .new: .new
+        case .learning, .relearning: .learning
+        case .review: .review
+        }
+        return StudyCard(
+            id: card.id,
+            noteID: card.noteId,
+            deckID: card.deckId,
+            ord: Int(card.ordinal),
+            notetype: Notetype(info: info, css: rendered.css),
+            fields: rendered.fields.map(\.value),
+            tags: rendered.tags,
+            questionHTML: rendered.questionHtml,
+            answerHTML: rendered.answerHtml,
+            nextIntervals: [:],
+            remaining: StudyCounts(),
+            kind: studyKind,
+            vocab: try rendered.vocabJson.map(Self.decodeVocab),
+            templateError: rendered.templateError,
+            flag: Self.flag(of: card)
+        )
+    }
+
     public func mediaData(named filename: String) async throws -> Data? {
         try await mapped { try await collection.media(filename: filename) }
     }

@@ -89,6 +89,8 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
         useRegex: Bool,
         ignoreCase: Bool
     ) async throws -> FindReplaceResult { FindReplaceResult(updatedNotes: 0, replacements: 0) }
+    func cardDetail(cardID: CardID) async throws -> CardDetail { throw MataCoreError.notFound("unused") }
+    func renderCard(cardID: CardID) async throws -> StudyCard { throw MataCoreError.notFound("unused") }
     func mediaData(named filename: String) async throws -> Data? { nil }
 }
 

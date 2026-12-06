@@ -463,6 +463,39 @@ public actor FakeMataCoreClient: MataCoreClient {
         return FindReplaceResult(updatedNotes: updatedNotes, replacements: replacements)
     }
 
+    public func cardDetail(cardID: CardID) async throws -> CardDetail {
+        guard let card = allCards.first(where: { $0.id == cardID }) else {
+            throw MataCoreError.notFound("card \(cardID)")
+        }
+        let deckName = deckList.first { $0.id == card.deckID }?.name ?? "Default"
+        let templateName = card.notetype.templates.indices.contains(card.ord)
+            ? card.notetype.templates[card.ord].name
+            : "Card \(card.ord + 1)"
+        return CardDetail(
+            cardID: card.id,
+            noteID: card.noteID,
+            deckID: card.deckID,
+            deckName: deckName,
+            notetypeName: card.notetype.name,
+            templateName: templateName,
+            dueKind: .newPosition(1),
+            intervalDays: 0,
+            easePermille: 2500,
+            reps: 0,
+            lapses: 0,
+            flag: flags[cardID] ?? .none,
+            visibility: hidden[cardID]?.visibility ?? .active,
+            revlog: []
+        )
+    }
+
+    public func renderCard(cardID: CardID) async throws -> StudyCard {
+        guard let card = allCards.first(where: { $0.id == cardID }) else {
+            throw MataCoreError.notFound("card \(cardID)")
+        }
+        return card
+    }
+
     public func mediaData(named filename: String) async throws -> Data? {
         guard MediaURL.isValidFilename(filename) else { throw MataCoreError.invalidInput("unsafe media filename") }
         return media[filename]

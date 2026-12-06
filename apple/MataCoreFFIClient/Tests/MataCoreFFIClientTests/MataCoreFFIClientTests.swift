@@ -340,3 +340,32 @@ private func estimateAfterOneAnswer(
     #expect(browser.rows.count == 1)
     #expect(browser.rows.first?.noteID == noteA)
 }
+
+@Test @MainActor func inspectorPreviewInfoAndAutoSaveThroughRealFFI() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir)
+    let deck = try await client.createDeck(named: "Inspect")
+    let note = try await addBasic(client, deck: deck.id, front: "食べる", back: "to eat")
+    let cardID = try #require(note.cardIds.first)
+
+    // Render preview before answering.
+    let rendered = try await client.renderCard(cardID: cardID)
+    #expect(rendered.questionHTML.contains("食べる"))
+    #expect(rendered.answerHTML.contains("to eat"))
+
+    // Answer once, then inspect cardDetail + revlog.
+    _ = try await client.answer(card: cardID, rating: .good, timeTakenMs: 1_500)
+    let detail = try await client.cardDetail(cardID: cardID)
+    #expect(detail.deckName == "Inspect")
+    #expect(detail.revlog.count == 1)
+    #expect(detail.revlog[0].ratingLabel == "Good")
+
+    // Auto-save edit updates the note and preview reflects the new text.
+    let editor = NoteEditorViewModel(target: .existing(note.id), client: client)
+    await editor.load()
+    editor.fields[1].value = "to eat (ichidan)"
+    await editor.flushAutoSave()
+    let updatedPreview = try await client.renderCard(cardID: cardID)
+    #expect(updatedPreview.answerHTML.contains("ichidan"))
+}

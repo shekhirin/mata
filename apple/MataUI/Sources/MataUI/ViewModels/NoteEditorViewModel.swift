@@ -35,7 +35,15 @@ public final class NoteEditorViewModel {
         case failed(String)
     }
 
+    public enum AutoSaveStatus: Sendable, Hashable {
+        case idle
+        case saving
+        case saved
+        case error(String)
+    }
+
     public private(set) var phase: Phase = .loading
+    public private(set) var autoSaveStatus: AutoSaveStatus = .idle
     public var fields: [EditableField] = []
     /// Space-separated, as Anki's tag editor.
     public var tagsText = ""
@@ -53,6 +61,7 @@ public final class NoteEditorViewModel {
     private let adder: NoteAdder?
     private var originalTags: [String] = []
     private var originalFields: [String] = []
+    private var autoSaveTask: Task<Void, Never>?
 
     public init(target: NoteEditorTarget, client: any MataCoreClient, adder: NoteAdder? = nil) {
         self.target = target
@@ -209,6 +218,7 @@ public final class NoteEditorViewModel {
 
     /// Deletes the existing note (and its cards); returns `true` on success.
     public func deleteNote() async -> Bool {
+        autoSaveTask?.cancel()
         guard case .existing(let id) = target else { return false }
         phase = .saving
         do {
@@ -219,6 +229,56 @@ public final class NoteEditorViewModel {
             lastError = String(describing: error)
             phase = .editing
             return false
+        }
+    }
+
+    /// Saves pending edits to an existing note without leaving `.editing` phase (for
+    /// inline auto-save inspectors). Returns `true` when an edit was persisted.
+    @discardableResult
+    public func autoSaveIfNeeded() async -> Bool {
+        guard case .existing(let id) = target, hasChanges, canSave else { return false }
+        autoSaveStatus = .saving
+        let values = fields.map(\.value)
+        let tags = Self.parseTags(tagsText)
+        do {
+            try await client.updateNote(
+                noteID: id,
+                fields: Dictionary(fields.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first }),
+                tags: tags
+            )
+            originalFields = values
+            originalTags = tags
+            lastError = nil
+            autoSaveStatus = .saved
+            return true
+        } catch {
+            let message = String(describing: error)
+            lastError = message
+            autoSaveStatus = .error(message)
+            return false
+        }
+    }
+
+    /// Debounces auto-save while typing so `collection.mata` records one history revision
+    /// per logical pause rather than per keystroke.
+    public func scheduleAutoSave(debounceMs: UInt64 = 700, onSaved: (@MainActor () -> Void)? = nil) {
+        guard !isNew, phase == .editing else { return }
+        autoSaveTask?.cancel()
+        autoSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if await self.autoSaveIfNeeded() {
+                onSaved?()
+            }
+        }
+    }
+
+    /// Immediately persists any pending auto-save edits (called on blur / selection switch).
+    public func flushAutoSave(onSaved: (@MainActor () -> Void)? = nil) async {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        if await autoSaveIfNeeded() {
+            onSaved?()
         }
     }
 

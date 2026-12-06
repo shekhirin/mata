@@ -429,45 +429,160 @@ private struct EditingNote: Identifiable {
 
 // MARK: - Browser
 
+private struct InspectedRow: Identifiable {
+    let noteID: NoteID
+    let cardID: CardID?
+    var id: String { "\(noteID)-\(cardID ?? -1)" }
+}
+
+private struct IOSBatchTagsContext: Identifiable {
+    let id = UUID()
+    let noteIDs: [NoteID]
+    let mode: BatchTagsSheet.Mode
+}
+
 public struct BrowserView: View {
     @State private var model: BrowserViewModel
-    @State private var editingNote: EditingNote?
-    @State private var deletingNote: EditingNote?
+    @State private var inspected: InspectedRow?
+    @State private var deletingNoteIDs: [NoteID] = []
+    @State private var isSelecting = false
+    @State private var selectedCardIDs = Set<CardID>()
+    @State private var selectedNoteIDs = Set<NoteID>()
+    @State private var batchTagsSheet: IOSBatchTagsContext?
+    @State private var findReplaceNoteIDs: [NoteID]?
+    @State private var repositionCardIDs: [CardID]?
+    @State private var showingSaveSearch = false
+    @State private var newSavedSearchName = ""
     @Environment(\.mataTheme) private var theme
 
     public init(client: any MataCoreClient) {
         self._model = State(initialValue: BrowserViewModel(client: client))
     }
 
+    private var activeBatchNoteIDs: [NoteID] {
+        switch model.displayMode {
+        case .cards:
+            var seen = Set<NoteID>()
+            return model.rows.compactMap { row in
+                guard selectedCardIDs.contains(row.id), seen.insert(row.noteID).inserted else { return nil }
+                return row.noteID
+            }
+        case .notes:
+            return selectedNoteIDs.sorted()
+        }
+    }
+
+    private var hasSelection: Bool {
+        model.displayMode == .cards ? !selectedCardIDs.isEmpty : !selectedNoteIDs.isEmpty
+    }
+
     @ViewBuilder
-    private func rowView(_ row: BrowserRow) -> some View {
-        Button {
-            editingNote = EditingNote(id: row.noteID)
-        } label: {
-            VStack(alignment: .leading, spacing: Spacing.xs) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(row.sortField)
-                        .font(TypeScale.body)
-                        .foregroundStyle(theme.palette.text)
-                        .lineLimit(1)
-                    Spacer(minLength: Spacing.s)
-                    Text(row.dueDisplayText)
-                        .font(TypeScale.caption)
-                        .foregroundStyle(theme.palette.secondaryText)
-                        .monospacedDigit()
+    private var filterChipBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Spacing.xs) {
+                filterChip("All", active: model.query.trimmingCharacters(in: .whitespaces).isEmpty) {
+                    model.query = ""
+                    Task { await model.search() }
                 }
-                HStack(spacing: Spacing.s) {
-                    Text("\(DeckSummary.displayName(row.deckName)) · \(row.notetypeName)")
-                        .font(TypeScale.caption)
-                        .foregroundStyle(theme.palette.secondaryText)
-                        .lineLimit(1)
-                    if row.interval > 0 {
-                        Text(row.intervalDisplayText)
+                ForEach(BrowserQueryBuilder.stateFilters, id: \.term) { item in
+                    filterChip(item.label, active: model.query.contains(item.term)) {
+                        Task { await model.applyFilter(term: item.term) }
+                    }
+                }
+                if !model.decks.isEmpty {
+                    Menu {
+                        ForEach(model.decks) { deck in
+                            Button(deck.displayName) {
+                                Task { await model.applyFilter(term: BrowserQueryBuilder.deckTerm(deck.name)) }
+                            }
+                        }
+                    } label: {
+                        chipLabel("Deck", systemImage: "folder")
+                    }
+                }
+                if !model.tags.isEmpty {
+                    Menu {
+                        ForEach(model.tags, id: \.self) { tag in
+                            Button(tag) {
+                                Task { await model.applyFilter(term: BrowserQueryBuilder.tagTerm(tag)) }
+                            }
+                        }
+                    } label: {
+                        chipLabel("Tag", systemImage: "tag")
+                    }
+                }
+            }
+            .padding(.horizontal, Spacing.m)
+            .padding(.vertical, Spacing.xs)
+        }
+    }
+
+    private func filterChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(TypeScale.caption)
+                .padding(.horizontal, Spacing.s)
+                .padding(.vertical, 6)
+                .background(active ? theme.palette.accent.opacity(0.18) : theme.palette.surface)
+                .foregroundStyle(active ? theme.palette.accent : theme.palette.text)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func chipLabel(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(TypeScale.caption)
+            .padding(.horizontal, Spacing.s)
+            .padding(.vertical, 6)
+            .background(theme.palette.surface)
+            .foregroundStyle(theme.palette.text)
+            .clipShape(Capsule())
+    }
+
+    @ViewBuilder
+    private func cardRowView(_ row: BrowserRow) -> some View {
+        Button {
+            if isSelecting {
+                if selectedCardIDs.contains(row.id) {
+                    selectedCardIDs.remove(row.id)
+                } else {
+                    selectedCardIDs.insert(row.id)
+                }
+            } else {
+                inspected = InspectedRow(noteID: row.noteID, cardID: row.id)
+            }
+        } label: {
+            HStack(spacing: Spacing.s) {
+                if isSelecting {
+                    Image(systemName: selectedCardIDs.contains(row.id) ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selectedCardIDs.contains(row.id) ? theme.palette.accent : theme.palette.secondaryText)
+                }
+                VStack(alignment: .leading, spacing: Spacing.xs) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(row.sortField)
+                            .font(TypeScale.body)
+                            .foregroundStyle(theme.palette.text)
+                            .lineLimit(1)
+                        Spacer(minLength: Spacing.s)
+                        Text(row.dueDisplayText)
                             .font(TypeScale.caption)
                             .foregroundStyle(theme.palette.secondaryText)
                             .monospacedDigit()
                     }
-                    CardStateBadge(flag: row.flag, visibility: row.visibility)
+                    HStack(spacing: Spacing.s) {
+                        Text("\(DeckSummary.displayName(row.deckName)) · \(row.notetypeName)")
+                            .font(TypeScale.caption)
+                            .foregroundStyle(theme.palette.secondaryText)
+                            .lineLimit(1)
+                        if row.interval > 0 {
+                            Text(row.intervalDisplayText)
+                                .font(TypeScale.caption)
+                                .foregroundStyle(theme.palette.secondaryText)
+                                .monospacedDigit()
+                        }
+                        CardStateBadge(flag: row.flag, visibility: row.visibility)
+                    }
                 }
             }
             .contentShape(Rectangle())
@@ -476,7 +591,7 @@ public struct BrowserView: View {
         .accessibilityIdentifier("browser.row.\(row.id)")
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("Delete", systemImage: "trash", role: .destructive) {
-                deletingNote = EditingNote(id: row.noteID)
+                deletingNoteIDs = [row.noteID]
             }
             Button(
                 row.visibility == .suspended ? "Unsuspend" : "Suspend",
@@ -488,8 +603,8 @@ public struct BrowserView: View {
             .tint(.orange)
         }
         .contextMenu {
-            Button("Edit Note", systemImage: "pencil") {
-                editingNote = EditingNote(id: row.noteID)
+            Button("Edit / Preview", systemImage: "pencil") {
+                inspected = InspectedRow(noteID: row.noteID, cardID: row.id)
             }
             Divider()
             CardStateMenuItems(rows: [row]) { action in
@@ -497,65 +612,326 @@ public struct BrowserView: View {
             }
             Divider()
             Button("Delete Note", systemImage: "trash", role: .destructive) {
-                deletingNote = EditingNote(id: row.noteID)
+                deletingNoteIDs = [row.noteID]
             }
         }
     }
 
-    public var body: some View {
-        List {
-            if !model.rows.isEmpty {
-                Section {
-                    ForEach(model.rows) { row in
-                        rowView(row)
-                    }
-                } header: {
-                    Text("\(model.totalCount) \(model.totalCount == 1 ? "card" : "cards")")
-                        .accessibilityIdentifier("browser.count")
+    @ViewBuilder
+    private func noteRowView(_ row: NoteBrowserRow) -> some View {
+        Button {
+            if isSelecting {
+                if selectedNoteIDs.contains(row.id) {
+                    selectedNoteIDs.remove(row.id)
+                } else {
+                    selectedNoteIDs.insert(row.id)
                 }
+            } else {
+                inspected = InspectedRow(noteID: row.id, cardID: nil)
+            }
+        } label: {
+            HStack(spacing: Spacing.s) {
+                if isSelecting {
+                    Image(systemName: selectedNoteIDs.contains(row.id) ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selectedNoteIDs.contains(row.id) ? theme.palette.accent : theme.palette.secondaryText)
+                }
+                VStack(alignment: .leading, spacing: Spacing.xs) {
+                    HStack {
+                        Text(row.sortField)
+                            .font(TypeScale.body)
+                            .foregroundStyle(theme.palette.text)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(row.cardCount)c")
+                            .font(TypeScale.caption)
+                            .foregroundStyle(theme.palette.secondaryText)
+                            .monospacedDigit()
+                    }
+                    Text("\(row.notetypeName) · \(row.deckNames.map(DeckSummary.displayName).joined(separator: ", "))")
+                        .font(TypeScale.caption)
+                        .foregroundStyle(theme.palette.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button("Delete", systemImage: "trash", role: .destructive) {
+                deletingNoteIDs = [row.id]
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var batchToolbarBar: some View {
+        HStack {
+            if model.displayMode == .cards {
+                Menu {
+                    ForEach(model.decks) { deck in
+                        Button(deck.displayName) {
+                            let ids = selectedCardIDs.sorted()
+                            Task {
+                                await model.changeDeck(cardIDs: ids, to: deck.id)
+                                selectedCardIDs.removeAll()
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Deck", systemImage: "folder")
+                }
+                .disabled(!hasSelection || model.decks.isEmpty)
+            }
+
+            Spacer()
+
+            Menu {
+                Button("Add Tags…") {
+                    batchTagsSheet = IOSBatchTagsContext(noteIDs: activeBatchNoteIDs, mode: .add)
+                }
+                Button("Remove Tags…") {
+                    batchTagsSheet = IOSBatchTagsContext(noteIDs: activeBatchNoteIDs, mode: .remove)
+                }
+            } label: {
+                Label("Tags", systemImage: "tag")
+            }
+            .disabled(!hasSelection)
+
+            Spacer()
+
+            Menu {
+                if model.displayMode == .cards {
+                    let chosen = model.rows.filter { selectedCardIDs.contains($0.id) }
+                    CardStateMenuItems(rows: chosen) { action in
+                        let ids = selectedCardIDs.sorted()
+                        Task { await model.apply(action, to: ids) }
+                    }
+                    Button("Forget (Reset to New)") {
+                        let ids = selectedCardIDs.sorted()
+                        Task { await model.forgetCards(ids) }
+                    }
+                    Button("Reposition New Cards…") {
+                        repositionCardIDs = selectedCardIDs.sorted()
+                    }
+                    Divider()
+                }
+                Button("Find and Replace…") {
+                    findReplaceNoteIDs = activeBatchNoteIDs
+                }
+            } label: {
+                Label("More", systemImage: "ellipsis.circle")
+            }
+            .disabled(!hasSelection)
+
+            Spacer()
+
+            Button(role: .destructive) {
+                deletingNoteIDs = activeBatchNoteIDs
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .disabled(!hasSelection)
+        }
+        .font(TypeScale.caption)
+        .padding(.horizontal, Spacing.m)
+        .padding(.vertical, Spacing.s)
+        .background(.bar)
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            filterChipBar
+            Divider()
+            List {
+                if model.displayMode == .cards && !model.rows.isEmpty {
+                    Section {
+                        ForEach(model.rows) { row in
+                            cardRowView(row)
+                        }
+                    } header: {
+                        Text("\(model.totalCount) \(model.totalCount == 1 ? "card" : "cards")")
+                            .accessibilityIdentifier("browser.count")
+                    }
+                } else if model.displayMode == .notes && !model.noteRows.isEmpty {
+                    Section {
+                        ForEach(model.noteRows) { row in
+                            noteRowView(row)
+                        }
+                    } header: {
+                        Text("\(model.totalCount) \(model.totalCount == 1 ? "note" : "notes")")
+                            .accessibilityIdentifier("browser.count")
+                    }
+                }
+            }
+            if isSelecting {
+                Divider()
+                batchToolbarBar
             }
         }
         .searchable(text: $model.query, prompt: "Search text or deck:Japanese is:due")
+        .searchSuggestions {
+            ForEach(model.suggestions, id: \.self) { suggestion in
+                Text(suggestion).searchCompletion(suggestion)
+            }
+        }
         .onSubmit(of: .search) { Task { await model.search() } }
+        .onChange(of: model.query) { _, _ in model.scheduleSearch() }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button(isSelecting ? "Done" : "Select") {
+                    isSelecting.toggle()
+                    if !isSelecting {
+                        selectedCardIDs.removeAll()
+                        selectedNoteIDs.removeAll()
+                    }
+                }
+                .accessibilityIdentifier("browser.select")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Picker("Mode", selection: $model.displayMode) {
+                        ForEach(BrowserDisplayMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    Divider()
+                    Menu("Sort By") {
+                        sortOption("Sort Field", .sortField)
+                        sortOption("Deck", .deck)
+                        sortOption("Due", .due)
+                        sortOption("Interval", .interval)
+                        sortOption("Modified", .modified)
+                        sortOption("Lapses", .lapses)
+                        Divider()
+                        Button(model.sortOrder == .ascending ? "Order: Ascending" : "Order: Descending") {
+                            model.sortOrder = model.sortOrder == .ascending ? .descending : .ascending
+                            Task { await model.search() }
+                        }
+                    }
+                    if !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Save Current Search…", systemImage: "bookmark") {
+                            newSavedSearchName = model.query
+                            showingSaveSearch = true
+                        }
+                    }
+                    if !model.savedSearches.isEmpty {
+                        Menu("Saved Searches") {
+                            ForEach(model.savedSearches) { saved in
+                                Button(saved.name) {
+                                    model.query = saved.query
+                                    Task { await model.search() }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Options", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .accessibilityIdentifier("browser.options")
+            }
+        }
+        .onChange(of: model.displayMode) { _, _ in
+            selectedCardIDs.removeAll()
+            selectedNoteIDs.removeAll()
+            Task { await model.search() }
+        }
         .overlay {
             if let error = model.lastError {
                 ContentUnavailableView("Search failed", systemImage: "magnifyingglass", description: Text(error))
-            } else if model.isSearching && model.rows.isEmpty {
+            } else if model.isSearching && model.rows.isEmpty && model.noteRows.isEmpty {
                 ProgressView()
-            } else if model.rows.isEmpty {
+            } else if model.rows.isEmpty && model.noteRows.isEmpty {
                 ContentUnavailableView.search(text: model.query)
             }
         }
-        .sheet(item: $editingNote) { note in
+        .sheet(item: $inspected) { item in
             NavigationStack {
-                NoteEditorView(
-                    model: NoteEditorViewModel(target: .existing(note.id), client: model.client),
-                    onDelete: {
-                        editingNote = nil
+                CardInspectorView(
+                    noteID: item.noteID,
+                    cardID: item.cardID,
+                    client: model.client,
+                    onChanged: { Task { await model.search() } },
+                    onDeleted: {
+                        inspected = nil
                         Task { await model.search() }
                     }
-                ) { saved in
-                    editingNote = nil
-                    if saved != nil {
-                        Task { await model.search() }
+                )
+                .navigationTitle("Card")
+                .inlineNavigationTitle()
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { inspected = nil }
                     }
                 }
             }
         }
-        .alert("Delete Note?", isPresented: Binding(
-            get: { deletingNote != nil },
-            set: { if !$0 { deletingNote = nil } }
+        .sheet(item: $batchTagsSheet) { ctx in
+            BatchTagsSheet(noteIDs: ctx.noteIDs, mode: ctx.mode, client: model.client) {
+                Task {
+                    await model.loadMetadata()
+                    await model.search()
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { findReplaceNoteIDs != nil },
+            set: { if !$0 { findReplaceNoteIDs = nil } }
         )) {
-            Button("Delete", role: .destructive) {
-                if let note = deletingNote {
-                    deletingNote = nil
-                    Task { await model.deleteNotes([note.id]) }
+            if let ids = findReplaceNoteIDs {
+                FindReplaceSheet(noteIDs: ids, fieldNames: model.allFieldNames, client: model.client) {
+                    Task { await model.search() }
                 }
             }
-            Button("Cancel", role: .cancel) { deletingNote = nil }
-        } message: {
-            Text("The note and its cards will be moved to Recently Deleted.")
         }
-        .task { await model.search() }
+        .sheet(isPresented: Binding(
+            get: { repositionCardIDs != nil },
+            set: { if !$0 { repositionCardIDs = nil } }
+        )) {
+            if let ids = repositionCardIDs {
+                RepositionCardsSheet(cardIDs: ids, client: model.client) {
+                    Task { await model.search() }
+                }
+            }
+        }
+        .alert("Save Search", isPresented: $showingSaveSearch) {
+            TextField("Name", text: $newSavedSearchName)
+            Button("Save") { model.saveCurrentSearch(named: newSavedSearchName) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert(
+            deletingNoteIDs.count > 1 ? "Delete \(deletingNoteIDs.count) Notes?" : "Delete Note?",
+            isPresented: Binding(
+                get: { !deletingNoteIDs.isEmpty },
+                set: { if !$0 { deletingNoteIDs = [] } }
+            )
+        ) {
+            Button("Delete", role: .destructive) {
+                let ids = deletingNoteIDs
+                deletingNoteIDs = []
+                selectedCardIDs.removeAll()
+                selectedNoteIDs.removeAll()
+                Task { await model.deleteNotes(ids) }
+            }
+            Button("Cancel", role: .cancel) { deletingNoteIDs = [] }
+        } message: {
+            Text("The selected notes and their cards will be moved to Recently Deleted.")
+        }
+        .task {
+            await model.loadMetadata()
+            await model.search()
+        }
+    }
+
+    private func sortOption(_ label: String, _ field: BrowserSortField) -> some View {
+        Button {
+            model.sortField = field
+            Task { await model.search() }
+        } label: {
+            if model.sortField == field {
+                Label(label, systemImage: "checkmark")
+            } else {
+                Text(label)
+            }
+        }
     }
 }
