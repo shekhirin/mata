@@ -70,6 +70,33 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(rows.first?.deckName == "Japanese::Vocab")
 }
 
+/// A collection whose review history the model has not replayed (after a full download
+/// or a model change) reports the replay's end, which is when the apps reload the review
+/// counts they show.
+@Test(.timeLimit(.minutes(1))) func coldOpenReportsTheHistoryReplay() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    do {
+        let client = try await openScheduled(dir)
+        let deck = try await client.createDeck(named: "Replay")
+        for (front, back) in [("水", "water"), ("火", "fire"), ("木", "tree")] {
+            let note = try await addBasic(client, deck: deck.id, front: front, back: back)
+            let card = try #require(note.cardIds.first)
+            _ = try await client.answer(card: card, rating: .easy, timeTakenMs: 1_000)
+        }
+    }
+    // The RWKV cache lives in the device-local sidecar; a full download arrives without it.
+    try FileManager.default.removeItem(at: dir.appending(path: "mata_state.db"))
+    let cold = try await openScheduled(dir)
+    var seen: [SchedulerReplay] = []
+    for await replay in cold.schedulerReplays {
+        seen.append(replay)
+        if case .running = replay { continue }
+        break
+    }
+    #expect(seen.last == .finished, "\(seen)")
+}
+
 @Test func deckEditsThroughTheClientProtocol() async throws {
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }

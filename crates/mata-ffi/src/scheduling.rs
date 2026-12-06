@@ -1126,17 +1126,32 @@ fn rwkv_ready(
     timing: &SchedTiming,
     slice: std::time::Duration,
 ) -> FfiResult<bool> {
-    Ok(advance_rwkv_rebuild_with(state, timing, slice)?.is_none())
+    Ok(!matches!(
+        advance_rwkv_rebuild_with(state, timing, slice)?,
+        RebuildStep::Pending { .. }
+    ))
+}
+
+/// What one slice of [`advance_rwkv_rebuild`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebuildStep {
+    /// The engine was already in sync (at most it followed newly appended answers), so
+    /// queues built before this ranked their reviews with the model.
+    Synced,
+    /// This slice replayed the rest of the history: queues built before it ranked
+    /// reviews by calendar.
+    Finished,
+    /// The replay goes on; `replayed` of `total` reviews are through the model.
+    Pending { replayed: u64, total: u64 },
 }
 
 /// Advances (starting if needed) the replay that brings the engine in sync with the
-/// collection for up to `slice`. `None` when the engine is synced; otherwise the replay's
-/// progress as (reviews replayed, total).
+/// collection for up to `slice`.
 pub(crate) fn advance_rwkv_rebuild(
     state: &mut State,
     now_ms: i64,
     slice: std::time::Duration,
-) -> FfiResult<Option<(u64, u64)>> {
+) -> FfiResult<RebuildStep> {
     let timing = timing(state, now_ms)?;
     advance_rwkv_rebuild_with(state, &timing, slice)
 }
@@ -1145,14 +1160,14 @@ fn advance_rwkv_rebuild_with(
     state: &mut State,
     timing: &SchedTiming,
     slice: std::time::Duration,
-) -> FfiResult<Option<(u64, u64)>> {
+) -> FfiResult<RebuildStep> {
     let deadline = std::time::Instant::now() + slice;
     let col = &state.col;
     let model = &mut state.model;
     let mut rebuild = match state.rwkv_rebuild.take() {
         Some(rebuild) => rebuild,
         None => match model.engine.start_sync(col, timing)? {
-            SyncStart::Done(_) => return Ok(None),
+            SyncStart::Done(_) => return Ok(RebuildStep::Synced),
             SyncStart::Rebuild(rebuild) => rebuild,
         },
     };
@@ -1162,12 +1177,15 @@ fn advance_rwkv_rebuild_with(
             .continue_rebuild(&mut rebuild, REBUILD_ROWS_PER_CHECK)?
         {
             model.engine.finish_rebuild(col, rebuild)?;
-            return Ok(None);
+            return Ok(RebuildStep::Finished);
         }
         if std::time::Instant::now() >= deadline {
             let (done, total) = rebuild.progress();
             state.rwkv_rebuild = Some(rebuild);
-            return Ok(Some((done as u64, total as u64)));
+            return Ok(RebuildStep::Pending {
+                replayed: done as u64,
+                total: total as u64,
+            });
         }
     }
 }

@@ -45,6 +45,31 @@ import Testing
         #expect(try await app.client?.decks() != nil)
     }
 
+    /// While the model replays history the deck pages count reviews by calendar and say
+    /// so; its end reloads the counts (`countsVersion` keys the deck pages' loads) without
+    /// resetting the screens `collectionVersion` rebuilds.
+    @Test func historyReplayReloadsCountsWhenItFinishes() async throws {
+        let (app, dir) = try Self.makeModel()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await app.launch()
+        _ = try #require(app.client)
+        let counts = app.countsVersion
+        let collection = app.collectionVersion
+
+        app.schedulerReplayChanged(.running(replayed: 64, total: 200))
+        #expect(app.isReplayingHistory)
+        #expect(app.countsVersion == counts, "a running replay has nothing new to show yet")
+
+        app.schedulerReplayChanged(.finished)
+        #expect(!app.isReplayingHistory)
+        #expect(app.countsVersion == counts + 1)
+        #expect(app.collectionVersion == collection)
+
+        app.schedulerReplayChanged(.failed("disk full"))
+        #expect(!app.isReplayingHistory)
+        #expect(app.countsVersion == counts + 1)
+    }
+
     @Test func importsPackageAndAddsNotes() async throws {
         let (app, dir) = try Self.makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }

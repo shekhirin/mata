@@ -407,6 +407,12 @@ struct DeckOverview: View {
                 stat("Learning", deck.learnCount, theme.palette.pitchHigh)
                 stat("Review", deck.reviewCount, .green)
             }
+            if model.isReplayingHistory {
+                Label("Updating review count…", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.callout)
+                    .foregroundStyle(theme.palette.secondaryText)
+                    .accessibilityIdentifier("deck.updating")
+            }
             Button("Study Now") { model.studyingDeckID = deck.id }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)

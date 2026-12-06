@@ -482,7 +482,10 @@ fn replay_one(
             )));
         }
     }
-    while scheduling::advance_rwkv_rebuild(state, row.id, scheduling::REBUILD_SLICE)?.is_some() {}
+    while matches!(
+        scheduling::advance_rwkv_rebuild(state, row.id, scheduling::REBUILD_SLICE)?,
+        scheduling::RebuildStep::Pending { .. }
+    ) {}
     let answered =
         match scheduling::answer_checked(state, row.card_id, rating, row.id, row.time_ms, true) {
             Ok(answered) => answered,

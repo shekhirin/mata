@@ -75,6 +75,8 @@ final class AppModel {
     private(set) var accountProblem: String?
     /// The built-in RWKV model and its backend, once the collection is open.
     private(set) var modelStatus: String = ""
+    /// The model's latest history replay; `nil` until one runs.
+    private(set) var schedulerReplay: SchedulerReplay?
 
     // Navigation requested by AnkiConnect or menus.
     private(set) var windowRequest: WindowRequest?
@@ -128,6 +130,11 @@ final class AppModel {
             let directory = environment.collectionDirectory
             let collection = try await Task.detached { try MataCollection.open(directory: directory) }.value
             let client = MataCoreFFIClient(collection: collection)
+            Task { [weak self] in
+                for await replay in client.schedulerReplays {
+                    await self?.schedulerReplayChanged(replay)
+                }
+            }
             try await client.setTimeZone(.current)
             self.collection = collection
             self.client = client
@@ -187,6 +194,22 @@ final class AppModel {
         } catch {
             statusMessage = String(describing: error)
         }
+    }
+
+    /// Review counts follow the calendar while the model replays history, so the deck
+    /// view says so and the counts reload once it is done.
+    private func schedulerReplayChanged(_ replay: SchedulerReplay) async {
+        schedulerReplay = replay
+        switch replay {
+        case .running: break
+        case .finished: await refresh()
+        case .failed(let reason): log.error("history replay failed: \(reason, privacy: .public)")
+        }
+    }
+
+    var isReplayingHistory: Bool {
+        if case .running = schedulerReplay { return true }
+        return false
     }
 
     /// Cards due today across the collection. Deck counts already include subdecks, so

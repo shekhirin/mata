@@ -13,6 +13,11 @@ public actor MataCoreFFIClient: MataCoreClient {
     private var syncSettings: SyncSettings?
     private var session: (scope: MataUI.StudyScope, session: ReviewSession)?
     var notetypeCache: [NotetypeID: NotetypeInfo] = [:]
+    /// What the background history replay is doing, for one consumer (the app model).
+    /// Until a replay finishes, review counts follow calendar order, so screens reload
+    /// them on `.finished`.
+    public nonisolated let schedulerReplays: AsyncStream<SchedulerReplay>
+    private nonisolated let replays: AsyncStream<SchedulerReplay>.Continuation
 
     public init(
         collection: MataCollection,
@@ -22,6 +27,9 @@ public actor MataCoreFFIClient: MataCoreClient {
         self.collection = collection
         self.transport = transport
         self.audioFetch = audioFetch
+        // Only the latest state matters to a consumer that fell behind: a later
+        // `.running` means another replay started, which ends in its own `.finished`.
+        (schedulerReplays, replays) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
     /// Opens (or creates) the collection in `directory` and reports the device time zone.
@@ -47,10 +55,17 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     /// Replays the review history through the model in the background (seconds after a
     /// full download or model change). The core slices the work so study calls interleave;
-    /// until it finishes, review queues use calendar order instead of blocking.
+    /// until it finishes, review queues use calendar order instead of blocking, and
+    /// `schedulerReplays` reports it.
     private func prepareSchedulerInBackground() {
-        Task.detached(priority: .utility) { [collection] in
-            try? await collection.prepareScheduler(listener: nil)
+        Task.detached(priority: .utility) { [collection, replays] in
+            do {
+                if try await collection.prepareScheduler(listener: ReplayProgress(replays)) {
+                    replays.yield(.finished)
+                }
+            } catch {
+                replays.yield(.failed(String(describing: MataCoreError(error))))
+            }
         }
     }
 
@@ -1023,5 +1038,28 @@ enum IntervalLabel {
     private static func trimmed(_ value: Double) -> String {
         let rounded = (value * 10).rounded() / 10
         return rounded == rounded.rounded() ? "\(Int(rounded))" : "\(rounded)"
+    }
+}
+
+/// The background replay that brings the RWKV model in sync with the review history.
+public enum SchedulerReplay: Sendable, Equatable {
+    /// `replayed` of `total` reviews are through the model; counts follow the calendar.
+    case running(replayed: UInt64, total: UInt64)
+    /// The model ranks reviews again: counts read before now are stale.
+    case finished
+    /// The replay stopped; counts keep following the calendar until the next attempt
+    /// (after a sync, an undo or a time-zone change).
+    case failed(String)
+}
+
+private final class ReplayProgress: SchedulerPrepareListener {
+    private let replays: AsyncStream<SchedulerReplay>.Continuation
+
+    init(_ replays: AsyncStream<SchedulerReplay>.Continuation) {
+        self.replays = replays
+    }
+
+    func onProgress(replayed: UInt64, total: UInt64) {
+        replays.yield(.running(replayed: replayed, total: total))
     }
 }

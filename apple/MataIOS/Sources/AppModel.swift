@@ -31,6 +31,11 @@ final class AppModel {
     var lastImport: ImportResult?
     /// Bumped after imports, sync and edits so deck lists reload.
     private(set) var collectionVersion = 0
+    /// Bumped with `collectionVersion` and when the model finishes replaying history, so
+    /// due counts reload; the rest of the collection's screens stay as they are.
+    private(set) var countsVersion = 0
+    /// The model's latest history replay; `nil` until one runs.
+    private(set) var schedulerReplay: SchedulerReplay?
     private(set) var sync: SyncCoordinator?
     /// What the sync server offers beyond Anki's protocol; `nil` until read.
     private(set) var serverFeatures: MataUI.ServerFeatures?
@@ -78,6 +83,11 @@ final class AppModel {
         do {
             let client = try await MataCoreFFIClient.open(directory: configuration.collectionDirectory)
             state = .ready(client)
+            Task { [weak self] in
+                for await replay in client.schedulerReplays {
+                    self?.schedulerReplayChanged(replay)
+                }
+            }
             dropLegacyCredentials()
             shared.mirrorPreferences(into: configuration.defaults)
             let rendering = RenderingSettings(client: client, shared: shared)
@@ -116,8 +126,24 @@ final class AppModel {
 
     func collectionChanged() {
         collectionVersion += 1
+        countsVersion += 1
         Task { await refreshWidgets() }
         refreshVocabModels()
+    }
+
+    /// Review counts the replay changes follow the calendar while it runs, so the deck
+    /// pages say so and reload once it is done, along with the widgets' snapshot.
+    func schedulerReplayChanged(_ replay: SchedulerReplay) {
+        schedulerReplay = replay
+        if replay == .finished {
+            countsVersion += 1
+            Task { await refreshWidgets() }
+        }
+    }
+
+    var isReplayingHistory: Bool {
+        if case .running = schedulerReplay { return true }
+        return false
     }
 
     /// Parses new and edited vocab notes ahead of study. Cards parse on demand anyway, so a

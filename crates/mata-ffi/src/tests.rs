@@ -2529,14 +2529,20 @@ async fn instant_queue_falls_back_until_prepared_and_reranks_after_answers()
     );
 
     let progress = Arc::new(PrepareProgress::default());
-    col.prepare_scheduler(Some(progress.clone())).await?;
+    assert!(
+        col.prepare_scheduler(Some(progress.clone())).await?,
+        "the replay is reported, so the apps reload counts read in calendar order"
+    );
     if let Ok(seen) = progress.0.lock() {
         assert!(
             seen.windows(2)
                 .all(|w| w[0].0 <= w[1].0 && w[0].1 == w[1].1)
         );
     }
-    col.prepare_scheduler(None).await?;
+    assert!(
+        !col.prepare_scheduler(None).await?,
+        "a model already in sync replays nothing"
+    );
 
     let ranked = instant.queue(100).await?;
     let reviews: Vec<&QueuedCard> = ranked

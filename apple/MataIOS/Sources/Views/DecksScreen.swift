@@ -40,7 +40,7 @@ struct CollectionNavigation: View {
                     }
                 }
         }
-        .task(id: app.collectionVersion) { await decks.load() }
+        .task(id: app.countsVersion) { await decks.load() }
     }
 }
 
@@ -81,7 +81,7 @@ struct DeckPage: View {
                 await decks.load()
                 await decks.loadOverview(scope)
             }
-            .task(id: app.collectionVersion) { await decks.loadOverview(scope) }
+            .task(id: app.countsVersion) { await decks.loadOverview(scope) }
             .task(id: app.collectionVersion) { await loadActivity() }
             // A deck deleted (here or by sync) takes its page with it.
             .onChange(of: decks.decks) {
@@ -123,6 +123,7 @@ struct DeckPage: View {
                     StudyHeader(
                         overview: decks.overviews[scope],
                         tomorrow: decks.tomorrow[scope],
+                        isUpdating: app.isReplayingHistory,
                         studyTitle: isRoot ? "Study" : "Study \(title)"
                     ) {
                         path.append(.study(scope, title: title))
@@ -381,6 +382,8 @@ struct DeckPage: View {
 struct StudyHeader: View {
     let overview: StudyOverview?
     let tomorrow: StudyCounts?
+    /// The model is still replaying history, so reviews are counted by calendar.
+    let isUpdating: Bool
     let studyTitle: String
     let study: () -> Void
     @Environment(\.mataTheme) private var theme
@@ -416,6 +419,17 @@ struct StudyHeader: View {
                     .font(.subheadline)
                     .foregroundStyle(theme.palette.secondaryText)
             }
+            updatingNote
+        }
+    }
+
+    @ViewBuilder
+    private var updatingNote: some View {
+        if isUpdating {
+            Label("Updating review count…", systemImage: "arrow.triangle.2.circlepath")
+                .font(TypeScale.caption)
+                .foregroundStyle(theme.palette.secondaryText)
+                .accessibilityIdentifier("study.updating")
         }
     }
 
@@ -428,6 +442,7 @@ struct StudyHeader: View {
         Text(dueCaption(overview))
             .font(.subheadline)
             .foregroundStyle(theme.palette.secondaryText)
+        updatingNote
         HStack(spacing: Spacing.l) {
             count(overview.counts.newCount, "New", theme.palette.accent)
             count(overview.counts.learnCount, "Learning", theme.palette.pitchHigh)

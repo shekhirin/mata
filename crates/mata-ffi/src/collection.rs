@@ -889,23 +889,31 @@ impl MataCollection {
     /// letting other calls (opening decks and cards) through in between. Call it after
     /// opening and after syncs; RWKV-Instant queues use calendar order until it is done.
     /// Returns at once when the model is already in sync.
+    ///
+    /// `true` when it replayed history: counts and queues read before it returned used
+    /// calendar order, so screens showing them should read them again.
     pub async fn prepare_scheduler(
         &self,
         listener: Option<Arc<dyn scheduling::SchedulerPrepareListener>>,
-    ) -> FfiResult<()> {
+    ) -> FfiResult<bool> {
+        let mut replayed_any = false;
         loop {
-            let progress = self
+            let step = self
                 .worker
                 .call(|state| {
                     let now = state.clock.now_epoch_ms();
                     scheduling::advance_rwkv_rebuild(state, now, scheduling::REBUILD_SLICE)
                 })
                 .await?;
-            let Some((replayed, total)) = progress else {
-                return Ok(());
-            };
-            if let Some(listener) = &listener {
-                listener.on_progress(replayed, total);
+            match step {
+                scheduling::RebuildStep::Synced => return Ok(replayed_any),
+                scheduling::RebuildStep::Finished => return Ok(true),
+                scheduling::RebuildStep::Pending { replayed, total } => {
+                    replayed_any = true;
+                    if let Some(listener) = &listener {
+                        listener.on_progress(replayed, total);
+                    }
+                }
             }
         }
     }

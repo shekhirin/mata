@@ -119,6 +119,10 @@ pub const SCENARIOS: &[Scenario] = &[
         run: crate::negative_time_dst::run_instant_negative_answer_time,
     },
     Scenario {
+        name: "scheduler_replay_report",
+        run: crate::replay_report_dst::run_scheduler_replay_report,
+    },
+    Scenario {
         name: "study_session",
         run: crate::study_session_dst::run_study_session,
     },
@@ -336,6 +340,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "rwkv_answer_unfollowed_detected",
         run: crate::undo_rewind_dst::canary_rwkv_answer_unfollowed_detected,
+    },
+    Canary {
+        name: "scheduler_replay_unreported_detected",
+        run: crate::replay_report_dst::canary_scheduler_replay_unreported_detected,
     },
     Canary {
         name: "study_session_counts_skip_held_detected",
