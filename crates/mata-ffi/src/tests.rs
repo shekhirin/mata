@@ -1237,6 +1237,100 @@ async fn sync_full_then_incremental_with_media() -> Result<(), MataFfiError> {
     Ok(())
 }
 
+/// A collection without cards on both sides counts as empty to Anki's meta, but a full
+/// sync would still throw away one side's decks and notetypes: a field change there goes
+/// through the layer like any other (issue 112).
+#[tokio::test]
+async fn field_change_without_cards_syncs_through_the_layer() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("sync-empty-schema");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let a = open_at(dir.path("a"), &clock)?;
+    clock.advance_ms(1_000);
+    let b = open_at(dir.path("b"), &clock)?;
+    clock.advance_ms(1_000);
+    let http: Arc<dyn SyncHttpTransport> = Arc::new(MemoryHttp::new(&clock)?);
+    let settings = SyncSettings {
+        endpoint: ENDPOINT.to_string(),
+        host_key: crate::sync_login(
+            ENDPOINT.into(),
+            "alice".into(),
+            "secret".into(),
+            Some(http.clone()),
+        )
+        .await?,
+        sync_media: false,
+    };
+    // A fresh server and a new collection: the layer has nothing in common to replay,
+    // so the user still picks a full sync.
+    let fresh = b
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert!(
+        matches!(
+            fresh.collection,
+            CollectionSyncOutcome::FullSyncRequired { .. }
+        ),
+        "{:?}",
+        fresh.collection
+    );
+    clock.advance_ms(1_000);
+    let basic_id = notetype_id(&a, "Basic").await?;
+    let note = a.add_note(basic(1, basic_id, "海", "sea")).await?;
+    a.full_sync(
+        settings.clone(),
+        FullSyncDirection::Upload,
+        Some(http.clone()),
+        None,
+        None,
+    )
+    .await?;
+    clock.advance_ms(1_000);
+    b.full_sync(
+        settings.clone(),
+        FullSyncDirection::Download,
+        Some(http.clone()),
+        None,
+        None,
+    )
+    .await?;
+    clock.advance_ms(1_000);
+    a.delete_notes(vec![note.id]).await?;
+    a.sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    clock.advance_ms(1_000);
+    b.sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert!(b.find_notes("海".to_string()).await?.is_empty());
+
+    clock.advance_ms(1_000);
+    a.add_field(basic_id, "Reading".to_string(), 1).await?;
+    let pushed = a
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert!(
+        matches!(pushed.collection, CollectionSyncOutcome::Synced { .. }),
+        "{:?}",
+        pushed.collection
+    );
+    clock.advance_ms(1_000);
+    let pulled = b
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert!(
+        matches!(pulled.collection, CollectionSyncOutcome::Synced { .. }),
+        "{:?}",
+        pulled.collection
+    );
+    let names: Vec<String> = b
+        .notetype_fields(basic_id)
+        .await?
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(names, ["Front", "Reading", "Back"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn sync_cancellation_and_transport_errors() -> Result<(), MataFfiError> {
     let dir = TempDir::new("sync-cancel");

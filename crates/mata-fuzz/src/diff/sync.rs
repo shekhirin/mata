@@ -176,11 +176,13 @@ impl MataDevice {
             .client
             .sync(t, &mut self.col, &self.clock, &mut self.rng);
         // As the apps: a schema change is first offered to a Mata server as layer ops,
-        // and the Anki sync retried once that brought both schemas together.
+        // and the Anki sync retried once that brought both schemas together; not when
+        // just one side is empty, a first upload or download.
         if let Err(ClientError::FullSyncRequired {
-            server_empty: false,
-            local_empty: false,
+            server_empty,
+            local_empty,
         }) = outcome
+            && server_empty == local_empty
             && self.layer(t)?
         {
             outcome = self

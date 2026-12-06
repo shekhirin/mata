@@ -984,12 +984,15 @@ pub(crate) fn sync(
     // Anki answers a schema change on either side with a full sync. A Mata server can
     // replay the change instead: exchange the layer and, if that brought both schemas
     // together, sync again. Only on this path, so Anki servers see exactly Anki's
-    // request sequence.
+    // request sequence. Not when just one side is empty (no cards): that is a first
+    // upload or download, where a full sync loses nothing. Both empty still hold decks
+    // and notetypes a full sync would discard.
     let mut layer = None;
     if let Err(ClientError::FullSyncRequired {
-        server_empty: false,
-        local_empty: false,
+        server_empty,
+        local_empty,
     }) = outcome
+        && server_empty == local_empty
     {
         let exchanged = exchange_layer(
             state,
