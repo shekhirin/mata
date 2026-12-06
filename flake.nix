@@ -104,7 +104,8 @@
 
             shellHook = ''
               export RUSTC_WRAPPER="${pkgs.sccache}/bin/sccache"
-              export MATA_LIBFAKETIME="${pkgs.libfaketime}/lib/faketime/libfaketime${if isDarwin then ".1.dylib" else ".so.1"}"
+              # nixpkgs installs the Darwin build under lib/faketime/ and the Linux one in lib/.
+              export MATA_LIBFAKETIME="${pkgs.libfaketime}/lib/${if isDarwin then "faketime/libfaketime.1.dylib" else "libfaketime.so.1"}"
             '';
           };
         });
