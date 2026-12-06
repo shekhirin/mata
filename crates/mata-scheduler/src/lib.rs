@@ -16,6 +16,7 @@ mod features;
 mod fsrs;
 mod history;
 mod id_rng_table;
+mod limits;
 mod math;
 mod model;
 mod schedule;
@@ -39,6 +40,7 @@ pub use fsrs::{
     FsrsMemoryState, FsrsScheduler, FsrsStep,
 };
 pub use history::{HistoryRow, SchedTiming, canonical_history, card_history, review_inputs};
+pub use limits::{DailyAllowance, DeckDay};
 pub use mata_core::{MataError, MataResult};
 pub use model::{
     FlatModel, LayerState, ModuleState, ReviewHeads, STREAM_CARD, STREAM_DECK, STREAM_NOTE,

@@ -17,9 +17,10 @@ use mata_core::{
     CardRecord, ChangeToken, Collection, MataError, ReviewCommit, ReviewKind, RevlogInterval,
 };
 use mata_scheduler::{
-    ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, FsrsMemoryState,
-    FsrsScheduler, ModelBundle, Rating as CoreRating, RepeatSpacing, RwkvEngine, SchedTiming,
-    SchedulerConfig, SpacedLearning, SyncStart, card_history, intervening_reviews, rank_instant,
+    ANKI_IVL_MAX_DAYS, BundleSummary, CardScore, ComputeBackend, CpuBackend, DailyAllowance,
+    DeckDay, FsrsMemoryState, FsrsScheduler, ModelBundle, Rating as CoreRating, RepeatSpacing,
+    RwkvEngine, SchedTiming, SchedulerConfig, SpacedLearning, SyncStart, card_history,
+    intervening_reviews, rank_instant,
 };
 
 use crate::error::{FfiResult, MataFfiError};
@@ -838,143 +839,91 @@ fn normal_deck(col: &Collection, deck_id: i64) -> FfiResult<Option<NormalDeck>> 
     })
 }
 
-/// Remaining daily allowance per deck, consumed along a card's deck chain.
-struct Limits {
-    new: BTreeMap<i64, i64>,
-    review: BTreeMap<i64, i64>,
-    /// Shared daily review allowance left for new cards (`review_limit - review_done - new_done`),
-    /// decremented by both queued reviews and queued new cards without letting `new_done` block
-    /// due reviews.
-    review_for_new: BTreeMap<i64, i64>,
-}
-
-impl Limits {
-    fn new(
-        col: &Collection,
-        tree: &DeckTree,
-        configs: &mut DeckConfigs,
-        timing: &SchedTiming,
-    ) -> FfiResult<Self> {
-        let day_start_ms = (timing.next_day_at_secs - SECS_PER_DAY) * 1000;
-        // Studied today, attributed to each card's current deck. First answer is measured
-        // after the card's latest Forget/reset marker, ignoring non-answer revlog rows.
-        let mut new_done: BTreeMap<i64, i64> = BTreeMap::new();
-        let mut review_done: BTreeMap<i64, i64> = BTreeMap::new();
-        let mut stmt = col
-            .anki_connection()
-            .prepare(&format!(
-                "WITH latest_resets AS (
-                   SELECT cid, MAX(id) AS reset_id FROM revlog
-                   WHERE type = 4 AND ease = 0 AND factor = 0 GROUP BY cid
-                 )
-                 SELECT c.did, r.type,
-                        r.id = (
-                          SELECT MIN(r2.id) FROM revlog r2
-                          WHERE r2.cid = r.cid
-                            AND r2.ease BETWEEN 1 AND 4
-                            AND r2.type IN (0, 1, 2, 3, 4, 5)
-                            AND NOT (r2.type = 3 AND r2.factor = 0)
-                            AND r2.id > COALESCE(z.reset_id, 0)
-                        )
-                 FROM revlog r
-                 JOIN cards c ON c.id = r.cid
-                 LEFT JOIN latest_resets z ON z.cid = r.cid
-                 WHERE r.id >= ?1
-                   AND {ANSWER_SQL}
-                   AND r.id > COALESCE(z.reset_id, 0)"
+/// Today's remaining daily limits for every deck in the tree (see `DailyAllowance`).
+fn daily_allowance(
+    col: &Collection,
+    tree: &DeckTree,
+    configs: &mut DeckConfigs,
+    timing: &SchedTiming,
+) -> FfiResult<DailyAllowance> {
+    let day_start_ms = (timing.next_day_at_secs - SECS_PER_DAY) * 1000;
+    // Studied today, attributed to each card's current deck. First answer is measured
+    // after the card's latest Forget/reset marker, ignoring non-answer revlog rows.
+    let mut new_done: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut review_done: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut stmt = col
+        .anki_connection()
+        .prepare(&format!(
+            "WITH latest_resets AS (
+               SELECT cid, MAX(id) AS reset_id FROM revlog
+               WHERE type = 4 AND ease = 0 AND factor = 0 GROUP BY cid
+             )
+             SELECT c.did, r.type,
+                    r.id = (
+                      SELECT MIN(r2.id) FROM revlog r2
+                      WHERE r2.cid = r.cid
+                        AND r2.ease BETWEEN 1 AND 4
+                        AND r2.type IN (0, 1, 2, 3, 4, 5)
+                        AND NOT (r2.type = 3 AND r2.factor = 0)
+                        AND r2.id > COALESCE(z.reset_id, 0)
+                    )
+             FROM revlog r
+             JOIN cards c ON c.id = r.cid
+             LEFT JOIN latest_resets z ON z.cid = r.cid
+             WHERE r.id >= ?1
+               AND {ANSWER_SQL}
+               AND r.id > COALESCE(z.reset_id, 0)"
+        ))
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([day_start_ms], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
             ))
-            .map_err(MataError::from)?;
-        let rows = stmt
-            .query_map([day_start_ms], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, bool>(2)?,
-                ))
-            })
-            .map_err(MataError::from)?;
-        for row in rows {
-            let (deck, rev_type, first_answer) = row.map_err(MataError::from)?;
-            if rev_type == REVLOG_LEARN && first_answer {
-                *new_done.entry(deck).or_default() += 1;
-            } else if rev_type == REVLOG_REVIEW {
-                *review_done.entry(deck).or_default() += 1;
-            }
-        }
-
-        let mut new = BTreeMap::new();
-        let mut review = BTreeMap::new();
-        let mut review_for_new = BTreeMap::new();
-        for &deck in tree.chains.keys() {
-            // A deck's limit counts what was studied anywhere in its subtree.
-            let subtree: Vec<i64> = tree
-                .chains
-                .iter()
-                .filter(|(_, chain)| chain.contains(&deck))
-                .map(|(id, _)| *id)
-                .collect();
-            let sum = |done: &BTreeMap<i64, i64>| -> i64 {
-                subtree
-                    .iter()
-                    .map(|id| done.get(id).copied().unwrap_or(0))
-                    .sum()
-            };
-            let new_spent = sum(&new_done);
-            let review_spent = sum(&review_done);
-            let (new_limit, review_limit) = match daily_limits(col, configs, deck, timing)? {
-                Some(limits) => (i64::from(limits.new), i64::from(limits.review)),
-                // Filtered decks are bounded by their search, not daily limits.
-                None => (i64::MAX, i64::MAX),
-            };
-            new.insert(deck, new_limit.saturating_sub(new_spent).max(0));
-            review.insert(deck, review_limit.saturating_sub(review_spent).max(0));
-            review_for_new.insert(
-                deck,
-                review_limit
-                    .saturating_sub(review_spent)
-                    .saturating_sub(new_spent)
-                    .max(0),
-            );
-        }
-        Ok(Self {
-            new,
-            review,
-            review_for_new,
         })
+        .map_err(MataError::from)?;
+    for row in rows {
+        let (deck, rev_type, first_answer) = row.map_err(MataError::from)?;
+        if rev_type == REVLOG_LEARN && first_answer {
+            *new_done.entry(deck).or_default() += 1;
+        } else if rev_type == REVLOG_REVIEW {
+            *review_done.entry(deck).or_default() += 1;
+        }
     }
 
-    fn take(map: &mut BTreeMap<i64, i64>, chain: &[i64]) -> bool {
-        if chain.iter().any(|d| map.get(d).copied().unwrap_or(0) <= 0) {
-            return false;
-        }
-        for d in chain {
-            if let Some(left) = map.get_mut(d) {
-                *left -= 1;
-            }
-        }
-        true
+    let mut decks = Vec::with_capacity(tree.chains.len());
+    for &deck in tree.chains.keys() {
+        // A deck's limit counts what was studied anywhere in its subtree.
+        let subtree: Vec<i64> = tree
+            .chains
+            .iter()
+            .filter(|(_, chain)| chain.contains(&deck))
+            .map(|(id, _)| *id)
+            .collect();
+        let sum = |done: &BTreeMap<i64, i64>| -> i64 {
+            subtree
+                .iter()
+                .map(|id| done.get(id).copied().unwrap_or(0))
+                .sum()
+        };
+        let (new_limit, review_limit) = match daily_limits(col, configs, deck, timing)? {
+            Some(limits) => (i64::from(limits.new), i64::from(limits.review)),
+            // Filtered decks are bounded by their search, not daily limits.
+            None => (i64::MAX, i64::MAX),
+        };
+        decks.push((
+            deck,
+            DeckDay {
+                new_limit,
+                review_limit,
+                new_studied: sum(&new_done),
+                review_studied: sum(&review_done),
+            },
+        ));
     }
-
-    fn take_review(&mut self, chain: &[i64]) -> bool {
-        if !Self::take(&mut self.review, chain) {
-            return false;
-        }
-        for d in chain {
-            if let Some(left) = self.review_for_new.get_mut(d) {
-                *left = (*left - 1).max(0);
-            }
-        }
-        true
-    }
-
-    /// New cards also consume the review allowance (upstream v3 default).
-    fn take_new(&mut self, chain: &[i64]) -> bool {
-        let fits = chain.iter().all(|d| {
-            self.new.get(d).copied().unwrap_or(0) > 0
-                && self.review_for_new.get(d).copied().unwrap_or(0) > 0
-        });
-        fits && Self::take(&mut self.new, chain) && Self::take(&mut self.review_for_new, chain)
-    }
+    Ok(DailyAllowance::new(decks))
 }
 
 /// Progress of [`crate::MataCollection::prepare_scheduler`].
@@ -1336,7 +1285,7 @@ fn queue_at(
     let learn_ahead = config_i64(&state.col, "collapseTime", DEFAULT_LEARN_AHEAD_SECS)?;
     let tree = DeckTree::new(&state.col, scope)?;
     let mut configs = DeckConfigs::default();
-    let mut limits = Limits::new(&state.col, &tree, &mut configs, &timing)?;
+    let mut limits = daily_allowance(&state.col, &tree, &mut configs, &timing)?;
     let cards = tree_cards(&state.col, &tree.ids())?;
     let chain = |deck: i64| -> &[i64] { tree.chains.get(&deck).map_or(&[], Vec::as_slice) };
     let now_secs = now_ms.div_euclid(1000);
@@ -1401,7 +1350,7 @@ fn queue_at(
     in_window.sort_by_key(|c| (c.due, c.id));
     // Spacing holds learning cards back too, even when a step is due or learn-ahead would
     // offer it early; their due times are left alone.
-    let mut intraday = SpacedLearning::split(in_window, |c| spaced(c, false));
+    let intraday = SpacedLearning::split(in_window, |c| spaced(c, false));
     let (intraday_now, intraday_ahead): (Vec<&CardRow>, Vec<&CardRow>) = intraday
         .offered
         .iter()
@@ -1565,25 +1514,21 @@ fn queue_at(
     }
     out.extend(intraday_ahead.iter().map(learning));
     // Upstream drops the intervening-answers minimum for learning cards when nothing else
-    // could be shown: with no other card to answer it would never be met. If every
-    // remaining learning card is still inside `min_elapsed_secs`, release them too rather
-    // than prematurely ending the session with a learn-ahead card pending.
-    for ignore_elapsed in [false, true] {
-        if !out.is_empty() {
-            break;
-        }
-        let allow = |c: &CardRow| ignore_elapsed || spaced(c, true);
-        let (now_due, ahead): (Vec<&CardRow>, Vec<&CardRow>) = intraday
-            .release(|c| allow(c))
+    // could be shown: with no other card to answer it would never be met. If that frees
+    // nothing, wall time alone holds them, and the session must not end with learning
+    // cards due today (see `SpacedLearning::release_idle`).
+    let mut held = intraday;
+    held.held.extend(interday_held);
+    while out.is_empty() && !held.held.is_empty() {
+        let released = held.release_idle(|c| spaced(c, true));
+        let (intraday_released, interday_released): (Vec<&CardRow>, Vec<&CardRow>) = released
+            .into_iter()
+            .partition(|c| c.queue == QUEUE_LEARNING);
+        let (now_due, ahead): (Vec<&CardRow>, Vec<&CardRow>) = intraday_released
             .into_iter()
             .partition(|c| c.due <= now_secs);
         out.extend(now_due.iter().map(learning));
-        let mut still_held = Vec::new();
-        for c in std::mem::take(&mut interday_held) {
-            if !allow(c) {
-                still_held.push(c);
-                continue;
-            }
+        for c in interday_released {
             if !bury.allows(c.id, c.note_id, StudyKind::InterdayLearning) {
                 continue;
             }
@@ -1592,21 +1537,11 @@ fn queue_at(
                 c.note_id,
                 bury_mode(&mut configs, &state.col, c.home_deck_id)?,
             );
-            out.push(QueuedCard {
-                card_id: c.id,
-                kind: QueueKind::Learning,
-                retrievability: None,
-            });
+            out.push(learning(&c));
         }
-        interday_held = still_held;
         out.extend(ahead.iter().map(learning));
     }
-    let held = intraday
-        .held
-        .iter()
-        .chain(&interday_held)
-        .map(learning)
-        .collect();
+    let held = held.held.iter().map(learning).collect();
     Ok(Queue {
         queue: StudyQueue { cards: out, held },
         reviews_ranked: model_ready,

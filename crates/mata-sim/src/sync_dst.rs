@@ -755,7 +755,7 @@ const RANK_SAMPLE: usize = 4;
 
 /// A synthetic SM98-shaped bundle in the exact anki-rwkv export format (random weights: the DST
 /// checks state plumbing and determinism, not learned behaviour).
-fn sim_bundle() -> Result<&'static ModelBundle, String> {
+pub(crate) fn sim_bundle() -> Result<&'static ModelBundle, String> {
     static BUNDLE: OnceLock<Result<ModelBundle, String>> = OnceLock::new();
     BUNDLE
         .get_or_init(|| {
@@ -768,7 +768,7 @@ fn sim_bundle() -> Result<&'static ModelBundle, String> {
 }
 
 /// The CPU scorer for [`sim_bundle`], built once: decoding the weights dominates otherwise.
-fn sim_cpu() -> Result<&'static CpuBackend, String> {
+pub(crate) fn sim_cpu() -> Result<&'static CpuBackend, String> {
     static CPU: OnceLock<Result<CpuBackend, String>> = OnceLock::new();
     CPU.get_or_init(|| CpuBackend::new(sim_bundle()?).map_err(|e| format!("sim RWKV backend: {e}")))
         .as_ref()

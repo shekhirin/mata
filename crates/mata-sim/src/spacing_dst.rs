@@ -160,3 +160,97 @@ pub fn canary_learning_count_skips_held_detected() -> Result<(), String> {
     }
     Err("canary_learning_count_skips_held_detected: an offered-only count passed".into())
 }
+
+type ReleaseIdle = fn(&mut SpacedLearning<i64>, &dyn Fn(&i64) -> bool) -> Vec<i64>;
+
+fn check_idle_release(seed: u64, release_idle: ReleaseIdle) -> Result<(), String> {
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x5BAC_1000_0000_0003);
+    for round in 0..64 {
+        let spacing = RepeatSpacing {
+            min_intervening_reviews: rng.next_range_u64(6) as u32,
+            min_elapsed_secs: rng.next_range_u64(90) as u32,
+        };
+        let learning_cards = 1 + rng.next_range_u64(4) as i64;
+        let mut learning: BTreeSet<i64> = (0..learning_cards).collect();
+        // Review cards (ids past the learning ones) left to show; once they run out only
+        // learning cards can keep the session going.
+        let mut reviews: Vec<i64> = (0..rng.next_range_u64(6) as i64)
+            .map(|i| learning_cards + i)
+            .collect();
+        let mut now = 0i64;
+        let mut answers: Vec<(i64, i64)> = Vec::new();
+        for step in 0..80 {
+            if learning.is_empty() && reviews.is_empty() {
+                break;
+            }
+            let newest_first: Vec<i64> = answers.iter().rev().map(|&(c, _)| c).collect();
+            let counted = intervening_reviews(&newest_first, spacing.min_intervening_reviews);
+            let last: BTreeMap<i64, i64> = answers.iter().copied().collect();
+            let allows = |c: &i64, spacing: RepeatSpacing| {
+                spacing.allows(last.get(c).map(|&at| now - at), counted.get(c).copied())
+            };
+            let mut split = SpacedLearning::split(learning.iter().copied(), |c| allows(c, spacing));
+            let mut queue: Vec<i64> = split.offered.iter().chain(&reviews).copied().collect();
+            if queue.is_empty() {
+                let relaxed = spacing.without_intervening_reviews();
+                let relaxable: Vec<i64> = split
+                    .held
+                    .iter()
+                    .copied()
+                    .filter(|c| allows(c, relaxed))
+                    .collect();
+                let held_before = split.held.clone();
+                let released = release_idle(&mut split, &|c| allows(c, relaxed));
+                // Due learning cards must never end the session.
+                if released.is_empty() {
+                    return Err(format!(
+                        "seed {seed} round {round} step {step}: nothing else to show but \
+                         {held_before:?} stay held by {spacing:?}, ending the session"
+                    ));
+                }
+                // The relaxed guard still decides when it lets anything through.
+                let expected = if relaxable.is_empty() {
+                    held_before.clone()
+                } else {
+                    relaxable
+                };
+                if released != expected {
+                    return Err(format!(
+                        "seed {seed} round {round} step {step}: released {released:?} of \
+                         {held_before:?}, expected {expected:?} under {spacing:?}"
+                    ));
+                }
+                if split.held.len() + released.len() != held_before.len() {
+                    return Err(format!(
+                        "seed {seed} round {round} step {step}: release lost a held card"
+                    ));
+                }
+                queue = released;
+            }
+            let card = queue[rng.next_range_u64(queue.len() as u64) as usize];
+            // Short gaps keep cards inside `min_elapsed_secs` often.
+            now += rng.next_range_u64(15) as i64;
+            answers.push((card, now));
+            reviews.retain(|&c| c != card);
+            if learning.contains(&card) && rng.next_range_u64(3) == 0 {
+                learning.remove(&card);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run_idle_release(seed: u64) -> Result<(), String> {
+    check_idle_release(seed, |split, relaxed| split.release_idle(relaxed))
+}
+
+/// The bug this pins: only the relaxed guard on an otherwise empty queue, which ended the
+/// session while a lone learning card waited out `min_elapsed_secs`.
+pub fn canary_idle_release_relaxed_only_detected() -> Result<(), String> {
+    for seed in 0..8 {
+        if check_idle_release(seed, |split, relaxed| split.release(relaxed)).is_err() {
+            return Ok(());
+        }
+    }
+    Err("canary_idle_release_relaxed_only_detected: a relaxed-only release passed".into())
+}

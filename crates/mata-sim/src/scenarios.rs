@@ -102,6 +102,18 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "learning_count",
         run: crate::spacing_dst::run_learning_count,
     },
+    Scenario {
+        name: "idle_release",
+        run: crate::spacing_dst::run_idle_release,
+    },
+    Scenario {
+        name: "daily_limits",
+        run: crate::limits_dst::run_daily_limits,
+    },
+    Scenario {
+        name: "instant_clock_skew",
+        run: crate::instant_skew_dst::run_instant_clock_skew,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -240,6 +252,18 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "learning_count_skips_held_detected",
         run: crate::spacing_dst::canary_learning_count_skips_held_detected,
+    },
+    Canary {
+        name: "idle_release_relaxed_only_detected",
+        run: crate::spacing_dst::canary_idle_release_relaxed_only_detected,
+    },
+    Canary {
+        name: "daily_limits_new_studied_ignored_detected",
+        run: crate::limits_dst::canary_daily_limits_new_studied_ignored_detected,
+    },
+    Canary {
+        name: "instant_clock_skew_refused_detected",
+        run: crate::instant_skew_dst::canary_instant_clock_skew_refused_detected,
     },
 ];
 

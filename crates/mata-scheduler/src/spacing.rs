@@ -128,6 +128,19 @@ impl<T> SpacedLearning<T> {
         self.held = held;
         released
     }
+
+    /// Releases held cards when the queue has nothing else to show. The fork's relaxed
+    /// guard (`relaxed`, see [`RepeatSpacing::without_intervening_reviews`]) goes first; if
+    /// it frees nothing, every held card is released: the remaining minimum is wall time
+    /// alone, and ending the session over it would drop learning cards due today.
+    pub fn release_idle(&mut self, relaxed: impl FnMut(&T) -> bool) -> Vec<T> {
+        let released = self.release(relaxed);
+        if released.is_empty() {
+            std::mem::take(&mut self.held)
+        } else {
+            released
+        }
+    }
 }
 
 /// Answers to other cards since each card's last answer, from the most recent answers in
