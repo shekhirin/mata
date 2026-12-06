@@ -41,6 +41,18 @@ struct MataApp: App {
                 .mataAppearance(model.preferences.theme)
         }
 
+        Window("Empty Cards", id: WindowRequest.Target.emptyCards.rawValue) {
+            EmptyCardsWindow()
+                .environment(model)
+                .mataAppearance(model.preferences.theme)
+        }
+
+        Window("Duplicates", id: WindowRequest.Target.duplicates.rawValue) {
+            DuplicatesWindow()
+                .environment(model)
+                .mataAppearance(model.preferences.theme)
+        }
+
         Settings {
             SettingsView()
                 .environment(model)
@@ -109,6 +121,8 @@ struct MataCommands: Commands {
             }
             Button("Recently Deleted…") { openWindow(id: WindowRequest.Target.deleted.rawValue) }
             Button("Tags…") { openWindow(id: WindowRequest.Target.tags.rawValue) }
+            Button("Find Duplicates…") { openWindow(id: WindowRequest.Target.duplicates.rawValue) }
+            Button("Empty Cards…") { openWindow(id: WindowRequest.Target.emptyCards.rawValue) }
             Button("Sync") { Task { await model.sync() } }
                 .keyboardShortcut("y", modifiers: [.command])
                 .disabled(!model.isLoggedIn || model.syncPhase.isRunning)

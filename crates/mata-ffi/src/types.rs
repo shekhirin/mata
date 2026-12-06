@@ -28,6 +28,26 @@ pub struct DeckInfo {
     pub new_per_day: Option<u32>,
 }
 
+/// A note's cards its fields no longer fill (Tools ▸ Empty Cards).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EmptyCardsNoteInfo {
+    pub note_id: i64,
+    pub notetype_name: String,
+    /// The note's sort field, for the list.
+    pub sort_field: String,
+    pub card_ids: Vec<i64>,
+    /// Template names ("Card 2"), or "Cloze N" for cloze notes, parallel to `card_ids`.
+    pub card_names: Vec<String>,
+    /// Every one of the note's cards is empty; removing them all removes the note.
+    pub will_delete_note: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct EmptyCardsRemovalInfo {
+    pub removed_cards: u64,
+    pub removed_notes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TagUsageInfo {
     pub name: String,

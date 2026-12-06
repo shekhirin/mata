@@ -367,7 +367,27 @@ fn cards_required(
     has_tags: bool,
     existing: &ExistingCards,
 ) -> Vec<CardToAdd> {
-    let mut cards: Vec<CardToAdd> = if nt.is_cloze {
+    let mut cards = cards_filled(nt, fields, has_tags, existing);
+    // A note always keeps at least one card: with none existing and none required,
+    // upstream adds card 0 (e.g. a cloze note without any cloze yet).
+    if cards.is_empty() && existing.ords.is_empty() {
+        cards.push(CardToAdd {
+            ord: 0,
+            deck_id: existing.single_deck,
+        });
+    }
+    cards
+}
+
+/// The cards the fields fill that the note lacks: upstream `new_cards_required` with
+/// `ensure_not_empty` false.
+fn cards_filled(
+    nt: &NotetypeGen,
+    fields: &[String],
+    has_tags: bool,
+    existing: &ExistingCards,
+) -> Vec<CardToAdd> {
+    if nt.is_cloze {
         cloze_numbers_in_fields(fields)
             .into_iter()
             .map(|n| i64::from(n.saturating_sub(1).min(CLOZE_CARD_ORD_MAX)))
@@ -406,16 +426,98 @@ fn cards_required(
                 deck_id: tpl.target_deck_id.or(existing.single_deck),
             })
             .collect()
-    };
-    // A note always keeps at least one card: with none existing and none required,
-    // upstream adds card 0 (e.g. a cloze note without any cloze yet).
-    if cards.is_empty() && existing.ords.is_empty() {
-        cards.push(CardToAdd {
-            ord: 0,
-            deck_id: existing.single_deck,
-        });
     }
-    cards
+}
+
+/// A note's cards that its fields no longer fill (upstream `EmptyCardsForNote`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmptyCardsNote {
+    pub note_id: i64,
+    pub notetype_id: i64,
+    /// Ascending by ordinal.
+    pub empty_cards: Vec<EmptyCard>,
+    /// All of the note's cards, empty or not.
+    pub card_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmptyCard {
+    pub card_id: i64,
+    pub ord: i64,
+}
+
+impl EmptyCardsNote {
+    /// Removing every empty card would leave the note without cards, which removes it.
+    pub fn will_delete_note(&self) -> bool {
+        self.empty_cards.len() == self.card_count
+    }
+}
+
+/// Upstream `Collection::empty_cards`: per notetype (by name), per note (by id), the
+/// cards whose ordinal the note's fields do not fill.
+pub(crate) fn empty_cards(conn: &Connection) -> MataResult<Vec<EmptyCardsNote>> {
+    let notetype_ids = conn
+        .prepare("SELECT id FROM notetypes ORDER BY name, id")?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for notetype_id in notetype_ids {
+        let nt = load_notetype_gen(conn, notetype_id)?;
+        let mut stmt = conn.prepare(
+            "SELECT n.id, n.flds, n.tags, c.id, c.ord FROM notes AS n
+             JOIN cards AS c ON c.nid = n.id
+             WHERE n.mid = ?1 ORDER BY n.id, c.ord, c.id",
+        )?;
+        let rows = stmt
+            .query_map([notetype_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rest = rows.as_slice();
+        while let Some(first) = rest.first() {
+            let note_id = first.0;
+            let split = rest
+                .iter()
+                .position(|row| row.0 != note_id)
+                .unwrap_or(rest.len());
+            let (cards, tail) = rest.split_at(split);
+            rest = tail;
+            let fields: Vec<String> = first
+                .1
+                .split(crate::collection::ANKI_FIELD_SEPARATOR)
+                .map(str::to_string)
+                .collect();
+            let has_tags = !first.2.trim().is_empty();
+            let filled: BTreeSet<i64> =
+                cards_filled(&nt, &fields, has_tags, &ExistingCards::default())
+                    .into_iter()
+                    .map(|card| card.ord)
+                    .collect();
+            let empty_cards: Vec<EmptyCard> = cards
+                .iter()
+                .filter(|row| !filled.contains(&row.4))
+                .map(|row| EmptyCard {
+                    card_id: row.3,
+                    ord: row.4,
+                })
+                .collect();
+            if !empty_cards.is_empty() {
+                out.push(EmptyCardsNote {
+                    note_id,
+                    notetype_id,
+                    empty_cards,
+                    card_count: cards.len(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The deck's options id if it exists and is a normal (not filtered) deck.

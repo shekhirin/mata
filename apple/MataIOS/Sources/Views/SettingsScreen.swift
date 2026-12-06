@@ -84,10 +84,18 @@ struct SettingsScreen: View {
                         TagManagerView(model: TagManagerModel(client: client)) { app.collectionChanged() }
                     }
                     .accessibilityIdentifier("settings.tags")
+                    NavigationLink("Find Duplicates") {
+                        DuplicatesView(model: DuplicatesModel(client: client)) { app.collectionChanged() }
+                    }
+                    .accessibilityIdentifier("settings.duplicates")
+                    NavigationLink("Empty Cards") {
+                        EmptyCardsView(model: EmptyCardsModel(client: client)) { app.collectionChanged() }
+                    }
+                    .accessibilityIdentifier("settings.emptyCards")
                 } header: {
                     Text("Collection")
                 } footer: {
-                    Text("Rename, merge, or delete tags across every note.")
+                    Text("Rename, merge, or delete tags across every note; resolve duplicate notes; remove cards whose fields went empty.")
                 }
             }
 

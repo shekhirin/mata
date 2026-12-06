@@ -21,10 +21,10 @@ use crate::sync::{
 };
 use crate::types::{
     BrowserSortField, CanAddNoteStatus, CardBrowsePage, CardBrowserRowInfo, CardDetailInfo,
-    CardFlag, CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, FindReplaceSummary,
-    ImportSummary, NewNoteInput, NoteBrowsePage, NoteBrowserRowInfo, NoteInfo, NotetypeInfo,
-    RemoveDecksSummary, RenderedCard, ReviewLogEntry, SearchMode, SortOrder, TagUsageInfo,
-    VocabRefreshInfo,
+    CardFlag, CardInfo, DeckInfo, DeleteNotesSummary, EmptyCardsNoteInfo, EmptyCardsRemovalInfo,
+    FieldValue, FindReplaceSummary, ImportSummary, NewNoteInput, NoteBrowsePage,
+    NoteBrowserRowInfo, NoteInfo, NotetypeInfo, RemoveDecksSummary, RenderedCard, ReviewLogEntry,
+    SearchMode, SortOrder, TagUsageInfo, VocabRefreshInfo,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
 
@@ -677,6 +677,58 @@ impl MataCollection {
     pub async fn clear_unused_tags(&self) -> FfiResult<u64> {
         self.worker
             .call(|state| Ok(state.col.clear_unused_tags(state.clock.as_ref())? as u64))
+            .await
+    }
+
+    /// Cards whose template the note's fields no longer fill, by notetype then note.
+    pub async fn empty_cards(&self) -> FfiResult<Vec<EmptyCardsNoteInfo>> {
+        self.worker
+            .call(|state| {
+                let mut out = Vec::new();
+                for note in state.col.empty_cards()? {
+                    let notetype = state.col.get_notetype(note.notetype_id)?.ok_or_else(|| {
+                        MataFfiError::not_found(format!("notetype {}", note.notetype_id))
+                    })?;
+                    let is_cloze = notetype_style(state, notetype.id)?.is_cloze;
+                    let record = state
+                        .col
+                        .get_note(note.note_id)?
+                        .ok_or_else(|| MataFfiError::not_found(format!("note {}", note.note_id)))?;
+                    let card_names = note
+                        .empty_cards
+                        .iter()
+                        .map(|card| match notetype.templates.get(card.ord as usize) {
+                            Some(template) if !is_cloze => template.name.clone(),
+                            _ if is_cloze => format!("Cloze {}", card.ord + 1),
+                            _ => format!("Card {}", card.ord + 1),
+                        })
+                        .collect();
+                    out.push(EmptyCardsNoteInfo {
+                        note_id: note.note_id,
+                        will_delete_note: note.will_delete_note(),
+                        notetype_name: notetype.name,
+                        sort_field: record.sort_field,
+                        card_ids: note.empty_cards.iter().map(|card| card.card_id).collect(),
+                        card_names,
+                    });
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Removes every empty card; with `keep_notes`, an all-empty note keeps its first.
+    pub async fn remove_empty_cards(&self, keep_notes: bool) -> FfiResult<EmptyCardsRemovalInfo> {
+        self.worker
+            .call(move |state| {
+                let removal = state
+                    .col
+                    .remove_empty_cards(keep_notes, state.clock.as_ref())?;
+                Ok(EmptyCardsRemovalInfo {
+                    removed_cards: removal.removed_cards as u64,
+                    removed_notes: removal.removed_notes as u64,
+                })
+            })
             .await
     }
 

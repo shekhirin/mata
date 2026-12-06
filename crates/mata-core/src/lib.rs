@@ -23,14 +23,14 @@ pub mod template;
 pub mod timing;
 pub mod vocab;
 
-pub use cardgen::cloze_numbers_in_fields;
+pub use cardgen::{EmptyCard, EmptyCardsNote, cloze_numbers_in_fields};
 pub use collection::{
     BrowsePage, BrowserSortField, CardBrowserRow, CardFlag, CardInfoRecord, CardRecord,
     ChangeToken, Collection, DeckRecord, DeleteNotesReport, DueKind, DuplicateScope,
-    FindReplaceReport, LeechAction, NewNote, NoteBrowserRow, NoteKeys, NoteRecord, NotetypeRecord,
-    RemoveDecksReport, ReviewCommit, ReviewCommitOutcome, ReviewLogRecord, SearchMode, SortOrder,
-    TemplateSpec, UndoResult, compute_field_checksum, derive_note_keys, is_leech_lapse,
-    strip_html_for_checksum, validate_card_state,
+    EmptyCardsRemoval, FindReplaceReport, LeechAction, NewNote, NoteBrowserRow, NoteKeys,
+    NoteRecord, NotetypeRecord, RemoveDecksReport, ReviewCommit, ReviewCommitOutcome,
+    ReviewLogRecord, SearchMode, SortOrder, TemplateSpec, UndoResult, compute_field_checksum,
+    derive_note_keys, is_leech_lapse, strip_html_for_checksum, validate_card_state,
 };
 pub use error::{MataError, MataResult};
 pub use format::history::NoteRevision;

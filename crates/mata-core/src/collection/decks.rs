@@ -248,9 +248,13 @@ fn cards_in_single_deck(conn: &Connection, deck_id: i64) -> MataResult<Vec<i64>>
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Upstream `remove_cards_and_orphaned_notes`.
-fn remove_cards_and_orphaned_notes(conn: &Connection, card_ids: &[i64]) -> MataResult<()> {
+/// Upstream `remove_cards_and_orphaned_notes`; returns how many notes it removed.
+pub(super) fn remove_cards_and_orphaned_notes(
+    conn: &Connection,
+    card_ids: &[i64],
+) -> MataResult<usize> {
     let mut note_ids = BTreeSet::new();
+    let mut removed_notes = 0;
     for &card_id in card_ids {
         let note_id: Option<i64> = conn
             .query_row("SELECT nid FROM cards WHERE id = ?1", [card_id], |r| {
@@ -271,9 +275,10 @@ fn remove_cards_and_orphaned_notes(conn: &Connection, card_ids: &[i64]) -> MataR
         )?;
         if orphaned && conn.execute("DELETE FROM notes WHERE id = ?1", [note_id])? > 0 {
             add_grave(conn, note_id, GRAVE_NOTE)?;
+            removed_notes += 1;
         }
     }
-    Ok(())
+    Ok(removed_notes)
 }
 
 /// Upstream `return_all_cards_in_filtered_deck` via

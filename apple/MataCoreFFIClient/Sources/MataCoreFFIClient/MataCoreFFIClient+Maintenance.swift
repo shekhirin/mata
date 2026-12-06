@@ -19,4 +19,22 @@ extension MataCoreFFIClient: MaintenanceClient {
     public func clearUnusedTags() async throws -> Int {
         Int(try await mapped { try await collection.clearUnusedTags() })
     }
+
+    public func emptyCards() async throws -> [EmptyCardsNote] {
+        try await mapped { try await collection.emptyCards() }.map {
+            EmptyCardsNote(
+                noteID: $0.noteId, notetypeName: $0.notetypeName, sortField: $0.sortField,
+                cardIDs: $0.cardIds, cardNames: $0.cardNames, willDeleteNote: $0.willDeleteNote
+            )
+        }
+    }
+
+    public func removeEmptyCards(keepNotes: Bool) async throws -> EmptyCardsRemoval {
+        let removal = try await mapped { try await collection.removeEmptyCards(keepNotes: keepNotes) }
+        return EmptyCardsRemoval(removedCards: Int(removal.removedCards), removedNotes: Int(removal.removedNotes))
+    }
+
+    public func findDuplicates(notetypeID: NotetypeID, fieldIDs: [Int64]) async throws -> [[NoteID]] {
+        try await mapped { try await collection.findDuplicates(notetypeId: notetypeID, fieldIds: fieldIDs) }
+    }
 }

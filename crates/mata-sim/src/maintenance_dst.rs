@@ -1,7 +1,8 @@
 //! Seeded DST for Phase 4 collection maintenance: search operators that split states
 //! (`is:buried-manually`/`-sibling`, `prop:pos`, `prop:rated`) checked against the
-//! card rows, and the tag manager's collection-wide ops checked against the notes they
-//! match, plus a canary per invariant proving the checker catches a violation.
+//! card rows; the tag manager's collection-wide ops checked against the notes they
+//! match; and empty-card removal checked against the fields; plus a canary per
+//! invariant proving the checker catches a violation.
 
 use std::collections::BTreeSet;
 
@@ -17,6 +18,8 @@ enum Fault {
     SiblingSearchMatchesManual,
     /// A broken tag rename that leaves the old tag on one of the notes it matched.
     RenameMissesNote,
+    /// Empty-card removal that ignores "keep notes" and deletes all-empty notes.
+    EmptyCardsIgnoreKeepNotes,
 }
 
 struct World {
@@ -366,12 +369,124 @@ fn check_tags(w: &mut World, seed: u64, fault: Fault) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the "Two Way" card at `ord` has content, judged from the fields alone (the
+/// checker's own model of upstream's rule; `<br>` and spaces count as empty).
+fn card_filled(fields: &[String], ord: i64) -> bool {
+    let filled = |s: &str| !s.replace("<br>", "").trim().is_empty();
+    match ord {
+        0 => filled(&fields[0]),
+        _ => filled(&fields[2]) && filled(&fields[1]),
+    }
+}
+
+/// Edits fields so cards lose (and regain) their content, then removes empty cards with
+/// and without keeping notes, checking the removal against the fields.
+fn check_empty_cards(w: &mut World, seed: u64, fault: Fault) -> Result<(), String> {
+    const TEXTS: [&str; 4] = ["", "word", " <br> ", "x"];
+    for round in 0..4 {
+        let ctx = |what: &str| format!("seed {seed} empty-cards round {round}: {what}");
+        for &nid in &w.note_ids.clone() {
+            if w.col.get_note(nid).map_err(err)?.is_none() || w.rng.next_range_u64(3) != 0 {
+                continue;
+            }
+            let fields: Vec<String> = (0..3)
+                .map(|_| TEXTS[w.rng.next_range_u64(TEXTS.len() as u64) as usize].to_string())
+                .collect();
+            w.clock.advance_ms(1_000);
+            w.col
+                .update_note_fields(nid, &fields, &w.clock)
+                .map_err(err)?;
+        }
+        let keep_notes = w.rng.next_range_u64(2) == 0;
+        // (card, note, filled), and each live note's card count.
+        let mut cards = Vec::new();
+        let mut expected_cards = BTreeSet::new();
+        let mut expected_notes = BTreeSet::new();
+        for &nid in &w.note_ids {
+            let Some(note) = w.col.get_note(nid).map_err(err)? else {
+                continue;
+            };
+            let note_cards = w.col.list_cards_for_note(nid).map_err(err)?;
+            let mut empty: Vec<(i64, i64)> = note_cards
+                .iter()
+                .filter(|c| !card_filled(&note.fields, c.ord))
+                .map(|c| (c.ord, c.id))
+                .collect();
+            empty.sort_unstable();
+            let all_empty = empty.len() == note_cards.len();
+            let skip = usize::from(keep_notes && all_empty);
+            expected_cards.extend(empty.iter().skip(skip).map(|(_, id)| *id));
+            if all_empty && !keep_notes {
+                expected_notes.insert(nid);
+            }
+            cards.extend(note_cards.iter().map(|c| (c.id, nid)));
+        }
+        let reported: usize = w
+            .col
+            .empty_cards()
+            .map_err(err)?
+            .iter()
+            .map(|n| n.empty_cards.len())
+            .sum();
+        w.clock.advance_ms(1_000);
+        let removal = if fault == Fault::EmptyCardsIgnoreKeepNotes {
+            w.col.remove_empty_cards(false, &w.clock)
+        } else {
+            w.col.remove_empty_cards(keep_notes, &w.clock)
+        }
+        .map_err(err)?;
+        if removal.removed_cards != expected_cards.len()
+            || removal.removed_notes != expected_notes.len()
+        {
+            return Err(ctx(&format!(
+                "removed {} cards / {} notes, expected {} / {} (keep notes {keep_notes}, {reported} reported)",
+                removal.removed_cards,
+                removal.removed_notes,
+                expected_cards.len(),
+                expected_notes.len()
+            )));
+        }
+        let graves: BTreeSet<(i64, i64)> = {
+            let conn = w.col.anki_connection();
+            let mut stmt = conn.prepare("SELECT oid, type FROM graves").map_err(err)?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(err)?
+                .collect::<Result<_, _>>()
+                .map_err(err)?
+        };
+        for (card, nid) in cards {
+            let exists = w.col.get_card(card).map_err(err)?.is_some();
+            if exists == expected_cards.contains(&card) {
+                return Err(ctx(&format!("card {card} exists: {exists}")));
+            }
+            if !exists && !graves.contains(&(card, 0)) {
+                return Err(ctx(&format!("removed card {card} left no grave")));
+            }
+            let note_exists = w.col.get_note(nid).map_err(err)?.is_some();
+            if note_exists == expected_notes.contains(&nid) {
+                return Err(ctx(&format!("note {nid} exists: {note_exists}")));
+            }
+            if !note_exists && !graves.contains(&(nid, 1)) {
+                return Err(ctx(&format!("removed note {nid} left no grave")));
+            }
+        }
+        // What stays empty is only the kept card of an all-empty note.
+        for note in w.col.empty_cards().map_err(err)? {
+            if !(keep_notes && note.card_count == 1 && note.will_delete_note()) {
+                return Err(ctx(&format!("note {} still has empty cards", note.note_id)));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_seed(seed: u64, fault: Fault) -> Result<Vec<u8>, String> {
     let mut w = setup(seed)?;
     let count = 6 + w.rng.next_range_u64(8) as usize;
     add_notes(&mut w, count)?;
     check_search(&mut w, seed, fault)?;
     check_tags(&mut w, seed, fault)?;
+    check_empty_cards(&mut w, seed, fault)?;
     export_sqlite_bytes(&w.col).map_err(err)
 }
 
@@ -398,6 +513,13 @@ pub fn canary_maintenance_tag_rename_detected() -> Result<(), String> {
     caught(
         Fault::RenameMissesNote,
         "a tag rename leaving the old tag on a note",
+    )
+}
+
+pub fn canary_maintenance_empty_cards_keep_notes_detected() -> Result<(), String> {
+    caught(
+        Fault::EmptyCardsIgnoreKeepNotes,
+        "empty-card removal deleting notes it was told to keep",
     )
 }
 

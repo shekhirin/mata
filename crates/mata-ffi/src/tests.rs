@@ -3176,3 +3176,41 @@ async fn undo_restores_queue_across_answer_kinds() -> Result<(), MataFfiError> {
     assert!(undos > 20, "only {undos} undos exercised");
     Ok(())
 }
+
+#[tokio::test]
+async fn empty_cards_report_and_removal() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("empty-cards");
+    let (col, _) = open(&dir)?;
+    let cloze_id = notetype_id(&col, "Cloze").await?;
+    let input = |text: &str| NewNoteInput {
+        deck_id: 1,
+        notetype_id: cloze_id,
+        fields: vec![text.to_string(), String::new()],
+        tags: vec![],
+        allow_duplicate: false,
+    };
+    let two = col.add_note(input("{{c1::a}} {{c2::b}}")).await?;
+    let one = col.add_note(input("{{c1::c}}")).await?;
+    col.update_note_fields(two.id, vec!["{{c2::b}}".to_string(), String::new()])
+        .await?;
+    col.update_note_fields(one.id, vec!["plain".to_string(), String::new()])
+        .await?;
+
+    let report = col.empty_cards().await?;
+    assert_eq!(report.len(), 2);
+    assert_eq!(report[0].note_id, two.id);
+    assert_eq!(report[0].notetype_name, "Cloze");
+    assert_eq!(report[0].card_names, vec!["Cloze 1".to_string()]);
+    assert!(!report[0].will_delete_note);
+    assert_eq!(report[1].sort_field, "plain");
+    assert!(report[1].will_delete_note);
+
+    let removal = col.remove_empty_cards(true).await?;
+    assert_eq!((removal.removed_cards, removal.removed_notes), (1, 0));
+    assert!(col.note(one.id).await?.is_some(), "kept with its only card");
+    let removal = col.remove_empty_cards(false).await?;
+    assert_eq!((removal.removed_cards, removal.removed_notes), (1, 1));
+    assert!(col.note(one.id).await?.is_none());
+    assert!(col.empty_cards().await?.is_empty());
+    Ok(())
+}

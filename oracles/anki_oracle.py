@@ -118,6 +118,15 @@ def apply_one(op):
         return c.tags.remove(' '.join(op['tags'])).count
     if kind == 'clear_unused_tags':
         return c.tags.clear_unused_tags().count
+    if kind == 'remove_empty_cards':
+        # aqt `EmptyCardsDialog._delete_cards`: keeping notes leaves an all-empty
+        # note its first card.
+        to_delete = []
+        for note in c.get_empty_cards().notes:
+            skip = 1 if op['keep_notes'] and note.will_delete_note else 0
+            to_delete.extend(note.card_ids[skip:])
+        c.remove_cards_and_orphaned_notes(to_delete)
+        return len(to_delete)
     if kind == 'rename_deck':
         c.decks.rename(deck_id(op['deck']), op['name'])
         return None

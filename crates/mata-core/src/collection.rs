@@ -28,6 +28,7 @@ mod card_ops;
 mod card_states;
 mod conflict_resolution;
 mod decks;
+mod empty_cards;
 mod field_types;
 mod history_retention;
 mod links;
@@ -47,6 +48,7 @@ pub use card_ops::FindReplaceReport;
 pub use card_states::CardFlag;
 pub use conflict_resolution::conflict_restorable;
 pub use decks::RemoveDecksReport;
+pub use empty_cards::EmptyCardsRemoval;
 pub use history_retention::HistoryRetention;
 pub use tag_ops::TagUsage;
 

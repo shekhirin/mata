@@ -49,4 +49,43 @@ extension FakeMataCoreClient: MaintenanceClient {
     }
 
     public func clearUnusedTags() async throws -> Int { 0 }
+
+    public func setEmptyCards(_ notes: [EmptyCardsNote]) {
+        layer.emptyCards = notes
+    }
+
+    public func emptyCards() async throws -> [EmptyCardsNote] { layer.emptyCards }
+
+    public func removeEmptyCards(keepNotes: Bool) async throws -> EmptyCardsRemoval {
+        var removal = EmptyCardsRemoval(removedCards: 0, removedNotes: 0)
+        var doomed: [NoteID] = []
+        for note in layer.emptyCards {
+            let kept = keepNotes && note.willDeleteNote ? 1 : 0
+            removal.removedCards += note.cardIDs.count - kept
+            if note.willDeleteNote && !keepNotes { doomed.append(note.noteID) }
+        }
+        removal.removedNotes = try await deleteNotes(doomed).deletedNotes
+        layer.emptyCards = []
+        return removal
+    }
+
+    /// Compares trimmed, lowercased fields: close enough to the core's folding for tests.
+    public func findDuplicates(notetypeID: NotetypeID, fieldIDs: [Int64]) async throws -> [[NoteID]] {
+        guard let notetype = notetypeList.first(where: { $0.id == notetypeID }) else {
+            throw MataCoreError.notFound("notetype \(notetypeID)")
+        }
+        let ords = try fieldIDs.map { id in
+            guard let ord = notetype.fieldIDs.firstIndex(of: id) else {
+                throw MataCoreError.invalidInput("notetype \(notetypeID) has no field \(id)")
+            }
+            return ord
+        }
+        let groups = Dictionary(grouping: notes.values.filter { $0.notetypeID == notetypeID }) { note in
+            ords.map { note.fields.indices.contains($0) ? note.fields[$0].trimmingCharacters(in: .whitespaces).lowercased() : "" }
+        }
+        return groups
+            .filter { key, notes in notes.count > 1 && key.contains { !$0.isEmpty } }
+            .map { $0.value.map(\.id).sorted() }
+            .sorted { $0[0] < $1[0] }
+    }
 }

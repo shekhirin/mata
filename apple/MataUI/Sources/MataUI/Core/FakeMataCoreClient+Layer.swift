@@ -12,6 +12,8 @@ struct FakeLayerState {
     var nextID: Int64 = 1
     /// Word audio (`FakeMataCoreClient+Audio.swift`).
     var audio = FakeAudioState()
+    /// What Empty Cards reports (`FakeMataCoreClient+Maintenance.swift`); tests set it.
+    var emptyCards: [EmptyCardsNote] = []
 
     mutating func allocate() -> Int64 {
         defer { nextID += 1 }

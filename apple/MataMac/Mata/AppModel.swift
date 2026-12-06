@@ -25,7 +25,7 @@ enum SyncPhase: Sendable, Hashable {
 /// A window the app wants opened. Views own `openWindow`, so the model publishes requests
 /// and a long-lived view (the menu bar label) performs them.
 struct WindowRequest: Identifiable, Equatable {
-    enum Target: String { case main, browser, addNote = "add-note", deleted, tags }
+    enum Target: String { case main, browser, addNote = "add-note", deleted, tags, emptyCards = "empty-cards", duplicates }
     let id = UUID()
     let target: Target
 }

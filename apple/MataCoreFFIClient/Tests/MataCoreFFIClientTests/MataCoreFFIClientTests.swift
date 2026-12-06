@@ -428,3 +428,44 @@ private func estimateAfterOneAnswer(
     #expect(model.lastError?.hasSuffix("replacement name can not contain a space") == true)
 }
 
+
+@Test @MainActor func emptyCardsAndDuplicatesThroughRealFFI() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir)
+    let deck = try await client.createDeck(named: "Mining")
+    let cloze = try #require(try await client.notetypes().first { $0.name == "Cloze" })
+    let note = try await client.collection.addNote(input: NewNoteInput(
+        deckId: deck.id, notetypeId: cloze.id, fields: ["{{c1::犬}} and {{c2::猫}}", ""], tags: [], allowDuplicate: false
+    ))
+    try await client.updateNoteFields(noteID: note.id, fields: ["Text": "{{c2::猫}} only"])
+
+    let empty = EmptyCardsModel(client: client)
+    await empty.load()
+    #expect(empty.notes.map(\.cardNames) == [["Cloze 1"]])
+    #expect(empty.notes.first?.sortField == "{{c2::猫}} only")
+    #expect(empty.cardsToRemove == 1)
+    #expect(await empty.remove())
+    #expect(empty.lastResult == "Removed 1 card")
+    #expect(empty.notes.isEmpty)
+    #expect(try await client.collection.findCards(query: "nid:\(note.id)").count == 1)
+
+    let first = try await addBasic(client, deck: deck.id, front: "飲む", back: "to drink")
+    let second = try await client.collection.addNote(input: NewNoteInput(
+        deckId: deck.id, notetypeId: first.notetypeId, fields: ["<b>飲む</b>", "drink"], tags: [], allowDuplicate: true
+    ))
+    let duplicates = DuplicatesModel(client: client)
+    await duplicates.load()
+    duplicates.selectNotetype(first.notetypeId)
+    #expect(duplicates.fields.first?.name == "Front")
+    await duplicates.search()
+    #expect(duplicates.groups.map { $0.map(\.id) } == [[first.id, second.id]])
+    #expect(duplicates.groups.first?.map(\.preview) == ["飲む", "飲む"])
+    #expect(await duplicates.tagDuplicates())
+    #expect(try await client.note(id: second.id).tags == ["duplicate"])
+    let keep = try #require(duplicates.groups.first?.first)
+    #expect(await duplicates.keep(keep))
+    #expect(duplicates.groups.isEmpty)
+    await #expect(throws: MataCoreError.self) { try await client.note(id: second.id) }
+}
+

@@ -113,6 +113,10 @@ enum Op {
     },
     DeleteTags(Vec<String>),
     ClearUnusedTags,
+    /// Tools ▸ Empty Cards as aqt runs it; answers how many cards it removed.
+    RemoveEmptyCards {
+        keep_notes: bool,
+    },
     /// Decks are named rather than indexed: both sides resolve the name when the op runs,
     /// so a deck an earlier rename or removal moved away is missing on both.
     RenameDeck {
@@ -282,12 +286,15 @@ impl Pair<'_> {
                     change,
                 }
             }
-            14 => match pick(seed_rng, 3) {
+            14 => match pick(seed_rng, 4) {
                 0 => Op::RenameTag {
                     old: TAG_RENAMES[pick(seed_rng, TAG_RENAMES.len())].to_string(),
                     new: TAG_RENAMES[pick(seed_rng, TAG_RENAMES.len())].to_string(),
                 },
                 1 => Op::DeleteTags(some(seed_rng, TAG_RENAMES, 2)),
+                2 => Op::RemoveEmptyCards {
+                    keep_notes: pick(seed_rng, 2) == 0,
+                },
                 _ => Op::ClearUnusedTags,
             },
             _ => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
@@ -413,6 +420,11 @@ impl Pair<'_> {
                 self.changed = Some(n);
                 Ok(None)
             }
+            Op::RemoveEmptyCards { keep_notes } => {
+                let removal = col.remove_empty_cards(*keep_notes, clock).map_err(err)?;
+                self.changed = Some(removal.removed_cards);
+                Ok(None)
+            }
             Op::RenameDeck { deck, name } => {
                 let id = Self::mata_deck_id(col, deck)?;
                 col.rename_deck(id, name, clock).map(|_| None).map_err(err)
@@ -483,6 +495,9 @@ impl Pair<'_> {
             Op::RenameTag { old, new } => json!({"op": "rename_tag", "old": old, "new": new}),
             Op::DeleteTags(t) => json!({"op": "delete_tags", "tags": t}),
             Op::ClearUnusedTags => json!({"op": "clear_unused_tags"}),
+            Op::RemoveEmptyCards { keep_notes } => {
+                json!({"op": "remove_empty_cards", "keep_notes": keep_notes})
+            }
             Op::RenameDeck { deck, name } => {
                 json!({"op": "rename_deck", "deck": deck, "name": name})
             }
