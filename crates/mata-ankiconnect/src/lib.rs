@@ -28,7 +28,8 @@ pub const MULTI_ACTIONS_MAX: usize = 1024;
 pub const ANKICONNECT_QUEUE_CAPACITY_MAX: usize = 256;
 
 pub use dispatcher::{
-    AnkiConnectConfig, AnkiConnectContext, AnkiConnectDispatcher, GuiHooks, SyncTrigger,
+    AnkiConnectConfig, AnkiConnectContext, AnkiConnectDispatcher, GuiHooks, SUPPORTED_ACTIONS,
+    SyncTrigger,
 };
 pub use error::AnkiConnectError;
 pub use media::{HttpMediaSourceFetcher, MediaSourceFetcher, MockMediaSourceFetcher};

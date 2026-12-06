@@ -87,7 +87,7 @@ impl Accounts {
         let current = match stamp(&self.path) {
             Ok(current) => current,
             Err(msg) => {
-                eprintln!("mata-server: {msg}");
+                tracing::error!(error = %msg, "accounts file");
                 return;
             }
         };
@@ -105,7 +105,7 @@ impl Accounts {
                     registry,
                 };
             }
-            Err(msg) => eprintln!("mata-server: keeping previous accounts: {msg}"),
+            Err(msg) => tracing::warn!(error = %msg, "keeping previous accounts"),
         }
     }
 

@@ -8,6 +8,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
@@ -19,6 +20,7 @@ use mata_sync::{SYNC_DB_BYTES_MAX, SyncEndpoint, SyncError, SyncHeader, SyncResp
 
 use crate::accounts::Accounts;
 use crate::backup::Backups;
+use crate::telemetry::{self, Listener};
 use crate::users::{UserHandle, Users};
 
 #[derive(Clone)]
@@ -45,6 +47,10 @@ pub fn router(state: AppState) -> Router {
         // uploads stream against `upload_bytes_max` instead.
         .layer(DefaultBodyLimit::max(SYNC_DB_BYTES_MAX))
         .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            Listener::Sync,
+            telemetry::track,
+        ))
 }
 
 async fn sync_handler(
@@ -118,7 +124,10 @@ async fn download_handler(
     // One compressed chunk in flight, as for uploads: the encoder waits for the socket.
     let (sender, channel) = Channel::<Bytes, SyncError>::new(1);
     let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || stream_compressed(file, sender, &runtime));
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        span.in_scope(|| stream_compressed(file, sender, &runtime));
+    });
     let mut out = Response::new(Body::new(channel));
     // What a buffered `(StatusCode, Vec<u8>)` answer carried, less its length, which
     // is not known until the encoder finishes.
@@ -149,6 +158,7 @@ fn stream_compressed(
         encoder.finish()?.flush()
     })();
     if let Err(err) = written {
+        tracing::warn!(error = %err, "full download stopped");
         sender.abort(SyncError::Internal(format!("streaming download: {err}")));
     }
 }
@@ -164,6 +174,7 @@ impl Write for ChannelWriter<'_> {
         self.runtime
             .block_on(self.sender.send_data(chunk))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client went away"))?;
+        metrics::counter!(telemetry::SYNC_FULL_DOWNLOAD_BYTES).increment(buf.len() as u64);
         Ok(buf.len())
     }
 
@@ -191,6 +202,12 @@ async fn mata_handler(
 }
 
 fn to_http(resp: SyncResponse) -> Response {
+    // Error bodies are the error's message: the reason a client gives up, worth keeping.
+    if resp.status >= 500 {
+        tracing::error!(status = resp.status, error = %String::from_utf8_lossy(&resp.body), "sync request failed");
+    } else if resp.status >= 400 {
+        tracing::info!(status = resp.status, error = %String::from_utf8_lossy(&resp.body), "sync request refused");
+    }
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut out = (status, resp.body).into_response();
     if let Some(size) = resp.original_size

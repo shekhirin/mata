@@ -9,13 +9,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Instant;
 
 use axum::body::Bytes;
 
 use mata_ankiconnect::{
     ANKICONNECT_QUEUE_CAPACITY_MAX, AnkiConnectBackend, AnkiConnectConfig, AnkiConnectContext,
     AnkiConnectDispatcher, AnkiConnectError, AnkiConnectRequest, AnkiConnectResponse,
-    HttpMediaSourceFetcher, SyncTrigger,
+    HttpMediaSourceFetcher, SUPPORTED_ACTIONS, SyncTrigger,
 };
 use mata_core::{
     Clock, Collection, DeterministicRng, FsMediaStore, MediaStore, export_layer_file,
@@ -30,6 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::accounts::Accounts;
 use crate::platform::OsRng;
+use crate::telemetry;
 use mata_core::Rng;
 
 /// The clock every user worker reads, shared so a simulation can drive them all.
@@ -97,6 +99,37 @@ enum Command {
     Opened { reply: oneshot::Sender<()> },
 }
 
+impl Command {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Sync { .. } => "sync",
+            Self::AnkiConnect { .. } => "ankiconnect",
+            Self::Upload { .. } => "upload",
+            Self::Download { .. } => "download",
+            Self::Snapshot { .. } => "snapshot",
+            Self::Opened { .. } => "opened",
+        }
+    }
+}
+
+/// A command on its way to the worker, with the span of the request that sent it (so
+/// the worker's span joins that request's trace) and when it was sent.
+struct Queued {
+    command: Command,
+    span: tracing::Span,
+    sent: Instant,
+}
+
+impl From<Command> for Queued {
+    fn from(command: Command) -> Self {
+        Self {
+            command,
+            span: tracing::Span::current(),
+            sent: Instant::now(),
+        }
+    }
+}
+
 /// Spooled uploads and downloads in a user's directory end in this; a worker removes
 /// any left behind by a crash when it opens.
 const SPOOL_SUFFIX: &str = ".spool";
@@ -104,7 +137,7 @@ const DOWNLOAD_SPOOL: &str = "download.spool";
 
 #[derive(Clone)]
 pub struct UserHandle {
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::Sender<Queued>,
     dir: PathBuf,
     /// Names concurrent uploads' spool files apart; they spool off the worker.
     uploads: Arc<AtomicU64>,
@@ -150,12 +183,12 @@ impl UserHandle {
         };
         if self
             .tx
-            .send(Command::Sync {
+            .send(Queued::from(Command::Sync {
                 endpoint,
                 header,
                 body,
                 reply,
-            })
+            }))
             .await
             .is_err()
         {
@@ -177,7 +210,7 @@ impl UserHandle {
         let (opened, rx) = oneshot::channel();
         if self
             .tx
-            .send(Command::Opened { reply: opened })
+            .send(Command::Opened { reply: opened }.into())
             .await
             .is_err()
             || rx.await.is_err()
@@ -214,7 +247,7 @@ impl UserHandle {
             limit,
             reply,
         };
-        if self.tx.send(command).await.is_err() {
+        if self.tx.send(command.into()).await.is_err() {
             let _ = tokio::task::spawn_blocking(move || remove_spool(&path)).await;
             return unavailable();
         }
@@ -226,7 +259,7 @@ impl UserHandle {
         let gone = || SyncError::Internal("user worker is unavailable".to_string());
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(Command::Download { body, reply })
+            .send(Command::Download { body, reply }.into())
             .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
@@ -239,11 +272,14 @@ impl UserHandle {
     pub fn snapshot_blocking(&self, anki: &Path, layer: &Path) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .blocking_send(Command::Snapshot {
-                anki: anki.to_path_buf(),
-                layer: layer.to_path_buf(),
-                reply,
-            })
+            .blocking_send(
+                Command::Snapshot {
+                    anki: anki.to_path_buf(),
+                    layer: layer.to_path_buf(),
+                    reply,
+                }
+                .into(),
+            )
             .map_err(|_| "user worker is unavailable".to_string())?;
         rx.blocking_recv()
             .map_err(|_| "user worker dropped the snapshot".to_string())?
@@ -281,19 +317,43 @@ impl AnkiConnectBackend for UserHandle {
         req: AnkiConnectRequest,
         origin: Option<String>,
     ) -> Pin<Box<dyn Future<Output = AnkiConnectResponse> + Send + '_>> {
-        Box::pin(async move {
+        // A client names any action it likes; only the ones there are become labels.
+        let action = SUPPORTED_ACTIONS
+            .iter()
+            .copied()
+            .find(|known| *known == req.action)
+            .unwrap_or("unsupported");
+        let span = tracing::info_span!("ankiconnect", action, version = req.version);
+        let answer = async move {
+            let started = Instant::now();
             let (reply, rx) = oneshot::channel();
-            if self
+            let resp = if self
                 .tx
-                .send(Command::AnkiConnect { req, origin, reply })
+                .send(Command::AnkiConnect { req, origin, reply }.into())
                 .await
                 .is_err()
             {
-                return AnkiConnectResponse::err("collection worker is unavailable");
-            }
-            rx.await
-                .unwrap_or_else(|_| AnkiConnectResponse::err("collection worker dropped response"))
-        })
+                AnkiConnectResponse::err("collection worker is unavailable")
+            } else {
+                rx.await.unwrap_or_else(|_| {
+                    AnkiConnectResponse::err("collection worker dropped response")
+                })
+            };
+            let outcome = match &resp.error {
+                None => "ok",
+                Some(error) => {
+                    // Refusals (duplicates, bad fields) are ordinary answers, not faults.
+                    tracing::debug!(error = %error, "action refused");
+                    "error"
+                }
+            };
+            metrics::counter!(telemetry::ANKICONNECT_REQUESTS, "action" => action, "outcome" => outcome)
+                .increment(1);
+            metrics::histogram!(telemetry::ANKICONNECT_DURATION, "action" => action)
+                .record(started.elapsed());
+            resp
+        };
+        Box::pin(tracing::Instrument::instrument(answer, span))
     }
 }
 
@@ -377,77 +437,86 @@ impl Worker {
         })
     }
 
-    fn run(mut self, mut rx: mpsc::Receiver<Command>) {
-        while let Some(cmd) = rx.blocking_recv() {
-            match cmd {
-                Command::Sync {
-                    endpoint,
-                    header,
-                    body,
-                    reply,
-                } => {
-                    let ctx = UserContext {
-                        col: &mut self.col,
-                        media: &mut self.media,
-                        clock: self.clock.as_ref(),
-                        rng: &mut self.rng,
-                    };
-                    let _ = reply.send(self.sync.handle(ctx, endpoint, &header, &body));
-                }
-                Command::AnkiConnect { req, origin, reply } => {
-                    let resp = match &self.ankiconnect {
-                        None => {
-                            AnkiConnectResponse::err("AnkiConnect is not enabled for this user")
-                        }
-                        Some(ac) => {
-                            let media = &mut self.media;
-                            let clock = self.clock.as_ref();
-                            let rng = &mut self.rng;
-                            let outcome = self.sync.run_local_op(&mut self.col, clock, |col| {
-                                let mut ctx = AnkiConnectContext {
-                                    col,
-                                    media,
-                                    clock,
-                                    rng,
-                                    fetcher: &ac.fetcher,
-                                    gui_hooks: None,
-                                    sync_trigger: Some(&ac.trigger),
-                                    config: &ac.config,
-                                };
-                                AnkiConnectDispatcher::dispatch(&mut ctx, &req, origin.as_deref())
-                            });
-                            outcome.unwrap_or_else(|err| AnkiConnectResponse::err(err.to_string()))
-                        }
-                    };
-                    let _ = reply.send(resp);
-                }
-                Command::Upload {
-                    path,
-                    spooled,
-                    limit,
-                    reply,
-                } => {
-                    let resp =
-                        self.sync
-                            .handle_spooled_upload(&mut self.col, spooled, &path, limit);
-                    let resp = match remove_spool(&path) {
-                        Ok(()) => resp,
-                        Err(reason) => SyncResponse::error(&SyncError::Internal(reason)),
-                    };
-                    let _ = reply.send(resp);
-                }
-                Command::Download { body, reply } => {
-                    let _ = reply.send(self.download(&body));
-                }
-                Command::Snapshot { anki, layer, reply } => {
-                    let written = export_layer_file(&self.col, &layer)
-                        .and_then(|()| export_sqlite_file(&self.col, &anki))
-                        .map_err(|err| err.to_string());
-                    let _ = reply.send(written);
-                }
-                Command::Opened { reply } => {
-                    let _ = reply.send(());
-                }
+    fn run(mut self, mut rx: mpsc::Receiver<Queued>) {
+        while let Some(queued) = rx.blocking_recv() {
+            let kind = queued.command.kind();
+            metrics::histogram!(telemetry::WORKER_QUEUE_WAIT, "command" => kind)
+                .record(queued.sent.elapsed());
+            let started = Instant::now();
+            let span = tracing::info_span!(parent: &queued.span, "worker", command = kind);
+            span.in_scope(|| self.handle(queued.command));
+            metrics::histogram!(telemetry::WORKER_COMMAND_DURATION, "command" => kind)
+                .record(started.elapsed());
+        }
+    }
+
+    fn handle(&mut self, cmd: Command) {
+        match cmd {
+            Command::Sync {
+                endpoint,
+                header,
+                body,
+                reply,
+            } => {
+                let ctx = UserContext {
+                    col: &mut self.col,
+                    media: &mut self.media,
+                    clock: self.clock.as_ref(),
+                    rng: &mut self.rng,
+                };
+                let _ = reply.send(self.sync.handle(ctx, endpoint, &header, &body));
+            }
+            Command::AnkiConnect { req, origin, reply } => {
+                let resp = match &self.ankiconnect {
+                    None => AnkiConnectResponse::err("AnkiConnect is not enabled for this user"),
+                    Some(ac) => {
+                        let media = &mut self.media;
+                        let clock = self.clock.as_ref();
+                        let rng = &mut self.rng;
+                        let outcome = self.sync.run_local_op(&mut self.col, clock, |col| {
+                            let mut ctx = AnkiConnectContext {
+                                col,
+                                media,
+                                clock,
+                                rng,
+                                fetcher: &ac.fetcher,
+                                gui_hooks: None,
+                                sync_trigger: Some(&ac.trigger),
+                                config: &ac.config,
+                            };
+                            AnkiConnectDispatcher::dispatch(&mut ctx, &req, origin.as_deref())
+                        });
+                        outcome.unwrap_or_else(|err| AnkiConnectResponse::err(err.to_string()))
+                    }
+                };
+                let _ = reply.send(resp);
+            }
+            Command::Upload {
+                path,
+                spooled,
+                limit,
+                reply,
+            } => {
+                let resp = self
+                    .sync
+                    .handle_spooled_upload(&mut self.col, spooled, &path, limit);
+                let resp = match remove_spool(&path) {
+                    Ok(()) => resp,
+                    Err(reason) => SyncResponse::error(&SyncError::Internal(reason)),
+                };
+                let _ = reply.send(resp);
+            }
+            Command::Download { body, reply } => {
+                let _ = reply.send(self.download(&body));
+            }
+            Command::Snapshot { anki, layer, reply } => {
+                let written = export_layer_file(&self.col, &layer)
+                    .and_then(|()| export_sqlite_file(&self.col, &anki))
+                    .map_err(|err| err.to_string());
+                let _ = reply.send(written);
+            }
+            Command::Opened { reply } => {
+                let _ = reply.send(());
             }
         }
     }
@@ -474,9 +543,9 @@ impl Worker {
 
 /// Answers every command with an error when the user's data cannot be opened,
 /// keeping the failure visible instead of silently dropping requests.
-fn run_failed(reason: String, mut rx: mpsc::Receiver<Command>) {
-    while let Some(cmd) = rx.blocking_recv() {
-        match cmd {
+fn run_failed(reason: String, mut rx: mpsc::Receiver<Queued>) {
+    while let Some(Queued { command, .. }) = rx.blocking_recv() {
+        match command {
             Command::Sync { reply, .. } => {
                 let _ = reply.send(SyncResponse::error(&SyncError::Internal(reason.clone())));
             }
@@ -565,7 +634,7 @@ impl Users {
             move || match Worker::open(&dir, &username, ankiconnect, clock, seeds) {
                 Ok(worker) => worker.run(rx),
                 Err(reason) => {
-                    eprintln!("mata-server: {reason}");
+                    tracing::error!(user = %username, error = %reason, "user collection unavailable");
                     run_failed(reason, rx);
                 }
             },

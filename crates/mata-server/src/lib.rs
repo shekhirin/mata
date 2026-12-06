@@ -6,4 +6,5 @@ pub mod admin;
 pub mod backup;
 pub mod http;
 pub mod platform;
+pub mod telemetry;
 pub mod users;

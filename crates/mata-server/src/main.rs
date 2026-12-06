@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::middleware;
 use mata_ankiconnect::AnkiConnectServerConfig;
 use mata_sync::SYNC_DB_BYTES_MAX;
 use mata_sync::auth::normalize_username;
@@ -15,6 +16,7 @@ use mata_server::admin;
 use mata_server::backup::{self, Backups, Policy, Retention};
 use mata_server::http::{self, AppState};
 use mata_server::platform::SystemClock;
+use mata_server::telemetry::{self, Listener, LogFormat};
 use mata_server::users::{AnkiConnectUser, Seeds, Users};
 
 struct Args {
@@ -23,6 +25,8 @@ struct Args {
     ankiconnect: Option<AnkiConnectArgs>,
     backup: Policy,
     upload_bytes_max: usize,
+    metrics_bind: Option<SocketAddr>,
+    log_format: LogFormat,
 }
 
 /// Backup defaults: daily, a tenth of the notes or cards before a backup waits for
@@ -43,7 +47,7 @@ const USAGE: &str = "usage:
 [--ankiconnect [--ankiconnect-bind ADDR] [--ankiconnect-user NAME] [--ankiconnect-api-key KEY]] \
 [--backup-interval SECS] [--backup-max-shrink PERCENT] [--backup-keep-daily N] \
 [--backup-keep-weekly N] [--backup-keep-monthly N] [--backup-request-timeout SECS] \
-[--upload-bytes-max BYTES]
+[--upload-bytes-max BYTES] [--metrics-bind ADDR] [--log-format text|json]
   mata-server user add NAME --data-dir DIR      password read from stdin
   mata-server user passwd NAME --data-dir DIR   password read from stdin; logs out devices
   mata-server user remove NAME --data-dir DIR   keeps the user's collection on disk
@@ -72,7 +76,13 @@ const USAGE: &str = "usage:
   the current collection under users/NAME/backup first, and makes every device full sync.
 
   A full upload may carry a collection of fewer than --upload-bytes-max bytes
-  (default: Anki's own limit, which Anki clients also apply to downloads).";
+  (default: Anki's own limit, which Anki clients also apply to downloads).
+
+  Logs go to stderr as text or, with --log-format json, one JSON object per
+  line; RUST_LOG filters them (default info). --metrics-bind serves Prometheus
+  metrics at GET /metrics on its own listener, kept off the public sync port.
+  Traces are exported over OTLP/HTTP when OTEL_EXPORTER_OTLP_ENDPOINT (or
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) is set.";
 
 fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut bind = None;
@@ -86,6 +96,8 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut retention = Retention::ANKI;
     let mut request_timeout = Duration::from_secs(BACKUP_REQUEST_TIMEOUT_SECS);
     let mut upload_bytes_max = SYNC_DB_BYTES_MAX;
+    let mut metrics_bind = None;
+    let mut log_format = LogFormat::Text;
 
     while let Some(flag) = argv.next() {
         let mut value = |name: &str| {
@@ -131,6 +143,8 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
                     Ok(bytes) => bytes,
                 };
             }
+            "--metrics-bind" => metrics_bind = Some(parse_addr(&value("--metrics-bind")?)?),
+            "--log-format" => log_format = LogFormat::parse(&value("--log-format")?)?,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
         }
@@ -156,6 +170,8 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             request_timeout,
         },
         upload_bytes_max,
+        metrics_bind,
+        log_format,
     })
 }
 
@@ -195,6 +211,11 @@ fn parse_addr(raw: &str) -> Result<SocketAddr, String> {
 }
 
 async fn run(args: Args) -> Result<(), String> {
+    // Installed before anything records, so no early sample is lost.
+    let metrics_handle = match args.metrics_bind {
+        Some(_) => Some(telemetry::install_metrics(args.backup.request_timeout)?),
+        None => None,
+    };
     std::fs::create_dir_all(args.data_dir.join("users"))
         .map_err(|err| format!("create {}: {err}", args.data_dir.display()))?;
     // Held until the process exits: `backup restore` refuses while it is.
@@ -234,6 +255,23 @@ async fn run(args: Args) -> Result<(), String> {
     let sync = tokio::spawn(async move { axum::serve(sync_listener, app).await });
     println!("sync listening on {sync_addr}");
 
+    let metrics = match (args.metrics_bind, metrics_handle) {
+        (Some(bind), Some(handle)) => {
+            let listener = TcpListener::bind(bind)
+                .await
+                .map_err(|err| format!("bind metrics {bind}: {err}"))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|err| format!("metrics listener address: {err}"))?;
+            println!("metrics listening on {addr}");
+            let app = telemetry::metrics_router(handle);
+            Some(tokio::spawn(
+                async move { axum::serve(listener, app).await },
+            ))
+        }
+        _ => None,
+    };
+
     let ankiconnect = match (&args.ankiconnect, ankiconnect_username) {
         (Some(ac), Some(username)) => {
             // Spawn eagerly so a broken collection is reported at startup.
@@ -249,19 +287,24 @@ async fn run(args: Args) -> Result<(), String> {
                 .local_addr()
                 .map_err(|err| format!("ankiconnect listener address: {err}"))?;
             println!("ankiconnect listening on {ac_addr} (user {username})");
-            Some(tokio::spawn(async move {
-                mata_ankiconnect::serve(listener, backend, &server_config).await
-            }))
+            let app = mata_ankiconnect::router(backend, &server_config).layer(
+                middleware::from_fn_with_state(Listener::AnkiConnect, telemetry::track),
+            );
+            Some(tokio::spawn(
+                async move { axum::serve(listener, app).await },
+            ))
         }
         _ => None,
     };
 
-    let result = match ankiconnect {
-        Some(ac) => tokio::select! {
-            r = sync => r,
-            r = ac => r,
-        },
-        None => sync.await,
+    // Whichever listener stops first ends the server; an unconfigured one never does.
+    let pending = || tokio::spawn(std::future::pending::<std::io::Result<()>>());
+    let ankiconnect = ankiconnect.unwrap_or_else(pending);
+    let metrics = metrics.unwrap_or_else(pending);
+    let result = tokio::select! {
+        r = sync => r,
+        r = ankiconnect => r,
+        r = metrics => r,
     };
     match result {
         Ok(Ok(())) => Ok(()),
@@ -314,6 +357,14 @@ fn main() -> ExitCode {
         mata_ankiconnect::ANKICONNECT_API_VERSION,
     );
 
+    // Held until exit: dropping it flushes spans still in the export batch.
+    let _tracing = match telemetry::init_tracing(args.log_format) {
+        Ok(tracing) => tracing,
+        Err(msg) => {
+            eprintln!("mata-server: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     if let Err(msg) = SystemClock::read() {
         eprintln!("mata-server: {msg}");
         return ExitCode::FAILURE;

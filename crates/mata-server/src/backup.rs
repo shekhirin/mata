@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mata_core::{
     Clock, Collection, FsMediaStore, SYNC_DB_BYTES_MAX, export_layer_file, export_sqlite_file,
@@ -32,8 +32,8 @@ use mata_core::{
 };
 use mata_sync::auth::normalize_username;
 use mata_sync::backup::{
-    BackupStatus, Ledger, Plan, Resolution, ResolveError, ShrinkLimit, Snapshot, StatusPhase,
-    remote_summary, upload_snapshot,
+    BackupStatus, Ledger, Phase, Plan, Resolution, ResolveError, ShrinkLimit, Snapshot,
+    StatusPhase, remote_summary, upload_snapshot,
 };
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::{
@@ -43,6 +43,7 @@ use mata_sync::{
 use serde::{Deserialize, Serialize};
 
 use crate::platform::SystemClock;
+use crate::telemetry;
 use crate::users::Users;
 
 pub const ANKIWEB_ENDPOINT: &str = "https://sync.ankiweb.net/";
@@ -416,7 +417,7 @@ impl Backups {
         match self.wake.try_send(()) {
             Ok(()) | Err(TrySendError::Full(())) => {}
             Err(TrySendError::Disconnected(())) => {
-                eprintln!("mata-server: backup scheduler stopped")
+                tracing::error!("backup scheduler stopped")
             }
         }
     }
@@ -461,7 +462,12 @@ impl Backups {
         let ledger = locked.ledger()?;
         drop(locked);
         if outcome.is_ok() {
-            println!("backup {user}: snapshot {snapshot_id} resolved: {resolution:?}");
+            tracing::info!(
+                user,
+                snapshot = snapshot_id,
+                ?resolution,
+                "backup snapshot resolved"
+            );
             self.wake();
         }
         Ok(outcome
@@ -491,7 +497,7 @@ impl Scheduler {
             let next = match self.tick() {
                 Ok(next) => next,
                 Err(err) => {
-                    eprintln!("mata-server: backup scheduler: {err}");
+                    tracing::error!(error = %err, "backup scheduler");
                     None
                 }
             };
@@ -531,16 +537,27 @@ impl Scheduler {
             let now = self.clock.now_epoch_ms();
             let due = next_run_ms(&ledger, &self.policy).is_none_or(|at| at <= now);
             if due {
+                let span = tracing::info_span!("backup.run", user = %user);
+                let _entered = span.enter();
                 self.set_running(&user, true);
+                let started = Instant::now();
                 let outcome = self.run_user(&user);
+                metrics::histogram!(telemetry::BACKUP_RUN_DURATION).record(started.elapsed());
                 self.set_running(&user, false);
+                let label = if outcome.is_ok() {
+                    "success"
+                } else {
+                    "failure"
+                };
+                metrics::counter!(telemetry::BACKUP_RUNS, "outcome" => label).increment(1);
                 if let Err(err) = outcome {
-                    eprintln!("backup {user}: failed: {err}");
+                    tracing::error!(error = %err, "backup failed");
                     let now = self.clock.now_epoch_ms();
                     Locked::open(&self.data_dir, &user)?.update(|l| l.failed(err, now))?;
                 }
             }
             let ledger = Locked::open(&self.data_dir, &user)?.ledger()?;
+            report(&user, &ledger);
             if let Some(at) = next_run_ms(&ledger, &self.policy) {
                 next = Some(next.map_or(at, |n| n.min(at)));
             }
@@ -657,10 +674,10 @@ impl Scheduler {
             Plan::Skip => {}
             Plan::Upload => self.upload(user, client, transport, &snapshot)?,
             Plan::Block(blocked) => {
-                println!(
-                    "backup {user}: snapshot {} blocked for approval: {:?}",
-                    blocked.id(),
-                    blocked.findings
+                tracing::warn!(
+                    snapshot = blocked.id(),
+                    findings = ?blocked.findings,
+                    "backup snapshot waits for approval"
                 );
             }
         }
@@ -700,15 +717,31 @@ impl Scheduler {
         let now = clock.now_epoch_ms();
         Locked::open(&self.data_dir, user)?.update(|l| l.uploaded(snapshot.summary(), now))?;
         let c = snapshot.summary().counts();
-        println!(
-            "backup {user}: uploaded {} ({} notes, {} cards, {} reviews)",
-            snapshot.summary().id(),
-            c.notes,
-            c.cards,
-            c.reviews
+        tracing::info!(
+            snapshot = snapshot.summary().id(),
+            notes = c.notes,
+            cards = c.cards,
+            reviews = c.reviews,
+            "backup uploaded"
         );
         Ok(())
     }
+}
+
+/// The user's backup state as gauges, from the ledger every tick reads anyway.
+fn report(user: &str, ledger: &Ledger) {
+    let user = user.to_string();
+    if let Some(ms) = ledger.last_success_ms {
+        // Epoch milliseconds fit an f64 exactly for the next quarter million years.
+        metrics::gauge!(telemetry::BACKUP_LAST_SUCCESS, "user" => user.clone())
+            .set(ms as f64 / 1000.0);
+    }
+    let waiting = matches!(ledger.phase, Phase::Blocked { .. });
+    metrics::gauge!(telemetry::BACKUP_AWAITING_APPROVAL, "user" => user).set(if waiting {
+        1.0
+    } else {
+        0.0
+    });
 }
 
 /// A run's uncompressed copy of the collection (see [`RUN_ANKI_FILE`]).

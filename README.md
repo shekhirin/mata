@@ -43,7 +43,9 @@ To back a user up to AnkiWeb, give the server that account once. Only its login 
 printf '%s\n%s\n' you@example.com 'ankiweb password' | mata-server backup set alice --data-dir /var/lib/mata
 ```
 
-The server then uploads the collection and mirrors media one way, daily by default (`--backup-interval SECS`), and keeps dated local snapshots (the collection and its Mata layer) under `users/alice/backups`; with the server stopped, `mata-server backup restore alice SNAPSHOT` puts one back and has every device full sync. A snapshot that empties the collection, loses reviews, or drops more than `--backup-max-shrink` percent (default 10) of its notes or cards waits for `mata-server backup resolve`, or for approval in the apps. `mata-server --help` lists the rest.
+The server then uploads the collection and mirrors media one way, daily by default (`--backup-interval SECS`), and keeps dated local snapshots (the collection and its Mata layer) under `users/alice/backups`; with the server stopped, `mata-server backup restore alice SNAPSHOT` puts one back and has every device full sync. A snapshot that empties the collection, loses reviews, or drops more than `--backup-max-shrink` percent (default 10) of its notes or cards waits for `mata-server backup resolve`, or for approval in the apps.
+
+Logs go to stderr, filtered by `RUST_LOG` (default `info`); `--log-format json` writes one object per line with the trace and span ids. `--metrics-bind ADDR` serves Prometheus metrics (requests, durations, sync worker queueing, AnkiConnect actions, backups) at `/metrics` on a separate listener, and setting `OTEL_EXPORTER_OTLP_ENDPOINT` exports traces over OTLP/HTTP. `mata-server --help` lists the rest.
 
 ## Development
 

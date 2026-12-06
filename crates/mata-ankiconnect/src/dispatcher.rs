@@ -23,7 +23,8 @@ use crate::types::{
 };
 use crate::{ANKICONNECT_API_VERSION, MULTI_ACTIONS_MAX, MULTI_DEPTH_MAX};
 
-const SUPPORTED_ACTIONS: &[&str] = &[
+/// Every action the dispatcher answers, as `apiReflect` lists them.
+pub const SUPPORTED_ACTIONS: &[&str] = &[
     "addNote",
     "addNotes",
     "addTags",
