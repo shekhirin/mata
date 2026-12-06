@@ -129,6 +129,48 @@
       ],
       "pattern": "seed * (primary mata, schema): lockstep #* after mata schema op /*",
       "why": "A Mata device sent mata-server a field change (add, move, rename, remove) as a /mata/v1/layer schema op, which mata-server replayed into its notetype, notes and scm; upstream's server has no layer endpoint and never sees it. From then on the two servers hold different schemas and answer differently (meta's scm, full downloads, the chunks of re-laid-out notes), so schema seeds check convergence instead: every Mata device, a fresh download from mata-server with its layer, and upstream's client after the full sync Anki takes for a schema change (docs/engineering.md, Differential fuzzing)."
+    },
+    {
+      "suites": [
+        "diff/answers"
+      ],
+      "pattern": "seed * answer * card * type 2 queue 2 ivl: mata * upstream *",
+      "why": "Review intervals are a scheduler's choice: Mata writes its FSRS-5 shadow (the interval Anki clients read after sync; RWKV-Instant decides what Mata shows), upstream its own FSRS-6 or SM-2. Everything around the interval (type, queue, left, reps, lapses, factor, revlog ease/type/time) must still match."
+    },
+    {
+      "suites": [
+        "diff/answers"
+      ],
+      "pattern": "seed * answer * card * type 2 queue 2 due: mata * upstream *",
+      "why": "A review card's due is today plus its interval; see the ivl entry."
+    },
+    {
+      "suites": [
+        "diff/answers"
+      ],
+      "pattern": "seed * answer * revlog (review) ivl: mata * upstream *",
+      "why": "The revlog row records the review interval; see the card ivl entry."
+    },
+    {
+      "suites": [
+        "diff/answers"
+      ],
+      "pattern": "seed * answer * card * type 3 queue * ivl: mata * upstream *",
+      "why": "A relearning card's ivl is the interval it returns to after relearning, chosen by the scheduler on the lapse (Mata's FSRS-5 shadow, upstream's FSRS-6 or SM-2 lapse multiplier); see the review ivl entry."
+    },
+    {
+      "suites": [
+        "diff/answers"
+      ],
+      "pattern": "seed * fsrs answer * revlog (*) factor: mata * upstream *",
+      "why": "With FSRS on, upstream stores the card's FSRS difficulty in revlog.factor (scaled 100..1100); Mata, whose scheduling memory is the RWKV state, writes the card's SM-2 ease there as in SM-2 mode. cards.factor itself matches in both modes."
+    },
+    {
+      "suites": [
+        "diff/answers"
+      ],
+      "pattern": "seed * fsrs answer * card * FSRS sub-day interval: *",
+      "why": "Upstream's FSRS can schedule an interval under a day as a (re)learning delay with no step left; Mata's FSRS-5 shadow is day-granular and graduates the card to a one-day review. Only that answer's card and revlog row differ, reported as this one line."
     }
   ]
 }

@@ -17,6 +17,9 @@ required-features = ["bindgen"]
 [features]
 # Pulls clap/cargo_metadata only for the binding generator, never into app binaries.
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+# Deterministic constructors and read-only views for mata-sim (`simulation` module); never
+# enabled in app builds.
+simulation = []
 
 # Spelled out instead of `workspace = true`: UniFFI's `setup_scaffolding!` and export macros
 # expand to `extern "C"` shims containing `unsafe`, which a workspace-wide `forbid` rejects

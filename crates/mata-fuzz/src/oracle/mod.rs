@@ -97,6 +97,33 @@ impl OracleEnv {
         Ok(Pylib { proc, stdin })
     }
 
+    /// [`Self::pylib`] with the process clock read from `time_file` through libfaketime
+    /// (`MATA_LIBFAKETIME`, set by the dev shell from the pinned `libfaketime`) and with
+    /// `ANKI_TEST_MODE`, which turns off upstream's interval fuzz. A missing library is an
+    /// error, never a skip.
+    pub fn pylib_timed(&self, work: &Path, time_file: &Path) -> Result<Pylib, String> {
+        let lib = std::env::var_os("MATA_LIBFAKETIME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .ok_or("MATA_LIBFAKETIME is unset or missing; run inside nix develop")?;
+        let mut cmd = self.python();
+        cmd.arg(self.repo.join("oracles/anki_oracle.py"))
+            .arg(work)
+            .env("FAKETIME_TIMESTAMP_FILE", time_file)
+            // Re-read the file on every call: the suite moves the clock between requests.
+            .env("FAKETIME_NO_CACHE", "1")
+            .env("ANKI_TEST_MODE", "1");
+        if cfg!(target_os = "macos") {
+            cmd.env("DYLD_INSERT_LIBRARIES", &lib)
+                .env("DYLD_FORCE_FLAT_NAMESPACE", "1");
+        } else {
+            cmd.env("LD_PRELOAD", &lib);
+        }
+        let mut proc = Proc::spawn("anki_oracle.py", cmd, work)?;
+        let stdin = proc.stdin()?;
+        Ok(Pylib { proc, stdin })
+    }
+
     /// Upstream's sync server (`python -m anki.syncserver`) with one account.
     pub fn sync_server(&self, work: &Path, user: &str, password: &str) -> Result<Server, String> {
         let mut cmd = self.python();

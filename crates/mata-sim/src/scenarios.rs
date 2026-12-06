@@ -114,6 +114,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "instant_clock_skew",
         run: crate::instant_skew_dst::run_instant_clock_skew,
     },
+    Scenario {
+        name: "study_session",
+        run: crate::study_session_dst::run_study_session,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -264,6 +268,22 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "instant_clock_skew_refused_detected",
         run: crate::instant_skew_dst::canary_instant_clock_skew_refused_detected,
+    },
+    Canary {
+        name: "study_session_counts_skip_held_detected",
+        run: crate::study_session_dst::canary_study_session_counts_skip_held_detected,
+    },
+    Canary {
+        name: "study_session_finishes_early_detected",
+        run: crate::study_session_dst::canary_study_session_finishes_early_detected,
+    },
+    Canary {
+        name: "study_session_undo_lost_detected",
+        run: crate::study_session_dst::canary_study_session_undo_lost_detected,
+    },
+    Canary {
+        name: "study_session_nondeterminism_detected",
+        run: crate::study_session_dst::canary_study_session_nondeterminism_detected,
     },
 ];
 

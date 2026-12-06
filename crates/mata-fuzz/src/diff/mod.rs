@@ -5,6 +5,7 @@
 //! `corpus/divergences.json` with a reason; anything else fails the suite.
 
 pub mod ankiconnect;
+pub mod answers;
 pub mod core;
 pub mod sync;
 
@@ -60,6 +61,7 @@ pub fn canaries() -> SuiteResult {
     let work = env.scratch("diff-canaries")?;
     let mut up = env.pylib(&work)?;
     core::canary_collection(&mut up, &work)?;
+    answers::canary_answers(&env)?;
     sync::canary_sync(&env)?;
     sync::canary_lockstep(&env)?;
     sync::canary_layer(&env)?;
@@ -76,8 +78,8 @@ pub fn canaries() -> SuiteResult {
         return Err("a divergences.json entry that matched nothing was not reported".to_string());
     }
     Ok(Verdict::Pass {
-        cases: 6,
-        note: "corrupted note and card flag, drifted sync device, drifted sync server, skipped layer exchange, wrong AnkiConnect id, stale divergence: all caught"
+        cases: 7,
+        note: "corrupted note and card flag, drifted learning steps, drifted sync device, drifted sync server, skipped layer exchange, wrong AnkiConnect id, stale divergence: all caught"
             .to_string(),
     })
 }

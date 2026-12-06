@@ -100,8 +100,18 @@ const SM98_WEIGHTS: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/weig
 pub(crate) const SM98_MODEL_HASH: &str =
     "a006dcc039d19142dc95d257d9c238fb93c7efa12b78e18ec6ae881ac9009a24";
 
+/// Which compute backend scores the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendChoice {
+    /// Metal where the device has it, the CPU reference elsewhere (`new_backend`).
+    Device,
+    /// The CPU reference everywhere: simulations must replay bit-identically on any host.
+    #[cfg_attr(not(feature = "simulation"), allow(dead_code))]
+    Cpu,
+}
+
 impl LoadedModel {
-    pub(crate) fn sm98() -> FfiResult<Self> {
+    pub(crate) fn sm98(choice: BackendChoice) -> FfiResult<Self> {
         let bundle = ModelBundle::from_parts(SM98_ARCHITECTURE, SM98_MANIFEST, SM98_WEIGHTS)
             .map_err(MataError::from)?;
         if bundle.model_hash() != SM98_MODEL_HASH {
@@ -112,7 +122,10 @@ impl LoadedModel {
         }
         Ok(Self {
             engine: RwkvEngine::new(&bundle)?,
-            backend: new_backend(&bundle)?,
+            backend: match choice {
+                BackendChoice::Device => new_backend(&bundle)?,
+                BackendChoice::Cpu => Box::new(CpuBackend::new(&bundle)?),
+            },
             summary: bundle.summary(),
         })
     }
@@ -183,6 +196,12 @@ fn config_i64(col: &Collection, key: &str, default: i64) -> FfiResult<i64> {
             ))
         }),
     }
+}
+
+/// How far ahead learning cards may be shown once nothing else is left (Anki's
+/// `collapseTime`).
+pub(crate) fn learn_ahead_secs(col: &Collection) -> FfiResult<i64> {
+    config_i64(col, "collapseTime", DEFAULT_LEARN_AHEAD_SECS)
 }
 
 pub(crate) fn rollover_hour(col: &Collection) -> FfiResult<u8> {
@@ -408,6 +427,33 @@ pub(crate) struct Planned {
     pub lapse: bool,
     /// Delay until the card is shown again: seconds for steps, whole days for reviews.
     pub interval_secs: i64,
+    /// `cards.factor` (and `revlog.factor`) after the answer, per upstream's SM-2 ease rules.
+    pub factor: i64,
+}
+
+/// Upstream's ease bookkeeping (`rslib/src/scheduler/states/review.rs`), kept even under
+/// FSRS: Anki clients read `cards.factor` after sync, and a review card left at 0 would
+/// schedule with a zero multiplier once a profile goes back to SM-2.
+const EASE_MINIMUM: f32 = 1.3;
+const EASE_AGAIN_DELTA: f32 = -0.2;
+const EASE_HARD_DELTA: f32 = -0.15;
+const EASE_EASY_DELTA: f32 = 0.15;
+/// Upstream's `initial_ease` default, for presets that never stored one.
+const EASE_INITIAL_DEFAULT: f32 = 2.5;
+
+fn ease_millis(ease: f32) -> i64 {
+    (ease * 1000.0).round() as i64
+}
+
+/// The factor a review card moves to on `rating`; learning and relearning keep theirs.
+fn review_factor(factor: i64, rating: Rating) -> i64 {
+    let ease = factor as f32 / 1000.0;
+    ease_millis(match rating {
+        Rating::Again => (ease + EASE_AGAIN_DELTA).max(EASE_MINIMUM),
+        Rating::Hard => (ease + EASE_HARD_DELTA).max(EASE_MINIMUM),
+        Rating::Good => ease,
+        Rating::Easy => ease + EASE_EASY_DELTA,
+    })
 }
 
 /// A (re)learning step the card moves to.
@@ -442,6 +488,7 @@ fn planned_step(target: StepTarget, now_ms: i64, timing: &SchedTiming) -> Planne
             .maybe_as_days(timing.secs_until_rollover(now_ms)),
         lapse: target.lapse,
         interval_secs: target.delay_secs,
+        factor: 0,
     }
 }
 
@@ -456,6 +503,7 @@ fn planned_review(ivl: i64, kind: ReviewKind, lapse: bool, timing: &SchedTiming)
         revlog_ivl: RevlogInterval::Days(u32::try_from(ivl).unwrap_or(u32::MAX)),
         lapse,
         interval_secs: ivl * SECS_PER_DAY,
+        factor: 0,
     }
 }
 
@@ -475,6 +523,19 @@ pub(crate) fn plan_answers(
         now_ms,
         &timing,
     )?;
+    let initial_ease = match config.initial_ease {
+        e if e > 0.0 => e,
+        _ => EASE_INITIAL_DEFAULT,
+    };
+    let factor = |rating: Rating, planned: &Planned| -> i64 {
+        match card.card_type {
+            CARD_TYPE_NEW | CARD_TYPE_LEARNING if planned.card_type == CARD_TYPE_REVIEW => {
+                ease_millis(initial_ease)
+            }
+            CARD_TYPE_NEW | CARD_TYPE_LEARNING | CARD_TYPE_RELEARNING => card.factor,
+            _ => review_factor(card.factor, rating),
+        }
+    };
     let plan = |rating: Rating| -> Planned {
         let ivl = intervals[rating.index()];
         match card.card_type {
@@ -545,7 +606,13 @@ pub(crate) fn plan_answers(
             }
         }
     };
-    Ok(Rating::ALL.map(plan))
+    Ok(Rating::ALL.map(|rating| {
+        let planned = plan(rating);
+        Planned {
+            factor: factor(rating, &planned),
+            ..planned
+        }
+    }))
 }
 
 /// Commits `rating` for `card_id` at `now_ms`; returns the plan applied and the revlog id.
@@ -583,7 +650,7 @@ pub(crate) fn answer(
         next_queue: planned.queue,
         next_due: planned.due,
         next_ivl: planned.ivl,
-        next_factor: card.factor,
+        next_factor: planned.factor,
         next_reps: card.reps + 1,
         next_lapses: card.lapses + i64::from(planned.lapse),
         next_left: planned.left,
@@ -1282,7 +1349,7 @@ fn queue_at(
     now_ms: i64,
     timing: SchedTiming,
 ) -> FfiResult<Queue> {
-    let learn_ahead = config_i64(&state.col, "collapseTime", DEFAULT_LEARN_AHEAD_SECS)?;
+    let learn_ahead = learn_ahead_secs(&state.col)?;
     let tree = DeckTree::new(&state.col, scope)?;
     let mut configs = DeckConfigs::default();
     let mut limits = daily_allowance(&state.col, &tree, &mut configs, &timing)?;

@@ -16,6 +16,8 @@ pub mod estimate;
 mod layer;
 mod review;
 mod scheduling;
+#[cfg(feature = "simulation")]
+pub mod simulation;
 mod sync;
 mod types;
 mod worker;

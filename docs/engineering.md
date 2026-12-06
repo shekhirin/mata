@@ -45,6 +45,15 @@ delivers requests twice, which skips Anki sync chunks; the check after each sync
 that, and the `layer_unrepaired_chunks_detected` canary, duplicating every chunk with the
 check off, proves the convergence check sees it.
 
+`study_session` drives the apps' study session through `mata-ffi`'s exported API (the
+calls MataMac and MataIOS make) over a real collection with the CPU model: random deck
+trees and limits, answers, undo, burying, suspending, pausing decks, time-zone changes and
+clock jumps of seconds to weeks. After every step the queue, the counts the session, the
+overview and the deck list show, and the session's "done" must all agree with the raw
+collection; undo must restore the card, and the queue to the last recall score; and the
+whole run must replay bit-identically. The `simulation` feature of `mata-ffi` (never
+compiled into the apps) adds only the seeded constructor and read-only views it needs.
+
 Every hour, `scripts/fuzz --differential` runs each scenario, and the seeded differential
 suites below, on random 62-bit seeds. Each new failure signature becomes a GitHub issue
 with its replay command.
@@ -72,6 +81,12 @@ and compares results:
   every Mata device, a fresh download from `mata-server` and upstream's client after its
   full sync. It takes arbitrary seeds
   (`mata-fuzz --differential --suite diff/sync --seeds A..B`)
+- answering cards: Mata's review path against upstream's v3 `answer_card` from the same
+  collection file at the same instants (upstream's clock frozen by libfaketime, its
+  interval fuzz off), in FSRS and SM-2 modes with random learning and relearning steps.
+  Card state, learning steps, lapses, ease and the revlog row must match. Only the review
+  interval itself and what FSRS derives from it differ by design (`divergences.json`).
+  It takes arbitrary seeds (`mata-fuzz --differential --suite diff/answers --seeds A..B`)
 - AnkiConnect over HTTP against the real add-on, running inside offscreen Anki
 - RWKV predictions: Metal against CPU, and both against upstream's SM98 vectors, within
   fixed floating-point tolerances

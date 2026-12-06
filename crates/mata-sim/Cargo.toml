@@ -10,6 +10,9 @@ workspace = true
 [dependencies]
 mata-ankiconnect.workspace = true
 mata-core.workspace = true
+# The apps' study session through its real API (`study_session`); `simulation` adds the
+# deterministic constructor and raw views.
+mata-ffi = { path = "../mata-ffi", features = ["simulation"] }
 mata-scheduler.workspace = true
 mata-sync.workspace = true
 rusqlite.workspace = true

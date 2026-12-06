@@ -25,6 +25,7 @@ from anki.collection import (
     ImportAnkiPackageRequest,
 )
 from anki.models import MODEL_CLOZE
+from anki.scheduler.v3 import CardAnswer
 from anki.sync import SyncAuth
 from anki.sync_pb2 import SyncCollectionResponse
 
@@ -298,6 +299,45 @@ def op_check_database(req):
 REQUIRED = {v: k for k, v in SyncCollectionResponse.ChangesRequired.items()}
 
 
+def op_set_steps(req):
+    # The default preset's (re)learning steps and FSRS switch, as Anki's deck options save them.
+    c = col()
+    conf = c.decks.get_config(1)
+    conf['new']['delays'] = list(req['learn'])
+    conf['lapse']['delays'] = list(req['relearn'])
+    c.decks.update_config(conf)
+    c.set_config('fsrs', bool(req['fsrs']))
+    return None
+
+
+def op_answer(req):
+    # The v3 answer path the review screen takes: next states, then answer_card. Time and
+    # fuzz come from the process (libfaketime, ANKI_TEST_MODE), as the suite sets them.
+    c = col()
+    card = c.get_card(req['card'])
+    states = c._backend.get_scheduling_states(card.id)
+    new_state = [states.again, states.hard, states.good, states.easy][req['rating']]
+    # build_answer reads the review screen's timer; the suite supplies the time taken.
+    c.sched.answer_card(CardAnswer(
+        card_id=card.id,
+        current_state=states.current,
+        new_state=new_state,
+        rating=req['rating'],
+        answered_at_millis=int(time.time() * 1000),
+        milliseconds_taken=req['ms'],
+    ))
+    return None
+
+
+def op_card_rows(req):
+    c = col()
+    cards = c.db.all('select id, type, queue, due, ivl, factor, reps, lapses, left, odue, odid '
+                     'from cards order by id')
+    revlog = c.db.all('select id, cid, ease, ivl, lastIvl, factor, time, type '
+                      'from revlog order by id')
+    return {'today': c.sched.today, 'cards': cards, 'revlog': revlog}
+
+
 def op_sync(req):
     c = col()
     if state['auth'] is None:
@@ -336,6 +376,9 @@ OPS = {
     'media_tracked': op_media_tracked,
     'check_database': op_check_database,
     'sync': op_sync,
+    'set_steps': op_set_steps,
+    'answer': op_answer,
+    'card_rows': op_card_rows,
 }
 
 

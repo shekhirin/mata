@@ -91,6 +91,8 @@
               # Differential oracles: scripts/fetch-oracles installs pinned upstream Anki with uv.
               pkgs.uv
               pkgs.jq
+              # diff/answers freezes upstream's clock (mata-fuzz reads MATA_LIBFAKETIME).
+              pkgs.libfaketime
               # scripts/fetch-oracles sparse-fetches the pinned anki-rwkv reference vectors.
               pkgs.git
               # scripts/fuzz-issues files and updates fuzz failure issues.
@@ -102,6 +104,7 @@
 
             shellHook = ''
               export RUSTC_WRAPPER="${pkgs.sccache}/bin/sccache"
+              export MATA_LIBFAKETIME="${pkgs.libfaketime}/lib/faketime/libfaketime${if isDarwin then ".1.dylib" else ".so.1"}"
             '';
           };
         });

@@ -56,12 +56,13 @@ const RWKV_SUITES: [Suite; 3] = [
     ("rwkv/bundle-mutations", rwkv::bundle_mutations),
 ];
 
-const DIFF_SUITES: [Suite; 7] = [
+const DIFF_SUITES: [Suite; 8] = [
     ("diff/core-ops", diff::core::core_ops),
     ("diff/apkg-cross", diff::core::apkg_cross),
     ("diff/templates", diff::core::templates),
     ("diff/search", diff::core::search),
     ("diff/sync", diff::sync::sync),
+    ("diff/answers", diff::answers::answers),
     ("diff/ankiconnect", diff::ankiconnect::ankiconnect),
     ("diff/canaries", diff::canaries),
 ];
@@ -70,7 +71,10 @@ const DIFF_SUITES: [Suite; 7] = [
 type SeedRun = fn(u64) -> Result<(), String>;
 
 /// Differential suites that take arbitrary seeds.
-const SEEDED_DIFF_SUITES: [(&str, SeedRun); 1] = [("diff/sync", diff::sync::fuzz_seed)];
+const SEEDED_DIFF_SUITES: [(&str, SeedRun); 2] = [
+    ("diff/sync", diff::sync::fuzz_seed),
+    ("diff/answers", diff::answers::fuzz_seed),
+];
 
 enum Check {
     Apkg(PathBuf),

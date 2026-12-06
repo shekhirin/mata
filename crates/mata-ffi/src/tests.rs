@@ -281,6 +281,59 @@ async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
     Ok(())
 }
 
+/// `cards.factor` follows upstream's SM-2 ease rules even though FSRS-5 and RWKV schedule:
+/// Anki clients read it after sync, and a review card at 0 would get no interval growth
+/// once a profile goes back to SM-2 (found by `mata-fuzz` `diff/answers`).
+#[tokio::test]
+async fn ease_factor_follows_upstream() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("ease");
+    let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let note = col.add_note(basic(1, basic_id, "front", "back")).await?;
+    let card_id = note.card_ids[0];
+    let session = col.study_session(StudyScope::Collection).await?;
+    let ease = |c: &crate::types::CardInfo| c.ease_permille;
+
+    session.answer(card_id, Rating::Good, 3_000).await?;
+    assert_eq!(
+        ease(&card(&col, card_id).await?),
+        0,
+        "learning keeps no ease"
+    );
+    clock.advance_ms(10 * MINUTE_MS);
+    let graduated = session.answer(card_id, Rating::Good, 3_000).await?;
+    assert_eq!(ease(&card(&col, card_id).await?), 2_500, "initial ease");
+
+    let mut expected = 2_500;
+    let mut ivl = graduated.interval_secs / DAY_SECS;
+    for (rating, delta) in [(Rating::Easy, 150), (Rating::Hard, -150), (Rating::Good, 0)] {
+        clock.advance_days(ivl);
+        let answered = session.answer(card_id, rating, 3_000).await?;
+        expected += delta;
+        assert_eq!(ease(&card(&col, card_id).await?), expected, "{rating:?}");
+        ivl = answered.interval_secs / DAY_SECS;
+    }
+    // A lapse takes 200 and relearning keeps it.
+    clock.advance_days(ivl);
+    session.answer(card_id, Rating::Again, 3_000).await?;
+    assert_eq!(ease(&card(&col, card_id).await?), expected - 200);
+    clock.advance_ms(10 * MINUTE_MS);
+    session.answer(card_id, Rating::Good, 3_000).await?;
+    assert_eq!(ease(&card(&col, card_id).await?), expected - 200);
+    let conn = mata_core::schema::open_anki_file(&dir.0.join("collection.anki2"))?;
+    let factors: Vec<i64> = conn
+        .prepare("SELECT factor FROM revlog ORDER BY id")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .map_err(MataError::from)?;
+    assert_eq!(
+        factors,
+        vec![0, 2_500, 2_650, 2_500, 2_500, 2_300, 2_300],
+        "revlog records the factor after each answer"
+    );
+    Ok(())
+}
+
 /// The collection session studies every deck not paused; deck limits cap their subtrees,
 /// and the next-day forecast renews them without touching today.
 #[tokio::test]

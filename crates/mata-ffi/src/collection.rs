@@ -65,6 +65,17 @@ pub struct MataCollection {
 
 impl MataCollection {
     pub(crate) fn open_with(directory: PathBuf, clock: Box<dyn Clock + Send>) -> FfiResult<Self> {
+        Self::open_configured(directory, clock, None, scheduling::BackendChoice::Device)
+    }
+
+    /// `rng_seed` replaces the entropy seed and `backend` the device's choice of compute
+    /// backend; both exist for deterministic simulation (`crate::simulation`).
+    pub(crate) fn open_configured(
+        directory: PathBuf,
+        clock: Box<dyn Clock + Send>,
+        rng_seed: Option<u64>,
+        backend: scheduling::BackendChoice,
+    ) -> FfiResult<Self> {
         std::fs::create_dir_all(&directory)?;
         let dir = directory.clone();
         let worker = Worker::spawn(move || {
@@ -75,16 +86,15 @@ impl MataCollection {
                 col.add_stock_notetypes(&*clock)?;
             }
             let media = FsMediaStore::open_dir(dir.join(MEDIA_DIR))?;
-            let rng = Box::new(DeterministicRng::from_seed(entropy_seed(
-                clock.now_epoch_ms(),
-            )));
+            let seed = rng_seed.unwrap_or_else(|| entropy_seed(clock.now_epoch_ms()));
+            let rng = Box::new(DeterministicRng::from_seed(seed));
             Ok(State {
                 col,
                 media,
                 clock,
                 rng,
                 notetype_styles: None,
-                model: scheduling::LoadedModel::sm98()?,
+                model: scheduling::LoadedModel::sm98(backend)?,
                 utc_offset_secs: 0,
                 instant_ranking: None,
                 rwkv_rebuild: None,

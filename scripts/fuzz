@@ -5,7 +5,8 @@
 #     --budget        stop starting new jobs after SECS (required)
 #     --jobs          parallel workers (default: one per CPU)
 #     --job-secs      target wall time of one run; seed batches adapt to it (default 60)
-#     --differential  also run the seeded mata-fuzz differential suites (diff/sync: Mata
+#     --differential  also run the seeded mata-fuzz differential suites (diff/answers:
+#                     answering cards against upstream; diff/sync: Mata
 #                     and upstream's sync server in lockstep) on random seeds; needs the
 #                     oracles scripts/fetch-oracles installs
 #     --out           output directory (default output/sim-fuzz), cleared first
@@ -68,7 +69,7 @@ mapfile -t scenarios < <("$bin" --list | sed -n 's/^SCENARIO //p')
 # (`diff/...`) never collide with mata-sim scenarios.
 diff_suites=()
 if [ "$differential" -eq 1 ]; then
-  diff_suites=(diff/sync)
+  diff_suites=(diff/sync diff/answers)
   scenarios+=("${diff_suites[@]}")
 fi
 is_diff() { [[ "$1" == diff/* ]]; }

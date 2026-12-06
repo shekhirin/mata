@@ -12,6 +12,9 @@ mata-ankiconnect.workspace = true
 mata-core.workspace = true
 mata-scheduler.workspace = true
 mata-sync.workspace = true
+# diff/answers answers cards through the apps' review path; `simulation` fixes its seed and backend.
+mata-ffi = { path = "../mata-ffi", features = ["simulation"] }
+tokio.workspace = true
 # Not a boundary-clean crate: the fuzz gate differential-tests the Metal backend.
 mata-metal = { path = "../mata-metal" }
 serde_json.workspace = true
