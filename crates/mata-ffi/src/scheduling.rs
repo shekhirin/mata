@@ -354,7 +354,10 @@ fn next_step(steps: &[f32], index: usize, rating: Rating) -> StepOutcome {
             } else {
                 step_secs(steps[index])
             };
-            StepOutcome::Step { index, delay_secs }
+            StepOutcome::Step {
+                index,
+                delay_secs: round_past_a_day(delay_secs),
+            }
         }
         Rating::Good => match steps.get(index + 1) {
             Some(&next) => StepOutcome::Step {
@@ -364,6 +367,17 @@ fn next_step(steps: &[f32], index: usize, rating: Rating) -> StepOutcome {
             None => StepOutcome::Graduate,
         },
         Rating::Easy => StepOutcome::Graduate,
+    }
+}
+
+/// Upstream's `maybe_round_in_days` for Hard's derived delay (half-way between two steps or
+/// 1.5x the only one): past a day it lands on whole days, so `[1d]` makes Hard 2 days, not
+/// 1.5 that the day-learning queue would cut to 1 or 2 by the time of the answer.
+fn round_past_a_day(secs: i64) -> i64 {
+    if secs > SECS_PER_DAY {
+        (secs as f64 / SECS_PER_DAY as f64).round() as i64 * SECS_PER_DAY
+    } else {
+        secs
     }
 }
 
