@@ -8,6 +8,8 @@
 //! [`crate::format::schema`]) no schema op carries them to Mata peers: they create or
 //! delete cards, whose ids a replay could not reproduce.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension};
 
 use super::decks::{GRAVE_CARD, GRAVE_NOTE, add_grave};
@@ -15,7 +17,7 @@ use super::{Collection, ensure_template_fronts_unique, set_config_json};
 use crate::cardgen::{CardGenRequest, generate_cards};
 use crate::collection::{
     ANKI_FIELD_SEPARATOR, DeleteNotesReport, NOTETYPE_TEMPLATES_MAX, NotetypeRecord, TemplateSpec,
-    card_requirements,
+    card_requirements, derive_note_keys, parse_anki_tags,
 };
 use crate::error::{MataError, MataResult};
 use crate::platform::{Clock, IdGenerator, Rng};
@@ -37,6 +39,23 @@ const SPECIAL_FIELDS: &[&str] = &[
     "Type",
     "CardID",
 ];
+
+/// How notes move to another notetype (upstream `ChangeNotetypeRequest`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotetypeChangeMap {
+    /// For each field of the new notetype, the old field whose content it takes.
+    pub fields: Vec<Option<u32>>,
+    /// For each card type of the new notetype, the old card type whose cards become its
+    /// cards. `None` exactly when either notetype is cloze.
+    pub templates: Option<Vec<Option<u32>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChangeNotetypeReport {
+    pub changed_notes: usize,
+    pub removed_cards: usize,
+    pub added_cards: usize,
+}
 
 struct TemplateRow {
     name: String,
@@ -107,6 +126,10 @@ impl Notetype {
             fields,
             templates,
         })
+    }
+
+    fn is_cloze(&self) -> bool {
+        self.config.kind == NOTETYPE_KIND_CLOZE
     }
 
     fn specs(&self) -> Vec<TemplateSpec> {
@@ -564,6 +587,237 @@ impl Collection {
             deleted_cards: card_ids.len(),
         })
     }
+
+    /// Upstream's default mapping for moving notes between two notetypes
+    /// (`default_field_map`, `default_template_map`): each new field or card type takes
+    /// the old one of the same name, then the unclaimed old ones in order.
+    pub fn default_notetype_change(
+        &self,
+        old_notetype_id: i64,
+        new_notetype_id: i64,
+    ) -> MataResult<NotetypeChangeMap> {
+        let old = Notetype::load(&self.anki_conn, old_notetype_id)?;
+        let new = Notetype::load(&self.anki_conn, new_notetype_id)?;
+        let templates = (!old.is_cloze() && !new.is_cloze()).then(|| {
+            let names = |nt: &Notetype| -> Vec<String> {
+                nt.templates.iter().map(|t| t.name.clone()).collect()
+            };
+            default_map(&names(&old), &names(&new))
+        });
+        Ok(NotetypeChangeMap {
+            fields: default_map(&old.fields, &new.fields),
+            templates,
+        })
+    }
+
+    /// Moves notes to another notetype (upstream `change_notetype_of_notes`): each note
+    /// takes its fields from `map.fields`; with `map.templates` cards follow their card
+    /// type to its new ordinal and cards of unmapped card types are deleted. When either
+    /// notetype is cloze, cards keep their ordinals, and those past a standard
+    /// notetype's card types are deleted. The notes then get the cards their new
+    /// notetype asks for. A schema change: the next sync is a full one.
+    ///
+    /// Stricter than upstream, which would write two cards of a note to one ordinal or
+    /// move notes of another notetype: every note must be of `old_notetype_id`, and no
+    /// two card types may take the same old one.
+    pub fn change_notetype(
+        &mut self,
+        note_ids: &[i64],
+        old_notetype_id: i64,
+        new_notetype_id: i64,
+        map: &NotetypeChangeMap,
+        clock: &dyn Clock,
+    ) -> MataResult<ChangeNotetypeReport> {
+        let old = Notetype::load(&self.anki_conn, old_notetype_id)?;
+        let new = Notetype::load(&self.anki_conn, new_notetype_id)?;
+        if map.fields.len() != new.fields.len() {
+            return Err(MataError::InvalidInput(format!(
+                "notetype '{}' has {} fields, the field map {}",
+                new.name,
+                new.fields.len(),
+                map.fields.len()
+            )));
+        }
+        if let Some(bad) = map
+            .fields
+            .iter()
+            .flatten()
+            .find(|&&o| o as usize >= old.fields.len())
+        {
+            return Err(MataError::InvalidInput(format!(
+                "notetype '{}' has no field {bad}",
+                old.name
+            )));
+        }
+        let cloze = old.is_cloze() || new.is_cloze();
+        let moves: Option<Vec<(usize, Option<usize>)>> = match (&map.templates, cloze) {
+            (None, true) => None,
+            (Some(_), true) => {
+                return Err(MataError::InvalidInput(
+                    "cloze cards keep their ordinals: a card type map applies only between standard notetypes"
+                        .to_string(),
+                ));
+            }
+            (None, false) => {
+                return Err(MataError::InvalidInput(
+                    "moving between standard notetypes needs a card type map".to_string(),
+                ));
+            }
+            (Some(templates), false) => Some(template_moves(&old, &new, templates)?),
+        };
+        let notes: BTreeSet<i64> = note_ids.iter().copied().collect();
+        let mod_secs = clock.now_epoch_secs();
+        let tx = self.anki_conn.unchecked_transaction()?;
+        let mut report = ChangeNotetypeReport::default();
+        let mut rows = Vec::with_capacity(notes.len());
+        for &note_id in &notes {
+            let (mid, flds, tags): (i64, String, String) = tx
+                .query_row(
+                    "SELECT mid, flds, tags FROM notes WHERE id = ?1",
+                    [note_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| MataError::NotFound(format!("note {note_id}")))?;
+            if mid != old_notetype_id {
+                return Err(MataError::InvalidInput(format!(
+                    "note {note_id} is not of notetype '{}'",
+                    old.name
+                )));
+            }
+            rows.push((note_id, flds, tags));
+        }
+        for (note_id, flds, tags) in rows {
+            let cards: Vec<(i64, i64)> = {
+                let mut stmt =
+                    tx.prepare("SELECT id, ord FROM cards WHERE nid = ?1 ORDER BY id")?;
+                let rows = stmt.query_map([note_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for (card_id, ord) in cards {
+                let target = match &moves {
+                    Some(moves) => match moves.iter().find(|(from, _)| *from as i64 == ord) {
+                        Some((_, to)) => to.map(|to| to as i64),
+                        // Past the old card types: upstream leaves such a card alone.
+                        None => Some(ord),
+                    },
+                    None if !new.is_cloze() && ord >= new.templates.len() as i64 => None,
+                    None => Some(ord),
+                };
+                match target {
+                    None => {
+                        add_grave(&tx, card_id, GRAVE_CARD)?;
+                        tx.execute("DELETE FROM cards WHERE id = ?1", [card_id])?;
+                        report.removed_cards += 1;
+                    }
+                    Some(to) if to != ord => {
+                        tx.execute(
+                            "UPDATE cards SET ord = ?1, mod = ?2, usn = -1 WHERE id = ?3",
+                            (to, mod_secs, card_id),
+                        )?;
+                    }
+                    Some(_) => {}
+                }
+            }
+            let old_fields: Vec<&str> = flds.split(ANKI_FIELD_SEPARATOR).collect();
+            let fields: Vec<String> = map
+                .fields
+                .iter()
+                .map(|from| {
+                    from.and_then(|o| old_fields.get(o as usize))
+                        .map_or_else(String::new, |s| (*s).to_string())
+                })
+                .collect();
+            let keys = derive_note_keys(&tx, new_notetype_id, &fields)?;
+            // Upstream writes every note it moves, even one whose fields stay as they were.
+            tx.execute(
+                "UPDATE notes SET mid = ?1, flds = ?2, sfld = ?3, csum = ?4, mod = ?5, usn = -1
+                 WHERE id = ?6",
+                (
+                    new_notetype_id,
+                    fields.join(&ANKI_FIELD_SEPARATOR.to_string()),
+                    &keys.sort_field,
+                    keys.checksum,
+                    mod_secs,
+                    note_id,
+                ),
+            )?;
+            report.added_cards += generate_cards(
+                &tx,
+                &mut self.id_gen,
+                clock,
+                &CardGenRequest {
+                    note_id,
+                    notetype_id: new_notetype_id,
+                    fields: &fields,
+                    has_tags: !parse_anki_tags(&tags).is_empty(),
+                    target_deck_id: None,
+                    mod_secs,
+                },
+            )?
+            .len();
+            report.changed_notes += 1;
+        }
+        mark_schema_modified(&tx, clock.now_epoch_ms())?;
+        tx.commit()?;
+        // Checkpoints hold note and card rows as they were, notetype and ordinals included.
+        self.clear_undo_checkpoints()?;
+        Ok(report)
+    }
+}
+
+/// Upstream `TemplateMap`: old card types no new one takes lose their cards; the others
+/// move to the ordinal of the new card type taking them.
+fn template_moves(
+    old: &Notetype,
+    new: &Notetype,
+    templates: &[Option<u32>],
+) -> MataResult<Vec<(usize, Option<usize>)>> {
+    if templates.len() != new.templates.len() {
+        return Err(MataError::InvalidInput(format!(
+            "notetype '{}' has {} card types, the card type map {}",
+            new.name,
+            new.templates.len(),
+            templates.len()
+        )));
+    }
+    let mut moves: Vec<(usize, Option<usize>)> =
+        (0..old.templates.len()).map(|o| (o, None)).collect();
+    for (to, from) in templates.iter().enumerate() {
+        let Some(from) = *from else { continue };
+        let slot = moves.get_mut(from as usize).ok_or_else(|| {
+            MataError::InvalidInput(format!("notetype '{}' has no card type {from}", old.name))
+        })?;
+        if slot.1.is_some() {
+            return Err(MataError::InvalidInput(format!(
+                "card type {from} of notetype '{}' is mapped twice",
+                old.name
+            )));
+        }
+        slot.1 = Some(to);
+    }
+    Ok(moves)
+}
+
+/// Upstream `default_map`: same name first, then the unclaimed old entries in order.
+fn default_map(old: &[String], new: &[String]) -> Vec<Option<u32>> {
+    let mut claimed = vec![false; old.len()];
+    let mut out: Vec<Option<u32>> = new
+        .iter()
+        .map(|name| {
+            let at = old.iter().position(|o| o == name)?;
+            if claimed[at] {
+                return None;
+            }
+            claimed[at] = true;
+            Some(at as u32)
+        })
+        .collect();
+    let mut unclaimed = (0..old.len()).filter(|&i| !claimed[i]);
+    for slot in out.iter_mut().filter(|s| s.is_none()) {
+        *slot = unclaimed.next().map(|i| i as u32);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -802,6 +1056,160 @@ mod tests {
         let moved: Vec<Option<i64>> = (0..5).map(|o| id_at(o).and_then(ord_of)).collect();
         assert_eq!(moved, vec![None, Some(0), Some(1), Some(3), Some(4)]);
         assert_eq!(after.len(), 5, "cloze 3 gets a new card at ordinal 2");
+        Ok(())
+    }
+    /// The upstream probes (`output/p4/probe_cnt*.py`, Anki 26.9.4).
+    #[test]
+    fn change_notetype_matches_upstream_probe() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut col = Collection::open_in_memory(&clock)?;
+        let stock = col.add_stock_notetypes(&clock)?;
+        let id = |name: &str| {
+            stock
+                .iter()
+                .find(|n| n.name == name)
+                .map(|n| n.id)
+                .ok_or_else(|| MataError::NotFound(name.into()))
+        };
+        let basic = id("Basic")?;
+        let reversed = id("Basic (and reversed card)")?;
+        let cloze = id("Cloze")?;
+        let add =
+            |col: &mut Collection, mid: i64, fields: &[&str], clock: &mut DeterministicClock| {
+                clock.advance_ms(1_000);
+                let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+                col.add_note(
+                    &NewNote {
+                        deck_id: 1,
+                        notetype_id: mid,
+                        fields: &fields,
+                        tags: &[],
+                        allow_duplicate: true,
+                    },
+                    clock,
+                    &mut DeterministicRng::from_seed(1),
+                )
+                .map(|(n, _)| n.id)
+            };
+        let note = |col: &Collection, nid: i64| -> MataResult<(i64, String, i64)> {
+            Ok(col.anki_connection().query_row(
+                "SELECT mid, flds, usn FROM notes WHERE id = ?1",
+                [nid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+
+        assert_eq!(
+            col.default_notetype_change(reversed, basic)?,
+            NotetypeChangeMap {
+                fields: vec![Some(0), Some(1)],
+                templates: Some(vec![Some(0)]),
+            }
+        );
+        assert_eq!(
+            col.default_notetype_change(basic, cloze)?,
+            NotetypeChangeMap {
+                fields: vec![Some(0), Some(1)],
+                templates: None,
+            }
+        );
+
+        // Basic (and reversed) -> Basic with the card types swapped and the fields too:
+        // the reverse card becomes card 1, the forward card goes.
+        let r = add(&mut col, reversed, &["front", "back"], &mut clock)?;
+        let before = cards(&col, r)?;
+        let scm_before = scm(&col)?;
+        clock.advance_ms(1_000);
+        let map = NotetypeChangeMap {
+            fields: vec![Some(1), Some(0)],
+            templates: Some(vec![Some(1)]),
+        };
+        let report = col.change_notetype(&[r], reversed, basic, &map, &clock)?;
+        assert_eq!(
+            report,
+            ChangeNotetypeReport {
+                changed_notes: 1,
+                removed_cards: 1,
+                added_cards: 0,
+            }
+        );
+        assert_eq!(note(&col, r)?, (basic, "back\u{1f}front".to_string(), -1));
+        assert_eq!(cards(&col, r)?, vec![(before[1].0, 0)]);
+        assert!(scm(&col)? > scm_before);
+        let graves: i64 = col.anki_connection().query_row(
+            "SELECT COUNT(*) FROM graves WHERE oid = ?1 AND type = 0",
+            [before[0].0],
+            |r| r.get(0),
+        )?;
+        assert_eq!(graves, 1);
+
+        // Basic -> Cloze keeps card 1 and generates the other cloze ordinals.
+        let b = add(
+            &mut col,
+            basic,
+            &["{{c1::x}} {{c3::y}}", "extra"],
+            &mut clock,
+        )?;
+        let kept = cards(&col, b)?[0].0;
+        clock.advance_ms(1_000);
+        let map = col.default_notetype_change(basic, cloze)?;
+        let report = col.change_notetype(&[b], basic, cloze, &map, &clock)?;
+        assert_eq!(report.added_cards, 1);
+        let after = cards(&col, b)?;
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], (kept, 0));
+        assert_eq!(after[1].1, 2);
+
+        // Cloze -> Basic (and reversed) removes ordinals past its card types.
+        clock.advance_ms(1_000);
+        let map = col.default_notetype_change(cloze, reversed)?;
+        let report = col.change_notetype(&[b], cloze, reversed, &map, &clock)?;
+        assert_eq!(report.removed_cards, 1);
+        assert_eq!(report.added_cards, 1);
+        let ords: Vec<i64> = cards(&col, b)?.iter().map(|c| c.1).collect();
+        assert_eq!(ords.len(), 2);
+        assert!(ords.contains(&0) && ords.contains(&1));
+
+        // Rejections leave the collection untouched.
+        let bad = [
+            NotetypeChangeMap {
+                fields: vec![Some(0)],
+                templates: Some(vec![Some(0)]),
+            },
+            NotetypeChangeMap {
+                fields: vec![Some(0), Some(5)],
+                templates: Some(vec![Some(0)]),
+            },
+            NotetypeChangeMap {
+                fields: vec![Some(0), Some(1)],
+                templates: None,
+            },
+        ];
+        for map in &bad {
+            assert!(
+                col.change_notetype(&[b], reversed, basic, map, &clock)
+                    .is_err()
+            );
+        }
+        let twice = NotetypeChangeMap {
+            fields: vec![Some(0), Some(1)],
+            templates: Some(vec![Some(0), Some(0)]),
+        };
+        assert!(
+            col.change_notetype(&[b], reversed, reversed, &twice, &clock)
+                .is_err()
+        );
+        // A note of another notetype, and a missing note.
+        let good = col.default_notetype_change(reversed, basic)?;
+        assert!(
+            col.change_notetype(&[r], reversed, basic, &good, &clock)
+                .is_err()
+        );
+        assert!(
+            col.change_notetype(&[1], reversed, basic, &good, &clock)
+                .is_err()
+        );
+        assert_eq!(note(&col, b)?.0, reversed);
         Ok(())
     }
 }

@@ -12,7 +12,10 @@ use mata_core::sync_support::{
 
 use crate::collection::MataCollection;
 use crate::error::MataFfiError;
-use crate::layer::{ConflictSubject, ConflictValue, FieldKindInfo, NoteLinkKind};
+use crate::layer::{
+    ChangeNotetypeSummary, ConflictSubject, ConflictValue, FieldKindInfo, NoteLinkKind,
+    NotetypeChangeMapInfo,
+};
 use crate::types::{CardTemplateInfo, NewNoteInput, NoteInfo};
 
 const START_MS: i64 = 1_700_000_000_000;
@@ -436,5 +439,95 @@ async fn card_template_editor_round_trip() -> Result<(), MataFfiError> {
         .collect();
     assert!(names.contains(&"Vocab copy".to_string()));
     assert!(!names.contains(&"Vocab".to_string()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn change_notetype_round_trip() -> Result<(), MataFfiError> {
+    let f = with_basic("change-notetype").await?;
+    let note = f.add("山", "mountain").await?;
+    let two_way = f.col.clone_notetype(f.basic, "Two way".to_string()).await?;
+    f.col
+        .add_card_template(
+            two_way.id,
+            CardTemplateInfo {
+                name: "Recall".to_string(),
+                question_format: "{{Back}}".to_string(),
+                answer_format: "{{Front}}".to_string(),
+            },
+        )
+        .await?;
+    let map = f.col.default_notetype_change(f.basic, two_way.id).await?;
+    assert_eq!(
+        map,
+        NotetypeChangeMapInfo {
+            fields: vec![Some(0), Some(1)],
+            templates: Some(vec![Some(0), None]),
+        }
+    );
+    let summary = f
+        .col
+        .change_notetype(vec![note.id], f.basic, two_way.id, map)
+        .await?;
+    assert_eq!(
+        summary,
+        ChangeNotetypeSummary {
+            changed_notes: 1,
+            removed_cards: 0,
+            added_cards: 1,
+        }
+    );
+    let moved = f
+        .col
+        .note(note.id)
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("note"))?;
+    assert_eq!(moved.notetype_id, two_way.id);
+    assert_eq!(f.col.find_cards(format!("nid:{}", note.id)).await?.len(), 2);
+
+    // Back to Basic with the fields swapped, keeping only the Recall card.
+    let summary = f
+        .col
+        .change_notetype(
+            vec![note.id],
+            two_way.id,
+            f.basic,
+            NotetypeChangeMapInfo {
+                fields: vec![Some(1), Some(0)],
+                templates: Some(vec![Some(1)]),
+            },
+        )
+        .await?;
+    assert_eq!(summary.removed_cards, 1);
+    let back = f
+        .col
+        .note(note.id)
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("note"))?;
+    assert_eq!(back.fields, vec!["mountain".to_string(), "山".to_string()]);
+    let cards = f.col.find_cards(format!("nid:{}", note.id)).await?;
+    assert_eq!(cards.len(), 1);
+    assert!(
+        f.col
+            .render_card(cards[0])
+            .await?
+            .question_html
+            .contains("mountain"),
+        "the kept card renders with Basic's card type and the swapped fields"
+    );
+    assert!(matches!(
+        f.col
+            .change_notetype(
+                vec![note.id],
+                two_way.id,
+                f.basic,
+                NotetypeChangeMapInfo {
+                    fields: vec![Some(0), Some(1)],
+                    templates: Some(vec![Some(0)]),
+                },
+            )
+            .await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
     Ok(())
 }

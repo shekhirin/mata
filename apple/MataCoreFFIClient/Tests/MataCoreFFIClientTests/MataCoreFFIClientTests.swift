@@ -511,3 +511,44 @@ private func estimateAfterOneAnswer(
     await #expect(throws: MataCoreError.self) { try await client.note(id: note.id) }
 }
 
+
+@Test @MainActor func changeNotetypeThroughRealFFI() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir)
+    let deck = try await client.createDeck(named: "Mining")
+    let note = try await addBasic(client, deck: deck.id, front: "飲む", back: "to drink")
+    let reversed = try #require(try await client.notetypes().first { $0.name == "Basic (and reversed card)" })
+
+    let model = ChangeNotetypeModel(noteIDs: [note.id], client: client)
+    await model.load()
+    #expect(model.old?.name == "Basic")
+    await model.choose(reversed.id)
+    #expect(model.map == NotetypeChangeMap(fields: [0, 1], templates: [0, nil]))
+    #expect(await model.apply())
+    #expect(model.result == ChangeNotetypeResult(changedNotes: 1, removedCards: 0, addedCards: 1))
+
+    // The browser shows the note's cards under the new notetype, the reverse one included.
+    let browser = BrowserViewModel(client: client)
+    browser.query = "nid:\(note.id)"
+    await browser.search()
+    #expect(browser.rows.count == 2)
+    #expect(browser.rows.allSatisfy { $0.notetypeName == "Basic (and reversed card)" })
+
+    // Back to Basic keeping only the reverse card, with the fields swapped.
+    let back = ChangeNotetypeModel(noteIDs: [note.id], client: client)
+    await back.load()
+    let basic = try #require(back.notetypes.first { $0.name == "Basic" })
+    await back.choose(basic.id)
+    back.setTemplate(0, from: 1)
+    back.setField(0, from: 1)
+    back.setField(1, from: 0)
+    #expect(back.droppedTemplates == ["Card 1"])
+    #expect(await back.apply())
+    #expect(back.result?.removedCards == 1)
+    await browser.search()
+    #expect(browser.rows.count == 1)
+    #expect(browser.rows.first?.notetypeName == "Basic")
+    #expect(browser.rows.first?.sortField == "to drink")
+    #expect(try await client.note(id: note.id).fields == ["to drink", "飲む"])
+}

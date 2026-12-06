@@ -14,6 +14,9 @@ use crate::oracle::{OracleEnv, Pylib};
 const BASE_MS: i64 = 1_700_000_000_000;
 const STEP_MS: i64 = 1_000;
 pub const SEEDS: u64 = 8;
+/// More seeds than the other suites: with one op kind in eighteen per step, eight seeds
+/// leave rare ops (an empty tag name, a card type map) unexercised.
+const OPS_SEEDS: u64 = 32;
 const OPS_PER_SEED: usize = 80;
 
 /// Decks, including names upstream normalizes (case, whitespace, empty segments).
@@ -162,6 +165,16 @@ enum Op {
         notetype: String,
         ord: u32,
     },
+    /// Browse ▸ Change Note Type. Maps left `None` take upstream's default
+    /// (`change_notetype_info`); a given card type map never names an old card type
+    /// twice, which Mata rejects where upstream writes two cards to one ordinal.
+    ChangeNotetype {
+        notes: Vec<usize>,
+        old: String,
+        new: String,
+        fields: Option<Vec<Option<u32>>>,
+        templates: Option<Vec<Option<u32>>>,
+    },
 }
 
 impl Op {
@@ -169,7 +182,10 @@ impl Op {
     fn reshapes_cards(&self) -> bool {
         matches!(
             self,
-            Op::AddTemplate { .. } | Op::UpdateTemplate { .. } | Op::RemoveTemplate { .. }
+            Op::AddTemplate { .. }
+                | Op::UpdateTemplate { .. }
+                | Op::RemoveTemplate { .. }
+                | Op::ChangeNotetype { .. }
         )
     }
 }
@@ -224,7 +240,7 @@ impl Pair<'_> {
                 .collect();
             set.into_iter().collect()
         };
-        match pick(seed_rng, 17) {
+        match pick(seed_rng, 18) {
             0 => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
             1 if step % 7 == 1 => {
                 let n = 1 + pick(seed_rng, 3);
@@ -404,8 +420,76 @@ impl Pair<'_> {
                     }
                 }
             }
+            17 => self
+                .change_notetype_op(seed_rng)
+                .unwrap_or_else(|| Op::AddDeck(DECK_NAMES[0].to_string())),
             _ => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
         }
+    }
+
+    /// Notes of one notetype (the notetype of a random live note) to another notetype.
+    fn change_notetype_op(&self, rng: &mut DeterministicRng) -> Option<Op> {
+        let live: Vec<(usize, i64)> = self
+            .mata
+            .notes
+            .iter()
+            .enumerate()
+            .filter_map(|(k, id)| Some((k, (*id)?)))
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        let conn = self.col.anki_connection();
+        let mid = |id: i64| -> Option<i64> {
+            conn.query_row("SELECT mid FROM notes WHERE id = ?1", [id], |r| r.get(0))
+                .ok()
+        };
+        let old_mid = mid(live[pick(rng, live.len())].1)?;
+        let of_old: Vec<usize> = live
+            .iter()
+            .filter(|(_, id)| mid(*id) == Some(old_mid))
+            .map(|(k, _)| *k)
+            .collect();
+        let notes: std::collections::BTreeSet<usize> = (0..1 + pick(rng, 3))
+            .map(|_| of_old[pick(rng, of_old.len())])
+            .collect();
+        let types = self.col.list_notetypes().ok()?;
+        let old = types.iter().find(|n| n.id == old_mid)?;
+        let new = &types[pick(rng, types.len())];
+        let slot = |rng: &mut DeterministicRng, n: usize| {
+            (pick(rng, n + 1) < n).then(|| pick(rng, n) as u32)
+        };
+        let fields = (pick(rng, 2) == 0).then(|| {
+            (0..new.fields.len())
+                .map(|_| slot(rng, old.fields.len()))
+                .collect()
+        });
+        // The default map has card types exactly when neither notetype is cloze.
+        let standard = self
+            .col
+            .default_notetype_change(old.id, new.id)
+            .ok()?
+            .templates
+            .is_some();
+        let templates = (standard && pick(rng, 2) == 0).then(|| {
+            let mut free: Vec<u32> = (0..old.templates.len() as u32).collect();
+            (0..new.templates.len())
+                .map(|_| {
+                    if free.is_empty() || pick(rng, 4) == 0 {
+                        None
+                    } else {
+                        Some(free.remove(pick(rng, free.len())))
+                    }
+                })
+                .collect()
+        });
+        Some(Op::ChangeNotetype {
+            notes: notes.into_iter().collect(),
+            old: old.name.clone(),
+            new: new.name.clone(),
+            fields,
+            templates,
+        })
     }
 
     fn mata_notetype_id(col: &Collection, name: &str) -> Result<i64, String> {
@@ -621,6 +705,27 @@ impl Pair<'_> {
                     .map(|_| None)
                     .map_err(err)
             }
+            Op::ChangeNotetype {
+                notes,
+                old,
+                new,
+                fields,
+                templates,
+            } => {
+                let old = Self::mata_notetype_id(col, old)?;
+                let new = Self::mata_notetype_id(col, new)?;
+                let ids = Self::ids(&self.mata, notes);
+                let mut map = col.default_notetype_change(old, new).map_err(err)?;
+                if let Some(fields) = fields {
+                    map.fields = fields.clone();
+                }
+                if templates.is_some() {
+                    map.templates = templates.clone();
+                }
+                col.change_notetype(&ids, old, new, &map, clock)
+                    .map(|_| None)
+                    .map_err(err)
+            }
         }
     }
 
@@ -708,6 +813,25 @@ impl Pair<'_> {
             }),
             Op::RemoveTemplate { notetype, ord } => {
                 json!({"op": "remove_template", "notetype": notetype, "ord": ord})
+            }
+            Op::ChangeNotetype {
+                notes,
+                old,
+                new,
+                fields,
+                templates,
+            } => {
+                let slots = |m: &Option<Vec<Option<u32>>>| {
+                    m.as_ref().map(|m| {
+                        m.iter()
+                            .map(|s| s.map_or(-1, i64::from))
+                            .collect::<Vec<_>>()
+                    })
+                };
+                json!({
+                    "op": "change_notetype", "notetype": old, "new": new, "notes": ids(notes),
+                    "fields": slots(fields), "templates": slots(templates),
+                })
             }
         })
     }
@@ -926,7 +1050,7 @@ pub fn core_ops() -> SuiteResult {
     let divergences = Divergences::load(suite)?;
     let mut failures = Vec::new();
     let (mut cases, mut accepted, mut rejected) = (0u64, 0u64, 0u64);
-    for seed in 0..SEEDS {
+    for seed in 0..OPS_SEEDS {
         up.open()?;
         let clock = DeterministicClock::new(BASE_MS);
         let mut pair = Pair {

@@ -2,7 +2,8 @@
 //! (`is:buried-manually`/`-sibling`, `prop:pos`, `prop:rated`) checked against the
 //! card rows; the tag manager's collection-wide ops checked against the notes they
 //! match; empty-card removal checked against the fields; and card type edits checked
-//! against the cards they add, remove and move; plus a canary per
+//! against the cards they add, remove and move; and notetype changes checked against
+//! their field and card type maps; plus a canary per
 //! invariant proving the checker catches a violation.
 
 use std::collections::BTreeSet;
@@ -23,6 +24,8 @@ enum Fault {
     EmptyCardsIgnoreKeepNotes,
     /// A card type removal that leaves one later card at its old ordinal.
     TemplateRemovalSkipsShift,
+    /// A notetype change that leaves one moved note's first card one ordinal off.
+    ChangeNotetypeSkipsMove,
 }
 
 struct World {
@@ -612,6 +615,180 @@ fn check_card_types(w: &mut World, seed: u64, fault: Fault) -> Result<(), String
     Ok(())
 }
 
+/// Moves a random subset of notes from "Two Way" to a new two-field notetype with
+/// random field and card type maps, checking against the maps: notes take the new
+/// notetype and the mapped fields, mapped cards move keeping their ids, unmapped ones
+/// go with graves, the only new cards are those an unoccupied card type's front fills,
+/// other notes are untouched, and the schema stamp moves.
+fn check_change_notetype(w: &mut World, seed: u64, fault: Fault) -> Result<(), String> {
+    let ctx = |what: &str| format!("seed {seed} change notetype: {what}");
+    let old = w
+        .col
+        .get_notetype(w.notetype.id)
+        .map_err(err)?
+        .ok_or_else(|| ctx("Two Way is gone"))?;
+    w.clock.advance_ms(1_000);
+    let target = w
+        .col
+        .create_notetype(
+            "Target",
+            &["Word".to_string(), "Meaning".to_string()],
+            &[
+                TemplateSpec {
+                    name: "Recall".to_string(),
+                    qfmt: "{{Meaning}}".to_string(),
+                    afmt: "{{Word}}".to_string(),
+                },
+                TemplateSpec {
+                    name: "Recognize".to_string(),
+                    qfmt: "{{Word}}".to_string(),
+                    afmt: "{{Meaning}}".to_string(),
+                },
+            ],
+            &w.clock,
+        )
+        .map_err(err)?;
+    let mut live = Vec::new();
+    for &nid in &w.note_ids {
+        if let Some(note) = w.col.get_note(nid).map_err(err)? {
+            live.push((nid, note.fields));
+        }
+    }
+    let moved: BTreeSet<i64> = live
+        .iter()
+        .filter(|_| w.rng.next_range_u64(3) != 0)
+        .map(|(nid, _)| *nid)
+        .collect();
+    let old_fields = old.fields.len() as u64;
+    let fields: Vec<Option<u32>> = (0..2)
+        .map(|_| {
+            let k = w.rng.next_range_u64(old_fields + 1);
+            (k < old_fields).then_some(k as u32)
+        })
+        .collect();
+    let mut free: Vec<u32> = (0..old.templates.len() as u32).collect();
+    let templates: Vec<Option<u32>> = (0..2)
+        .map(|_| {
+            if free.is_empty() || w.rng.next_range_u64(4) == 0 {
+                None
+            } else {
+                Some(free.remove(w.rng.next_range_u64(free.len() as u64) as usize))
+            }
+        })
+        .collect();
+    let before = card_map(w)?;
+    let scm_before = scm(w)?;
+    let ids: Vec<i64> = moved.iter().copied().collect();
+    let map = mata_core::NotetypeChangeMap {
+        fields: fields.clone(),
+        templates: Some(templates.clone()),
+    };
+    w.clock.advance_ms(1_000);
+    w.col
+        .change_notetype(&ids, old.id, target.id, &map, &w.clock)
+        .map_err(|e| ctx(&e.to_string()))?;
+    if fault == Fault::ChangeNotetypeSkipsMove {
+        w.col
+            .anki_connection()
+            .execute(
+                &format!(
+                    "UPDATE cards SET ord = ord + 1 WHERE id = (SELECT MIN(id) FROM cards WHERE nid IN ({}))",
+                    ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+                ),
+                [],
+            )
+            .map_err(err)?;
+    }
+    let after = card_map(w)?;
+    let graves: BTreeSet<i64> = {
+        let conn = w.col.anki_connection();
+        let mut stmt = conn
+            .prepare("SELECT oid FROM graves WHERE type = 0")
+            .map_err(err)?;
+        stmt.query_map([], |r| r.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?
+    };
+    let filled = |s: &str| !s.replace("<br>", "").trim().is_empty();
+    for (card, &(nid, ord)) in &before {
+        let expected = if !moved.contains(&nid) || ord >= old.templates.len() as i64 {
+            Some((nid, ord))
+        } else {
+            templates
+                .iter()
+                .position(|from| *from == Some(ord as u32))
+                .map(|to| (nid, to as i64))
+        };
+        if after.get(card).copied() != expected {
+            return Err(ctx(&format!(
+                "card {card} (note {nid}, ordinal {ord}) at {:?}, expected {expected:?}",
+                after.get(card)
+            )));
+        }
+        if expected.is_none() && !graves.contains(card) {
+            return Err(ctx(&format!("removed card {card} left no grave")));
+        }
+    }
+    for (nid, old_values) in &live {
+        let note = w
+            .col
+            .get_note(*nid)
+            .map_err(err)?
+            .ok_or_else(|| ctx(&format!("note {nid} vanished")))?;
+        if !moved.contains(nid) {
+            if note.notetype_id != old.id || &note.fields != old_values {
+                return Err(ctx(&format!("note {nid} changed but was not moved")));
+            }
+            continue;
+        }
+        let want: Vec<String> = fields
+            .iter()
+            .map(|from| from.map_or_else(String::new, |o| old_values[o as usize].clone()))
+            .collect();
+        if note.notetype_id != target.id || note.fields != want {
+            return Err(ctx(&format!(
+                "note {nid}: notetype {} fields {:?}, expected {} {want:?}",
+                note.notetype_id, note.fields, target.id
+            )));
+        }
+        // Recall asks Meaning, Recognize asks Word.
+        let mut fronts = [filled(&want[1]), filled(&want[0])];
+        // Upstream cardgen never leaves a note without cards: one that kept none and
+        // fills no front gets its first card type's.
+        let kept = before
+            .keys()
+            .any(|c| after.get(c).is_some_and(|p| p.0 == *nid));
+        if !kept && fronts == [false, false] {
+            fronts[0] = true;
+        }
+        for (card, &(n, ord)) in &after {
+            if n != *nid || before.contains_key(card) {
+                continue;
+            }
+            let occupied = before
+                .iter()
+                .any(|(c, _)| after.get(c) == Some(&(n, ord)) && c != card);
+            if !(0..2).contains(&ord) || !fronts[ord as usize] || occupied {
+                return Err(ctx(&format!(
+                    "note {nid} gained card {card} at ordinal {ord}"
+                )));
+            }
+        }
+        for (ord, &wants) in fronts.iter().enumerate() {
+            if wants && !after.values().any(|&p| p == (*nid, ord as i64)) {
+                return Err(ctx(&format!(
+                    "note {nid} has no card at filled ordinal {ord}"
+                )));
+            }
+        }
+    }
+    if scm(w)? <= scm_before {
+        return Err(ctx("changing notetype kept the schema stamp"));
+    }
+    Ok(())
+}
+
 fn check_seed(seed: u64, fault: Fault) -> Result<Vec<u8>, String> {
     let mut w = setup(seed)?;
     let count = 6 + w.rng.next_range_u64(8) as usize;
@@ -620,6 +797,7 @@ fn check_seed(seed: u64, fault: Fault) -> Result<Vec<u8>, String> {
     check_tags(&mut w, seed, fault)?;
     check_empty_cards(&mut w, seed, fault)?;
     check_card_types(&mut w, seed, fault)?;
+    check_change_notetype(&mut w, seed, fault)?;
     export_sqlite_bytes(&w.col).map_err(err)
 }
 
@@ -660,6 +838,13 @@ pub fn canary_maintenance_template_removal_detected() -> Result<(), String> {
     caught(
         Fault::TemplateRemovalSkipsShift,
         "a card type removal leaving a later card at its old ordinal",
+    )
+}
+
+pub fn canary_maintenance_change_notetype_detected() -> Result<(), String> {
+    caught(
+        Fault::ChangeNotetypeSkipsMove,
+        "a notetype change leaving a card at the wrong ordinal",
     )
 }
 

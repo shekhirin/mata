@@ -580,3 +580,106 @@ enum LayerText {
         }
     }
 }
+
+/// Browse ▸ Change Note Type for a set of notes of one notetype: pick the new notetype,
+/// then for each of its fields and card types the old one it takes.
+@MainActor
+@Observable
+public final class ChangeNotetypeModel {
+    public let noteIDs: [NoteID]
+    public private(set) var old: Notetype?
+    public private(set) var notetypes: [Notetype] = []
+    public private(set) var target: Notetype?
+    public private(set) var map: NotetypeChangeMap?
+    public private(set) var result: ChangeNotetypeResult?
+    public private(set) var lastError: String?
+    public private(set) var isWorking = false
+    private let client: any MataLayerClient
+
+    public init(noteIDs: [NoteID], client: any MataLayerClient) {
+        self.noteIDs = noteIDs
+        self.client = client
+    }
+
+    public func load() async {
+        do {
+            var kinds = Set<NotetypeID>()
+            for id in noteIDs {
+                kinds.insert(try await client.note(id: id).notetypeID)
+            }
+            // Anki's dialog too takes notes of one notetype only: the maps name its fields.
+            guard kinds.count == 1, let oldID = kinds.first else {
+                throw MataCoreError.invalidInput(
+                    kinds.isEmpty ? "No notes selected." : "Select notes of one note type."
+                )
+            }
+            notetypes = try await client.notetypes()
+            guard let old = notetypes.first(where: { $0.id == oldID }) else {
+                throw MataCoreError.notFound("notetype \(oldID)")
+            }
+            self.old = old
+            await choose(old.id)
+        } catch {
+            lastError = LayerText.describe(error)
+        }
+    }
+
+    /// Starts from upstream's default map for the new notetype.
+    public func choose(_ notetypeID: NotetypeID) async {
+        guard let old, let new = notetypes.first(where: { $0.id == notetypeID }) else { return }
+        do {
+            map = try await client.defaultNotetypeChange(from: old.id, to: new.id)
+            target = new
+            lastError = nil
+        } catch {
+            lastError = LayerText.describe(error)
+        }
+    }
+
+    public func setField(_ newOrd: Int, from oldOrd: Int?) {
+        guard var map, map.fields.indices.contains(newOrd) else { return }
+        map.fields[newOrd] = oldOrd
+        self.map = map
+    }
+
+    /// One old card type's cards can become only one new card type's: choosing it again
+    /// takes it from the card type that had it.
+    public func setTemplate(_ newOrd: Int, from oldOrd: Int?) {
+        guard var map, var templates = map.templates, templates.indices.contains(newOrd) else { return }
+        if let oldOrd {
+            for i in templates.indices where templates[i] == oldOrd {
+                templates[i] = nil
+            }
+        }
+        templates[newOrd] = oldOrd
+        map.templates = templates
+        self.map = map
+    }
+
+    /// Old fields no new field takes: their content is lost.
+    public var droppedFields: [String] {
+        guard let old, let map else { return [] }
+        return old.fields.indices.filter { !map.fields.contains($0) }.map { old.fields[$0] }
+    }
+
+    /// Old card types no new card type takes: their cards are deleted.
+    public var droppedTemplates: [String] {
+        guard let old, let templates = map?.templates else { return [] }
+        return old.templates.indices.filter { !templates.contains($0) }.map { old.templates[$0].name }
+    }
+
+    @discardableResult
+    public func apply() async -> Bool {
+        guard let old, let target, let map else { return false }
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            result = try await client.changeNotetype(of: noteIDs, from: old.id, to: target.id, map: map)
+            lastError = nil
+            return true
+        } catch {
+            lastError = LayerText.describe(error)
+            return false
+        }
+    }
+}

@@ -294,6 +294,64 @@ extension FakeMataCoreClient: MataLayerClient {
         return result
     }
 
+    private static func isCloze(_ notetype: Notetype) -> Bool {
+        notetype.templates.first?.qfmt.contains("{{cloze:") ?? false
+    }
+
+    /// Upstream `default_map`: same name first, then the unclaimed old entries in order.
+    private static func defaultMap(_ old: [String], _ new: [String]) -> [Int?] {
+        var claimed = Set<Int>()
+        var out: [Int?] = new.map { name in
+            guard let at = old.firstIndex(of: name), claimed.insert(at).inserted else { return nil }
+            return at
+        }
+        var unclaimed = old.indices.filter { !claimed.contains($0) }.makeIterator()
+        for i in out.indices where out[i] == nil {
+            out[i] = unclaimed.next()
+        }
+        return out
+    }
+
+    public func defaultNotetypeChange(from oldID: NotetypeID, to newID: NotetypeID) async throws -> NotetypeChangeMap {
+        let old = notetypeList[try notetypeIndex(oldID)]
+        let new = notetypeList[try notetypeIndex(newID)]
+        let standard = !Self.isCloze(old) && !Self.isCloze(new)
+        return NotetypeChangeMap(
+            fields: Self.defaultMap(old.fields, new.fields),
+            templates: standard ? Self.defaultMap(old.templates.map(\.name), new.templates.map(\.name)) : nil
+        )
+    }
+
+    /// Moves the notes and their fields; the fake keeps no card ordinals to remap.
+    public func changeNotetype(
+        of noteIDs: [NoteID], from oldID: NotetypeID, to newID: NotetypeID, map: NotetypeChangeMap
+    ) async throws -> ChangeNotetypeResult {
+        let old = notetypeList[try notetypeIndex(oldID)]
+        let new = notetypeList[try notetypeIndex(newID)]
+        guard map.fields.count == new.fields.count,
+              map.fields.allSatisfy({ $0.map(old.fields.indices.contains) ?? true }) else {
+            throw MataCoreError.invalidInput("field map does not fit \(new.name)")
+        }
+        guard (map.templates == nil) == (Self.isCloze(old) || Self.isCloze(new)) else {
+            throw MataCoreError.invalidInput("card type map does not fit \(new.name)")
+        }
+        let ids = Set(noteIDs)
+        for id in ids {
+            guard let note = notes[id] else { throw MataCoreError.notFound("note \(id)") }
+            guard note.notetypeID == oldID else {
+                throw MataCoreError.invalidInput("note \(id) is not of notetype \(old.name)")
+            }
+        }
+        for id in ids {
+            guard var note = notes[id] else { continue }
+            layer.record(note)
+            note.fields = map.fields.map { $0.map { note.fields[$0] } ?? "" }
+            note.notetypeID = newID
+            notes[id] = note
+        }
+        return ChangeNotetypeResult(changedNotes: ids.count, removedCards: 0, addedCards: 0)
+    }
+
     // MARK: Links
 
     private func preview(_ noteID: NoteID) -> String {

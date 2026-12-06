@@ -165,6 +165,22 @@ pub struct GroupFieldInfo {
     pub kind: ScalarKindInfo,
 }
 
+/// How notes move to another notetype: for each new field, the old field it takes; for
+/// each new card type, the old card type whose cards it takes. `templates` is `None`
+/// exactly when either notetype is cloze, whose cards keep their ordinals.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NotetypeChangeMapInfo {
+    pub fields: Vec<Option<u32>>,
+    pub templates: Option<Vec<Option<u32>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ChangeNotetypeSummary {
+    pub changed_notes: u64,
+    pub removed_cards: u64,
+    pub added_cards: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NotetypeFieldInfo {
     pub field_id: i64,
@@ -848,6 +864,57 @@ impl MataCollection {
                 Ok(DeleteNotesSummary {
                     deleted_notes: report.deleted_notes as u64,
                     deleted_cards: report.deleted_cards as u64,
+                })
+            })
+            .await
+    }
+
+    /// Upstream's default map for moving notes from one notetype to another: same names
+    /// first, then the unclaimed old fields and card types in order.
+    pub async fn default_notetype_change(
+        &self,
+        old_notetype_id: i64,
+        new_notetype_id: i64,
+    ) -> FfiResult<NotetypeChangeMapInfo> {
+        self.worker
+            .call(move |state| {
+                let map = state
+                    .col
+                    .default_notetype_change(old_notetype_id, new_notetype_id)?;
+                Ok(NotetypeChangeMapInfo {
+                    fields: map.fields,
+                    templates: map.templates,
+                })
+            })
+            .await
+    }
+
+    /// Moves notes of `old_notetype_id` to `new_notetype_id` along `map` (Browse ▸
+    /// Change Note Type). A schema change: the next sync is a full one.
+    pub async fn change_notetype(
+        &self,
+        note_ids: Vec<i64>,
+        old_notetype_id: i64,
+        new_notetype_id: i64,
+        map: NotetypeChangeMapInfo,
+    ) -> FfiResult<ChangeNotetypeSummary> {
+        self.worker
+            .call(move |state| {
+                let report = state.col.change_notetype(
+                    &note_ids,
+                    old_notetype_id,
+                    new_notetype_id,
+                    &mata_core::NotetypeChangeMap {
+                        fields: map.fields,
+                        templates: map.templates,
+                    },
+                    state.clock.as_ref(),
+                )?;
+                after_schema_change(state);
+                Ok(ChangeNotetypeSummary {
+                    changed_notes: report.changed_notes as u64,
+                    removed_cards: report.removed_cards as u64,
+                    added_cards: report.added_cards as u64,
                 })
             })
             .await

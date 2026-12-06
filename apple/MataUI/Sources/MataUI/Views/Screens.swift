@@ -450,6 +450,7 @@ public struct BrowserView: View {
     @State private var selectedNoteIDs = Set<NoteID>()
     @State private var batchTagsSheet: IOSBatchTagsContext?
     @State private var findReplaceNoteIDs: [NoteID]?
+    @State private var changeNotetypeNoteIDs: [NoteID]?
     @State private var repositionCardIDs: [CardID]?
     @State private var showingSaveSearch = false
     @State private var newSavedSearchName = ""
@@ -718,6 +719,11 @@ public struct BrowserView: View {
                 Button("Find and Replace…") {
                     findReplaceNoteIDs = activeBatchNoteIDs
                 }
+                if model.client is any MataLayerClient {
+                    Button("Change Note Type…") {
+                        changeNotetypeNoteIDs = activeBatchNoteIDs
+                    }
+                }
             } label: {
                 Label("More", systemImage: "ellipsis.circle")
             }
@@ -880,6 +886,19 @@ public struct BrowserView: View {
             if let ids = findReplaceNoteIDs {
                 FindReplaceSheet(noteIDs: ids, fieldNames: model.allFieldNames, client: model.client) {
                     Task { await model.search() }
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { changeNotetypeNoteIDs != nil },
+            set: { if !$0 { changeNotetypeNoteIDs = nil } }
+        )) {
+            if let client = model.client as? any MataLayerClient, let ids = changeNotetypeNoteIDs {
+                ChangeNotetypeSheet(noteIDs: ids, client: client) {
+                    Task {
+                        await model.loadMetadata()
+                        await model.search()
+                    }
                 }
             }
         }

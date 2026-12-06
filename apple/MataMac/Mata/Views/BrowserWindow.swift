@@ -25,6 +25,7 @@ struct BrowserWindow: View {
     @State private var pendingDeleteNoteIDs: [NoteID] = []
     @State private var batchTagsSheet: BatchTagsContext?
     @State private var findReplaceNoteIDs: [NoteID]?
+    @State private var changeNotetypeNoteIDs: [NoteID]?
     @State private var repositionCardIDs: [CardID]?
 
     @State private var error: String?
@@ -141,6 +142,10 @@ struct BrowserWindow: View {
                         findReplaceNoteIDs = selectedNoteIDs
                     }
                     .disabled(selectedNoteIDs.isEmpty)
+                    Button("Change Note Type…") {
+                        changeNotetypeNoteIDs = selectedNoteIDs
+                    }
+                    .disabled(selectedNoteIDs.isEmpty)
                     Divider()
                     Button(
                         selectedNoteIDs.count > 1 ? "Delete Notes" : "Delete Note",
@@ -209,6 +214,19 @@ struct BrowserWindow: View {
             if let client = model.client, let ids = findReplaceNoteIDs {
                 FindReplaceSheet(noteIDs: ids, fieldNames: allFieldNames, client: client) {
                     Task { await search() }
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { changeNotetypeNoteIDs != nil },
+            set: { if !$0 { changeNotetypeNoteIDs = nil } }
+        )) {
+            if let client = model.client as? any MataLayerClient, let ids = changeNotetypeNoteIDs {
+                ChangeNotetypeSheet(noteIDs: ids, client: client) {
+                    Task {
+                        await loadTags()
+                        await search()
+                    }
                 }
             }
         }
@@ -395,6 +413,10 @@ struct BrowserWindow: View {
                 findReplaceNoteIDs = nids
             }
             .disabled(nids.isEmpty)
+            Button("Change Note Type…") {
+                changeNotetypeNoteIDs = nids
+            }
+            .disabled(nids.isEmpty)
             Divider()
             Button(nids.count > 1 ? "Delete Notes" : "Delete Note", role: .destructive) {
                 pendingDeleteNoteIDs = nids
@@ -431,6 +453,10 @@ struct BrowserWindow: View {
             .disabled(nids.isEmpty)
             Button("Find and Replace…") {
                 findReplaceNoteIDs = nids
+            }
+            .disabled(nids.isEmpty)
+            Button("Change Note Type…") {
+                changeNotetypeNoteIDs = nids
             }
             .disabled(nids.isEmpty)
             Divider()

@@ -86,7 +86,7 @@ def deck_id(name):
 
 
 NOTETYPE_OPS = ('rename_notetype', 'clone_notetype', 'delete_notetype', 'set_css',
-                'add_template', 'update_template', 'remove_template')
+                'add_template', 'update_template', 'remove_template', 'change_notetype')
 
 
 def apply_one(op):
@@ -187,6 +187,18 @@ def apply_one(op):
         elif kind == 'remove_template':
             mm.remove_template(m, m['tmpls'][op['ord']])
             mm.update_dict(m)
+        elif kind == 'change_notetype':
+            new = mm.by_name(op['new'])
+            if new is None:
+                raise KeyError('no notetype ' + op['new'])
+            # aqt's Change Notetype dialog: the default request, then the user's maps.
+            req = mm.change_notetype_info(old_notetype_id=m['id'], new_notetype_id=new['id']).input
+            req.note_ids.extend(op['notes'])
+            for key, slots in (('fields', req.new_fields), ('templates', req.new_templates)):
+                if op[key] is not None:
+                    del slots[:]
+                    slots.extend(op[key])
+            mm.change_notetype_of_notes(req)
         # Every card, so the caller can name the ones a template op generated.
         return {'cards': c.db.all('select id, nid, ord from cards order by id')}
     if kind == 'put_media':
@@ -222,7 +234,7 @@ def op_apply(req):
     out = []
     for op in req['ops']:
         if op['op'] in ('add_deck', 'add_notetype', 'add_note', 'clone_notetype', 'add_template',
-                        'update_template', 'remove_template'):
+                        'update_template', 'remove_template', 'change_notetype'):
             wait_past_issued_ids()
         try:
             result = apply_one(op)

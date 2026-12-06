@@ -218,6 +218,32 @@ public enum HistoryRetention: Sendable, Hashable {
     }
 }
 
+/// How notes move to another notetype (Browse ▸ Change Note Type): for each field of the
+/// new notetype, the old field whose content it takes; for each new card type, the old
+/// card type whose cards become its cards. `templates` is nil exactly when either
+/// notetype is cloze: cloze cards keep their numbers.
+public struct NotetypeChangeMap: Sendable, Hashable {
+    public var fields: [Int?]
+    public var templates: [Int?]?
+
+    public init(fields: [Int?], templates: [Int?]?) {
+        self.fields = fields
+        self.templates = templates
+    }
+}
+
+public struct ChangeNotetypeResult: Sendable, Hashable {
+    public var changedNotes: Int
+    public var removedCards: Int
+    public var addedCards: Int
+
+    public init(changedNotes: Int, removedCards: Int, addedCards: Int) {
+        self.changedNotes = changedNotes
+        self.removedCards = removedCards
+        self.addedCards = addedCards
+    }
+}
+
 /// The Mata layer on top of Anki's collection. Only Mata's own clients implement it;
 /// screens that need it take `any MataLayerClient`.
 public protocol MataLayerClient: MataCoreClient {
@@ -260,6 +286,13 @@ public protocol MataLayerClient: MataCoreClient {
     func cloneNotetype(_ notetypeID: NotetypeID, named name: String) async throws -> Notetype
     /// Deletes the notetype with its notes and cards; refused for the last notetype.
     func deleteNotetype(_ notetypeID: NotetypeID) async throws -> DeleteNotesResult
+    /// Upstream's default map: same names first, then the unclaimed old ones in order.
+    func defaultNotetypeChange(from oldID: NotetypeID, to newID: NotetypeID) async throws -> NotetypeChangeMap
+    /// Moves notes, all of `oldID`, to `newID`: cards of unmapped card types are deleted
+    /// and the notes get the cards their new notetype asks for. A schema change.
+    func changeNotetype(
+        of noteIDs: [NoteID], from oldID: NotetypeID, to newID: NotetypeID, map: NotetypeChangeMap
+    ) async throws -> ChangeNotetypeResult
 
     // Note links (`Collection::note_links`, `link_notes`, `unlink_notes`).
     func noteLinks(_ noteID: NoteID) async throws -> [NoteLink]

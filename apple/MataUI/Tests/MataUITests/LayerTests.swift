@@ -169,6 +169,37 @@ import Testing
         #expect(!(await last.delete()), "the last notetype stays")
     }
 
+    @Test func changeNotetypeMapsFieldsAndCardTypes() async throws {
+        let fake = client()
+        let target = try await fake.cloneNotetype(basic.id, named: "Vocab")
+        _ = try await fake.addCardTemplate(TemplateSpec(name: "Recall", qfmt: "{{Back}}", afmt: "{{Front}}"), to: target.id)
+        let model = ChangeNotetypeModel(noteIDs: [100, 101], client: fake)
+        await model.load()
+        #expect(model.old?.name == "Basic")
+        #expect(model.target?.id == basic.id, "starts on the notes' own notetype")
+        await model.choose(target.id)
+        #expect(model.map == NotetypeChangeMap(fields: [0, 1], templates: [0, nil]))
+        model.setTemplate(1, from: 0)
+        #expect(model.map?.templates == [nil, 0], "an old card type goes to one new card type")
+        #expect(model.droppedTemplates.isEmpty)
+        model.setField(0, from: 1)
+        model.setField(1, from: nil)
+        #expect(model.droppedFields == ["Front"])
+        #expect(await model.apply())
+        #expect(model.result?.changedNotes == 2)
+        let moved = try await fake.note(id: 100)
+        #expect(moved.notetypeID == target.id)
+        #expect(moved.fields == ["dog", ""])
+
+        let mixed = ChangeNotetypeModel(noteIDs: [100, 101], client: fake)
+        _ = try await fake.changeNotetype(
+            of: [101], from: target.id, to: basic.id, map: NotetypeChangeMap(fields: [0, 1], templates: [0])
+        )
+        await mixed.load()
+        #expect(mixed.map == nil)
+        #expect(mixed.lastError?.contains("one note type") == true)
+    }
+
     @Test func fieldSyncNoteFollowsTheServer() {
         #expect(NotetypeFieldsView.syncNote(.supported).contains("Mata sync server"))
         #expect(NotetypeFieldsView.syncNote(.unsupported).contains("full sync"))

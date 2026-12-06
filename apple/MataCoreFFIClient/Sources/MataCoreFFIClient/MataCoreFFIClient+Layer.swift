@@ -219,6 +219,32 @@ extension MataCoreFFIClient: MataLayerClient {
         return DeleteNotesResult(deletedNotes: Int(summary.deletedNotes), deletedCards: Int(summary.deletedCards))
     }
 
+    public func defaultNotetypeChange(from oldID: NotetypeID, to newID: NotetypeID) async throws -> NotetypeChangeMap {
+        let info = try await mapped {
+            try await collection.defaultNotetypeChange(oldNotetypeId: oldID, newNotetypeId: newID)
+        }
+        return NotetypeChangeMap(
+            fields: info.fields.map { $0.map(Int.init) },
+            templates: info.templates.map { $0.map { $0.map(Int.init) } }
+        )
+    }
+
+    public func changeNotetype(
+        of noteIDs: [NoteID], from oldID: NotetypeID, to newID: NotetypeID, map: NotetypeChangeMap
+    ) async throws -> ChangeNotetypeResult {
+        let slots = { (slots: [Int?]) throws -> [UInt32?] in try slots.map { try $0.map(Self.ord) } }
+        let info = NotetypeChangeMapInfo(fields: try slots(map.fields), templates: try map.templates.map(slots))
+        let summary = try await mapped {
+            try await collection.changeNotetype(noteIds: noteIDs, oldNotetypeId: oldID, newNotetypeId: newID, map: info)
+        }
+        notetypeCache = [:]
+        return ChangeNotetypeResult(
+            changedNotes: Int(summary.changedNotes),
+            removedCards: Int(summary.removedCards),
+            addedCards: Int(summary.addedCards)
+        )
+    }
+
     // MARK: Links
 
     static func linkKind(_ kind: MataUI.NoteLinkKind) -> MataCore.NoteLinkKind {

@@ -51,6 +51,7 @@ pub use conflict_resolution::conflict_restorable;
 pub use decks::RemoveDecksReport;
 pub use empty_cards::EmptyCardsRemoval;
 pub use history_retention::HistoryRetention;
+pub use notetype_ops::{ChangeNotetypeReport, NotetypeChangeMap};
 pub use tag_ops::TagUsage;
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
