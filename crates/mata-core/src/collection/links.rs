@@ -51,13 +51,15 @@ impl Collection {
     ) -> MataResult<NoteLink> {
         let (id, [(src, src_guid), (dst, dst_guid)]) =
             self.link_ends(src_note_id, dst_note_id, kind)?;
+        // Advance `mod` past any tombstoned row so re-linking in the same second (or
+        // under backward clock skew) strictly outranks the tombstone it replaces.
         self.anki_conn.execute(
             "INSERT INTO mata.note_links
                  (id, src_guid, dst_guid, src_note_id, dst_note_id, kind, mod, deleted, lusn)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, -1)
              ON CONFLICT (id) DO UPDATE SET
                  src_note_id = excluded.src_note_id, dst_note_id = excluded.dst_note_id,
-                 mod = excluded.mod, deleted = 0, lusn = -1
+                 mod = MAX(note_links.mod + 1, excluded.mod), deleted = 0, lusn = -1
              WHERE deleted = 1",
             (
                 &id,
@@ -87,7 +89,7 @@ impl Collection {
     ) -> MataResult<bool> {
         let (id, _) = self.link_ends(src_note_id, dst_note_id, kind)?;
         Ok(self.anki_conn.execute(
-            "UPDATE mata.note_links SET deleted = 1, mod = ?2, lusn = -1 WHERE id = ?1 AND deleted = 0",
+            "UPDATE mata.note_links SET deleted = 1, mod = MAX(mod + 1, ?2), lusn = -1 WHERE id = ?1 AND deleted = 0",
             (&id, clock.now_epoch_secs()),
         )? == 1)
     }

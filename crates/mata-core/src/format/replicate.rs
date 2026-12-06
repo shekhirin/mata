@@ -283,17 +283,40 @@ pub fn mark_sent(conn: &Connection, rows: &LayerRows, lusn: i64) -> MataResult<(
     Ok(())
 }
 
+/// How [`apply_rows_with`] handles an incoming row that loses to a different local row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// Leave the winning local row's `lusn` untouched (device side: a winning local edit
+    /// must keep `lusn = -1` until it reaches the server).
+    KeepLocalLusn,
+    /// Re-stamp the winning row at the exchange's `lusn` (server side: ensures
+    /// [`rows_after`] sends the winner back to the sender before it marks its losing row
+    /// sent).
+    RestampWinner,
+}
+
 /// Merges incoming rows, storing the ones that change this side at `lusn`. Returns how
 /// many rows changed. Unknown tables are refused rather than dropped: a peer on a newer
 /// layer must not lose data by syncing through an older one.
 pub fn apply_rows(conn: &Connection, rows: &LayerRows, lusn: i64) -> MataResult<usize> {
+    apply_rows_with(conn, rows, lusn, ConflictAction::KeepLocalLusn)
+}
+
+/// Like [`apply_rows`], with explicit handling when an incoming row loses to a different
+/// local row.
+pub fn apply_rows_with(
+    conn: &Connection,
+    rows: &LayerRows,
+    lusn: i64,
+    on_loss: ConflictAction,
+) -> MataResult<usize> {
     let mut changed = 0;
     for (name, table_rows) in &rows.tables {
         let table = synced_tables()
             .find(|t| t.table == name)
             .ok_or_else(|| MataError::InvalidInput(format!("unknown Mata layer table {name}")))?;
         for row in table_rows {
-            changed += usize::from(apply_row(conn, table, row, lusn)?);
+            changed += usize::from(apply_row(conn, table, row, lusn, on_loss)?);
         }
     }
     Ok(changed)
@@ -312,7 +335,13 @@ fn column_index(table: &SyncedTable, column: &str) -> MataResult<usize> {
         })
 }
 
-fn apply_row(conn: &Connection, table: &SyncedTable, row: &[Cell], lusn: i64) -> MataResult<bool> {
+fn apply_row(
+    conn: &Connection,
+    table: &SyncedTable,
+    row: &[Cell],
+    lusn: i64,
+    on_loss: ConflictAction,
+) -> MataResult<bool> {
     if row.len() != table.columns.len() {
         return Err(MataError::InvalidInput(format!(
             "{} row has {} cells, expected {}",
@@ -360,6 +389,22 @@ fn apply_row(conn: &Connection, table: &SyncedTable, row: &[Cell], lusn: i64) ->
         }
     };
     if !replace {
+        // When the server keeps a different row over a sender's losing row, re-stamp the
+        // winner so `rows_after(req.after)` sends it back even if the sender's watermark
+        // is already past the winner's old `lusn`. Identical rows are left alone so
+        // retries do not re-broadcast them.
+        if on_loss == ConflictAction::RestampWinner && existing.as_deref() != Some(row) {
+            let lusn_param = key_values.len() + 1;
+            let mut values = key_values;
+            values.push(SqlValue::Integer(lusn));
+            conn.execute(
+                &format!(
+                    "UPDATE mata.{} SET lusn = ?{lusn_param} WHERE {key_where}",
+                    table.table
+                ),
+                rusqlite::params_from_iter(values.iter()),
+            )?;
+        }
         return Ok(false);
     }
     if existing.is_some() {

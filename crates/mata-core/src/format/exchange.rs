@@ -128,7 +128,12 @@ pub fn serve(
         schema::replay_in_transaction(&tx, op, NotetypeUsn::Server, lusn, now_ms)?;
         changed = true;
     }
-    replicate::apply_rows(&tx, &req.rows, lusn)?;
+    replicate::apply_rows_with(
+        &tx,
+        &req.rows,
+        lusn,
+        replicate::ConflictAction::RestampWinner,
+    )?;
     let restamped = entropy::restamp(&tx, &req.restamp, now_ms)?;
     changed |= restamped > 0;
 

@@ -40,11 +40,14 @@ impl Collection {
     ) -> MataResult<()> {
         validate_kind(kind)?;
         self.check_field_of(notetype_id, field_id)?;
+        // Advance `mod` past any existing row so a local edit in the same second (or
+        // under backward clock skew) strictly outranks the synced row it replaces.
         self.anki_conn.execute(
             "INSERT INTO mata.field_types (field_id, notetype_id, kind, mod, deleted, lusn)
              VALUES (?1, ?2, ?3, ?4, 0, -1)
              ON CONFLICT (field_id) DO UPDATE SET
-                 notetype_id = excluded.notetype_id, kind = excluded.kind, mod = excluded.mod,
+                 notetype_id = excluded.notetype_id, kind = excluded.kind,
+                 mod = MAX(field_types.mod + 1, excluded.mod),
                  deleted = 0, lusn = -1",
             (
                 field_id,
@@ -65,7 +68,7 @@ impl Collection {
     ) -> MataResult<bool> {
         self.check_field_of(notetype_id, field_id)?;
         Ok(self.anki_conn.execute(
-            "UPDATE mata.field_types SET deleted = 1, mod = ?2, lusn = -1
+            "UPDATE mata.field_types SET deleted = 1, mod = MAX(mod + 1, ?2), lusn = -1
              WHERE field_id = ?1 AND deleted = 0",
             (field_id, clock.now_epoch_secs()),
         )? == 1)

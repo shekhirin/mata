@@ -562,7 +562,8 @@ fn record(conn: &Connection, note: &IncomingNote<'_>, clock: &dyn Clock) -> Mata
          ON CONFLICT (note_id) DO UPDATE SET
              guid = excluded.guid, source = excluded.source,
              field_keys = excluded.field_keys, flds = excluded.flds, tags = excluded.tags,
-             upstream_mod = excluded.upstream_mod, mod = excluded.mod, deleted = 0, lusn = -1
+             upstream_mod = excluded.upstream_mod, mod = MAX(note_upstream.mod + 1, excluded.mod),
+             deleted = 0, lusn = -1
          -- An unchanged package version leaves the record alone, so re-importing the
          -- same deck has nothing to replicate.
          WHERE (note_upstream.guid, note_upstream.source, note_upstream.field_keys,
@@ -652,7 +653,7 @@ pub fn forget_note_upstream(
     let mut forgotten = 0;
     for note_id in note_ids {
         forgotten += conn.execute(
-            "UPDATE mata.note_upstream SET deleted = 1, mod = ?1, lusn = -1
+            "UPDATE mata.note_upstream SET deleted = 1, mod = MAX(mod + 1, ?1), lusn = -1
              WHERE note_id = ?2 AND deleted = 0",
             (clock.now_epoch_secs(), note_id),
         )?;

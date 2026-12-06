@@ -745,6 +745,98 @@ fn field_types_and_links_replicate_last_writer_wins() -> MataResult<()> {
     Ok(())
 }
 
+#[test]
+fn same_second_lww_edits_advance_mod_and_replicate() -> MataResult<()> {
+    use crate::format::field_types::FieldKind;
+    use crate::format::links::LinkKind;
+    let mut f = fixture()?;
+    let (a, _) = f.add(&["a", "1"], &[])?;
+    let (b, _) = f.add(&["b", "2"], &[])?;
+    f.sync_at(4)?;
+    let server = twin(&f)?;
+    let mut other = twin(&f)?;
+    let now = f.clock.now_epoch_ms();
+    let back = f.col.get_notetype(f.notetype)?.must("nt")?.field_ids[1].must("id")?;
+
+    // Device A sets Image and syncs; Device B receives it, then edits to Audio in the
+    // exact same second. Without monotonic `mod`, Audio would lose the tie-break to Image.
+    f.col
+        .set_field_kind(f.notetype, back, &FieldKind::Image, &f.clock)?;
+    exchange(&f.col, &server, now)?;
+    exchange(&other, &server, now)?;
+    other.set_field_kind(f.notetype, back, &FieldKind::Audio, &f.clock)?;
+    exchange(&other, &server, now)?;
+    assert_eq!(server.field_kinds(f.notetype)?[1].kind, FieldKind::Audio);
+    assert_eq!(other.field_kinds(f.notetype)?[1].kind, FieldKind::Audio);
+
+    // Clearing in the same second also outranks the live row.
+    assert!(other.clear_field_kind(f.notetype, back, &f.clock)?);
+    exchange(&other, &server, now)?;
+    assert_eq!(server.field_kinds(f.notetype)?[1].kind, FieldKind::Html);
+    assert_eq!(other.field_kinds(f.notetype)?[1].kind, FieldKind::Html);
+
+    // Links: link, sync, unlink, sync, re-link all in the same second.
+    f.col.link_notes(a, b, LinkKind::Sibling, &f.clock)?;
+    exchange(&f.col, &server, now)?;
+    exchange(&other, &server, now)?;
+    assert!(other.unlink_notes(a, b, LinkKind::Sibling, &f.clock)?);
+    exchange(&other, &server, now)?;
+    assert!(server.note_links(a)?.is_empty());
+    other.link_notes(a, b, LinkKind::Sibling, &f.clock)?;
+    exchange(&other, &server, now)?;
+    assert_eq!(server.note_links(a)?.len(), 1);
+    assert_eq!(other.note_links(a)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn server_restamps_winning_row_for_losing_sender_and_client_keeps_pending_lusn() -> MataResult<()> {
+    use crate::format::field_types::FieldKind;
+    use crate::format::replicate;
+    let mut f = fixture()?;
+    f.add(&["a", "1"], &[])?;
+    f.sync_at(4)?;
+    let server = twin(&f)?;
+    let other = twin(&f)?;
+    let now = f.clock.now_epoch_ms();
+    let back = f.col.get_notetype(f.notetype)?.must("nt")?.field_ids[1].must("id")?;
+
+    // Sync Image to server and to `other` so `other`'s watermark is past Image's lusn.
+    f.col
+        .set_field_kind(f.notetype, back, &FieldKind::Image, &f.clock)?;
+    exchange(&f.col, &server, now)?;
+    exchange(&other, &server, now)?;
+
+    // Put a losing pending row on `other` with the same `mod` as server's Image.
+    other.anki_connection().execute(
+        "UPDATE mata.field_types SET kind = ?1, lusn = -1 WHERE field_id = ?2",
+        (serde_json::to_string(&FieldKind::Audio)?, back),
+    )?;
+    // Exchanging must re-stamp the server's winning Image row and converge `other`.
+    exchange(&other, &server, now)?;
+    assert_eq!(server.field_kinds(f.notetype)?[1].kind, FieldKind::Image);
+    assert_eq!(other.field_kinds(f.notetype)?[1].kind, FieldKind::Image);
+
+    // Client-side `apply_rows` must NOT overwrite a winning unsent local row's `lusn = -1`.
+    let server_row = replicate::rows_after(
+        server.anki_connection(),
+        replicate::Cursor::default(),
+        usize::MAX / 2,
+    )?
+    .rows;
+    f.tick();
+    f.col
+        .set_field_kind(f.notetype, back, &FieldKind::Audio, &f.clock)?;
+    replicate::apply_rows(f.col.anki_connection(), &server_row, 99)?;
+    let lusn: i64 = f.col.anki_connection().query_row(
+        "SELECT lusn FROM mata.field_types WHERE field_id = ?1",
+        [back],
+        |r| r.get(0),
+    )?;
+    assert_eq!(lusn, -1, "client's winning local edit must remain pending");
+    Ok(())
+}
+
 mod entropy {
     use super::*;
     use crate::format::entropy::{self, AnkiTable, Divergence, RowKey, RowRef};
