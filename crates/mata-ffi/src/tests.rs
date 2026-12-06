@@ -3042,3 +3042,109 @@ async fn undo_keeps_rwkv_instant_queue_and_returns_same_card() -> Result<(), Mat
     assert_eq!(after.counts.review_count, before.counts.review_count);
     Ok(())
 }
+
+/// Undo across every kind of answer the study screen produces (new, learning, relearning
+/// and review cards, all four ratings, single and multi-level undo, with the deck list,
+/// overview and flag calls the app interleaves) must bring back exactly the card and
+/// counts shown before the answer, still RWKV-Instant ranked, without a history rebuild.
+#[tokio::test]
+async fn undo_restores_queue_across_answer_kinds() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("undo-answer-kinds");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let col = open_at(dir.path("col"), &clock)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut card_ids = Vec::new();
+    for i in 0..110 {
+        clock.advance_ms(10);
+        let note = col
+            .add_note(basic(1, basic_id, &format!("q{i}"), &format!("a{i}")))
+            .await?;
+        card_ids.push(note.card_ids[0]);
+    }
+    col.prepare_scheduler(None).await?;
+    let session = col.study_session(StudyScope::Collection).await?;
+    for &cid in &card_ids[..90] {
+        clock.advance_ms(1_000);
+        session.answer(cid, Rating::Easy, 1_000).await?;
+    }
+    clock.advance_ms(20 * DAY_MS);
+
+    let ratings = [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy];
+    let mut lcg: u64 = 0x5EED;
+    let mut next = move |n: u64| {
+        lcg = lcg.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (lcg >> 33) % n
+    };
+    let mut undos = 0;
+    for step in 0..80 {
+        clock.advance_ms(1_000 + next(60_000) as i64);
+        // Rank afresh now: a ranking from earlier in the learn-ahead window is reused
+        // otherwise, and its recall would differ from the post-undo one in the last bits.
+        col.worker
+            .call(|state| {
+                state.instant_ranking = None;
+                Ok(())
+            })
+            .await?;
+        let Some(before) = session.next_card().await? else {
+            break;
+        };
+        if next(4) == 0 {
+            col.set_card_flag(vec![before.card.id], crate::types::CardFlag::Red)
+                .await?;
+        }
+        if next(4) == 0 {
+            col.decks().await?;
+            col.study_overview(StudyScope::Collection).await?;
+        }
+        let levels = match next(6) {
+            0 => 2,
+            1 | 2 => 1,
+            _ => 0,
+        };
+        session
+            .answer(before.card.id, ratings[next(4) as usize], 1_000)
+            .await?;
+        let mut answered = 1;
+        if levels == 2
+            && let Some(second) = session.next_card().await?
+        {
+            session
+                .answer(second.card.id, ratings[next(4) as usize], 1_000)
+                .await?;
+            answered = 2;
+        }
+        session.next_card().await?;
+        if next(3) == 0 {
+            col.decks().await?;
+        }
+        if levels == 0 {
+            continue;
+        }
+        for _ in 0..answered {
+            session.undo().await?;
+            undos += 1;
+        }
+        let after = session
+            .next_card()
+            .await?
+            .ok_or_else(|| MataFfiError::not_found(format!("step {step}: empty after undo")))?;
+        let rebuilding = col
+            .worker
+            .call(|state| Ok(state.rwkv_rebuild.is_some()))
+            .await?;
+        assert!(!rebuilding, "step {step}: undo started a history rebuild");
+        assert_eq!(
+            (after.card.id, after.counts, after.queued.kind),
+            (before.card.id, before.counts, before.queued.kind),
+            "step {step}: undo of {answered} answer(s) did not restore the queue"
+        );
+        assert_eq!(
+            after.queued.retrievability.map(f32::to_bits),
+            before.queued.retrievability.map(f32::to_bits),
+            "step {step}: recall changed after undo"
+        );
+    }
+    assert!(undos > 20, "only {undos} undos exercised");
+    Ok(())
+}

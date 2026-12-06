@@ -302,6 +302,10 @@ pub const CANARIES: &[Canary] = &[
         run: crate::undo_rewind_dst::canary_rwkv_undo_without_rewind_detected,
     },
     Canary {
+        name: "rwkv_answer_unfollowed_detected",
+        run: crate::undo_rewind_dst::canary_rwkv_answer_unfollowed_detected,
+    },
+    Canary {
         name: "study_session_counts_skip_held_detected",
         run: crate::study_session_dst::canary_study_session_counts_skip_held_detected,
     },

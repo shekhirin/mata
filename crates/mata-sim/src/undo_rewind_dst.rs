@@ -2,16 +2,20 @@
 //!
 //! Invariant: undoing any sequence of answers committed through `RwkvEngine::commit_review`
 //! (including multi-level LIFO undos, brand-new card undos back to an empty history, and
-//! undos after benign non-history writes like flagging a card) rewinds the engine in place
+//! benign non-history writes like flagging a card between the last sync and an answer or
+//! between an answer and its undo) rewinds the engine in place
 //! without triggering a history rebuild (`start_sync` returns `Done(UpToDate)` immediately),
 //! leaves the persisted sidecar cache consistent (`UpToDate` for a fresh engine), and
 //! produces bit-identical `RWKV-Instant` recall scores to a fresh full replay.
 
 use mata_core::collection::TemplateSpec;
-use mata_core::{Collection, DeterministicClock, DeterministicRng, MataResult, NewNote, Rng};
+use mata_core::{
+    Collection, DeterministicClock, DeterministicRng, MataResult, NewNote, ReviewCommit,
+    ReviewKind, RevlogInterval, Rng,
+};
 use mata_scheduler::{
     CardScore, Rating, RwkvEngine, SchedTiming, SchedulerConfig, SyncOutcome, SyncStart,
-    canonical_history, rank_instant, review_card,
+    canonical_history, rank_instant,
 };
 
 use crate::sync_dst::{sim_bundle, sim_cpu};
@@ -21,6 +25,14 @@ const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
 type UndoFn = fn(&mut RwkvEngine, &mut Collection, &SchedTiming) -> MataResult<bool>;
+type AnswerFn = fn(&mut RwkvEngine, &mut Collection, i64, Rating, i64) -> Result<(), String>;
+
+/// How the checked study loop answers and undoes, so canaries can swap in a broken one.
+#[derive(Clone, Copy)]
+struct Ops {
+    answer: AnswerFn,
+    undo: UndoFn,
+}
 
 fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
     move |e| format!("{ctx}: {e}")
@@ -81,7 +93,72 @@ fn engine_undo(
     Ok(engine.undo_last_review(col, timing)?.rewound)
 }
 
-fn check(seed: u64, undo: UndoFn) -> Result<(), String> {
+fn engine_answer(
+    engine: &mut RwkvEngine,
+    col: &mut Collection,
+    card: i64,
+    rating: Rating,
+    at: i64,
+) -> Result<(), String> {
+    // Commits the way the app does: straight through the engine without syncing it first,
+    // so a write since the engine's last sync (a flag toggle) sits between them.
+    // `review_card` syncs first and would absorb that write, hiding the bug.
+    let config = SchedulerConfig::default();
+    let timing = SchedTiming::for_collection(col, at, config.rollover_hour, config.utc_offset_secs)
+        .map_err(err("answer timing"))?;
+    let record = col
+        .get_card(card)
+        .map_err(err("get card"))?
+        .ok_or_else(|| format!("card {card} missing"))?;
+    let kind = match record.card_type {
+        0 | 1 => ReviewKind::Learning,
+        3 => ReviewKind::Relearning,
+        _ => ReviewKind::Review,
+    };
+    let last_ivl = col
+        .answered_state_interval(&record)
+        .map_err(err("last ivl"))?
+        .maybe_as_days(timing.secs_until_rollover(at));
+    let ivl = 1 + rating.ease();
+    let lapsed = rating == Rating::Again && record.card_type == 2;
+    let review = ReviewCommit {
+        card_id: card,
+        now_epoch_ms: at,
+        ease: rating.ease(),
+        kind,
+        time_ms: 2_000,
+        revlog_ivl: RevlogInterval::Days(ivl as u32),
+        revlog_last_ivl: last_ivl,
+        next_card_type: 2,
+        next_queue: 2,
+        next_due: timing.days_elapsed + ivl,
+        next_ivl: ivl,
+        next_factor: record.factor,
+        next_reps: record.reps + 1,
+        next_lapses: record.lapses + i64::from(lapsed),
+        next_left: 0,
+    };
+    engine
+        .commit_review(col, review, &timing)
+        .map_err(err("commit review"))?;
+    Ok(())
+}
+
+fn flag_random_card(
+    rng: &mut DeterministicRng,
+    col: &Collection,
+    cards: &[i64],
+) -> Result<(), String> {
+    let target = cards[rng.next_range_u64(cards.len() as u64) as usize];
+    let flag = (rng.next_range_u64(7) + 1) as i64;
+    col.anki_connection()
+        .execute("UPDATE cards SET flags = ?1 WHERE id = ?2", (flag, target))
+        .map_err(err("flag card"))?;
+    Ok(())
+}
+
+fn check(seed: u64, ops: Ops) -> Result<(), String> {
+    let Ops { answer, undo } = ops;
     let mut rng = DeterministicRng::from_seed(seed ^ 0x554E_444F_0000_0001);
     let bundle = sim_bundle()?;
     let cpu = sim_cpu()?;
@@ -102,11 +179,7 @@ fn check(seed: u64, undo: UndoFn) -> Result<(), String> {
             if do_undo {
                 // Occasionally perform a benign non-history write (flag toggle) before undo.
                 if rng.next_range_u64(3) == 0 {
-                    let target = cards[rng.next_range_u64(cards.len() as u64) as usize];
-                    let flag = (rng.next_range_u64(7) + 1) as i64;
-                    col.anki_connection()
-                        .execute("UPDATE cards SET flags = ?1 WHERE id = ?2", (flag, target))
-                        .map_err(err("flag card"))?;
+                    flag_random_card(&mut rng, &col, &cards)?;
                 }
                 let undo_timing = SchedTiming::for_collection(
                     &col,
@@ -202,8 +275,12 @@ fn check(seed: u64, undo: UndoFn) -> Result<(), String> {
                 engine
                     .sync(&col, &step_timing)
                     .map_err(err("pre-review sync"))?;
-                review_card(&mut col, &mut engine, card, rating, at, 2_000, &config)
-                    .map_err(err("review"))?;
+                // The study screen flags the shown card without rebuilding the queue, so a
+                // write can land between the engine's last sync and the answer.
+                if rng.next_range_u64(3) == 0 {
+                    flag_random_card(&mut rng, &col, &cards)?;
+                }
+                answer(&mut engine, &mut col, card, rating, at)?;
                 undoable += 1;
             }
         }
@@ -236,7 +313,13 @@ fn check(seed: u64, undo: UndoFn) -> Result<(), String> {
 }
 
 pub fn run_rwkv_undo_rewind(seed: u64) -> Result<(), String> {
-    check(seed, engine_undo)
+    check(
+        seed,
+        Ops {
+            answer: engine_answer,
+            undo: engine_undo,
+        },
+    )
 }
 
 /// The bug this pins: calling `col.undo_last_review()` without rewinding `RwkvEngine`
@@ -251,13 +334,44 @@ pub fn canary_rwkv_undo_without_rewind_detected() -> Result<(), String> {
         let _ = col.undo_last_review()?;
         Ok(true)
     }
+    caught(
+        Ops {
+            answer: engine_answer,
+            undo: raw_col_undo,
+        },
+        "canary_rwkv_undo_without_rewind_detected: raw collection undo without engine rewind passed",
+    )
+}
+
+/// The bug this pins: an answer the engine does not follow (as when a flag written after
+/// its last sync made it refuse the answer) reaches it through the next sync instead, which
+/// drops every undo snapshot, so undoing that answer rebuilds the whole history and the
+/// queue falls back to calendar-due order meanwhile.
+pub fn canary_rwkv_answer_unfollowed_detected() -> Result<(), String> {
+    fn unfollowed_answer(
+        _engine: &mut RwkvEngine,
+        col: &mut Collection,
+        card: i64,
+        rating: Rating,
+        at: i64,
+    ) -> Result<(), String> {
+        let mut bystander = RwkvEngine::new(sim_bundle()?).map_err(err("bystander engine"))?;
+        engine_answer(&mut bystander, col, card, rating, at)
+    }
+    caught(
+        Ops {
+            answer: unfollowed_answer,
+            undo: engine_undo,
+        },
+        "canary_rwkv_answer_unfollowed_detected: undo of an unfollowed answer passed",
+    )
+}
+
+fn caught(ops: Ops, message: &str) -> Result<(), String> {
     for seed in 0..8 {
-        if check(seed, raw_col_undo).is_err() {
+        if check(seed, ops).is_err() {
             return Ok(());
         }
     }
-    Err(
-        "canary_rwkv_undo_without_rewind_detected: raw collection undo without engine rewind passed"
-            .into(),
-    )
+    Err(message.into())
 }

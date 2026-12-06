@@ -521,11 +521,12 @@ fn following_own_answers_equals_full_replay() {
     ));
     assert_matches_replay(&col, &engine, &b, &timing);
 
-    // Another write since the engine last synced: the answer is left to the next sync.
+    // Another write since the engine last synced leaves the history alone: the engine
+    // catches up and still follows the answer, so its undo snapshot survives.
     col.anki_connection()
         .execute("UPDATE cards SET did = did WHERE id = ?1", [cards[2]])
         .unwrap_or_else(|e| panic!("{e}"));
-    assert!(!commit_answer(
+    assert!(commit_answer(
         &mut col,
         &mut engine,
         &timing,
@@ -533,7 +534,7 @@ fn following_own_answers_equals_full_replay() {
         ReviewKind::Review,
         now + DAY / 2 + 60_000
     ));
-    sync(&col, &mut engine);
+    assert_eq!(sync(&col, &mut engine), SyncOutcome::UpToDate);
     assert_matches_replay(&col, &engine, &b, &timing);
 }
 

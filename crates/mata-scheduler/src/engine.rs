@@ -384,6 +384,7 @@ impl RwkvEngine {
         review: ReviewCommit,
         timing: &SchedTiming,
     ) -> MataResult<CommittedReview> {
+        self.catch_up(col, timing)?;
         // Read here, not by the caller, so no other write can slip in between.
         let before = col.change_token()?;
         let card_id = review.card_id;
@@ -435,6 +436,19 @@ impl RwkvEngine {
         Ok(true)
     }
 
+    /// Re-syncs a synced engine whose collection was written since (a flag, an edit, step
+    /// counts). Without it, an answer after such a write is not followed and the next sync
+    /// appends it instead, dropping every undo snapshot, so the undo after it rebuilds the
+    /// whole history. A write that changed the history still ends in a rebuild: the
+    /// `Rebuild` is dropped with the engine reset and unsynced, and the next scheduling call
+    /// starts its own.
+    fn catch_up(&mut self, col: &Collection, timing: &SchedTiming) -> MataResult<()> {
+        if self.synced && self.synced_at != Some((col.change_token()?, *timing)) {
+            let _ = self.start_sync(col, timing)?;
+        }
+        Ok(())
+    }
+
     fn snapshot_before_apply(&self, review_id: i64, input: &ReviewInput) -> UndoEntry {
         let ids = ids_of(input);
         let prev_streams = std::array::from_fn(|slot| self.streams[slot].get(&ids[slot]).cloned());
@@ -481,20 +495,10 @@ impl RwkvEngine {
         col: &mut Collection,
         timing: &SchedTiming,
     ) -> MataResult<UndoneReview> {
-        let before = col.change_token()?;
-        // A write that leaves the history alone (a flag, an edit) moves the change token
-        // since the answer; re-syncing confirms the history is still the followed one, so the
-        // snapshot still applies.
-        if self.synced
-            && self.synced_at != Some((before, *timing))
-            && !self.undo_stack.is_empty()
-            && !matches!(
-                self.start_sync(col, timing)?,
-                SyncStart::Done(SyncOutcome::UpToDate)
-            )
-        {
-            self.undo_stack.clear();
+        if !self.undo_stack.is_empty() {
+            self.catch_up(col, timing)?;
         }
+        let before = col.change_token()?;
         let undo = col.undo_last_review()?;
         let can_rewind = self.synced
             && self.synced_at == Some((before, *timing))
