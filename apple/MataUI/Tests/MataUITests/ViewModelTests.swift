@@ -155,6 +155,42 @@ import Testing
         model.reveal()
         await model.answer(.hard)
         #expect(model.reviewedCount == 1)
+        #expect(await client.answerLog.map(\.timeTakenMs) == [2_500])
+    }
+
+    @Test func timeAwayFromTheScreenIsNotAnswerTime() async {
+        final class Box: @unchecked Sendable { var now = Date(timeIntervalSince1970: 0) }
+        let box = Box()
+        let client = makeClient()
+        let model = StudySessionViewModel(deckID: 1, client: client, now: { box.now })
+        await model.start()
+        box.now = Date(timeIntervalSince1970: 2)
+        model.setOnScreen(false)
+        box.now = Date(timeIntervalSince1970: 300)
+        model.setOnScreen(true)
+        box.now = Date(timeIntervalSince1970: 301)
+        model.reveal()
+        box.now = Date(timeIntervalSince1970: 302)
+        model.setOnScreen(false)
+        box.now = Date(timeIntervalSince1970: 900)
+        model.setOnScreen(true)
+        box.now = Date(timeIntervalSince1970: 903)
+        model.setOnScreen(false)
+        await model.answer(.good)
+        #expect(await client.answerLog.map(\.timeTakenMs) == [7_000])
+
+        // The next card arrived while the screen was away, so its timer starts paused.
+        box.now = Date(timeIntervalSince1970: 1_000)
+        // Repeated reports of the same state change nothing.
+        model.setOnScreen(true)
+        model.setOnScreen(true)
+        box.now = Date(timeIntervalSince1970: 1_004)
+        model.setOnScreen(false)
+        model.setOnScreen(false)
+        box.now = Date(timeIntervalSince1970: 2_000)
+        model.reveal()
+        await model.answer(.good)
+        #expect(await client.answerLog.map(\.timeTakenMs) == [7_000, 4_000])
     }
 
     @Test func editCommandTargetsCurrentNote() async {
@@ -184,8 +220,8 @@ import Testing
 
 @Suite struct InputMappingTests {
     let card = Fixtures.card(Fixtures.basic, ["a", "b"])
-    var question: StudyPhase { .question(card, shownAt: .distantPast) }
-    var answer: StudyPhase { .answer(card, shownAt: .distantPast) }
+    var question: StudyPhase { .question(card, timer: .paused(counted: 0)) }
+    var answer: StudyPhase { .answer(card, timer: .paused(counted: 0)) }
 
     @Test func keyboard() {
         #expect(StudyKeyMap.command(forKey: " ", command: false, phase: question) == .reveal)

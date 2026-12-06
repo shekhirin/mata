@@ -150,6 +150,7 @@ public struct StudyView: View {
     @Environment(\.mataTheme) private var theme
     @Environment(\.answerButtons) private var answerButtons
     @Environment(\.showsStudyButtons) private var showsStudyButtons
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(
         deckID: DeckID,
@@ -255,6 +256,7 @@ public struct StudyView: View {
                 }
             }
         }
+        .onChange(of: scenePhase, initial: true) { _, phase in model.setOnScreen(phase == .active) }
         .task {
             model.feedback = feedback
             await model.start()

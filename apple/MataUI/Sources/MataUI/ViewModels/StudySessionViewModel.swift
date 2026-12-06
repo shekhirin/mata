@@ -13,13 +13,41 @@ public enum StudyCommand: Sendable, Hashable {
     case flag(CardFlag)
 }
 
+/// How long the shown card has been answered, which becomes Anki's `revlog.time` and an
+/// input of the RWKV scheduler. Time with the study screen away (app in the background,
+/// window minimized) is not spent answering, so the timer stops for it.
+public enum AnswerTimer: Sendable, Hashable {
+    case running(since: Date, counted: TimeInterval)
+    case paused(counted: TimeInterval)
+
+    static func started(at date: Date, onScreen: Bool) -> AnswerTimer {
+        onScreen ? .running(since: date, counted: 0) : .paused(counted: 0)
+    }
+
+    /// A clock stepping backwards adds nothing rather than taking counted time away.
+    func counted(at date: Date) -> TimeInterval {
+        switch self {
+        case .running(let since, let counted): counted + max(0, date.timeIntervalSince(since))
+        case .paused(let counted): counted
+        }
+    }
+
+    func onScreen(_ onScreen: Bool, at date: Date) -> AnswerTimer {
+        switch (self, onScreen) {
+        case (.running, false): .paused(counted: counted(at: date))
+        case (.paused(let counted), true): .running(since: date, counted: counted)
+        case (.running, true), (.paused, false): self
+        }
+    }
+}
+
 /// Review session state. Each phase carries only what it owns, so e.g. answering
 /// without a revealed card is unrepresentable.
 public enum StudyPhase: Sendable, Hashable {
     case idle
     case loading
-    case question(StudyCard, shownAt: Date)
-    case answer(StudyCard, shownAt: Date)
+    case question(StudyCard, timer: AnswerTimer)
+    case answer(StudyCard, timer: AnswerTimer)
     /// An answer, undo or re-render is in flight. The card stays on screen exactly as it
     /// was until the next one is ready, so moving between cards never flashes a spinner
     /// or toggles the toolbar; no command applies to it meanwhile.
@@ -50,6 +78,15 @@ public enum StudyPhase: Sendable, Hashable {
         case .answer: .answer
         case .advancing(_, let side): side
         case .idle, .loading, .finished, .failed: nil
+        }
+    }
+
+    /// The same phase with its answer timer, if it has one, passed through `change`.
+    func retimed(_ change: (AnswerTimer) -> AnswerTimer) -> StudyPhase {
+        switch self {
+        case .question(let card, let timer): .question(card, timer: change(timer))
+        case .answer(let card, let timer): .answer(card, timer: change(timer))
+        case .idle, .loading, .advancing, .finished, .failed: self
         }
     }
 
@@ -85,6 +122,8 @@ public final class StudySessionViewModel {
     private let client: any MataCoreClient
     private let now: @Sendable () -> Date
     public weak var feedback: (any StudyFeedback)?
+    /// Whether the user can see the study screen; the answer timer runs only while so.
+    private var onScreen = true
 
     /// `initialCounts` are shown until the first card arrives: the counts the screen that
     /// opened the session already showed. The iOS 26 toolbar sizes its subtitle for the
@@ -107,6 +146,20 @@ public final class StudySessionViewModel {
     }
 
     public var canUndo: Bool { reviewedCount > 0 }
+
+    /// The view reports when the study screen leaves or returns (scene phase), so the
+    /// answer timer counts only time the card could be seen.
+    public func setOnScreen(_ onScreen: Bool) {
+        guard onScreen != self.onScreen else { return }
+        self.onScreen = onScreen
+        phase = phase.retimed { $0.onScreen(onScreen, at: now()) }
+    }
+
+    /// `phase` as it was before a failed transition, its timer following the screen
+    /// since then.
+    private func restore(_ previous: StudyPhase) {
+        phase = previous.retimed { $0.onScreen(onScreen, at: now()) }
+    }
 
     public func start() async {
         phase = phase.held
@@ -136,7 +189,7 @@ public final class StudySessionViewModel {
             await loadNext()
         } catch {
             lastError = String(describing: error)
-            phase = previous
+            restore(previous)
         }
     }
 
@@ -152,28 +205,29 @@ public final class StudySessionViewModel {
         // The card stays on screen; only its flag changed. The phase may have moved on
         // while the flag was written, so only the same card is updated.
         switch phase {
-        case .question(var shown, let shownAt) where shown.id == card.id:
+        case .question(var shown, let timer) where shown.id == card.id:
             shown.flag = next
-            phase = .question(shown, shownAt: shownAt)
-        case .answer(var shown, let shownAt) where shown.id == card.id:
+            phase = .question(shown, timer: timer)
+        case .answer(var shown, let timer) where shown.id == card.id:
             shown.flag = next
-            phase = .answer(shown, shownAt: shownAt)
+            phase = .answer(shown, timer: timer)
         default:
             break
         }
     }
 
     public func reveal() {
-        guard case .question(let card, let shownAt) = phase else { return }
-        phase = .answer(card, shownAt: shownAt)
+        guard case .question(let card, let timer) = phase else { return }
+        phase = .answer(card, timer: timer)
     }
 
     public func answer(_ rating: Rating) async {
-        guard case .answer(let card, let shownAt) = phase else { return }
+        guard case .answer(let card, let timer) = phase else { return }
+        let previous = phase
         // Leave the answer phase before awaiting so a double key press cannot
         // answer the same card twice.
         phase = phase.held
-        let elapsed = max(0, Int64(now().timeIntervalSince(shownAt) * 1000))
+        let elapsed = Int64(timer.counted(at: now()) * 1000)
         do {
             _ = try await client.answer(card: card.id, rating: rating, timeTakenMs: elapsed)
             reviewedCount += 1
@@ -186,7 +240,7 @@ public final class StudySessionViewModel {
             reviewJoin = joined > 0 ? ReviewJoin(count: joined, answer: reviewedCount) : nil
         } catch {
             lastError = String(describing: error)
-            phase = .answer(card, shownAt: shownAt)
+            restore(previous)
         }
     }
 
@@ -204,7 +258,7 @@ public final class StudySessionViewModel {
             await loadNext()
         } catch {
             lastError = String(describing: error)
-            phase = previous
+            restore(previous)
         }
     }
 
@@ -221,7 +275,7 @@ public final class StudySessionViewModel {
         do {
             if let card = try await client.nextCard(in: scope) {
                 remaining = card.remaining
-                phase = .question(card, shownAt: now())
+                phase = .question(card, timer: .started(at: now(), onScreen: onScreen))
             } else {
                 remaining = StudyCounts()
                 phase = .finished

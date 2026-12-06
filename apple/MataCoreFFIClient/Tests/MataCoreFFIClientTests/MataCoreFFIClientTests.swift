@@ -104,6 +104,52 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     #expect(try await reopened.decks().map(\.name) == ["Other"])
 }
 
+/// The deck's study estimate after one Good answer to its first card, taking `answer`'s
+/// recorded time.
+@MainActor
+private func estimateAfterOneAnswer(
+    _ answer: (any MataCoreClient, DeckID) async throws -> Void
+) async throws -> Int? {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir)
+    let deck = try await client.createDeck(named: "Timer")
+    for (front, back) in [("水", "water"), ("火", "fire"), ("木", "tree")] {
+        _ = try await addBasic(client, deck: deck.id, front: front, back: back)
+    }
+    try await answer(client, deck.id)
+    return try await client.studyOverview(.deck(deck.id)).estimatedSeconds
+}
+
+/// The deck screen's estimate comes from recorded answer times, so time with the study
+/// screen away must not reach it.
+@MainActor
+@Test func timeAwayFromStudyStaysOutOfTheEstimate() async throws {
+    let studied = try await estimateAfterOneAnswer { client, deck in
+        final class Box: @unchecked Sendable { var now = Date(timeIntervalSince1970: 0) }
+        let box = Box()
+        let session = StudySessionViewModel(deckID: deck, client: client, now: { box.now })
+        await session.start()
+        box.now = Date(timeIntervalSince1970: 1)
+        session.setOnScreen(false)
+        box.now = Date(timeIntervalSince1970: 200)
+        session.setOnScreen(true)
+        box.now = Date(timeIntervalSince1970: 202)
+        session.reveal()
+        await session.answer(.good)
+        #expect(session.reviewedCount == 1)
+    }
+    func answered(ms: Int64) async throws -> Int? {
+        try await estimateAfterOneAnswer { client, deck in
+            let card = try #require(try await client.nextCard(in: .deck(deck)))
+            _ = try await client.answer(card: card.id, rating: .good, timeTakenMs: ms)
+        }
+    }
+    #expect(studied != nil)
+    #expect(studied == (try await answered(ms: 3_000)))
+    #expect(studied != (try await answered(ms: 202_000)))
+}
+
 @Test func errorsMapToMataCoreError() async throws {
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }

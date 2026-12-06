@@ -6,6 +6,7 @@ import MataUI
 struct MacStudyView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.mataTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var session: StudySessionViewModel?
     @State private var audio: AudioPlaybackController?
     @FocusState private var focused: Bool
@@ -24,9 +25,11 @@ struct MacStudyView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.palette.background)
         .onDisappear { Task { await model.syncAutomatically() } }
+        .onChange(of: scenePhase) { _, phase in session?.setOnScreen(phase == .active) }
         .task {
             guard session == nil, let client = model.client else { return }
             let study = StudySessionViewModel(deckID: deckID, client: client)
+            study.setOnScreen(scenePhase == .active)
             study.feedback = model
             session = study
             audio = AudioPlaybackController(client: client)
