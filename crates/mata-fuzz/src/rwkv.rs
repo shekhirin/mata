@@ -24,7 +24,7 @@ const HOUR_MS: i64 = 3_600_000;
 /// anki-rwkv's own test bound for its published vectors (`|a - b| <= 1e-5`).
 const REFERENCE_TOLERANCE: f32 = 1e-5;
 /// The one release model Mata runs: upstream's Small Instant-Only model.
-const REFERENCE_PACKAGES: [&str; 1] = ["sm98"];
+const REFERENCE_PACKAGES: [&str; 1] = ["sm113"];
 /// Rows replayed per model: a prefix of the users in file order. The
 /// complete vector files run in `cargo test` (mata-scheduler `reference_parity`); the
 /// replay keeps a fixed prefix so the gate stays fast at opt-level 0.
@@ -160,7 +160,7 @@ fn metal_vs_cpu(
     Ok(Some(diff))
 }
 
-/// Synthetic SM98-shaped bundles: a studied collection's queries score
+/// Synthetic SM113-shaped bundles: a studied collection's queries score
 /// identically after a from-scratch replay (state is a pure function of revlog), and the
 /// Metal backend matches the CPU reference.
 pub fn synthetic_parity() -> SuiteResult {
@@ -235,7 +235,7 @@ fn floats(v: &Value) -> Vec<f32> {
         .collect()
 }
 
-/// CPU forward pass vs anki-rwkv's published f32 vectors for SM98; the same rows then go through Metal and must match the CPU.
+/// CPU forward pass vs anki-rwkv's published f32 vectors for SM113; the same rows then go through Metal and must match the CPU.
 pub fn reference_vectors() -> SuiteResult {
     let Some(root) = reference_dir()? else {
         return Ok(Verdict::Skip(

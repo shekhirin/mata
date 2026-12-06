@@ -679,8 +679,8 @@ async fn rwkv_instant_ranks_reviews_by_recall() -> Result<(), MataFfiError> {
             "cpu"
         }
     );
-    assert_eq!(info.model_hash, crate::scheduling::SM98_MODEL_HASH);
-    assert_eq!(info.label, "sm98-inst-e35st-st-dec1ep32k");
+    assert_eq!(info.model_hash, crate::scheduling::SM113_MODEL_HASH);
+    assert_eq!(info.label, "sm113");
 
     let basic_id = notetype_id(&col, "Basic").await?;
     let mut ids = Vec::new();
@@ -993,13 +993,13 @@ async fn same_day_reviews_off_waits_for_tomorrow() -> Result<(), MataFfiError> {
     Ok(())
 }
 
-/// The built-in model is the trained SM98, not random weights: a card's predicted recall
+/// The built-in model is the trained SM113, not random weights: a card's predicted recall
 /// falls between a minute and three years after its answer. With a single answer and no
-/// other history the model is cold (0.81 then 0.79 at the pinned weights), so both
+/// other history the model is cold (0.85 then 0.81 at the pinned weights), so both
 /// predictions sit below the 0.9 target; spacing is off so the card is queued each time.
 #[tokio::test]
-async fn sm98_recall_falls_with_time() -> Result<(), MataFfiError> {
-    let dir = TempDir::new("rwkv-sm98");
+async fn sm113_recall_falls_with_time() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("rwkv-sm113");
     let (col, clock) = open(&dir)?;
     without_repeat_spacing(&col).await?;
     let basic_id = notetype_id(&col, "Basic").await?;

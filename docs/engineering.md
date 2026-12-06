@@ -88,7 +88,7 @@ and compares results:
   interval itself and what FSRS derives from it differ by design (`divergences.json`).
   It takes arbitrary seeds (`mata-fuzz --differential --suite diff/answers --seeds A..B`)
 - AnkiConnect over HTTP against the real add-on, running inside offscreen Anki
-- RWKV predictions: Metal against CPU, and both against upstream's SM98 vectors, within
+- RWKV predictions: Metal against CPU, and both against upstream's SM113 vectors, within
   fixed floating-point tolerances
 
 Differences we keep on purpose are written down in

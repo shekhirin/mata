@@ -17,7 +17,7 @@ xcodebuild -scheme Mata -destination 'platform=macOS' build
 xcodebuild -scheme Mata -destination 'platform=macOS' test
 ```
 
-The RWKV-Instant model (SM98) is compiled into `MataCoreFFI`; see
+The RWKV-Instant model (SM113) is compiled into `MataCoreFFI`; see
 [../README.md](../README.md) for the one-time `scripts/fetch-oracles` it needs.
 
 Debug builds are signed ad hoc; Release (archive) builds sign for the Mac App Store and

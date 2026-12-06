@@ -54,7 +54,7 @@ def _col_paths(ctx: E2EContext, name: str = "col") -> tuple[Path, Path, Path]:
 
 
 def _resolve_rwkv_weights(ctx: E2EContext) -> dict:
-    """Synthetic SM98-shaped anki-rwkv export bundle."""
+    """Synthetic SM113-shaped anki-rwkv export bundle."""
     out_dir = ctx.make_subdir("rwkv_bundle")
     if not (out_dir / "manifest.json").is_file():
         driver_client.call_json(
@@ -1328,8 +1328,8 @@ def test_t3_14_rwkv_missing_weights_fsrs_fallback(ctx: E2EContext) -> None:
 )
 def test_t3_15_rwkv_search_prop_ivl(ctx: E2EContext) -> None:
     # Interval growth under repeated Easy is learned behaviour: random synthetic weights carry
-    # none, so this runs on the released Small model (SM98).
-    weights_path = _reference_bundle("sm98")
+    # none, so this runs on the released Small model (SM113).
+    weights_path = _reference_bundle("sm113")
     if weights_path is None:
         return
     anki_db, sidecar_db, _ = _col_paths(ctx)

@@ -67,7 +67,7 @@ private func basicNotetypeId(_ collection: MataCollection) async throws -> Int64
     let dir = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }
     let collection = try MataCollection.open(directory: dir)
-    #expect(try await collection.model().label == "sm98-inst-e35st-st-dec1ep32k")
+    #expect(try await collection.model().label == "sm113")
     // Without an app transport, HTTPS is refused instead of attempted.
     await #expect {
         _ = try await syncLogin(

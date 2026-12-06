@@ -105,7 +105,7 @@ impl MataCollection {
                 clock,
                 rng,
                 notetype_styles: None,
-                model: scheduling::LoadedModel::sm98(backend)?,
+                model: scheduling::LoadedModel::sm113(backend)?,
                 utc_offset_secs: 0,
                 instant_ranking: None,
                 rwkv_rebuild: None,
@@ -992,7 +992,7 @@ impl MataCollection {
             .await
     }
 
-    /// The built-in model (SM98) and the backend it runs on: Metal when the device has it,
+    /// The built-in model (SM113) and the backend it runs on: Metal when the device has it,
     /// the CPU reference otherwise.
     pub async fn model(&self) -> FfiResult<ModelInfo> {
         self.worker

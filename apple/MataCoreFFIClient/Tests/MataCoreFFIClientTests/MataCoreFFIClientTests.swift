@@ -159,7 +159,7 @@ private func estimateAfterOneAnswer(
     let core: any MataCoreClient = client
     await #expect(throws: MataCoreError.self) { try await core.note(id: 42) }
 
-    #expect(try await client.model().label == "sm98-inst-e35st-st-dec1ep32k")
+    #expect(try await client.model().label == "sm113")
     await #expect(throws: MataCoreError.nothingToUndo) { try await core.undoLastReview() }
 
     // Syncing before login fails without touching the network.

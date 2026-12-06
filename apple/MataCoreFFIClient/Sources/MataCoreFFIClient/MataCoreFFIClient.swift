@@ -40,7 +40,7 @@ public actor MataCoreFFIClient: MataCoreClient {
         prepareSchedulerInBackground()
     }
 
-    /// The built-in RWKV model (SM98) and whether it runs on Metal or the CPU.
+    /// The built-in RWKV model (SM113) and whether it runs on Metal or the CPU.
     public func model() async throws -> ModelInfo {
         try await mapped { try await collection.model() }
     }

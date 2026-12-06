@@ -1,6 +1,6 @@
 //! Golden parity with `JSchoreels/anki-rwkv`: Mata's forward pass must reproduce the
-//! reference's published vectors (`rslib/src/rwkv/testdata/sm98-vectors.json.gz`) for the
-//! one model Mata runs, the Small Instant-Only release (SM98), with its f32 weights,
+//! reference's published vectors (`rslib/src/rwkv/testdata/sm113-vectors.json.gz`) for the
+//! one model Mata runs, the Small Instant-Only release (SM113), with its f32 weights,
 //! within the reference's own 1e-5 bound.
 //!
 //! Needs a checkout of the reference: `MATA_RWKV_REFERENCE_DIR`, else
@@ -113,6 +113,6 @@ fn check(package: &str) -> Option<f32> {
 }
 
 #[test]
-fn sm98_small_instant_only_matches_reference() {
-    check("sm98");
+fn sm113_small_instant_only_matches_reference() {
+    check("sm113");
 }

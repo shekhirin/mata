@@ -33,7 +33,7 @@ xcodebuild -project MataIOS.xcodeproj -scheme Mata \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
 ```
 
-The RWKV-Instant model (SM98) is compiled into `MataCoreFFI` from the anki-rwkv checkout
+The RWKV-Instant model (SM113) is compiled into `MataCoreFFI` from the anki-rwkv checkout
 that `scripts/fetch-oracles` installs in `output/oracles/` (or `MATA_RWKV_REFERENCE_DIR`),
 so run that once before `scripts/build-xcframework.sh`; the Rust build fails without it.
 

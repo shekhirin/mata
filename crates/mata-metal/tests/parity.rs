@@ -1,5 +1,5 @@
 #![cfg(target_vendor = "apple")]
-//! Metal vs CPU parity for the query forward pass, on synthetic SM98-shaped bundles and (when a reference checkout is available) on the real SM98 model.
+//! Metal vs CPU parity for the query forward pass, on synthetic SM113-shaped bundles and (when a reference checkout is available) on the real SM113 model.
 
 use std::path::PathBuf;
 
@@ -157,11 +157,11 @@ fn real_models_parity_when_reference_available() {
             dir
         }
     };
-    let bundle = ModelBundle::load_dir(&dir.join("sm98")).unwrap_or_else(|e| panic!("{e}"));
+    let bundle = ModelBundle::load_dir(&dir.join("sm113")).unwrap_or_else(|e| panic!("{e}"));
     let rows = rows(&bundle, 16, 4);
     let diff = parity(&bundle, &rows);
     eprintln!(
-        "sm98: max |Metal - CPU| {diff:.3e} over {} rows",
+        "sm113: max |Metal - CPU| {diff:.3e} over {} rows",
         rows.len()
     );
 }

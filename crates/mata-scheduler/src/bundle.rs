@@ -1,7 +1,7 @@
 //! Native loader for `JSchoreels/anki-rwkv` export bundles: a directory holding
 //! `architecture.json`, `manifest.json` and `weights.f32.bin`.
 //!
-//! Mata runs exactly one model: upstream's Small Instant-Only release (SM98), so it accepts
+//! Mata runs exactly one model: upstream's Small Instant-Only release (SM113), so it accepts
 //! only that architecture (`format = "anki-rwkv small-model export"`, `spec_version = 1`,
 //! `d_model = 64`, [`MODULE_LAYERS`] layers per stream). Other
 //! layouts (the Tiny family's single card layer, the big "fork" models) are rejected as
@@ -28,7 +28,7 @@ pub(crate) const HEAD_SIZE: usize = 16;
 pub(crate) const HEAD_DIM: usize = 128;
 pub(crate) const CARD_FEATURES: usize = 92;
 pub(crate) const STREAMS: [&str; 5] = ["card_id", "deck_id", "note_id", "preset_id", "user_id"];
-/// Layers per stream (in [`STREAMS`] order) of the Small release model, SM98.
+/// Layers per stream (in [`STREAMS`] order) of the Small release model, SM113.
 pub const MODULE_LAYERS: [usize; 5] = [2, 4, 1, 3, 3];
 
 /// Why a bundle was rejected.

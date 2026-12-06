@@ -123,7 +123,7 @@ def _add_basic_note(
 
 
 def _bundle(ctx: E2EContext, *, seed: int = 2026) -> Dict[str, Any]:
-    """Synthetic (random-weight) SM98-shaped anki-rwkv export bundle written by the driver."""
+    """Synthetic (random-weight) SM113-shaped anki-rwkv export bundle written by the driver."""
     out_dir = ctx.make_subdir(f"bundle_s{seed}")
     if not (out_dir / "manifest.json").is_file():
         driver_client.call_json(

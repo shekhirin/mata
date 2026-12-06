@@ -23,7 +23,7 @@ def _load_fsrs_vectors(ctx: E2EContext) -> Dict[str, Any]:
 
 
 def _bundle(ctx: E2EContext, *, seed: int = 2026) -> Dict[str, Any]:
-    """Synthetic (random-weight) SM98-shaped anki-rwkv export bundle written by the driver."""
+    """Synthetic (random-weight) SM113-shaped anki-rwkv export bundle written by the driver."""
     out_dir = ctx.make_subdir(f"bundle_s{seed}")
     if not (out_dir / "manifest.json").is_file():
         _call_sched("sched-synth-bundle", {"dir": str(out_dir), "seed": seed})
@@ -174,9 +174,9 @@ def test_r2_1_model_hash_determinism(ctx: E2EContext) -> None:
     assert other["model_hash"] != r1["model_hash"]
 
 
-@e2e_case("T1-R2.1-05", 1, "R2.1", "The SM98 release bundle loads")
+@e2e_case("T1-R2.1-05", 1, "R2.1", "The SM113 release bundle loads")
 def test_r2_1_release_bundle(ctx: E2EContext) -> None:
-    model = _reference_model("sm98")
+    model = _reference_model("sm113")
     if model is None:
         return
     res = _call_sched("sched-load-weights", model)
@@ -271,9 +271,9 @@ def test_r2_3_cpu_f32(ctx: E2EContext) -> None:
 
 
 
-@e2e_case("T1-R2.3-04", 1, "R2.3", "Trained SM98: recall after a Good answer falls as time passes")
+@e2e_case("T1-R2.3-04", 1, "R2.3", "Trained SM113: recall after a Good answer falls as time passes")
 def test_r2_3_trained_recall_decays(ctx: E2EContext) -> None:
-    model = _reference_model("sm98")
+    model = _reference_model("sm113")
     if model is None:
         return
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 1, with_revlog=False)
@@ -346,7 +346,7 @@ def test_r2_4_reranking_clock(ctx: E2EContext) -> None:
     r1 = {x["card_id"]: x["retrievability"] for x in _rank(anki_db, sidecar_db, model, cids, t1)["ranked"]}
     r2 = {x["card_id"]: x["retrievability"] for x in _rank(anki_db, sidecar_db, model, cids, t2)["ranked"]}
     assert r1 != r2
-    trained = _reference_model("sm98")
+    trained = _reference_model("sm113")
     if trained is not None:
         a1 = [x["retrievability"] for x in _rank(anki_db, sidecar_db, trained, cids, t1)["ranked"]]
         a2 = [x["retrievability"] for x in _rank(anki_db, sidecar_db, trained, cids, t2)["ranked"]]
@@ -532,7 +532,7 @@ def test_r2_8_parity_with_state(ctx: E2EContext) -> None:
     anki_db, sidecar_db, cids = _seed_collection_with_cards(ctx, 60)
     for seed in (2026, 2027):
         _parity({**_db(anki_db, sidecar_db), **_bundle(ctx, seed=seed), "card_ids": cids, "now_epoch_ms": DEFAULT_CLOCK_MS + 70 * 86_400_000})
-    trained = _reference_model("sm98")
+    trained = _reference_model("sm113")
     if trained is not None:
         _parity({**_db(anki_db, sidecar_db), **trained, "card_ids": cids, "now_epoch_ms": DEFAULT_CLOCK_MS + 70 * 86_400_000})
 

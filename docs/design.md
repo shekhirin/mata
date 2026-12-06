@@ -4,7 +4,7 @@
 
 Anki puts a card in front of you when its due date arrives. RWKV-Instant asks a different
 question: which cards are you most likely to have forgotten right now? Mata replays each
-card's review history through `anki-rwkv`'s small Instant-Only model (SM98) and puts the cards
+card's review history through `anki-rwkv`'s small Instant-Only model (SM113) and puts the cards
 with the lowest predicted recall first. Same-day repeats wait for other answers and wall
 time first, as they do in the upstream fork.
 
@@ -90,7 +90,7 @@ only.
 | Path | What it is |
 | --- | --- |
 | `crates/mata-core` | Schema v18 engine, Mata layer (`format/`), `mata_state.db` sidecar, templates, search, `.apkg`/`.colpkg` |
-| `crates/mata-scheduler` | RWKV-Instant (SM98), FSRS-5 shadow intervals, `ComputeBackend` trait, CPU backend |
+| `crates/mata-scheduler` | RWKV-Instant (SM113), FSRS-5 shadow intervals, `ComputeBackend` trait, CPU backend |
 | `crates/mata-metal` | Metal `ComputeBackend` (stub elsewhere) |
 | `crates/mata-sync` | Sync v11 + media sync client and server, `/mata/v1` extensions |
 | `crates/mata-ankiconnect` | AnkiConnect v5/v6 JSON-RPC server |

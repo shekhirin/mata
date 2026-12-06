@@ -50,7 +50,7 @@ fn stripped_channel_mixers(module: usize, layers: usize) -> Vec<usize> {
         .collect()
 }
 
-/// SM98's interleaved layer schedule.
+/// SM113's interleaved layer schedule.
 const LAYER_STEPS: [(usize, usize); 13] = [
     (0, 0),
     (1, 0),
@@ -362,7 +362,7 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// A bundle with SM98's architecture and seeded random weights.
+/// A bundle with SM113's architecture and seeded random weights.
 pub fn synthetic_bundle(seed: u64) -> SyntheticBundle {
     let mut rng = SplitMix(seed);
     let tensors = tensors(&mut rng);

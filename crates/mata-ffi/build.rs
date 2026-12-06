@@ -1,4 +1,4 @@
-//! Points `include_bytes!` at the SM98 release model, the only model Mata runs. Its
+//! Points `include_bytes!` at the SM113 release model, the only model Mata runs. Its
 //! weights are never committed: they come from the anki-rwkv checkout pinned in
 //! `oracles/pins.json`, which `scripts/fetch-oracles` installs under `output/oracles/`
 //! (`MATA_RWKV_REFERENCE_DIR` overrides that location). A secondary `jj workspace` has an
@@ -14,12 +14,12 @@ fn main() {
     let root = std::env::var_os("MATA_RWKV_REFERENCE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_reference_dir(&manifest_dir.join("../..")));
-    let model = root.join("qt/aqt/rwkv_inference/sm98");
+    let model = root.join("qt/aqt/rwkv_inference/sm113");
     for file in FILES {
         let path = model.join(file);
         if !path.is_file() {
             panic!(
-                "mata-ffi embeds the SM98 RWKV model, but {} is missing: run scripts/fetch-oracles \
+                "mata-ffi embeds the SM113 RWKV model, but {} is missing: run scripts/fetch-oracles \
                  (or set MATA_RWKV_REFERENCE_DIR to an anki-rwkv checkout at the commit pinned in \
                  oracles/pins.json)",
                 path.display()
@@ -28,7 +28,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     let model = model.canonicalize().unwrap_or(model);
-    println!("cargo:rustc-env=MATA_SM98_DIR={}", model.display());
+    println!("cargo:rustc-env=MATA_SM113_DIR={}", model.display());
 }
 
 /// `<workspace>/output/oracles/anki-rwkv`, or the default workspace's when this one has no

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/fetch-oracles: the one networked setup step for the differential suites.
-# Installs the pinned upstream Anki (oracles/uv.lock), AnkiConnect, and the anki-rwkv SM98
+# Installs the pinned upstream Anki (oracles/uv.lock), AnkiConnect, and the anki-rwkv SM113
 # model + reference vectors (oracles/pins.json) into output/oracles/, then stamps it; `mata-fuzz --differential` and
 # `scripts/check --full` run offline against that stamp and refuse a stale one.
 set -euo pipefail
@@ -37,13 +37,13 @@ mkdir "$dest/anki-connect"
 tar -xzf "$tarball" -C "$dest/anki-connect" --strip-components 1
 
 # A git checkout (not a tarball) because the upstream repo is all of Anki: a sparse, blobless
-# fetch of the pinned commit pulls only SM98 and its vectors, and leaves HEAD for
+# fetch of the pinned commit pulls only SM113 and its vectors, and leaves HEAD for
 # scripts/check's rwkv-ref step to compare against the pin.
 rwkv="$dest/anki-rwkv"
 rm -rf "$rwkv"
 git init -q "$rwkv"
 git -C "$rwkv" remote add origin "$(jq -r '."anki-rwkv".repository' oracles/pins.json)"
-# Non-cone patterns, because the pin names single files (the SM98 vectors), not only dirs.
+# Non-cone patterns, because the pin names single files (the SM113 vectors), not only dirs.
 jq -r '."anki-rwkv".paths[] | "/" + .' oracles/pins.json | git -C "$rwkv" sparse-checkout set --no-cone --stdin
 git -C "$rwkv" fetch -q --depth 1 --filter=blob:none origin "$(jq -r '."anki-rwkv".commit' oracles/pins.json)"
 git -C "$rwkv" -c advice.detachedHead=false checkout -q FETCH_HEAD

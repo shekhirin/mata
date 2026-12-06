@@ -7,7 +7,7 @@
   },
   "anki-rwkv": {
     "repository": "https://github.com/JSchoreels/anki",
-    "commit": "afa298cbe077b61fc42d214b2bf5898e300d3c98",
-    "paths": ["qt/aqt/rwkv_inference/sm98", "rslib/src/rwkv/testdata/sm98-vectors.json.gz"]
+    "commit": "0afd90e6d15b0b0bb91f8f52c0de46206f42e6fe",
+    "paths": ["qt/aqt/rwkv_inference/sm113", "rslib/src/rwkv/testdata/sm113-vectors.json.gz"]
   }
 }

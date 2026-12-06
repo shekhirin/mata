@@ -1,6 +1,6 @@
 //! The `anki-rwkv` small-model forward pass: a feature MLP, five recurrent RWKV-7 streams
 //! (card, deck, note, preset, user) run in the bundle's interleaved layer schedule, and the
-//! 4-button (instant) head. SM98's manifest marks its curve head untrained ("never use
+//! 4-button (instant) head. SM113's manifest marks its curve head untrained ("never use
 //! p_curve, intervals or S90 from this model"), so Mata neither loads nor runs it.
 
 use mata_core::{MataError, MataResult};

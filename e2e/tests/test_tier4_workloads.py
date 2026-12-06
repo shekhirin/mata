@@ -610,7 +610,7 @@ def test_t4_04_rwkv_instant_daily_review_and_lifo_undo(ctx: E2EContext) -> None:
                 "rwkv_state": {
                     "scope_kind": 1,
                     "scope_id": cid,
-                    "model_hash": "sm98-daily",
+                    "model_hash": "sm113-daily",
                     "last_revlog_id": now_ms,
                     "state_blob_hex": f"{idx:02x}" * 32,
                 },

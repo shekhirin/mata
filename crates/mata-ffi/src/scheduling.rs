@@ -90,15 +90,15 @@ pub(crate) struct LoadedModel {
     pub summary: BundleSummary,
 }
 
-/// SM98, compiled in from the pinned anki-rwkv checkout (see build.rs).
-const SM98_ARCHITECTURE: &[u8] =
-    include_bytes!(concat!(env!("MATA_SM98_DIR"), "/architecture.json"));
-const SM98_MANIFEST: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/manifest.json"));
-const SM98_WEIGHTS: &[u8] = include_bytes!(concat!(env!("MATA_SM98_DIR"), "/weights.f32.bin"));
-/// SHA-256 of SM98's `weights.f32.bin` at the pinned commit. The manifest check alone would
+/// SM113, compiled in from the pinned anki-rwkv checkout (see build.rs).
+const SM113_ARCHITECTURE: &[u8] =
+    include_bytes!(concat!(env!("MATA_SM113_DIR"), "/architecture.json"));
+const SM113_MANIFEST: &[u8] = include_bytes!(concat!(env!("MATA_SM113_DIR"), "/manifest.json"));
+const SM113_WEIGHTS: &[u8] = include_bytes!(concat!(env!("MATA_SM113_DIR"), "/weights.f32.bin"));
+/// SHA-256 of SM113's `weights.f32.bin` at the pinned commit. The manifest check alone would
 /// accept any self-consistent bundle a `MATA_RWKV_REFERENCE_DIR` override points at.
-pub(crate) const SM98_MODEL_HASH: &str =
-    "a006dcc039d19142dc95d257d9c238fb93c7efa12b78e18ec6ae881ac9009a24";
+pub(crate) const SM113_MODEL_HASH: &str =
+    "cc87f080eb5f25405aa2afc85fe532b9f59888aa6bbf1464e1a445cb92c42388";
 
 /// Which compute backend scores the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,12 +111,12 @@ pub(crate) enum BackendChoice {
 }
 
 impl LoadedModel {
-    pub(crate) fn sm98(choice: BackendChoice) -> FfiResult<Self> {
-        let bundle = ModelBundle::from_parts(SM98_ARCHITECTURE, SM98_MANIFEST, SM98_WEIGHTS)
+    pub(crate) fn sm113(choice: BackendChoice) -> FfiResult<Self> {
+        let bundle = ModelBundle::from_parts(SM113_ARCHITECTURE, SM113_MANIFEST, SM113_WEIGHTS)
             .map_err(MataError::from)?;
-        if bundle.model_hash() != SM98_MODEL_HASH {
+        if bundle.model_hash() != SM113_MODEL_HASH {
             return Err(MataFfiError::invalid(format!(
-                "built-in RWKV model has weights {}, not SM98's {SM98_MODEL_HASH}",
+                "built-in RWKV model has weights {}, not SM113's {SM113_MODEL_HASH}",
                 bundle.model_hash()
             )));
         }

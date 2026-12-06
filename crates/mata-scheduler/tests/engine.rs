@@ -127,7 +127,7 @@ fn bundle_validation_errors_are_typed() {
         load(&b.architecture_json, &b.manifest_json, b"T24!"),
         Some(BundleErrorKind::WeightLayout)
     );
-    // Only SM98's layout is accepted: a Tiny-style single card layer is an architecture
+    // Only SM113's layout is accepted: a Tiny-style single card layer is an architecture
     // Mata does not run.
     let mut tiny: serde_json::Value =
         serde_json::from_slice(&b.architecture_json).unwrap_or_else(|e| panic!("{e}"));
