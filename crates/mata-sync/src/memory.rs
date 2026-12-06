@@ -712,6 +712,76 @@ mod tests {
         }
     }
 
+    /// Delivers the first `/sync/chunk` twice and answers the second, then behaves.
+    struct DuplicatesFirstChunk<'a>(&'a mut InMemorySyncServer, bool);
+
+    impl SyncTransport for DuplicatesFirstChunk<'_> {
+        fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+            if request.endpoint == SyncEndpoint::Chunk && !self.1 {
+                self.1 = true;
+                self.0.handle(SyncRequest {
+                    endpoint: request.endpoint,
+                    header: request.header.clone(),
+                    body: request.body.clone(),
+                });
+            }
+            self.0.send(request)
+        }
+    }
+
+    /// A skipped chunk that held rows new to the client fails sanityCheck2 (the counts
+    /// differ); the sync opens one more session, which brings them, instead of failing.
+    #[test]
+    fn new_rows_a_duplicated_chunk_skipped_come_in_a_second_session() -> Result<(), ClientError> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
+        let mut rng = DeterministicRng::from_seed(5);
+        let mut a = Collection::open_in_memory(&clock)?;
+        let nt = a.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+        note(&mut a, nt.id, "one", &clock, &mut rng);
+        let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
+        let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
+        ca.full_upload(&mut server, &mut a, &clock)?;
+        let mut b = Collection::open_in_memory(&clock)?;
+        cb.full_download(&mut server, &mut b)?;
+
+        clock.advance_ms(1_000);
+        server.clock = clock.clone();
+        let added = note(&mut a, nt.id, "two", &clock, &mut rng);
+        ca.sync(&mut server, &mut a, &clock, &mut rng)?;
+
+        // Every session skips its chunk: the second one fails too, and the caller hears.
+        assert!(matches!(
+            cb.sync(&mut DuplicatesChunks(&mut server), &mut b, &clock, &mut rng),
+            Err(ClientError::SanityCheckFailed(_))
+        ));
+        assert!(b.get_note(added)?.is_none());
+        assert!(matches!(
+            cb.sync(
+                &mut DuplicatesFirstChunk(&mut server, false),
+                &mut b,
+                &clock,
+                &mut rng
+            )?,
+            SyncOutcome::Normal { .. }
+        ));
+        assert!(b.get_note(added)?.is_some());
+        assert!(
+            compute_sanity_counts(&a, &clock)?.matches_remote(&compute_sanity_counts(&b, &clock)?)
+        );
+        Ok(())
+    }
+
     /// Anki Sync v11 cannot notice a duplicated chunk; the check after the sync finds
     /// the rows it skipped and one more sync brings them.
     #[test]

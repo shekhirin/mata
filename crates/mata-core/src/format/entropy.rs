@@ -2,9 +2,11 @@
 //!
 //! Anki Sync v11 cannot notice a lost or repeated `/sync/chunk`: every chunk request
 //! has the same body, so when a proxy or transport delivers one twice the server
-//! answers the next chunk and the client skips one, neither side knowing. The session
-//! still finishes, sanityCheck2 still passes (it counts rows, not their content), and
-//! the skipped rows never come again, because the client's usn has moved past them.
+//! answers the next chunk and the client skips one, neither side knowing. When the
+//! skipped rows were new to the client, sanityCheck2's counts differ, nothing commits,
+//! and the client's next session brings them. When they were edits of rows it already
+//! had, the session finishes, sanityCheck2 passes (it counts rows, not their content),
+//! and the skipped rows never come again, because the client's usn has moved past them.
 //! Upstream has the same flaw; any other silent divergence ends the same way.
 //!
 //! So right after a successful Anki sync, when both sides should agree, the layer

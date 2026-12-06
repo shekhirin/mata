@@ -324,6 +324,13 @@ impl MediaProgress {
 /// HTTP 308 Permanent Redirect (RFC 9110 §15.4.9): the only redirect the protocol uses.
 const PERMANENT_REDIRECT: u16 = 308;
 
+/// Sessions one sync opens when sanityCheck2 fails. A repeated `/sync/chunk` (a proxy or
+/// transport retrying it) makes the client skip a chunk unnoticed; when that chunk held
+/// rows new to the client the counts differ. Nothing was committed and the client's usn
+/// has not moved, so a second session downloads those rows again. A second failure is a
+/// real divergence, or another repeat, and goes to the caller.
+const SANITY_SESSIONS_MAX: u32 = 2;
+
 /// Upstream sends deletions in batches of at most 250 ids (`CHUNK_SIZE`).
 const GRAVES_PER_CHUNK_MAX: usize = 250;
 
@@ -461,6 +468,26 @@ impl SyncClient {
     /// collection is restored to its state before the sync, as upstream rolls
     /// back its transaction.
     pub fn sync(
+        &self,
+        transport: &mut dyn SyncTransport,
+        col: &mut Collection,
+        clock: &dyn Clock,
+        rng: &mut dyn Rng,
+    ) -> ClientResult<SyncOutcome> {
+        let mut attempt = 1;
+        loop {
+            match self.sync_once(transport, col, clock, rng) {
+                Err(ClientError::SanityCheckFailed(_)) if attempt < SANITY_SESSIONS_MAX => {
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// One incremental session from `meta` on; [`Self::sync`] repeats it after a failed
+    /// sanity check, re-reading `meta` because another client may have synced meanwhile.
+    fn sync_once(
         &self,
         transport: &mut dyn SyncTransport,
         col: &mut Collection,

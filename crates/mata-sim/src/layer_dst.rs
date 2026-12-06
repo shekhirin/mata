@@ -213,7 +213,10 @@ fn s(e: impl std::fmt::Display) -> String {
 
 /// Lost messages are expected under faults, and so is the server refusing a session a
 /// restart or a duplicated request ended (409); the client rolls back and retries on
-/// the next sync. Anything else is a failure.
+/// the next sync. So is a failed sanity check: a repeated `/sync/chunk` can skip rows
+/// new to the client in each session the sync opens, and nothing commits. The heal
+/// phase runs without faults, so a real divergence still fails there. Anything else is
+/// a failure.
 fn tolerate<T>(
     result: Result<T, ClientError>,
     what: &str,
@@ -221,7 +224,11 @@ fn tolerate<T>(
 ) -> Result<Option<T>, String> {
     match result {
         Ok(v) => Ok(Some(v)),
-        Err(ClientError::Transport(_)) | Err(ClientError::Http { status: 409, .. }) if faults => {
+        Err(ClientError::Transport(_))
+        | Err(ClientError::Http { status: 409, .. })
+        | Err(ClientError::SanityCheckFailed(_))
+            if faults =>
+        {
             Ok(None)
         }
         Err(err) => Err(format!("{what}: {err}")),
@@ -527,7 +534,10 @@ fn simulate_with(
                         .map_err(|e| format!("{label}: {e}"))?;
                 }
             }
-            8 => {
+            // Not over duplicated chunks: a skipped chunk holding new revlog rows fails
+            // sanityCheck2, so nothing commits until the faultless heal. That link is
+            // about the rows sanityCheck2 cannot see, edits of rows the device has.
+            8 if link != Link::DuplicateChunks => {
                 let now_ms = mata_core::Clock::now_epoch_ms(&clock);
                 let rev = col
                     .commit_review(
