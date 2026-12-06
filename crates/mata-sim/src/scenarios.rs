@@ -130,6 +130,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "rwkv_undo_rewind",
         run: crate::undo_rewind_dst::run_rwkv_undo_rewind,
     },
+    Scenario {
+        name: "collection_maintenance",
+        run: crate::maintenance_dst::run_collection_maintenance,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -248,6 +252,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "browser_ops_forget_unsuspend_detected",
         run: crate::browser_ops_dst::canary_browser_ops_forget_unsuspend_detected,
+    },
+    Canary {
+        name: "maintenance_sibling_search_detected",
+        run: crate::maintenance_dst::canary_maintenance_sibling_search_detected,
     },
     Canary {
         name: "backup_two_way_media_detected",

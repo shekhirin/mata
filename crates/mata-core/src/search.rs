@@ -77,16 +77,36 @@ enum CardIsState {
     Review,
     Suspended,
     Buried,
+    /// Upstream `CardQueue::UserBuried` (-3).
+    BuriedManually,
+    /// Upstream `CardQueue::SchedBuried` (-2).
+    BuriedSibling,
     Due,
 }
 
+/// A `prop:` comparison with the value typed as upstream's parser reads it, so a value
+/// upstream rejects (`prop:ivl>1.5`, `prop:pos=-1`) cannot be represented.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PropKind {
+    /// Days relative to today; only review and day-learning cards have a day due.
+    Due(i32),
+    Interval(u32),
+    Reps(u32),
+    Lapses(u32),
+    Ease(f32),
+    /// A new card's queue position.
+    Position(u32),
+    /// Days relative to today (0 = today, -1 = yesterday) of any revlog entry of the
+    /// given kind.
+    Rated(i32, RatingKind),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PropField {
-    Due,
-    Ivl,
-    Reps,
-    Lapses,
-    Ease,
+enum RatingKind {
+    /// `prop:rated`: an answer button was pressed (`ease > 0`).
+    AnyAnswerButton,
+    /// `prop:resched`: a manual reschedule entry (`ease = 0`).
+    ManualReschedule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +134,7 @@ enum Predicate {
     IdList(IdTarget, BTreeSet<i64>),
     IsState(CardIsState),
     Flag(i64),
-    Prop(PropField, PropOp, f64),
+    Prop(PropKind, PropOp),
     AddedDays(i64),
     RatedDays {
         days: i64,
@@ -256,7 +276,11 @@ fn evaluate_matching_cards(
     let needs_revlog = rpn.iter().any(|op| {
         matches!(
             op,
-            RpnOp::Pred(Predicate::RatedDays { .. } | Predicate::IntroducedDays(_))
+            RpnOp::Pred(
+                Predicate::RatedDays { .. }
+                    | Predicate::IntroducedDays(_)
+                    | Predicate::Prop(PropKind::Rated(..), _)
+            )
         )
     });
     let needs_nc = rpn
@@ -1075,6 +1099,8 @@ fn compile_predicate(atoms: &[Atom]) -> MataResult<Predicate> {
                     "review" => CardIsState::Review,
                     "suspended" => CardIsState::Suspended,
                     "buried" => CardIsState::Buried,
+                    "buried-manually" => CardIsState::BuriedManually,
+                    "buried-sibling" => CardIsState::BuriedSibling,
                     "due" => CardIsState::Due,
                     other => {
                         return Err(MataError::InvalidInput(format!(
@@ -1218,45 +1244,61 @@ fn parse_positive_days(raw: &str, name: &str) -> MataResult<i64> {
     Ok(days)
 }
 
+/// Upstream's `prop:` grammar: a case-sensitive property name, the longest comparison
+/// operator at that point, then a value parsed as the property's type with nothing
+/// trimmed.
 fn parse_prop_predicate(raw: &str) -> MataResult<Predicate> {
-    let ops = [
-        ("!=", PropOp::Ne),
+    const OPS: [(&str, PropOp); 6] = [
         ("<=", PropOp::Le),
         (">=", PropOp::Ge),
+        ("!=", PropOp::Ne),
         ("=", PropOp::Eq),
         ("<", PropOp::Lt),
         (">", PropOp::Gt),
     ];
-
-    for (sym, op) in ops {
-        if let Some((lhs, rhs)) = raw.split_once(sym) {
-            let field = match lhs.trim().to_ascii_lowercase().as_str() {
-                "due" => PropField::Due,
-                "ivl" => PropField::Ivl,
-                "reps" => PropField::Reps,
-                "lapses" => PropField::Lapses,
-                "ease" => PropField::Ease,
-                other => {
-                    return Err(MataError::InvalidInput(format!(
-                        "unknown prop field '{other}'"
-                    )));
-                }
-            };
-            let val: f64 = rhs.trim().parse().map_err(|_| {
-                MataError::InvalidInput(format!("invalid prop numeric value '{rhs}'"))
-            })?;
-            if !val.is_finite() {
-                return Err(MataError::InvalidInput(
-                    "prop numeric value must be finite".to_string(),
-                ));
-            }
-            return Ok(Predicate::Prop(field, op, val));
+    let name_end = raw.find(['<', '>', '=', '!']).unwrap_or(raw.len());
+    let (name, rest) = raw.split_at(name_end);
+    let Some((op, value)) = OPS
+        .iter()
+        .find_map(|(sym, op)| rest.strip_prefix(sym).map(|value| (*op, value)))
+    else {
+        return Err(MataError::InvalidInput(format!(
+            "missing comparison operator in prop:{raw}"
+        )));
+    };
+    let invalid = |expected: &str| {
+        MataError::InvalidInput(format!("prop:{raw}: expected {expected}, got '{value}'"))
+    };
+    let non_positive_days = || -> MataResult<i32> {
+        match value.parse::<i32>() {
+            Ok(days) if days <= 0 => Ok(days),
+            _ => Err(invalid("a whole number <= 0")),
         }
-    }
-
-    Err(MataError::InvalidInput(format!(
-        "missing comparison operator in prop:{raw}"
-    )))
+    };
+    let whole = || {
+        value
+            .parse::<u32>()
+            .map_err(|_| invalid("a whole number >= 0"))
+    };
+    let kind = match name {
+        "due" => PropKind::Due(value.parse().map_err(|_| invalid("a whole number"))?),
+        "ivl" => PropKind::Interval(whole()?),
+        "reps" => PropKind::Reps(whole()?),
+        "lapses" => PropKind::Lapses(whole()?),
+        "pos" => PropKind::Position(whole()?),
+        "ease" => match value.parse::<f32>() {
+            Ok(ease) if ease.is_finite() => PropKind::Ease(ease),
+            _ => return Err(invalid("a finite number")),
+        },
+        "rated" => PropKind::Rated(non_positive_days()?, RatingKind::AnyAnswerButton),
+        "resched" => PropKind::Rated(non_positive_days()?, RatingKind::ManualReschedule),
+        other => {
+            return Err(MataError::InvalidInput(format!(
+                "unknown prop field '{other}'"
+            )));
+        }
+    };
+    Ok(Predicate::Prop(kind, op))
 }
 
 fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> bool {
@@ -1322,13 +1364,15 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
             CardIsState::Review => card.card_type == 2,
             CardIsState::Suspended => card.queue == -1,
             CardIsState::Buried => card.queue == -2 || card.queue == -3,
+            CardIsState::BuriedManually => card.queue == -3,
+            CardIsState::BuriedSibling => card.queue == -2,
             CardIsState::Due => {
                 ((card.queue == 2 || card.queue == 3) && card.due <= snap.today_day)
                     || (card.queue == 1 && card.due <= snap.now_secs)
             }
         },
         Predicate::Flag(expected) => (card.flags & 7) == *expected,
-        Predicate::Prop(field, op, rhs) => eval_prop(card, snap.today_day, *field, *op, *rhs),
+        Predicate::Prop(kind, op) => eval_prop(card, snap, *kind, *op),
         Predicate::AddedDays(days) => {
             let cutoff_ms = snap
                 .today_start_ms
@@ -1350,8 +1394,10 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
                 .today_start_ms
                 .saturating_sub(days.saturating_sub(1).saturating_mul(86_400_000));
             snap.revlog.get(&card.id).is_some_and(|stats| {
+                // Without a button, upstream counts answers only (`ease > 0`), not
+                // manual reschedules.
                 stats.entries.iter().any(|&(rev_id, r_ease)| {
-                    rev_id >= cutoff_ms && ease.is_none_or(|e| e == r_ease)
+                    rev_id >= cutoff_ms && ease.map_or(r_ease > 0, |e| e == r_ease)
                 })
             })
         }
@@ -1393,39 +1439,58 @@ fn eval_predicate(pred: &Predicate, card: &CardSnap, snap: &SearchSnapshot) -> b
     }
 }
 
-fn eval_prop(card: &CardSnap, today_day: i64, field: PropField, op: PropOp, rhs: f64) -> bool {
-    if field == PropField::Due && card.queue != 2 && card.queue != 3 {
-        return false;
-    }
-
-    if field == PropField::Ease {
-        let lhs_permille = card.factor;
-        let rhs_permille = (rhs * 1000.0).round() as i64;
-        return match op {
-            PropOp::Eq => lhs_permille == rhs_permille,
-            PropOp::Ne => lhs_permille != rhs_permille,
-            PropOp::Lt => lhs_permille < rhs_permille,
-            PropOp::Le => lhs_permille <= rhs_permille,
-            PropOp::Gt => lhs_permille > rhs_permille,
-            PropOp::Ge => lhs_permille >= rhs_permille,
-        };
-    }
-
-    let lhs = match field {
-        PropField::Due => (card.due - today_day) as f64,
-        PropField::Ivl => card.ivl as f64,
-        PropField::Reps => card.reps as f64,
-        PropField::Lapses => card.lapses as f64,
-        PropField::Ease => unreachable!(),
-    };
-
+fn compare<T: PartialOrd>(lhs: T, op: PropOp, rhs: T) -> bool {
     match op {
-        PropOp::Eq => (lhs - rhs).abs() < 1e-9,
-        PropOp::Ne => (lhs - rhs).abs() >= 1e-9,
+        PropOp::Eq => lhs == rhs,
+        PropOp::Ne => lhs != rhs,
         PropOp::Lt => lhs < rhs,
         PropOp::Le => lhs <= rhs,
         PropOp::Gt => lhs > rhs,
         PropOp::Ge => lhs >= rhs,
+    }
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+fn eval_prop(card: &CardSnap, snap: &SearchSnapshot, kind: PropKind, op: PropOp) -> bool {
+    match kind {
+        PropKind::Due(days) => {
+            (card.queue == 2 || card.queue == 3)
+                && compare(card.due - snap.today_day, op, i64::from(days))
+        }
+        PropKind::Interval(n) => compare(card.ivl, op, i64::from(n)),
+        PropKind::Reps(n) => compare(card.reps, op, i64::from(n)),
+        PropKind::Lapses(n) => compare(card.lapses, op, i64::from(n)),
+        PropKind::Ease(ease) => {
+            let rhs_permille = (f64::from(ease) * 1000.0).round() as i64;
+            compare(card.factor, op, rhs_permille)
+        }
+        PropKind::Position(pos) => card.card_type == 0 && compare(card.due, op, i64::from(pos)),
+        PropKind::Rated(days, rating) => {
+            // Day `days` spans [start, end): upstream's `next_day_at + 86400 * days`
+            // cutoffs, with today starting at `today_start_ms`.
+            let start = snap
+                .today_start_ms
+                .saturating_add(i64::from(days).saturating_mul(DAY_MS));
+            let end = start.saturating_add(DAY_MS);
+            let in_range = |id: i64| match op {
+                PropOp::Gt => id >= end,
+                PropOp::Ge => id >= start,
+                PropOp::Lt => id < start,
+                PropOp::Le => id < end,
+                PropOp::Eq => (start..end).contains(&id),
+                PropOp::Ne => !(start..end).contains(&id),
+            };
+            snap.revlog.get(&card.id).is_some_and(|stats| {
+                stats.entries.iter().any(|&(id, ease)| {
+                    let kind_matches = match rating {
+                        RatingKind::AnyAnswerButton => ease > 0,
+                        RatingKind::ManualReschedule => ease == 0,
+                    };
+                    kind_matches && in_range(id)
+                })
+            })
+        }
     }
 }
 
@@ -1799,6 +1864,133 @@ mod tests {
             runs("nc:abcd re:abcd w:abcd")?,
             vec![Vec::<String>::new(); 3]
         );
+        Ok(())
+    }
+
+    /// Expected sets come from upstream Anki 26.9.4 on the same cards and revlog
+    /// (`find_cards` in the pinned oracle).
+    #[test]
+    fn prop_pos_rated_resched_and_buried_kinds_match_upstream() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(7);
+        let mut col = Collection::open_in_memory(&clock)?;
+        let nt = col.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+        let mut cards = Vec::new();
+        for i in 0..8 {
+            let (_, c) = col.add_note(
+                &NewNote {
+                    deck_id: 1,
+                    notetype_id: nt.id,
+                    fields: &[format!("w{i}"), "b".to_string()],
+                    tags: &[],
+                    allow_duplicate: false,
+                },
+                &clock,
+                &mut rng,
+            )?;
+            cards.push(c[0].id);
+        }
+        let conn = col.anki_connection();
+        for (i, &cid) in cards.iter().enumerate() {
+            conn.execute(
+                "UPDATE cards SET due = ?1 WHERE id = ?2",
+                (i as i64 + 1, cid),
+            )?;
+        }
+        conn.execute("UPDATE cards SET queue = -3 WHERE id = ?1", [cards[1]])?;
+        conn.execute("UPDATE cards SET queue = -2 WHERE id = ?1", [cards[2]])?;
+
+        let crt: i64 = conn.query_row("SELECT crt FROM col", [], |r| r.get(0))?;
+        let today = (clock.now_epoch_secs() - crt).div_euclid(86_400);
+        let next_day_ms = (crt + (today + 1) * 86_400) * 1_000;
+        // card index -> (days ago, revlog type, ease)
+        let entries = [
+            (0, 0, 1, 3),
+            (1, 1, 1, 3),
+            (2, 2, 1, 1),
+            (3, 0, 4, 0),
+            (4, 1, 4, 0),
+            (5, 0, 3, 0),
+            (6, 5, 1, 4),
+        ];
+        for (i, ago, kind, ease) in entries {
+            let id = next_day_ms - ago * 86_400_000 - 3_600_000 + i as i64;
+            conn.execute(
+                "INSERT INTO revlog VALUES (?1, ?2, -1, ?3, 1, 0, 2500, 1000, ?4)",
+                (id, cards[i], ease, kind),
+            )?;
+        }
+
+        let found = |q: &str| -> MataResult<Vec<usize>> {
+            let ids = col.find_cards(q, &clock)?;
+            Ok(cards
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| ids.contains(c))
+                .map(|(i, _)| i)
+                .collect())
+        };
+        let expected: &[(&str, &[usize])] = &[
+            ("is:buried-manually", &[1]),
+            ("is:buried-sibling", &[2]),
+            ("is:buried", &[1, 2]),
+            ("prop:pos<=3", &[0, 1, 2]),
+            ("prop:pos=2", &[1]),
+            ("prop:pos!=3", &[0, 1, 3, 4, 5, 6, 7]),
+            ("prop:pos=+3", &[2]),
+            ("prop:pos=0", &[]),
+            ("prop:rated=0", &[0]),
+            ("prop:rated=-0", &[0]),
+            ("prop:rated>-1", &[0]),
+            ("prop:rated>=-1", &[0, 1]),
+            ("prop:rated=-1", &[1]),
+            ("prop:rated<=0", &[0, 1, 2, 6]),
+            ("prop:rated>-2", &[0, 1]),
+            ("prop:rated<-1", &[2, 6]),
+            ("prop:rated!=0", &[1, 2, 6]),
+            ("prop:rated<0", &[1, 2, 6]),
+            ("prop:rated>-3", &[0, 1, 2]),
+            ("prop:resched=0", &[3, 5]),
+            ("prop:resched=-1", &[4]),
+            ("prop:resched>-2", &[3, 4, 5]),
+            ("rated:1", &[0]),
+            ("rated:2", &[0, 1]),
+        ];
+        for (query, want) in expected {
+            assert_eq!(found(query)?, want.to_vec(), "{query}");
+        }
+        for rejected in [
+            "prop:pos",
+            "is:buried-x",
+            "prop:rated=1",
+            "prop:resched=1",
+            "prop:pos<=2.5",
+            "prop:pos>=-1",
+            "prop:ivl>1.5",
+            "prop:IVL>1",
+            "prop:pos= 3",
+            "prop:pos =3",
+            "prop:pos==3",
+            "prop:pos=4294967296",
+            "prop:rated=-2147483649",
+        ] {
+            assert!(
+                matches!(
+                    col.find_cards(rejected, &clock),
+                    Err(MataError::InvalidInput(_))
+                ),
+                "{rejected} should be rejected"
+            );
+        }
         Ok(())
     }
 

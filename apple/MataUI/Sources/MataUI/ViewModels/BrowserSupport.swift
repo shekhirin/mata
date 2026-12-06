@@ -136,17 +136,23 @@ public enum BrowserQueryBuilder {
                 .map { join("\(sign)\(notetypeTerm($0.name))") }
         } else if lower.hasPrefix("is:") {
             let needle = String(lower.dropFirst(3))
-            let states = ["due", "new", "learn", "review", "suspended", "buried"]
+            let states = ["due", "new", "learn", "review", "suspended", "buried", "buried-manually", "buried-sibling"]
             matches = states
                 .filter { needle.isEmpty || $0.hasPrefix(needle) }
                 .prefix(limit)
                 .map { join("\(sign)is:\($0)") }
+        } else if lower.hasPrefix("prop:") {
+            let properties = ["prop:ivl>=", "prop:due=", "prop:reps>", "prop:lapses>", "prop:ease<", "prop:pos<=", "prop:rated>-7", "prop:resched>-7"]
+            matches = properties
+                .filter { $0.hasPrefix(lower) }
+                .prefix(limit)
+                .map { join("\(sign)\($0)") }
         } else if lower.hasPrefix("flag:") {
             matches = CardFlag.flags
                 .prefix(limit)
                 .map { join("\(sign)flag:\($0.rawValue)") }
         } else if !lower.contains(":") {
-            let operators = ["deck:", "tag:", "note:", "is:due", "is:new", "is:suspended", "flag:1", "prop:lapses>", "added:7", "rated:7"]
+            let operators = ["deck:", "tag:", "note:", "is:due", "is:new", "is:suspended", "flag:1", "prop:", "added:7", "rated:7"]
             matches = operators
                 .filter { $0.hasPrefix(lower) }
                 .prefix(limit)

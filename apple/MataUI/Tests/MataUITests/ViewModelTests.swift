@@ -623,6 +623,10 @@ private actor PhaseProbeClient: MataCoreClient {
         #expect(suggestions == ["deck:Japanese::Core"])
         let tagSuggestions = BrowserQueryBuilder.suggestions(for: "is:due tag:vo", decks: decks, tags: ["vocab"], notetypes: [])
         #expect(tagSuggestions == ["is:due tag:vocab"])
+        let buried = BrowserQueryBuilder.suggestions(for: "is:buried-", decks: decks, tags: [], notetypes: [])
+        #expect(buried == ["is:buried-manually", "is:buried-sibling"])
+        let rated = BrowserQueryBuilder.suggestions(for: "prop:r", decks: decks, tags: [], notetypes: [])
+        #expect(rated == ["prop:reps>", "prop:rated>-7", "prop:resched>-7"])
     }
 
     @Test func autoSavePersistsAtomicallyAndStaysInEditingPhase() async throws {
