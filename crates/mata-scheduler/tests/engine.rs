@@ -536,3 +536,30 @@ fn following_own_answers_equals_full_replay() {
     sync(&col, &mut engine);
     assert_matches_replay(&col, &engine, &b, &timing);
 }
+
+#[test]
+fn rank_instant_handles_clock_skew_behind_latest_review() {
+    let b = bundle(73);
+    let backend = CpuBackend::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    let (mut col, cards) = collection(3);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    study(&mut col, &mut engine, &cards);
+    // Simulate a review synced from a device whose clock is 5 days ahead.
+    let future_ms = T0 + 10 * DAY;
+    let _ = review_card(
+        &mut col,
+        &mut engine,
+        cards[0],
+        Rating::Good,
+        future_ms,
+        2_000,
+        &config(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    // Ranking at a local clock 5 days earlier must succeed with finite scores.
+    let local_now = T0 + 5 * DAY;
+    let ranked = rank_instant(&col, &mut engine, &backend, &cards, local_now, &config())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ranked.len(), cards.len());
+    assert!(ranked.iter().all(|s| s.retrievability.is_finite()));
+}

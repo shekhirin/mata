@@ -275,7 +275,7 @@ impl FeatureState {
             0.0,
             0.0,
             0.0,
-            (std::f32::consts::E + (day_offset - previous_day_offset) as f32)
+            (std::f32::consts::E + (day_offset - previous_day_offset).max(0) as f32)
                 .ln()
                 .ln(),
             ((day_offset.rem_euclid(7) as f32) - 3.0) / 3.0,
@@ -411,5 +411,32 @@ mod tests {
         assert!(values.iter().all(|v| [-1.5, -0.5, 0.5, 1.5].contains(v)));
         // 1000 draws cross the 624-word boundary, exercising the twist.
         assert!(rng.index < 624);
+    }
+
+    #[test]
+    fn negative_day_delta_from_clock_skew_stays_finite() {
+        let mut state = FeatureState::default();
+        state.store_review(&answer(1, 3, 10, None));
+        state.store_review(&answer(1, 3, 20, Some(10)));
+        // Querying a card when local clock is days behind the latest synced review.
+        let skewed_query = ReviewInput {
+            card_id: 2,
+            note_id: 1002,
+            deck_id: 1,
+            preset_id: 1,
+            is_query: true,
+            ease: None,
+            duration_millis: None,
+            card_type: None,
+            day_offset: 12,
+            elapsed_days: None,
+            elapsed_seconds: None,
+        };
+        let features = state.features_for(&skewed_query);
+        assert_eq!(features.len(), CARD_FEATURES);
+        assert!(
+            features.iter().all(|v| v.is_finite()),
+            "skewed query produced non-finite feature: {features:?}"
+        );
     }
 }

@@ -201,13 +201,6 @@ pub fn rank_instant(
         if queue < 0 {
             continue;
         }
-        if let Some(memory) = engine.card_memory_last(card_id)
-            && now_ms < memory
-        {
-            return Err(MataError::InvalidInput(format!(
-                "now_epoch_ms {now_ms} precedes card {card_id}'s last review {memory}"
-            )));
-        }
         rows.push(engine.query(col, &query, now_ms, &timing)?);
     }
     let mut ranked: Vec<CardScore> = backend

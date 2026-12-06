@@ -842,6 +842,10 @@ fn normal_deck(col: &Collection, deck_id: i64) -> FfiResult<Option<NormalDeck>> 
 struct Limits {
     new: BTreeMap<i64, i64>,
     review: BTreeMap<i64, i64>,
+    /// Shared daily review allowance left for new cards (`review_limit - review_done - new_done`),
+    /// decremented by both queued reviews and queued new cards without letting `new_done` block
+    /// due reviews.
+    review_for_new: BTreeMap<i64, i64>,
 }
 
 impl Limits {
@@ -852,17 +856,33 @@ impl Limits {
         timing: &SchedTiming,
     ) -> FfiResult<Self> {
         let day_start_ms = (timing.next_day_at_secs - SECS_PER_DAY) * 1000;
-        // Studied today, attributed to each card's current deck.
+        // Studied today, attributed to each card's current deck. First answer is measured
+        // after the card's latest Forget/reset marker, ignoring non-answer revlog rows.
         let mut new_done: BTreeMap<i64, i64> = BTreeMap::new();
         let mut review_done: BTreeMap<i64, i64> = BTreeMap::new();
         let mut stmt = col
             .anki_connection()
-            .prepare(
-                "SELECT c.did, r.type,
-                        r.id = (SELECT MIN(r2.id) FROM revlog r2 WHERE r2.cid = r.cid)
-                 FROM revlog r JOIN cards c ON c.id = r.cid
-                 WHERE r.id >= ?1",
-            )
+            .prepare(&format!(
+                "WITH latest_resets AS (
+                   SELECT cid, MAX(id) AS reset_id FROM revlog
+                   WHERE type = 4 AND ease = 0 AND factor = 0 GROUP BY cid
+                 )
+                 SELECT c.did, r.type,
+                        r.id = (
+                          SELECT MIN(r2.id) FROM revlog r2
+                          WHERE r2.cid = r.cid
+                            AND r2.ease BETWEEN 1 AND 4
+                            AND r2.type IN (0, 1, 2, 3, 4, 5)
+                            AND NOT (r2.type = 3 AND r2.factor = 0)
+                            AND r2.id > COALESCE(z.reset_id, 0)
+                        )
+                 FROM revlog r
+                 JOIN cards c ON c.id = r.cid
+                 LEFT JOIN latest_resets z ON z.cid = r.cid
+                 WHERE r.id >= ?1
+                   AND {ANSWER_SQL}
+                   AND r.id > COALESCE(z.reset_id, 0)"
+            ))
             .map_err(MataError::from)?;
         let rows = stmt
             .query_map([day_start_ms], |row| {
@@ -884,6 +904,7 @@ impl Limits {
 
         let mut new = BTreeMap::new();
         let mut review = BTreeMap::new();
+        let mut review_for_new = BTreeMap::new();
         for &deck in tree.chains.keys() {
             // A deck's limit counts what was studied anywhere in its subtree.
             let subtree: Vec<i64> = tree
@@ -898,15 +919,28 @@ impl Limits {
                     .map(|id| done.get(id).copied().unwrap_or(0))
                     .sum()
             };
+            let new_spent = sum(&new_done);
+            let review_spent = sum(&review_done);
             let (new_limit, review_limit) = match daily_limits(col, configs, deck, timing)? {
                 Some(limits) => (i64::from(limits.new), i64::from(limits.review)),
                 // Filtered decks are bounded by their search, not daily limits.
                 None => (i64::MAX, i64::MAX),
             };
-            new.insert(deck, (new_limit - sum(&new_done)).max(0));
-            review.insert(deck, (review_limit - sum(&review_done)).max(0));
+            new.insert(deck, new_limit.saturating_sub(new_spent).max(0));
+            review.insert(deck, review_limit.saturating_sub(review_spent).max(0));
+            review_for_new.insert(
+                deck,
+                review_limit
+                    .saturating_sub(review_spent)
+                    .saturating_sub(new_spent)
+                    .max(0),
+            );
         }
-        Ok(Self { new, review })
+        Ok(Self {
+            new,
+            review,
+            review_for_new,
+        })
     }
 
     fn take(map: &mut BTreeMap<i64, i64>, chain: &[i64]) -> bool {
@@ -922,16 +956,24 @@ impl Limits {
     }
 
     fn take_review(&mut self, chain: &[i64]) -> bool {
-        Self::take(&mut self.review, chain)
+        if !Self::take(&mut self.review, chain) {
+            return false;
+        }
+        for d in chain {
+            if let Some(left) = self.review_for_new.get_mut(d) {
+                *left = (*left - 1).max(0);
+            }
+        }
+        true
     }
 
     /// New cards also consume the review allowance (upstream v3 default).
     fn take_new(&mut self, chain: &[i64]) -> bool {
         let fits = chain.iter().all(|d| {
             self.new.get(d).copied().unwrap_or(0) > 0
-                && self.review.get(d).copied().unwrap_or(0) > 0
+                && self.review_for_new.get(d).copied().unwrap_or(0) > 0
         });
-        fits && Self::take(&mut self.new, chain) && Self::take(&mut self.review, chain)
+        fits && Self::take(&mut self.new, chain) && Self::take(&mut self.review_for_new, chain)
     }
 }
 
@@ -1522,18 +1564,27 @@ fn queue_at(
         }
     }
     out.extend(intraday_ahead.iter().map(learning));
-    if out.is_empty() {
-        // Upstream drops the intervening-answers minimum for learning cards when nothing
-        // else could be shown: with no other card to answer it would never be met.
+    // Upstream drops the intervening-answers minimum for learning cards when nothing else
+    // could be shown: with no other card to answer it would never be met. If every
+    // remaining learning card is still inside `min_elapsed_secs`, release them too rather
+    // than prematurely ending the session with a learn-ahead card pending.
+    for ignore_elapsed in [false, true] {
+        if !out.is_empty() {
+            break;
+        }
+        let allow = |c: &CardRow| ignore_elapsed || spaced(c, true);
         let (now_due, ahead): (Vec<&CardRow>, Vec<&CardRow>) = intraday
-            .release(|c| spaced(c, true))
+            .release(|c| allow(c))
             .into_iter()
             .partition(|c| c.due <= now_secs);
         out.extend(now_due.iter().map(learning));
         let mut still_held = Vec::new();
-        for c in interday_held {
-            if !spaced(c, true) {
+        for c in std::mem::take(&mut interday_held) {
+            if !allow(c) {
                 still_held.push(c);
+                continue;
+            }
+            if !bury.allows(c.id, c.note_id, StudyKind::InterdayLearning) {
                 continue;
             }
             bury.record(

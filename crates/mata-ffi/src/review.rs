@@ -187,6 +187,8 @@ impl ReviewSession {
         self.worker
             .call(|state| {
                 let undone = state.col.undo_last_review()?;
+                state.instant_ranking = None;
+                state.rwkv_rebuild = None;
                 Ok(UndoInfo {
                     card: CardInfo::try_from(undone.restored_card)?,
                     removed_revlog_id: undone.removed_revlog_id,

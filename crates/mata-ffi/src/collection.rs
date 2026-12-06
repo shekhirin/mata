@@ -238,7 +238,11 @@ impl MataCollection {
         }
         self.worker
             .call(move |state| {
-                state.utc_offset_secs = seconds_east;
+                if state.utc_offset_secs != seconds_east {
+                    state.utc_offset_secs = seconds_east;
+                    state.instant_ranking = None;
+                    state.rwkv_rebuild = None;
+                }
                 Ok(())
             })
             .await

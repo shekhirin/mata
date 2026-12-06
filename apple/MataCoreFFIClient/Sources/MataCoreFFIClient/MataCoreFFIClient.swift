@@ -29,7 +29,6 @@ public actor MataCoreFFIClient: MataCoreClient {
         let collection = try MataCollection.open(directory: directory)
         let client = MataCoreFFIClient(collection: collection)
         try await client.setTimeZone(timeZone)
-        await client.prepareSchedulerInBackground()
         return client
     }
 
@@ -38,6 +37,7 @@ public actor MataCoreFFIClient: MataCoreClient {
     /// Anki's day starts at the collection's rollover hour in this zone.
     public func setTimeZone(_ timeZone: TimeZone) async throws {
         try await mapped { try await collection.setUtcOffset(secondsEast: Int32(timeZone.secondsFromGMT())) }
+        prepareSchedulerInBackground()
     }
 
     /// The built-in RWKV model (SM98) and whether it runs on Metal or the CPU.
@@ -340,6 +340,7 @@ public actor MataCoreFFIClient: MataCoreClient {
         }
         do {
             let undo = try await study.undo()
+            prepareSchedulerInBackground()
             return UndoOutcome(restoredCardID: undo.card.id, removedRevlogID: undo.removedRevlogId)
         } catch MataFfiError.NotFound {
             throw MataCoreError.nothingToUndo

@@ -2508,3 +2508,201 @@ async fn linked_siblings_bury_and_prerequisites_hold_new_cards_back() -> Result<
     assert_eq!(queued(session.queue(10).await?), vec![d, a, b, c]);
     Ok(())
 }
+
+/// New cards studied today count against the shared daily review budget for further new
+/// cards without blocking due reviews, and a card forgotten/reset and re-introduced today
+/// still counts as a new card introduction.
+#[tokio::test]
+async fn new_cards_respect_shared_review_limit_and_reset_markers() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("shared-limits");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut cards = Vec::new();
+    for i in 0..10 {
+        cards.push(
+            col.add_note(basic(1, basic_id, &format!("n{i}"), "x"))
+                .await?
+                .card_ids[0],
+        );
+    }
+    // Set new_per_day = 20, reviews_per_day = 3 on the default preset.
+    col.worker
+        .call(|state| {
+            let conn = state.col.anki_connection();
+            let blob: Vec<u8> = conn
+                .query_row("SELECT config FROM deck_config WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .map_err(MataError::from)?;
+            let mut cfg = mata_core::schema_proto::decode_deck_config(&blob)?;
+            cfg.new_per_day = 20;
+            cfg.reviews_per_day = 3;
+            let encoded = mata_core::schema_proto::encode_deck_config(&cfg);
+            conn.execute("UPDATE deck_config SET config = ?1 WHERE id = 1", [encoded])
+                .map_err(MataError::from)?;
+            Ok(())
+        })
+        .await?;
+    clock.advance_ms(MINUTE_MS);
+    let session = col.review_session(1).await?;
+    let new_count = |q: Vec<QueuedCard>| q.iter().filter(|c| c.kind == QueueKind::New).count();
+    assert_eq!(new_count(session.queue(100).await?), 3);
+
+    // Answering 3 new cards exhausts the shared review limit of 3 for further new cards.
+    for &id in &cards[..3] {
+        session.answer(id, Rating::Easy, 1_000).await?;
+        clock.advance_ms(1_000);
+    }
+    assert_eq!(
+        new_count(session.queue(100).await?),
+        0,
+        "new cards studied today must count against the shared review limit"
+    );
+
+    // Next day: forget/reset cards[0] (creating a type=4, ease=0, factor=0 marker) and
+    // re-study it as new. It must count toward new_done despite its earlier revlog row.
+    clock.advance_days(1);
+    let reset_id = clock.now_epoch_ms();
+    let card0 = cards[0];
+    col.worker
+        .call(move |state| {
+            let conn = state.col.anki_connection();
+            conn.execute(
+                "UPDATE cards SET type = 0, queue = 0, ivl = 0, reps = 0, left = 0 WHERE id = ?1",
+                [card0],
+            )
+            .map_err(MataError::from)?;
+            conn.execute(
+                "INSERT INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type)
+                 VALUES (?1, ?2, -1, 0, 0, 0, 0, 0, 4)",
+                (reset_id, card0),
+            )
+            .map_err(MataError::from)?;
+            Ok(())
+        })
+        .await?;
+    clock.advance_ms(MINUTE_MS);
+    let before = new_count(session.queue(100).await?);
+    assert!(before >= 2, "expected at least 2 new cards, got {before}");
+    session.answer(card0, Rating::Easy, 1_000).await?;
+    clock.advance_ms(1_000);
+    assert_eq!(
+        new_count(session.queue(100).await?),
+        before - 1,
+        "re-introducing a forgotten card must decrement today's new allowance"
+    );
+    Ok(())
+}
+
+/// A lone learning card answered Again must not end the session during `min_elapsed_secs`:
+/// when nothing else is left, the session still offers it (preferring cards past
+/// `min_elapsed_secs` first).
+#[tokio::test]
+async fn lone_learning_card_does_not_finish_session_during_min_elapsed_secs()
+-> Result<(), MataFfiError> {
+    let dir = TempDir::new("lone-learning-elapsed");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let a = col
+        .add_note(basic(1, basic_id, "一", "one"))
+        .await?
+        .card_ids[0];
+    clock.advance_ms(MINUTE_MS);
+    let session = col.review_session(1).await?;
+    // Default repeat spacing is 5 intervening reviews and 30 s elapsed.
+    session.answer(a, Rating::Again, 1_000).await?;
+    // Immediately after answering (0 s elapsed < 30 s), no other card exists.
+    let next = session
+        .next_card()
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("lone learning card must stay in queue"))?;
+    assert_eq!(next.queued.card_id, a);
+    assert_eq!(next.queued.kind, QueueKind::Learning);
+    Ok(())
+}
+
+/// Queue building stays healthy when a synced review's timestamp is ahead of the local clock.
+#[tokio::test]
+async fn queue_succeeds_when_clock_lags_behind_synced_review() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("clock-skew");
+    let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let a = col
+        .add_note(basic(1, basic_id, "前", "front"))
+        .await?
+        .card_ids[0];
+    let b = col
+        .add_note(basic(1, basic_id, "後", "back"))
+        .await?
+        .card_ids[0];
+    let session = col.review_session(1).await?;
+    session.answer(a, Rating::Easy, 1_000).await?;
+    clock.advance_ms(1_000);
+    session.answer(b, Rating::Easy, 1_000).await?;
+    // Advance 5 days and answer `a`, then step clock back 3 days (simulating synced future
+    // review from a fast-clock peer).
+    clock.advance_days(5);
+    session.answer(a, Rating::Good, 1_000).await?;
+    clock.advance_ms(-3 * DAY_MS);
+    let queue = session.queue(10).await?;
+    assert!(
+        queue
+            .iter()
+            .filter_map(|q| q.retrievability)
+            .all(f32::is_finite)
+    );
+    Ok(())
+}
+
+/// After an undo on a collection with more than one rebuild slice (>64 reviews),
+/// `prepare_scheduler` rebuilds cleanly and restores RWKV-Instant ranking.
+#[tokio::test]
+async fn undo_and_prepare_scheduler_restore_instant_ranking() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("undo-rebuild");
+    let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let mut ids = Vec::new();
+    for i in 0..30 {
+        ids.push(
+            col.add_note(basic(1, basic_id, &format!("u{i}"), "x"))
+                .await?
+                .card_ids[0],
+        );
+    }
+    let session = col.review_session(1).await?;
+    for round in 0..3 {
+        for &id in &ids {
+            session
+                .answer(
+                    id,
+                    if round == 0 {
+                        Rating::Easy
+                    } else {
+                        Rating::Good
+                    },
+                    1_000,
+                )
+                .await?;
+            clock.advance_ms(1_000);
+        }
+        clock.advance_days(40);
+    }
+    clock.advance_days(365);
+    col.prepare_scheduler(None).await?;
+    session.answer(ids[0], Rating::Good, 1_000).await?;
+    session.undo().await?;
+    col.prepare_scheduler(None).await?;
+    let queue = session.queue(100).await?;
+    let reviews: Vec<_> = queue
+        .iter()
+        .filter(|q| q.kind == QueueKind::Review)
+        .collect();
+    assert!(!reviews.is_empty());
+    assert!(
+        reviews.iter().all(|q| q.retrievability.is_some()),
+        "RWKV-Instant must be active after undo + prepare_scheduler"
+    );
+    Ok(())
+}
