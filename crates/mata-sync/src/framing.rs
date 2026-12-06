@@ -99,10 +99,13 @@ pub enum SyncEndpoint {
     BackupStatus,
     /// Mata's own: a decision on a backup snapshot waiting for approval.
     BackupResolve,
+    /// Mata's own: the study counts devices recorded after their answers
+    /// (`mata_core::replay_check`), for the server to replay against.
+    ReplayCheckpoints,
 }
 
 impl SyncEndpoint {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::HostKey,
         Self::Meta,
         Self::Start,
@@ -124,6 +127,7 @@ impl SyncEndpoint {
         Self::Layer,
         Self::BackupStatus,
         Self::BackupResolve,
+        Self::ReplayCheckpoints,
     ];
 
     /// URL path relative to the server root, e.g. `sync/meta`.
@@ -150,6 +154,7 @@ impl SyncEndpoint {
             Self::Layer => "mata/v1/layer",
             Self::BackupStatus => "mata/v1/backup-status",
             Self::BackupResolve => "mata/v1/backup-resolve",
+            Self::ReplayCheckpoints => "mata/v1/replay-checkpoints",
         }
     }
 

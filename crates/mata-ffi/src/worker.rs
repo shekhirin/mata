@@ -81,6 +81,25 @@ impl Worker {
         Ok(Self { tx })
     }
 
+    /// [`Self::call`] for threads outside any async runtime (the sync server's replay
+    /// checks, `crate::replay`); blocks the calling thread until the worker answers.
+    pub(crate) fn call_blocking<T, F>(&self, f: F) -> FfiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut State) -> FfiResult<T> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job: Job = Box::new(move |state| {
+            let _ = reply_tx.send(f(state));
+        });
+        self.tx
+            .blocking_send(job)
+            .map_err(|_| MataFfiError::unavailable("collection worker has stopped"))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| MataFfiError::unavailable("collection worker dropped the request"))?
+    }
+
     /// Runs `f` on the worker thread and awaits its result.
     pub(crate) async fn call<T, F>(&self, f: F) -> FfiResult<T>
     where

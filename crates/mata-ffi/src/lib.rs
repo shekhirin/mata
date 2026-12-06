@@ -14,6 +14,7 @@ mod collection;
 mod error;
 pub mod estimate;
 mod layer;
+pub mod replay;
 mod review;
 mod scheduling;
 #[cfg(feature = "simulation")]

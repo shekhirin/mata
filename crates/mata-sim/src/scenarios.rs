@@ -138,6 +138,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "collection_maintenance",
         run: crate::maintenance_dst::run_collection_maintenance,
     },
+    Scenario {
+        name: "replay_check",
+        run: crate::replay_check_dst::run_replay_check,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -348,6 +352,18 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "study_session_nondeterminism_detected",
         run: crate::study_session_dst::canary_study_session_nondeterminism_detected,
+    },
+    Canary {
+        name: "replay_corrupt_count_detected",
+        run: crate::replay_check_dst::canary_replay_corrupt_count_detected,
+    },
+    Canary {
+        name: "replay_ignores_paused_detected",
+        run: crate::replay_check_dst::canary_replay_ignores_paused_detected,
+    },
+    Canary {
+        name: "replay_ignores_offset_detected",
+        run: crate::replay_check_dst::canary_replay_ignores_offset_detected,
     },
     Canary {
         name: "leech_suspend_dropped_detected",

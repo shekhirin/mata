@@ -230,13 +230,16 @@ async fn run(args: Args) -> Result<(), String> {
         None => None,
     };
     let ankiconnect_username = ankiconnect_user.as_ref().map(|u| u.username.clone());
-    let users = Arc::new(Users::new(
-        args.data_dir.clone(),
-        Arc::clone(&accounts),
-        ankiconnect_user,
-        Arc::new(SystemClock),
-        Seeds::Os,
-    ));
+    let users = Arc::new(
+        Users::new(
+            args.data_dir.clone(),
+            Arc::clone(&accounts),
+            ankiconnect_user,
+            Arc::new(SystemClock),
+            Seeds::Os,
+        )
+        .with_replay_checks(),
+    );
 
     let sync_listener = TcpListener::bind(args.bind)
         .await

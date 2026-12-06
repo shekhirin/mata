@@ -133,7 +133,8 @@ mod tests {
     use mata_core::{MataError, StudyDay, StudyDayRecord, StudyDays};
 
     use crate::client::{
-        ClientError, ClientMediaState, LayerOutcome, StudyDaysOutcome, SyncClient, SyncOutcome,
+        ClientError, ClientMediaState, LayerOutcome, ReplayCheckpointsOutcome, StudyDaysOutcome,
+        SyncClient, SyncOutcome,
     };
     use crate::collection::read_markers;
 
@@ -567,7 +568,7 @@ mod tests {
         fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
             if matches!(
                 request.endpoint,
-                SyncEndpoint::StudyDays | SyncEndpoint::Layer
+                SyncEndpoint::StudyDays | SyncEndpoint::Layer | SyncEndpoint::ReplayCheckpoints
             ) {
                 return Ok(SyncResponse::error(&SyncError::NotFound(
                     "route".to_string(),
@@ -780,6 +781,109 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    fn replay_checkpoint(revlog_id: i64) -> mata_core::ReplayCheckpoint {
+        mata_core::ReplayCheckpoint {
+            revlog_id,
+            new_count: 3,
+            learn_count: 1,
+            review_count: 20,
+            borderline: 0,
+            utc_offset_secs: 3600,
+            paused_decks: vec![5],
+            history_count: 40,
+            history_hash: "ab".repeat(32),
+            inputs_hash: "cd".repeat(32),
+            model_hash: "ef".repeat(32),
+            backend: "metal".to_string(),
+        }
+    }
+
+    /// Counts the requests that reach the server.
+    struct Counting<'a>(&'a mut InMemorySyncServer, usize);
+
+    impl SyncTransport for Counting<'_> {
+        fn send(&mut self, request: SyncRequest) -> Result<SyncResponse, TransportError> {
+            self.1 += 1;
+            self.0.send(request)
+        }
+    }
+
+    #[test]
+    fn replay_checkpoints_reach_the_server_in_chunks() -> Result<(), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
+        let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
+        let one = serde_json::to_vec(&replay_checkpoint(1)).map_err(MataError::from)?;
+        // Enough for two requests.
+        let n = crate::SYNC_CHUNK_BYTES_MAX / one.len() + 1;
+        let sent: Vec<_> = (1..=n as i64)
+            .map(|i| replay_checkpoint(1_700_000_000_000 + i))
+            .collect();
+        let mut counting = Counting(&mut server, 0);
+        assert_eq!(
+            client.send_replay_checkpoints(&mut counting, &sent)?,
+            ReplayCheckpointsOutcome::Stored
+        );
+        assert_eq!(counting.1, 2);
+        // A resend after a lost reply stores nothing twice.
+        assert_eq!(
+            client.send_replay_checkpoints(&mut server, &sent[..3])?,
+            ReplayCheckpointsOutcome::Stored
+        );
+        let held = server
+            .user_mut("alice")?
+            .col
+            .sidecar()
+            .replay_checkpoints()?;
+        assert_eq!(held, sent);
+        // Nothing to send sends nothing.
+        let mut counting = Counting(&mut server, 0);
+        client.send_replay_checkpoints(&mut counting, &[])?;
+        assert_eq!(counting.1, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_replay_checkpoints_are_refused() -> Result<(), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = InMemorySyncServer::new(clock.clone(), 9, 1);
+        server.add_user("alice", "pw")?;
+        let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
+        let bad = mata_core::ReplayCheckpoint {
+            paused_decks: vec![9, 2],
+            ..replay_checkpoint(1_700_000_000_001)
+        };
+        let refused = client
+            .send_replay_checkpoints(&mut server, &[replay_checkpoint(1_700_000_000_000), bad]);
+        assert!(
+            matches!(refused, Err(ClientError::Http { status: 400, .. })),
+            "{refused:?}"
+        );
+        assert!(
+            server
+                .user_mut("alice")?
+                .col
+                .sidecar()
+                .replay_checkpoints()?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anki_servers_do_not_take_replay_checkpoints() -> Result<(), ClientError> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = AnkiServer(InMemorySyncServer::new(clock.clone(), 9, 1));
+        server.0.add_user("alice", "pw")?;
+        let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
+        assert_eq!(
+            client.send_replay_checkpoints(&mut server, &[replay_checkpoint(1_700_000_000_000)])?,
+            ReplayCheckpointsOutcome::Unsupported
+        );
         Ok(())
     }
 }

@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use mata_core::format::exchange::{self, LayerResponse, Outbox};
 use mata_core::{
     ChunkCursor, Clock, Collection, CollectionSnapshot, DiskFile, LocalPending, MataError,
-    MediaApplied, MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, StudyDays,
-    apply_changes_from_peer, apply_chunk_merging_pending, apply_graves, clear_config_usns,
-    compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
-    extract_graves_since_usn, mark_synced, media_sha1_from_hex, media_sha1_hex,
-    prepare_full_upload, replace_all_config, replace_from_sqlite_bytes,
+    MediaApplied, MediaStamp, MediaStore, ReplayCheckpoint, Rng, SYNC_CHUNK_BYTES_MAX,
+    SYNC_DB_BYTES_MAX, StudyDays, apply_changes_from_peer, apply_chunk_merging_pending,
+    apply_graves, clear_config_usns, compute_sanity_counts, export_sqlite_bytes,
+    extract_changes_since_usn, extract_chunk, extract_graves_since_usn, mark_synced,
+    media_sha1_from_hex, media_sha1_hex, prepare_full_upload, replace_all_config,
+    replace_from_sqlite_bytes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -33,9 +34,9 @@ use crate::protocol::{
 };
 use crate::wire::{
     ApplyChangesRequest, ApplyChunkRequest, ApplyGravesRequest, Chunk, Graves, MetaRequest,
-    SanityCheckRequest, SanityCheckResponse, SanityCheckStatus, StartRequest, SyncMeta,
-    UnchunkedChanges, WireSanityCounts, changes_from_wire, changes_to_wire, chunk_to_rows,
-    config_map, rows_to_chunk,
+    ReplayCheckpointsStored, SanityCheckRequest, SanityCheckResponse, SanityCheckStatus,
+    StartRequest, SyncMeta, UnchunkedChanges, WireSanityCounts, changes_from_wire, changes_to_wire,
+    chunk_to_rows, config_map, rows_to_chunk,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -102,6 +103,15 @@ pub enum StudyDaysOutcome {
     Unsupported,
     /// Both sides now hold the merge of what each held; `changed` says whether ours did.
     Exchanged { changed: bool },
+}
+
+/// What [`SyncClient::send_replay_checkpoints`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayCheckpointsOutcome {
+    /// Not a Mata server: nobody will replay them.
+    Unsupported,
+    /// The server holds every checkpoint sent.
+    Stored,
 }
 
 /// What [`SyncClient::sync_layer`] did.
@@ -655,6 +665,54 @@ impl SyncClient {
             None => false,
         };
         Ok(StudyDaysOutcome::Exchanged { changed })
+    }
+
+    /// Hands replay checkpoints (`mata_core::replay_check`) to a Mata server, in requests
+    /// that each fit a sync chunk. The server keeps them by answer, so resending after a
+    /// lost reply stores nothing twice.
+    pub fn send_replay_checkpoints(
+        &self,
+        transport: &mut dyn SyncTransport,
+        checkpoints: &[ReplayCheckpoint],
+    ) -> ClientResult<ReplayCheckpointsOutcome> {
+        let mut pages: Vec<Vec<u8>> = Vec::new();
+        let mut page: Vec<u8> = Vec::new();
+        for checkpoint in checkpoints {
+            let item = serde_json::to_vec(checkpoint).map_err(MataError::from)?;
+            // `[`, the items, their commas and `]`.
+            if item.len() + 2 > SYNC_CHUNK_BYTES_MAX {
+                return Err(SyncError::PayloadTooLarge {
+                    limit: SYNC_CHUNK_BYTES_MAX,
+                }
+                .into());
+            }
+            if !page.is_empty() && page.len() + 1 + item.len() + 1 > SYNC_CHUNK_BYTES_MAX {
+                page.push(b']');
+                pages.push(std::mem::take(&mut page));
+            }
+            page.push(if page.is_empty() { b'[' } else { b',' });
+            page.extend_from_slice(&item);
+        }
+        if !page.is_empty() {
+            page.push(b']');
+            pages.push(page);
+        }
+        for body in pages {
+            match self.call_json_raw::<ReplayCheckpointsStored>(
+                transport,
+                SyncEndpoint::ReplayCheckpoints,
+                &body,
+            ) {
+                // As for study days: Mata's server never answers this endpoint 404.
+                Err(ClientError::Http { status: 404, .. }) => {
+                    return Ok(ReplayCheckpointsOutcome::Unsupported);
+                }
+                other => {
+                    other?;
+                }
+            }
+        }
+        Ok(ReplayCheckpointsOutcome::Stored)
     }
 
     /// Runs the Mata layer exchange (`mata_core::format::exchange`) with a Mata server

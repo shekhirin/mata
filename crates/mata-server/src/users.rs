@@ -7,6 +7,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Instant;
@@ -19,8 +20,8 @@ use mata_ankiconnect::{
     HttpMediaSourceFetcher, SUPPORTED_ACTIONS, SyncTrigger,
 };
 use mata_core::{
-    Clock, Collection, DeterministicRng, FsMediaStore, MediaStore, export_layer_file,
-    export_sqlite_file,
+    Clock, Collection, DeterministicRng, FsMediaStore, MediaStore, ReplayCheckpoint,
+    export_layer_file, export_sqlite_file,
 };
 use mata_sync::framing::spool_body;
 use mata_sync::{
@@ -31,6 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::accounts::Accounts;
 use crate::platform::OsRng;
+use crate::replay::{self, ReplayChecks, ReplayInputs};
 use crate::telemetry;
 use mata_core::Rng;
 
@@ -97,6 +99,19 @@ enum Command {
     /// Answered once the worker has opened (or failed to): its directory exists and
     /// stale spools are gone, so an upload may start spooling there.
     Opened { reply: oneshot::Sender<()> },
+    /// The device checkpoints waiting for a replay.
+    ReplayCheckpoints {
+        reply: oneshot::Sender<Result<Vec<ReplayCheckpoint>, String>>,
+    },
+    /// Everything a replay of the answers after `after` reads.
+    ReplayInputs {
+        after: i64,
+        reply: oneshot::Sender<Result<ReplayInputs, String>>,
+    },
+    DeleteReplayCheckpoints {
+        revlog_ids: Vec<i64>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
 }
 
 impl Command {
@@ -108,6 +123,9 @@ impl Command {
             Self::Download { .. } => "download",
             Self::Snapshot { .. } => "snapshot",
             Self::Opened { .. } => "opened",
+            Self::ReplayCheckpoints { .. } => "replay_checkpoints",
+            Self::ReplayInputs { .. } => "replay_inputs",
+            Self::DeleteReplayCheckpoints { .. } => "delete_replay_checkpoints",
         }
     }
 }
@@ -284,6 +302,34 @@ impl UserHandle {
         rx.blocking_recv()
             .map_err(|_| "user worker dropped the snapshot".to_string())?
     }
+
+    /// For the replay thread: runs the command `make` builds on the worker and waits.
+    fn ask_blocking<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Command,
+    ) -> Result<T, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .blocking_send(make(reply).into())
+            .map_err(|_| "user worker is unavailable".to_string())?;
+        rx.blocking_recv()
+            .map_err(|_| "user worker dropped the request".to_string())?
+    }
+
+    pub fn replay_checkpoints_blocking(&self) -> Result<Vec<ReplayCheckpoint>, String> {
+        self.ask_blocking(|reply| Command::ReplayCheckpoints { reply })
+    }
+
+    pub fn replay_inputs_blocking(&self, after: i64) -> Result<ReplayInputs, String> {
+        self.ask_blocking(|reply| Command::ReplayInputs { after, reply })
+    }
+
+    pub fn delete_replay_checkpoints_blocking(
+        &self,
+        revlog_ids: Vec<i64>,
+    ) -> Result<usize, String> {
+        self.ask_blocking(|reply| Command::DeleteReplayCheckpoints { revlog_ids, reply })
+    }
 }
 
 fn unavailable() -> SyncResponse {
@@ -394,6 +440,9 @@ struct Worker {
     clock: SharedClock,
     rng: DeterministicRng,
     ankiconnect: Option<AnkiConnectState>,
+    /// Wakes the replay thread, when there is one, after devices store checkpoints. One
+    /// slot: a wake already waiting covers every later batch.
+    replay_wake: Option<SyncSender<()>>,
 }
 
 impl Worker {
@@ -403,6 +452,7 @@ impl Worker {
         ankiconnect: Option<AnkiConnectState>,
         clock: SharedClock,
         seeds: Seeds,
+        replay_wake: Option<SyncSender<()>>,
     ) -> Result<Self, String> {
         let media_dir = dir.join("collection.media");
         std::fs::create_dir_all(&media_dir)
@@ -434,6 +484,7 @@ impl Worker {
             clock,
             rng: DeterministicRng::from_seed(seed),
             ankiconnect,
+            replay_wake,
         })
     }
 
@@ -464,7 +515,16 @@ impl Worker {
                     clock: self.clock.as_ref(),
                     rng: &mut self.rng,
                 };
-                let _ = reply.send(self.sync.handle(ctx, endpoint, &header, &body));
+                let resp = self.sync.handle(ctx, endpoint, &header, &body);
+                if endpoint == SyncEndpoint::ReplayCheckpoints
+                    && resp.status == 200
+                    && let Some(wake) = &self.replay_wake
+                {
+                    // Full: a wake is already waiting. Disconnected: the thread is gone,
+                    // and its failure was logged.
+                    let _ = wake.try_send(());
+                }
+                let _ = reply.send(resp);
             }
             Command::AnkiConnect { req, origin, reply } => {
                 let resp = match &self.ankiconnect {
@@ -518,11 +578,43 @@ impl Worker {
             Command::Opened { reply } => {
                 let _ = reply.send(());
             }
+            Command::ReplayCheckpoints { reply } => {
+                let _ = reply.send(
+                    self.col
+                        .sidecar()
+                        .replay_checkpoints()
+                        .map_err(|err| err.to_string()),
+                );
+            }
+            Command::ReplayInputs { after, reply } => {
+                let _ = reply.send(self.replay_inputs(after));
+            }
+            Command::DeleteReplayCheckpoints { revlog_ids, reply } => {
+                let _ = reply.send(
+                    self.col
+                        .sidecar()
+                        .delete_replay_checkpoints(&revlog_ids)
+                        .map_err(|err| err.to_string()),
+                );
+            }
         }
     }
 }
 
 impl Worker {
+    fn replay_inputs(&self, after: i64) -> Result<ReplayInputs, String> {
+        Ok(ReplayInputs {
+            answers: mata_ffi::replay::answers_after(&self.col, after)
+                .map_err(|err| err.to_string())?,
+            checkpoints: self
+                .col
+                .sidecar()
+                .replay_checkpoints()
+                .map_err(|err| err.to_string())?,
+            live: mata_ffi::replay::summary(&self.col).map_err(|err| err.to_string())?,
+        })
+    }
+
     fn download(&mut self, body: &[u8]) -> SyncResult<(std::fs::File, u64)> {
         let path = self.dir.join(DOWNLOAD_SPOOL);
         // Downloads run one at a time here, and each unlinks its file before the
@@ -565,6 +657,15 @@ fn run_failed(reason: String, mut rx: mpsc::Receiver<Queued>) {
             Command::Opened { reply } => {
                 let _ = reply.send(());
             }
+            Command::ReplayCheckpoints { reply } => {
+                let _ = reply.send(Err(reason.clone()));
+            }
+            Command::ReplayInputs { reply, .. } => {
+                let _ = reply.send(Err(reason.clone()));
+            }
+            Command::DeleteReplayCheckpoints { reply, .. } => {
+                let _ = reply.send(Err(reason.clone()));
+            }
         }
     }
 }
@@ -575,6 +676,7 @@ pub struct Users {
     ankiconnect_user: Option<AnkiConnectUser>,
     clock: SharedClock,
     seeds: Seeds,
+    replay: ReplayChecks,
     handles: Mutex<BTreeMap<String, UserHandle>>,
 }
 
@@ -592,8 +694,16 @@ impl Users {
             ankiconnect_user,
             clock,
             seeds,
+            replay: ReplayChecks::Off,
             handles: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Replays the answers devices sync and judges the counts they recorded
+    /// (`crate::replay`). Off by default: it runs the RWKV model on the server's CPU.
+    pub fn with_replay_checks(mut self) -> Self {
+        self.replay = ReplayChecks::On;
+        self
     }
 
     /// Returns the user's worker, spawning it on first use. `username` must
@@ -629,16 +739,24 @@ impl Users {
                     username: username.clone(),
                 },
             });
+        let replay_wake = match self.replay {
+            ReplayChecks::Off => None,
+            ReplayChecks::On => {
+                let (wake, woken) = std::sync::mpsc::sync_channel(1);
+                replay::spawn(handle.clone(), username.clone(), dir.join("replay"), woken);
+                Some(wake)
+            }
+        };
         let (clock, seeds) = (Arc::clone(&self.clock), self.seeds);
-        thread::spawn(
-            move || match Worker::open(&dir, &username, ankiconnect, clock, seeds) {
+        thread::spawn(move || {
+            match Worker::open(&dir, &username, ankiconnect, clock, seeds, replay_wake) {
                 Ok(worker) => worker.run(rx),
                 Err(reason) => {
                     tracing::error!(user = %username, error = %reason, "user collection unavailable");
                     run_failed(reason, rx);
                 }
-            },
-        );
+            }
+        });
         handle
     }
 }

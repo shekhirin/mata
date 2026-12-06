@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MataError, MataResult};
+use crate::replay_check::ReplayCheckpoint;
 use crate::study_days::{ServerSupport, StudyDay, StudyDayRecord, StudyDays, StudyDaysServer};
 
 const STUDY_DAYS_SINCE_KEY: &str = "study_days.since";
@@ -64,6 +65,14 @@ CREATE TABLE IF NOT EXISTS study_days (
     cards_left      INTEGER NOT NULL CHECK (cards_left >= 0),
     observed_at_ms  INTEGER NOT NULL CHECK (observed_at_ms >= 0)
 ) WITHOUT ROWID, STRICT;
+
+-- Study counts recorded right after each answer (crate::replay_check). A device keeps them
+-- until a sync hands them to its Mata server; the server keeps them until it has replayed
+-- their answers.
+CREATE TABLE IF NOT EXISTS replay_checkpoints (
+    revlog_id       INTEGER NOT NULL PRIMARY KEY,
+    checkpoint_json TEXT NOT NULL
+) STRICT;
 
 -- Superseded by html_notetypes; held per-template layouts from an earlier build.
 DROP TABLE IF EXISTS template_renderings;
@@ -371,6 +380,7 @@ impl SidecarStore {
         let tx = self.conn.unchecked_transaction()?;
         if !keeps_days {
             clear_study_days_on(&tx)?;
+            tx.execute("DELETE FROM replay_checkpoints", [])?;
         }
         tx.execute(
             "INSERT INTO mata_meta (key, val) VALUES (?1, ?2)
@@ -386,12 +396,57 @@ impl SidecarStore {
     pub fn forget_study_days(&self) -> MataResult<()> {
         let tx = self.conn.unchecked_transaction()?;
         clear_study_days_on(&tx)?;
+        tx.execute("DELETE FROM replay_checkpoints", [])?;
         tx.execute(
             "DELETE FROM mata_meta WHERE key = ?1",
             [STUDY_DAYS_SERVER_KEY],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Keeps `checkpoints`, replacing any held for the same answers. All or nothing.
+    pub fn put_replay_checkpoints(&self, checkpoints: &[ReplayCheckpoint]) -> MataResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut put = tx.prepare(
+                "INSERT INTO replay_checkpoints (revlog_id, checkpoint_json) VALUES (?1, ?2)
+                 ON CONFLICT(revlog_id) DO UPDATE SET checkpoint_json = excluded.checkpoint_json",
+            )?;
+            for checkpoint in checkpoints {
+                checkpoint.validate()?;
+                put.execute((checkpoint.revlog_id, serde_json::to_string(checkpoint)?))?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every checkpoint held, oldest answer first.
+    pub fn replay_checkpoints(&self) -> MataResult<Vec<ReplayCheckpoint>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT checkpoint_json FROM replay_checkpoints ORDER BY revlog_id")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Drops the checkpoints of these answers; returns how many were held.
+    pub fn delete_replay_checkpoints(&self, revlog_ids: &[i64]) -> MataResult<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut deleted = 0;
+        {
+            let mut delete = tx.prepare("DELETE FROM replay_checkpoints WHERE revlog_id = ?1")?;
+            for id in revlog_ids {
+                deleted += delete.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// `None` until some device has tracked a day.
@@ -717,6 +772,67 @@ mod html_notetype_tests {
         store.set_notetype_html(2, false)?;
         store.set_notetype_html(3, false)?;
         assert_eq!(store.html_notetypes()?, vec![1]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replay_checkpoint_tests {
+    use super::*;
+
+    fn checkpoint(revlog_id: i64, new_count: u32) -> ReplayCheckpoint {
+        ReplayCheckpoint {
+            revlog_id,
+            new_count,
+            learn_count: 1,
+            review_count: 9,
+            borderline: 0,
+            utc_offset_secs: 0,
+            paused_decks: vec![],
+            history_count: 3,
+            history_hash: "aa".to_string(),
+            inputs_hash: "bb".to_string(),
+            model_hash: "cc".to_string(),
+            backend: "cpu".to_string(),
+        }
+    }
+
+    fn server(endpoint: &str) -> StudyDaysServer {
+        StudyDaysServer {
+            endpoint: endpoint.to_string(),
+            support: ServerSupport::Supported,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn checkpoints_replace_delete_and_follow_the_server() -> MataResult<()> {
+        let store = SidecarStore::open_in_memory()?;
+        store.set_study_days_server(&server("https://a"))?;
+        store.put_replay_checkpoints(&[checkpoint(2, 5), checkpoint(1, 4)])?;
+        store.put_replay_checkpoints(&[checkpoint(2, 6)])?;
+        assert_eq!(
+            store.replay_checkpoints()?,
+            vec![checkpoint(1, 4), checkpoint(2, 6)]
+        );
+        assert_eq!(store.delete_replay_checkpoints(&[2, 3])?, 1);
+        assert_eq!(store.replay_checkpoints()?, vec![checkpoint(1, 4)]);
+
+        store.set_study_days_server(&server("https://a"))?;
+        assert_eq!(
+            store.replay_checkpoints()?.len(),
+            1,
+            "same server keeps them"
+        );
+        store.set_study_days_server(&server("https://b"))?;
+        assert!(
+            store.replay_checkpoints()?.is_empty(),
+            "another account's answers"
+        );
+
+        store.put_replay_checkpoints(&[checkpoint(4, 1)])?;
+        store.forget_study_days()?;
+        assert!(store.replay_checkpoints()?.is_empty());
         Ok(())
     }
 }

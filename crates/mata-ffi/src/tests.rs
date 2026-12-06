@@ -3325,3 +3325,285 @@ async fn empty_cards_report_and_removal() -> Result<(), MataFfiError> {
     assert!(col.empty_cards().await?.is_empty());
     Ok(())
 }
+
+async fn record_replay_checkpoints(col: &MataCollection) -> Result<(), MataFfiError> {
+    col.worker
+        .call(|state| {
+            state
+                .col
+                .sidecar()
+                .set_study_days_server(&mata_core::StudyDaysServer {
+                    endpoint: ENDPOINT.to_string(),
+                    support: mata_core::ServerSupport::Supported,
+                    last_error: None,
+                })?;
+            Ok(())
+        })
+        .await
+}
+
+async fn replay_checkpoints(
+    col: &MataCollection,
+) -> Result<Vec<mata_core::ReplayCheckpoint>, MataFfiError> {
+    col.worker
+        .call(|state| Ok(state.col.sidecar().replay_checkpoints()?))
+        .await
+}
+
+async fn snapshot(
+    col: &MataCollection,
+    dir: &TempDir,
+    name: &str,
+) -> Result<(PathBuf, PathBuf), MataFfiError> {
+    std::fs::create_dir_all(&dir.0)?;
+    let anki = dir.path(&format!("{name}.anki2"));
+    let layer = dir.path(&format!("{name}.mata"));
+    let (a, l) = (anki.clone(), layer.clone());
+    col.worker
+        .call(move |state| {
+            mata_core::export_sqlite_file(&state.col, &a)?;
+            mata_core::export_layer_file(&state.col, &l)?;
+            Ok(())
+        })
+        .await?;
+    Ok((anki, layer))
+}
+
+/// Everything the server's replay job reads from the device's collection.
+async fn replay_inputs(
+    col: &MataCollection,
+    after: i64,
+) -> Result<
+    (
+        Vec<crate::replay::LoggedAnswer>,
+        Vec<mata_core::ReplayCheckpoint>,
+        crate::replay::CollectionSummary,
+    ),
+    MataFfiError,
+> {
+    col.worker
+        .call(move |state| {
+            Ok((
+                crate::replay::answers_after(&state.col, after)?,
+                state.col.sidecar().replay_checkpoints()?,
+                crate::replay::summary(&state.col)?,
+            ))
+        })
+        .await
+}
+
+async fn replay_on_copy(
+    copy: Arc<crate::replay::ReplayCopy>,
+    col: &MataCollection,
+) -> Result<crate::replay::ReplayRun, MataFfiError> {
+    let after = {
+        let copy = Arc::clone(&copy);
+        tokio::task::spawn_blocking(move || copy.last_revlog_id())
+            .await
+            .map_err(|e| MataFfiError::unavailable(e.to_string()))??
+    };
+    let (answers, checkpoints, live) = replay_inputs(col, after).await?;
+    tokio::task::spawn_blocking(move || copy.replay(answers, checkpoints, live))
+        .await
+        .map_err(|e| MataFfiError::unavailable(e.to_string()))?
+}
+
+/// Answers a few cards from the collection-wide queue, returning the revlog ids.
+async fn study(
+    col: &MataCollection,
+    clock: &TestClock,
+    ratings: &[Rating],
+) -> Result<Vec<i64>, MataFfiError> {
+    let session = col.study_session(StudyScope::Collection).await?;
+    let mut ids = Vec::new();
+    for rating in ratings {
+        let Some(next) = session.next_card().await? else {
+            break;
+        };
+        clock.advance_ms(7_000);
+        ids.push(
+            session
+                .answer(next.card.id, *rating, 4_000)
+                .await?
+                .revlog_id,
+        );
+    }
+    Ok(ids)
+}
+
+#[tokio::test]
+async fn answers_record_replay_checkpoints_and_undo_drops_them() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("replay-checkpoints");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    for i in 0..4 {
+        col.add_note(basic(1, basic_id, &format!("f{i}"), "b"))
+            .await?;
+    }
+    study(&col, &clock, &[Rating::Good]).await?;
+    assert!(
+        replay_checkpoints(&col).await?.is_empty(),
+        "no checkpoints without a study-days server"
+    );
+
+    record_replay_checkpoints(&col).await?;
+    let ids = study(&col, &clock, &[Rating::Again, Rating::Good, Rating::Easy]).await?;
+    let stored = replay_checkpoints(&col).await?;
+    assert_eq!(stored.iter().map(|c| c.revlog_id).collect::<Vec<_>>(), ids);
+    for c in &stored {
+        c.validate()
+            .map_err(|e| MataFfiError::unavailable(e.to_string()))?;
+    }
+
+    let session = col.study_session(StudyScope::Collection).await?;
+    let undone = session.undo().await?;
+    assert_eq!(undone.removed_revlog_id, ids[2]);
+    assert_eq!(
+        replay_checkpoints(&col)
+            .await?
+            .iter()
+            .map(|c| c.revlog_id)
+            .collect::<Vec<_>>(),
+        ids[..2].to_vec()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_copy_reproduces_the_device_across_days_offsets_and_pauses()
+-> Result<(), MataFfiError> {
+    let dir = TempDir::new("replay-copy");
+    let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let other = col.create_deck("Other".to_string()).await?;
+    for i in 0..6 {
+        col.add_note(basic(1, basic_id, &format!("d{i}"), "b"))
+            .await?;
+        col.add_note(basic(other, basic_id, &format!("o{i}"), "b"))
+            .await?;
+    }
+    record_replay_checkpoints(&col).await?;
+    let scratch = TempDir::new("replay-copy-scratch");
+    let (anki, layer) = snapshot(&col, &scratch, "seed").await?;
+    let copy = {
+        let copy_dir = scratch.path("copy");
+        tokio::task::spawn_blocking(move || -> Result<_, MataFfiError> {
+            let copy = crate::replay::ReplayCopy::open(copy_dir)?;
+            copy.seed(&anki, &layer)?;
+            Ok(Arc::new(copy))
+        })
+        .await
+        .map_err(|e| MataFfiError::unavailable(e.to_string()))??
+    };
+
+    use Rating::{Again, Easy, Good, Hard};
+    study(&col, &clock, &[Good, Again, Good, Hard, Easy, Good, Again]).await?;
+    let first = replay_on_copy(Arc::clone(&copy), &col).await?;
+    assert!(first.stopped.is_none(), "{:?}", first.stopped);
+    assert!(first.in_step);
+    assert_eq!(first.replayed, 7);
+
+    col.set_utc_offset(9 * 3600).await?;
+    clock.advance_ms(30 * MINUTE_MS);
+    study(&col, &clock, &[Good, Good, Again]).await?;
+    col.set_deck_paused(other, true).await?;
+    clock.advance_days(1);
+    study(&col, &clock, &[Good, Hard, Good, Again, Good]).await?;
+    col.set_deck_paused(other, false).await?;
+    col.set_utc_offset(-5 * 3600).await?;
+    clock.advance_days(3);
+    study(&col, &clock, &[Good, Good, Easy, Again, Good, Good]).await?;
+
+    let device = replay_checkpoints(&col).await?;
+    let second = replay_on_copy(Arc::clone(&copy), &col).await?;
+    assert!(second.stopped.is_none(), "{:?}", second.stopped);
+    assert!(second.in_step, "the copy ends where the device is");
+    // Every checkpoint is judged; the first run's ones, which nobody deleted, come too late.
+    assert_eq!(second.checks.len(), device.len());
+    let late = second
+        .checks
+        .iter()
+        .filter(|c| {
+            c.verdict == mata_core::ReplayVerdict::NotComparable(mata_core::NotComparable::Late)
+        })
+        .count();
+    assert_eq!(late, first.checks.len());
+    let others: Vec<_> = second
+        .checks
+        .iter()
+        .filter(|c| matches!(c.verdict, mata_core::ReplayVerdict::NotComparable(why) if why != mata_core::NotComparable::Late))
+        .map(|c| (c.device.revlog_id, c.verdict))
+        .collect();
+    assert!(
+        others.is_empty(),
+        "every replayed answer is comparable: {others:?}"
+    );
+    let mismatches: Vec<_> = second
+        .checks
+        .iter()
+        .filter(|c| matches!(c.verdict, mata_core::ReplayVerdict::Mismatch))
+        .collect();
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    assert!(
+        second
+            .checks
+            .iter()
+            .any(|c| c.verdict == mata_core::ReplayVerdict::Match),
+        "{:#?}",
+        second.checks
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_flags_a_device_count_it_cannot_reproduce() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("replay-mismatch");
+    let (col, clock) = open(&dir)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    for i in 0..5 {
+        col.add_note(basic(1, basic_id, &format!("m{i}"), "b"))
+            .await?;
+    }
+    record_replay_checkpoints(&col).await?;
+    let scratch = TempDir::new("replay-mismatch-scratch");
+    let (anki, layer) = snapshot(&col, &scratch, "seed").await?;
+    let copy_dir = scratch.path("copy");
+    let copy = tokio::task::spawn_blocking(move || -> Result<_, MataFfiError> {
+        let copy = crate::replay::ReplayCopy::open(copy_dir)?;
+        copy.seed(&anki, &layer)?;
+        Ok(Arc::new(copy))
+    })
+    .await
+    .map_err(|e| MataFfiError::unavailable(e.to_string()))??;
+    let ids = study(&col, &clock, &[Rating::Good, Rating::Again, Rating::Good]).await?;
+    col.worker
+        .call(|state| {
+            let sidecar = state.col.sidecar();
+            let mut stored = sidecar.replay_checkpoints()?;
+            stored[1].new_count += 2;
+            sidecar.put_replay_checkpoints(&stored)?;
+            Ok(())
+        })
+        .await?;
+
+    let run = replay_on_copy(copy, &col).await?;
+    let verdicts: Vec<_> = run
+        .checks
+        .iter()
+        .map(|c| (c.device.revlog_id, c.verdict))
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![
+            (ids[0], mata_core::ReplayVerdict::Match),
+            (ids[1], mata_core::ReplayVerdict::Mismatch),
+            (ids[2], mata_core::ReplayVerdict::Match),
+        ]
+    );
+    assert!(
+        run.in_step,
+        "a wrong count leaves the replayed collection alone"
+    );
+    Ok(())
+}

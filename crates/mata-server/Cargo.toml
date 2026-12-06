@@ -10,6 +10,8 @@ workspace = true
 [dependencies]
 mata-ankiconnect.workspace = true
 mata-core.workspace = true
+# Replay checks (`replay`) answer through the apps' own scheduler, on its CPU backend.
+mata-ffi = { path = "../mata-ffi" }
 mata-sync.workspace = true
 axum.workspace = true
 # Streams full downloads: a body fed from the blocking thread that compresses them.

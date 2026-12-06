@@ -119,6 +119,26 @@
           lib = pkgs.lib;
           rustToolchain = pkgs.rust-bin.stable.latest.minimal;
           rustPlatform = pkgs.makeRustPlatform { cargo = rustToolchain; rustc = rustToolchain; };
+          # The SM113 model mata-ffi embeds (crates/mata-ffi/build.rs), which the server's
+          # replay checks run: the anki-rwkv commit oracles/pins.json pins, laid out as that
+          # checkout so MATA_RWKV_REFERENCE_DIR can point at it.
+          sm113 =
+            let
+              rev = "0afd90e6d15b0b0bb91f8f52c0de46206f42e6fe";
+              dir = "qt/aqt/rwkv_inference/sm113";
+              file = name: hash: {
+                name = "${dir}/${name}";
+                path = pkgs.fetchurl {
+                  url = "https://raw.githubusercontent.com/JSchoreels/anki/${rev}/${dir}/${name}";
+                  inherit hash;
+                };
+              };
+            in
+            pkgs.linkFarm "anki-rwkv-sm113" [
+              (file "architecture.json" "sha256-m9QfEYncARMnfTcSI86AVhKq7AcQGAQWD+hjEu7RXeM=")
+              (file "manifest.json" "sha256-UTjHofhHk173dZHInUCTdpqzY/T91PM6xqDYSPblVDw=")
+              (file "weights.f32.bin" "sha256-zIfwgOtfJUBaoq/IX+UyufWYiKprvxRk4aRFy5LEI4g=")
+            ];
           mata-server = rustPlatform.buildRustPackage {
             pname = "mata-server";
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
@@ -131,6 +151,7 @@
             # nixpkgs' cargo hook links SQLite and zstd from the system; the bundled copies
             # Cargo.toml pins are what `scripts/check` and the apps run, so use those.
             preBuild = "unset LIBSQLITE3_SYS_USE_PKG_CONFIG ZSTD_SYS_USE_PKG_CONFIG";
+            MATA_RWKV_REFERENCE_DIR = sm113;
             # Tests run in `scripts/check`; here they would only rebuild the workspace.
             doCheck = false;
             meta.mainProgram = "mata-server";

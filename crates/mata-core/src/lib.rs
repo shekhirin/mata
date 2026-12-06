@@ -9,6 +9,7 @@ mod import_merge;
 pub mod media;
 pub mod package;
 pub mod platform;
+pub mod replay_check;
 pub mod revlog;
 pub mod schema;
 pub mod schema11;
@@ -56,6 +57,9 @@ pub use package::{
     import_apkg_bytes_with_options,
 };
 pub use platform::{Clock, DeterministicClock, DeterministicRng, IdGenerator, Rng};
+pub use replay_check::{
+    NotComparable, ReplayCheckpoint, ReplayVerdict, digest_hex, judge as judge_replay,
+};
 pub use revlog::{ReviewKind, RevlogInterval, current_step_delay_secs};
 pub use schema::{
     ANKI_SCHEMA_V18_INDEXES, ANKI_SCHEMA_V18_TABLES, ANKI_SCHEMA_VERSION, open_anki_file,

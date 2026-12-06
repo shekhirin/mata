@@ -693,6 +693,13 @@ impl WireSanityCounts {
 /// The body of `chunk`, `finish`, `abort` and `download` (upstream `EmptyInput`,
 /// with the same serde shape): `{}` or `{"_pad": null}`. Anything else is a
 /// malformed request there (HTTP 400), so it is here too.
+/// Mata's own `/mata/v1/replay-checkpoints` answer: how many checkpoints of the request
+/// the server now holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayCheckpointsStored {
+    pub stored: usize,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyInput {

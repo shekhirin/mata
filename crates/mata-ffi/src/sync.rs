@@ -20,8 +20,8 @@ use mata_core::{
 use mata_sync::client::{ClientError, ClientMediaState, ClientVersion, ScannedMedia};
 use mata_sync::framing::{ORIGINAL_SIZE_HEADER_NAME, SYNC_HEADER_NAME};
 use mata_sync::{
-    LayerOutcome, SYNC_DB_BYTES_MAX, StudyDaysOutcome, SyncClient, SyncEndpoint, SyncOutcome,
-    SyncRequest, SyncResponse, SyncTransport, TransportError,
+    LayerOutcome, ReplayCheckpointsOutcome, SYNC_DB_BYTES_MAX, StudyDaysOutcome, SyncClient,
+    SyncEndpoint, SyncOutcome, SyncRequest, SyncResponse, SyncTransport, TransportError,
 };
 
 use crate::error::{FfiResult, MataFfiError};
@@ -842,6 +842,36 @@ fn exchange_study_days(
     Ok(result)
 }
 
+/// Hands the server the replay checkpoints recorded since the last sync, last of the
+/// collection phase so the server already holds every answer and layer row they describe.
+/// Only a server that took the study days is asked. A failure keeps them for the next sync
+/// rather than failing this one: they are diagnostics, not the user's data.
+fn send_replay_checkpoints(
+    state: &State,
+    client: &SyncClient,
+    t: &mut Transport<'_>,
+    study_days: &StudyDaysSync,
+) -> FfiResult<()> {
+    if !matches!(study_days, StudyDaysSync::Exchanged) {
+        return Ok(());
+    }
+    let sidecar = state.col.sidecar();
+    let pending = sidecar.replay_checkpoints()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    match client.send_replay_checkpoints(t, &pending) {
+        Ok(ReplayCheckpointsOutcome::Stored | ReplayCheckpointsOutcome::Unsupported) => {
+            let ids: Vec<i64> = pending.iter().map(|c| c.revlog_id).collect();
+            sidecar.delete_replay_checkpoints(&ids)?;
+        }
+        Err(_) => {
+            t.failure.take();
+        }
+    }
+    Ok(())
+}
+
 /// Whether a layer exchange checks the Anki rows against the server's: only right
 /// after a successful Anki sync, when both sides should agree.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1062,6 +1092,7 @@ pub(crate) fn sync(
             );
         }
     }
+    send_replay_checkpoints(state, &client, &mut t, &study_days)?;
     let media = media_plan(state, settings, &t)?;
     if media.is_none() {
         t.report(SyncStage::Finished);
@@ -1114,6 +1145,7 @@ pub(crate) fn full_sync(
         cancel,
         LayerCheck::Skip,
     )?;
+    send_replay_checkpoints(state, &client, &mut t, &study_days)?;
     let media = media_plan(state, settings, &t)?;
     if media.is_none() {
         t.report(SyncStage::Finished);

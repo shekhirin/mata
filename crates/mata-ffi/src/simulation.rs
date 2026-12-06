@@ -9,10 +9,11 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mata_core::{Clock, MataError};
+use mata_core::{Clock, MataError, ReplayCheckpoint};
 
 use crate::collection::MataCollection;
 use crate::error::{FfiResult, MataFfiError};
+use crate::replay::{self, CollectionSummary, LoggedAnswer};
 use crate::scheduling::{self, BackendChoice, QueuedCard, StudyScope};
 use crate::types::CardInfo;
 
@@ -98,6 +99,62 @@ impl MataCollection {
                 let now = state.clock.now_epoch_ms();
                 let queue = scheduling::build_queue(state, scope, now)?;
                 Ok((queue.cards, queue.held))
+            })
+            .await
+    }
+
+    /// Has the device record replay checkpoints, as it does once a Mata server took its
+    /// study days.
+    pub async fn record_replay_checkpoints(&self, endpoint: String) -> FfiResult<()> {
+        self.worker
+            .call(move |state| {
+                state
+                    .col
+                    .sidecar()
+                    .set_study_days_server(&mata_core::StudyDaysServer {
+                        endpoint,
+                        support: mata_core::ServerSupport::Supported,
+                        last_error: None,
+                    })?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// What a sync hands the server's replay: the answers after `after`, the checkpoints
+    /// waiting to be sent, and where the collection stands.
+    pub async fn replay_inputs(
+        &self,
+        after: i64,
+    ) -> FfiResult<(Vec<LoggedAnswer>, Vec<ReplayCheckpoint>, CollectionSummary)> {
+        self.worker
+            .call(move |state| {
+                Ok((
+                    replay::answers_after(&state.col, after)?,
+                    state.col.sidecar().replay_checkpoints()?,
+                    replay::summary(&state.col)?,
+                ))
+            })
+            .await
+    }
+
+    /// What a sync does once the server stored the checkpoints.
+    pub async fn forget_replay_checkpoints(&self, revlog_ids: Vec<i64>) -> FfiResult<()> {
+        self.worker
+            .call(move |state| {
+                state.col.sidecar().delete_replay_checkpoints(&revlog_ids)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// The collection as the two files a [`ReplayCopy`](replay::ReplayCopy) seeds from.
+    pub async fn snapshot_files(&self, anki: PathBuf, layer: PathBuf) -> FfiResult<()> {
+        self.worker
+            .call(move |state| {
+                mata_core::export_sqlite_file(&state.col, &anki)?;
+                mata_core::export_layer_file(&state.col, &layer)?;
+                Ok(())
             })
             .await
     }

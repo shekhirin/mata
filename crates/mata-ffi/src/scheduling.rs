@@ -105,8 +105,8 @@ pub(crate) const SM113_MODEL_HASH: &str =
 pub(crate) enum BackendChoice {
     /// Metal where the device has it, the CPU reference elsewhere (`new_backend`).
     Device,
-    /// The CPU reference everywhere: simulations must replay bit-identically on any host.
-    #[cfg_attr(not(feature = "simulation"), allow(dead_code))]
+    /// The CPU reference everywhere: simulations must replay bit-identically on any host,
+    /// and the sync server's replay (`crate::replay`) has no GPU.
     Cpu,
 }
 
@@ -159,7 +159,7 @@ fn new_backend(bundle: &ModelBundle) -> FfiResult<Box<dyn ComputeBackend>> {
 
 // ---- collection settings ---------------------------------------------------------------
 
-fn config_json(col: &Collection, key: &str) -> FfiResult<Option<serde_json::Value>> {
+pub(crate) fn config_json(col: &Collection, key: &str) -> FfiResult<Option<serde_json::Value>> {
     let mut stmt = col
         .anki_connection()
         .prepare("SELECT CAST(val AS BLOB) FROM config WHERE key = ?1")
@@ -624,6 +624,38 @@ pub(crate) fn answer(
     now_ms: i64,
     answer_ms: i64,
 ) -> FfiResult<(Planned, i64, Option<mata_core::LeechAction>)> {
+    // Only a server that keeps study days is a Mata server, the one kind that takes them.
+    let keep = state.col.sidecar().records_study_days()?;
+    let answered = answer_checked(state, card_id, rating, now_ms, answer_ms, keep)?;
+    if let Some(checkpoint) = &answered.checkpoint {
+        state
+            .col
+            .sidecar()
+            .put_replay_checkpoints(std::slice::from_ref(checkpoint))?;
+    }
+    Ok((answered.planned, answered.revlog_id, answered.leech))
+}
+
+/// An answer [`answer_checked`] committed.
+pub(crate) struct Answered {
+    pub planned: Planned,
+    pub revlog_id: i64,
+    pub leech: Option<mata_core::LeechAction>,
+    /// The collection study's counts right after it, when asked for and the model ranked
+    /// them.
+    pub checkpoint: Option<mata_core::ReplayCheckpoint>,
+}
+
+/// [`answer`], also building the replay checkpoint when `checkpoint` is set: devices keep
+/// it for their server, which builds its own the same way to compare (`crate::replay`).
+pub(crate) fn answer_checked(
+    state: &mut State,
+    card_id: i64,
+    rating: Rating,
+    now_ms: i64,
+    answer_ms: i64,
+    checkpoint: bool,
+) -> FfiResult<Answered> {
     let card = state
         .col
         .get_card(card_id)?
@@ -667,12 +699,17 @@ pub(crate) fn answer(
     // The answer moved the deck, note, preset and user states that every prediction reads,
     // so other cards' recall changed too: the next queue ranks again instead of reusing.
     state.instant_ranking = None;
-    record_step_counts(state, committed.revlog.id, now_ms, timing)?;
+    let checkpoint = record_step_counts(state, committed.revlog.id, now_ms, timing, checkpoint)?;
     let mut final_plan = planned;
     if committed.leech == Some(mata_core::LeechAction::Suspend) {
         final_plan.queue = -1;
     }
-    Ok((final_plan, committed.revlog.id, committed.leech))
+    Ok(Answered {
+        planned: final_plan,
+        revlog_id: committed.revlog.id,
+        leech: committed.leech,
+        checkpoint,
+    })
 }
 
 /// Undoes the most recent answer in the collection (LIFO), rewinding the RWKV engine in
@@ -686,24 +723,30 @@ pub(crate) fn undo(state: &mut State, now_ms: i64) -> FfiResult<mata_scheduler::
         .undo_last_review(&mut state.col, &timing)?;
     state.instant_ranking = None;
     state.rwkv_rebuild = None;
+    // The answer is gone, so its counts describe nothing the server could replay.
+    state
+        .col
+        .sidecar()
+        .delete_replay_checkpoints(&[undone.undo.removed_revlog_id])?;
     Ok(undone)
 }
 
 /// Records collection-wide `(new, learning, review)` counts right after `revlog_id` when
-/// RWKV-Instant is caught up. Clears `state.instant_ranking` afterwards so a later queue
-/// build scores at its own timestamp rather than reusing `elapsed = 0` recall from the
-/// moment of the answer.
+/// RWKV-Instant is caught up, and returns them as a replay checkpoint when `checkpoint` is
+/// set. Clears `state.instant_ranking` afterwards so a later queue build scores at its own
+/// timestamp rather than reusing `elapsed = 0` recall from the moment of the answer.
 fn record_step_counts(
     state: &mut State,
     revlog_id: i64,
     now_ms: i64,
     timing: SchedTiming,
-) -> FfiResult<()> {
+    checkpoint: bool,
+) -> FfiResult<Option<mata_core::ReplayCheckpoint>> {
     let queue = queue_at(state, StudyScope::Collection, now_ms, timing);
     state.instant_ranking = None;
     let queue = queue?;
     if !queue.reviews_ranked {
-        return Ok(());
+        return Ok(None);
     }
     let counts = queue.queue.counts()?;
     state.col.record_step_counts(mata_core::StepCounts {
@@ -712,7 +755,15 @@ fn record_step_counts(
         learn_count: counts.learn_count,
         review_count: counts.review_count,
     })?;
-    Ok(())
+    if !checkpoint {
+        return Ok(None);
+    }
+    Ok(Some(crate::replay::checkpoint(
+        state,
+        revlog_id,
+        counts,
+        queue.borderline,
+    )?))
 }
 
 // ---- queue -----------------------------------------------------------------------------
@@ -1233,6 +1284,9 @@ struct Queue {
     queue: StudyQueue,
     /// `false` while the model replays history and reviews come in calendar order.
     reviews_ranked: bool,
+    /// Review cards whose predicted recall was within the backends' tolerance of their
+    /// deck's target (`mata_core::ReplayCheckpoint::borderline`).
+    borderline: u32,
 }
 
 /// Keeps the fewest cards this study day's collection study has shown, when the sync
@@ -1282,7 +1336,7 @@ pub(crate) fn forecast_next_day(
 
 /// Upstream's "Allow same day review for (re)learning steps" (on by default). Off, a review
 /// card answered today is not offered again by RWKV-Instant until the next study day.
-const SAME_DAY_REVIEWS_KEY: &str = "fsrsShortTermWithStepsEnabled";
+pub(crate) const SAME_DAY_REVIEWS_KEY: &str = "fsrsShortTermWithStepsEnabled";
 
 /// Revlog rows that are genuine answers, as the model's history reads them.
 const ANSWER_SQL: &str =
@@ -1516,6 +1570,7 @@ fn queue_at(
         .as_ref()
         .is_some_and(|c| c.valid_for(token, timing, now_ms, window_ms));
     let model_ready = cache_valid || rwkv_ready(state, &timing, std::time::Duration::ZERO)?;
+    let mut borderline: u32 = 0;
     if model_ready {
         let by_id: BTreeMap<i64, &CardRow> = reviews.iter().map(|c| (c.id, *c)).collect();
         let cached = state.instant_ranking.take().filter(|_| cache_valid);
@@ -1558,6 +1613,12 @@ fn queue_at(
                 Some(cfg) => retention(cfg)?,
                 None => continue,
             };
+            // Metal scores within this of the CPU reference, so a backend may put such a
+            // card on either side of its target. Counted cards are review cards, which
+            // number fewer than u32::MAX (`QueueCounts::of`).
+            if (score.retrievability - target).abs() <= mata_metal::METAL_CPU_TOLERANCE {
+                borderline += 1;
+            }
             let answered_today = recent
                 .last_answer_secs
                 .get(&card.id)
@@ -1657,6 +1718,7 @@ fn queue_at(
     Ok(Queue {
         queue: StudyQueue { cards: out, held },
         reviews_ranked: model_ready,
+        borderline,
     })
 }
 

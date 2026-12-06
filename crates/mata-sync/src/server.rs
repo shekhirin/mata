@@ -6,7 +6,8 @@
 
 use mata_core::format::exchange::{self, LayerRequest};
 use mata_core::{
-    Clock, Collection, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX, StudyDay, StudyDays, mark_modified,
+    Clock, Collection, MediaStore, ReplayCheckpoint, Rng, SYNC_CHUNK_BYTES_MAX, StudyDay,
+    StudyDays, mark_modified,
 };
 use serde_json::Value;
 
@@ -24,7 +25,7 @@ use crate::protocol::{
 };
 use crate::wire::{
     ApplyChangesRequest, ApplyChunkRequest, ApplyGravesRequest, EmptyInput, MetaRequest,
-    SanityCheckRequest, StartRequest,
+    ReplayCheckpointsStored, SanityCheckRequest, StartRequest,
 };
 
 /// Everything a user's sync request may touch, borrowed from the owning worker.
@@ -265,6 +266,18 @@ impl UserSyncState {
                     self.collection.abort();
                 }
                 SyncResponse::ok_json(&resp)
+            }
+            SyncEndpoint::ReplayCheckpoints => {
+                let checkpoints: Vec<ReplayCheckpoint> = parse_json(&body)?;
+                for checkpoint in &checkpoints {
+                    checkpoint
+                        .validate()
+                        .map_err(|err| SyncError::BadRequest(err.to_string()))?;
+                }
+                col.sidecar().put_replay_checkpoints(&checkpoints)?;
+                SyncResponse::ok_json(&ReplayCheckpointsStored {
+                    stored: checkpoints.len(),
+                })
             }
             SyncEndpoint::BackupStatus | SyncEndpoint::BackupResolve => {
                 // Backups belong to the server process, not to the per-user sync state;

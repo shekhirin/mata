@@ -61,6 +61,10 @@ pub const BACKUP_RUNS: &str = "mata_backup_runs_total";
 pub const BACKUP_RUN_DURATION: &str = "mata_backup_run_duration_seconds";
 pub const BACKUP_LAST_SUCCESS: &str = "mata_backup_last_success_timestamp_seconds";
 pub const BACKUP_AWAITING_APPROVAL: &str = "mata_backup_awaiting_approval";
+/// Replay checks (`crate::replay`) by `user`, `result` (`match`, `within_tolerance`,
+/// `mismatch`, `not_comparable`), `reason` (why not comparable, else empty) and the
+/// device's `backend`.
+pub const REPLAY_CHECKS: &str = "mata_replay_checks_total";
 /// Always 1, labelled with the running `version`.
 pub const BUILD_INFO: &str = "mata_build_info";
 
