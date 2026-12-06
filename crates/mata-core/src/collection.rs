@@ -14,10 +14,10 @@ use crate::revlog::{ReviewKind, RevlogInterval, current_step_delay_secs};
 use crate::schema::{init_schema_v18, open_anki_file, open_anki_in_memory, sanity_check_conn};
 use crate::schema_proto::{
     CARD_REQUIREMENT_ALL, CARD_REQUIREMENT_ANY, CARD_REQUIREMENT_NONE, CardRequirement,
-    DeckConfigProto, FieldConfig, NotetypeConfig, OriginalStockKind, TemplateConfig, deck_kind,
-    decode_deck_config, decode_deck_kind, decode_field_config, decode_notetype_config,
-    decode_template_config, encode_field_config, encode_notetype_config, encode_template_config,
-    template_config_from_spec,
+    DeckConfigProto, FieldConfig, LEECH_ACTION_SUSPEND, LEECH_ACTION_TAG_ONLY, NotetypeConfig,
+    OriginalStockKind, TemplateConfig, deck_kind, decode_deck_config, decode_deck_kind,
+    decode_field_config, decode_notetype_config, decode_template_config, encode_field_config,
+    encode_notetype_config, encode_template_config, template_config_from_spec,
 };
 use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
@@ -257,6 +257,47 @@ pub struct ReviewCommit {
     pub next_left: i64,
 }
 
+/// Action taken when a review card hits its deck preset's leech threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeechAction {
+    /// Tag the note `leech` and suspend the card (`queue = -1`).
+    Suspend,
+    /// Tag the note `leech` and keep the card in the queue.
+    TagOnly,
+}
+
+impl LeechAction {
+    pub fn from_proto(raw: i32) -> MataResult<Self> {
+        match raw {
+            LEECH_ACTION_SUSPEND => Ok(Self::Suspend),
+            LEECH_ACTION_TAG_ONLY => Ok(Self::TagOnly),
+            other => Err(MataError::InvalidInput(format!(
+                "invalid deck config leech_action {other} (expected {LEECH_ACTION_SUSPEND} or {LEECH_ACTION_TAG_ONLY})"
+            ))),
+        }
+    }
+}
+
+/// Upstream Anki triggers a leech at `threshold` lapses and again every `max(1, threshold / 2)`
+/// lapses thereafter; `threshold == 0` disables leech detection.
+pub fn is_leech_lapse(lapses: i64, threshold: u32) -> bool {
+    if threshold == 0 {
+        return false;
+    }
+    let threshold = i64::from(threshold);
+    if lapses < threshold {
+        return false;
+    }
+    let half = (threshold / 2).max(1);
+    (lapses - threshold) % half == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCommitOutcome {
+    pub revlog: ReviewLogRecord,
+    pub leech: Option<LeechAction>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoResult {
     pub restored_card: CardRecord,
@@ -265,10 +306,19 @@ pub struct UndoResult {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct UndoNoteTags {
+    note_id: i64,
+    tags: String,
+    mod_secs: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct UndoSnapshot {
     card: CardRecord,
     rwkv_target: Option<(i64, i64)>,
     previous_rwkv_state: Option<RwkvStateRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_note_tags: Option<UndoNoteTags>,
 }
 
 pub fn validate_card_state(card: &CardRecord) -> MataResult<()> {
@@ -1488,11 +1538,6 @@ impl Collection {
         }
     }
 
-    /// Upstream caps recorded answer time to the options' `cap_answer_time_to_secs`.
-    fn answer_time_cap_ms(&self, card: &CardRecord) -> MataResult<i64> {
-        Ok(i64::from(self.home_deck_config(card)?.cap_answer_time_to_secs) * 1_000)
-    }
-
     /// Interval of the state `card` is in now, as upstream records it in `revlog.lastIvl`
     /// before day conversion: new cards `Seconds(0)`, (re)learning cards the delay of
     /// their current step, review cards their interval in days. Callers apply
@@ -1517,6 +1562,14 @@ impl Collection {
         review: ReviewCommit,
         rwkv_state: Option<&RwkvStateRecord>,
     ) -> MataResult<ReviewLogRecord> {
+        Ok(self.commit_review_outcome(review, rwkv_state)?.revlog)
+    }
+
+    pub fn commit_review_outcome(
+        &mut self,
+        review: ReviewCommit,
+        rwkv_state: Option<&RwkvStateRecord>,
+    ) -> MataResult<ReviewCommitOutcome> {
         if !(1..=4).contains(&review.ease) {
             return Err(MataError::InvalidInput(format!(
                 "invalid review ease {} (expected 1..=4)",
@@ -1545,8 +1598,21 @@ impl Collection {
         let prev_card = self
             .get_card(review.card_id)?
             .ok_or_else(|| MataError::NotFound(format!("card {}", review.card_id)))?;
+        let deck_cfg = self.home_deck_config(&prev_card)?;
+        let leech = if review.next_lapses > prev_card.lapses
+            && is_leech_lapse(review.next_lapses, deck_cfg.leech_threshold)
+        {
+            Some(LeechAction::from_proto(deck_cfg.leech_action)?)
+        } else {
+            None
+        };
 
         let mod_secs = review.now_epoch_ms / 1_000;
+        let next_queue = if leech == Some(LeechAction::Suspend) {
+            -1
+        } else {
+            review.next_queue
+        };
         let next_card = CardRecord {
             id: prev_card.id,
             note_id: prev_card.note_id,
@@ -1555,7 +1621,7 @@ impl Collection {
             mod_secs,
             usn: -1,
             card_type: review.next_card_type,
-            queue: review.next_queue,
+            queue: next_queue,
             due: review.next_due,
             ivl: review.next_ivl,
             factor: review.next_factor,
@@ -1585,7 +1651,7 @@ impl Collection {
         let revlog_clock = DeterministicClock::new(review.now_epoch_ms);
         let revlog_id = self.id_gen.next_id(&revlog_clock);
 
-        let time_cap_ms = self.answer_time_cap_ms(&prev_card)?;
+        let time_cap_ms = i64::from(deck_cfg.cap_answer_time_to_secs) * 1_000;
         let revlog = ReviewLogRecord {
             id: revlog_id,
             card_id: review.card_id,
@@ -1597,13 +1663,6 @@ impl Collection {
             time_ms: review.time_ms.min(time_cap_ms),
             rev_type: review.kind.revlog_type(),
         };
-
-        let snapshot = UndoSnapshot {
-            card: prev_card,
-            rwkv_target,
-            previous_rwkv_state: previous_rwkv_state.clone(),
-        };
-        let snapshot_json = serde_json::to_string(&snapshot)?;
 
         let tx = self.anki_conn.unchecked_transaction()?;
         tx.execute(
@@ -1639,10 +1698,42 @@ impl Collection {
                 revlog.rev_type,
             ),
         )?;
+        let mut previous_note_tags = None;
+        if leech.is_some() {
+            let registered = crate::tags::register_all(&tx, &["leech".to_string()], -1)?;
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT tags, mod FROM notes WHERE id = ?1",
+                    [prev_card.note_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((raw_tags, prev_mod_secs)) = existing
+                && let Some(merged) = crate::tags::add_missing(&raw_tags, &registered)
+            {
+                tx.execute(
+                    "UPDATE notes SET tags = ?1, mod = ?2, usn = -1 WHERE id = ?3",
+                    (&format_anki_tags(&merged), mod_secs, prev_card.note_id),
+                )?;
+                previous_note_tags = Some(UndoNoteTags {
+                    note_id: prev_card.note_id,
+                    tags: raw_tags,
+                    mod_secs: prev_mod_secs,
+                });
+            }
+        }
         tx.execute(
             "UPDATE col SET mod = ?1 WHERE id = 1",
             [review.now_epoch_ms],
         )?;
+
+        let snapshot = UndoSnapshot {
+            card: prev_card,
+            rwkv_target,
+            previous_rwkv_state: previous_rwkv_state.clone(),
+            previous_note_tags,
+        };
+        let snapshot_json = serde_json::to_string(&snapshot)?;
 
         let checkpoint_id = self.sidecar.apply_review_checkpoint(
             revlog_id,
@@ -1660,7 +1751,7 @@ impl Collection {
             return Err(MataError::Storage(err));
         }
 
-        Ok(revlog)
+        Ok(ReviewCommitOutcome { revlog, leech })
     }
 
     pub fn undo_last_review(&mut self) -> MataResult<UndoResult> {
@@ -1738,6 +1829,12 @@ impl Collection {
             removed, 1,
             "expected exactly one revlog row deleted on undo"
         );
+        if let Some(prev_note) = &snapshot.previous_note_tags {
+            tx.execute(
+                "UPDATE notes SET tags = ?1, mod = ?2, usn = -1 WHERE id = ?3",
+                (&prev_note.tags, prev_note.mod_secs, prev_note.note_id),
+            )?;
+        }
         tx.commit()?;
 
         self.sidecar.restore_rwkv_checkpoint(
@@ -3340,6 +3437,122 @@ mod tests {
         let updated = col.update_note_fields(note.id, &strings(&["猫", "<i>Ant</i>"]), &clock)?;
         assert_eq!(updated.sort_field, "Ant");
         assert_eq!(updated.checksum, compute_field_checksum("猫"));
+        Ok(())
+    }
+
+    #[test]
+    fn leech_lapse_threshold_matches_anki() {
+        assert!(!is_leech_lapse(8, 0));
+        assert!(!is_leech_lapse(1, 0));
+        assert!(is_leech_lapse(1, 1));
+        assert!(is_leech_lapse(2, 1));
+        let hits: Vec<i64> = (1..=20).filter(|&l| is_leech_lapse(l, 8)).collect();
+        assert_eq!(hits, vec![8, 12, 16, 20]);
+        let hits_odd: Vec<i64> = (1..=12).filter(|&l| is_leech_lapse(l, 5)).collect();
+        assert_eq!(hits_odd, vec![5, 7, 9, 11]);
+    }
+
+    #[test]
+    fn commit_review_leech_tag_only_suspend_and_undo() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(77);
+        let mut col = Collection::open_in_memory(&clock)?;
+        let nt = col
+            .add_stock_notetypes(&clock)?
+            .into_iter()
+            .find(|n| n.name == "Basic")
+            .ok_or_else(|| MataError::NotFound("Basic".to_string()))?;
+        let (note, cards) = add(&mut col, &clock, &mut rng, 1, nt.id, &strings(&["Q", "A"]))?;
+        let card_id = cards[0].id;
+        let card_of = |c: &Collection| -> MataResult<CardRecord> {
+            c.get_card(card_id)?
+                .ok_or_else(|| MataError::NotFound("card".to_string()))
+        };
+        let tags_of = |c: &Collection| -> MataResult<Vec<String>> {
+            Ok(c.get_note(note.id)?
+                .ok_or_else(|| MataError::NotFound("note".to_string()))?
+                .tags)
+        };
+
+        // Default preset has leech_threshold = 8, leech_action = TAG_ONLY.
+        // Set card to 7 lapses in review queue so the next lapse hits 8.
+        col.anki_conn.execute(
+            "UPDATE cards SET type = 2, queue = 2, ivl = 10, lapses = 7, reps = 10 WHERE id = ?1",
+            [card_id],
+        )?;
+        let lapse_review = |lapses: i64, now_ms: i64| ReviewCommit {
+            card_id,
+            now_epoch_ms: now_ms,
+            ease: 1,
+            kind: ReviewKind::Review,
+            time_ms: 2_000,
+            revlog_ivl: RevlogInterval::Seconds(600),
+            revlog_last_ivl: RevlogInterval::Days(10),
+            next_card_type: 3,
+            next_queue: 1,
+            next_due: now_ms / 1_000 + 600,
+            next_ivl: 1,
+            next_factor: 2_300,
+            next_reps: 11,
+            next_lapses: lapses,
+            next_left: 1_001,
+        };
+
+        let first = col.commit_review_outcome(lapse_review(8, 1_700_000_010_000), None)?;
+        assert_eq!(first.leech, Some(LeechAction::TagOnly));
+        assert_eq!(card_of(&col)?.queue, 1);
+        assert_eq!(tags_of(&col)?, vec!["leech".to_string()]);
+        assert!(col.list_tags()?.contains(&"leech".to_string()));
+
+        // Undo removes the leech tag that this review added.
+        col.undo_last_review()?;
+        assert!(tags_of(&col)?.is_empty());
+        assert_eq!(card_of(&col)?.lapses, 7);
+
+        // Switch preset to SUSPEND with threshold 4.
+        let mut cfg = DeckConfigProto::default_preset();
+        cfg.leech_action = LEECH_ACTION_SUSPEND;
+        cfg.leech_threshold = 4;
+        col.anki_conn.execute(
+            "UPDATE deck_config SET config = ?1 WHERE id = 1",
+            [crate::schema_proto::encode_deck_config(&cfg)],
+        )?;
+        col.anki_conn.execute(
+            "UPDATE cards SET type = 2, queue = 2, lapses = 3 WHERE id = ?1",
+            [card_id],
+        )?;
+
+        let suspended = col.commit_review_outcome(lapse_review(4, 1_700_000_020_000), None)?;
+        assert_eq!(suspended.leech, Some(LeechAction::Suspend));
+        assert_eq!(card_of(&col)?.queue, -1);
+        assert_eq!(tags_of(&col)?, vec!["leech".to_string()]);
+
+        // Undo unsuspends the card and removes the leech tag.
+        col.undo_last_review()?;
+        assert_eq!(card_of(&col)?.queue, 2);
+        assert!(tags_of(&col)?.is_empty());
+
+        // When the note already had `leech`, undoing a subsequent leech (lapse 6) keeps the tag.
+        col.add_tags(&[note.id], &strings(&["leech"]), &clock)?;
+        col.anki_conn.execute(
+            "UPDATE cards SET type = 2, queue = 2, lapses = 5 WHERE id = ?1",
+            [card_id],
+        )?;
+        let repeat = col.commit_review_outcome(lapse_review(6, 1_700_000_030_000), None)?;
+        assert_eq!(repeat.leech, Some(LeechAction::Suspend));
+        assert_eq!(card_of(&col)?.queue, -1);
+        col.undo_last_review()?;
+        assert_eq!(card_of(&col)?.queue, 2);
+        assert_eq!(tags_of(&col)?, vec!["leech".to_string()]);
+
+        // Non-leech lapse (lapse 5 with threshold 4, half 2 -> hits 4, 6, 8) does not trigger.
+        col.anki_conn.execute(
+            "UPDATE cards SET type = 2, queue = 2, lapses = 4 WHERE id = ?1",
+            [card_id],
+        )?;
+        let non_leech = col.commit_review_outcome(lapse_review(5, 1_700_000_040_000), None)?;
+        assert_eq!(non_leech.leech, None);
+        assert_eq!(card_of(&col)?.queue, 1);
         Ok(())
     }
 }

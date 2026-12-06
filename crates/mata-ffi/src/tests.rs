@@ -281,6 +281,72 @@ async fn learning_steps_then_reviews_with_undo() -> Result<(), MataFfiError> {
     Ok(())
 }
 
+#[tokio::test]
+async fn leech_reported_by_review_session_and_reverted_on_undo() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("leech");
+    let (col, clock) = open(&dir)?;
+    without_repeat_spacing(&col).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let note = col.add_note(basic(1, basic_id, "front", "back")).await?;
+    let card_id = note.card_ids[0];
+    let session = col.study_session(StudyScope::Collection).await?;
+
+    // Graduate to review.
+    session.answer(card_id, Rating::Easy, 2_000).await?;
+
+    // Default preset has leech_threshold = 8, leech_action = TAG_ONLY.
+    // Set lapses to 7 directly so the next Again triggers the first leech.
+    {
+        let conn = mata_core::schema::open_anki_file(&dir.0.join("collection.anki2"))?;
+        conn.execute(
+            "UPDATE cards SET lapses = 7, queue = 2, type = 2 WHERE id = ?1",
+            [card_id],
+        )
+        .map_err(MataError::from)?;
+    }
+    clock.advance_days(10);
+    let leeched = session.answer(card_id, Rating::Again, 2_000).await?;
+    assert_eq!(leeched.leech, Some(crate::LeechAction::TagOnly));
+    assert_eq!(leeched.queue, CardQueue::Learning);
+    let tagged = col
+        .note(note.id)
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("note"))?;
+    assert_eq!(tagged.tags, vec!["ffi".to_string(), "leech".to_string()]);
+
+    session.undo().await?;
+    let untagged = col
+        .note(note.id)
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("note"))?;
+    assert_eq!(untagged.tags, vec!["ffi".to_string()]);
+
+    // Switch deck config to SUSPEND and verify ReviewResult reports Suspend + CardQueue::Suspended.
+    {
+        let conn = mata_core::schema::open_anki_file(&dir.0.join("collection.anki2"))?;
+        let mut cfg = mata_core::schema_proto::DeckConfigProto::default_preset();
+        cfg.leech_action = mata_core::schema_proto::LEECH_ACTION_SUSPEND;
+        conn.execute(
+            "UPDATE deck_config SET config = ?1 WHERE id = 1",
+            [mata_core::schema_proto::encode_deck_config(&cfg)],
+        )
+        .map_err(MataError::from)?;
+    }
+    let suspended = session.answer(card_id, Rating::Again, 2_000).await?;
+    assert_eq!(suspended.leech, Some(crate::LeechAction::Suspend));
+    assert_eq!(suspended.queue, CardQueue::Suspended);
+    assert_eq!(card(&col, card_id).await?.queue, CardQueue::Suspended);
+
+    session.undo().await?;
+    assert_eq!(card(&col, card_id).await?.queue, CardQueue::Review);
+    let restored = col
+        .note(note.id)
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("note"))?;
+    assert_eq!(restored.tags, vec!["ffi".to_string()]);
+    Ok(())
+}
+
 /// `cards.factor` follows upstream's SM-2 ease rules even though FSRS-5 and RWKV schedule:
 /// Anki clients read it after sync, and a review card at 0 would get no interval growth
 /// once a profile goes back to SM-2 (found by `mata-fuzz` `diff/answers`).

@@ -118,6 +118,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "study_session",
         run: crate::study_session_dst::run_study_session,
     },
+    Scenario {
+        name: "leech_reviews",
+        run: crate::leech_dst::run_leech_reviews,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -284,6 +288,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "study_session_nondeterminism_detected",
         run: crate::study_session_dst::canary_study_session_nondeterminism_detected,
+    },
+    Canary {
+        name: "leech_suspend_dropped_detected",
+        run: crate::leech_dst::canary_leech_suspend_dropped_detected,
     },
 ];
 

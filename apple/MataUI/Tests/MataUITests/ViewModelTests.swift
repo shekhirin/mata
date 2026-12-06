@@ -496,6 +496,38 @@ private actor PhaseProbeClient: MataCoreClient {
         guard case .advancing(let held, .answer) = seen[1] else { Issue.record("answer holds its answer side"); return }
         #expect(held.id == 1)
     }
+
+    @Test func leechNoticeFollowsAnswerAndClearsOnUndo() async {
+        let client = FakeMataCoreClient(
+            decks: [DeckSummary(id: 1, name: "Default", newCount: 2, learnCount: 0, reviewCount: 0)],
+            notetypes: [Fixtures.basic],
+            cards: [
+                Fixtures.card(Fixtures.basic, ["猫", "cat"], id: 1),
+                Fixtures.card(Fixtures.basic, ["犬", "dog"], id: 2),
+            ]
+        )
+        await client.setLeechOnAgain(.tagOnly, for: 1)
+        await client.setLeechOnAgain(.suspend, for: 2)
+
+        let session = StudySessionViewModel(deckID: 1, client: client)
+        await session.start()
+        #expect(session.leechNotice == nil)
+
+        session.reveal()
+        await session.answer(.again)
+        #expect(session.leechNotice == LeechNotice(action: .tagOnly, answer: 1))
+        #expect(LeechNoticeView.message(for: .tagOnly) == "Card is a leech")
+
+        // Next card is 2 (since 1 was re-queued at the back).
+        session.reveal()
+        await session.answer(.again)
+        #expect(session.leechNotice == LeechNotice(action: .suspend, answer: 2))
+        #expect(LeechNoticeView.message(for: .suspend) == "Card is a leech — suspended")
+
+        // Undo clears the notice.
+        await session.undo()
+        #expect(session.leechNotice == nil)
+    }
 }
 
 @Suite struct AppearanceTests {

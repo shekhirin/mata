@@ -37,7 +37,7 @@ pub use layer::{
     CardHiddenState, ConflictSubject, ConflictValue, FieldKindInfo, GroupFieldInfo, NoteLinkInfo,
     NoteLinkKind, NoteRevisionInfo, NotetypeFieldInfo, ScalarKindInfo, SyncConflictInfo,
 };
-pub use review::{IntervalPreview, NextCard, ReviewResult, ReviewSession, UndoInfo};
+pub use review::{IntervalPreview, LeechAction, NextCard, ReviewResult, ReviewSession, UndoInfo};
 pub use scheduling::{
     ModelInfo, QueueCounts, QueueKind, QueuedCard, Rating, SchedulerPrepareListener, StudyScope,
 };

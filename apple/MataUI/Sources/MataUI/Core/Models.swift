@@ -226,6 +226,24 @@ public struct ReviewJoin: Sendable, Hashable {
     public var answer: Int
 }
 
+/// Action taken when a card crosses its deck preset's leech threshold.
+public enum LeechAction: Sendable, Hashable {
+    case suspend
+    case tagOnly
+}
+
+/// A card that just crossed its leech threshold, shown briefly on the study screen.
+public struct LeechNotice: Sendable, Hashable {
+    public var action: LeechAction
+    /// The answer that caused it, so two leeches in a row still read as new.
+    public var answer: Int
+
+    public init(action: LeechAction, answer: Int) {
+        self.action = action
+        self.answer = answer
+    }
+}
+
 /// "About how long" for a session, rounded to what an estimate can honestly claim: the
 /// estimate is a snapshot (reviews join as the session runs), so minutes past ten round
 /// to five and hours to ten minutes.
@@ -398,12 +416,21 @@ public struct AnswerOutcome: Sendable, Hashable {
     public var rating: Rating
     /// New interval in days; negative values are seconds, as in Anki's revlog.
     public var interval: Int64
+    /// Set when this answer triggered a leech on the card.
+    public var leech: LeechAction?
 
-    public init(revlogID: Int64, cardID: CardID, rating: Rating, interval: Int64) {
+    public init(
+        revlogID: Int64,
+        cardID: CardID,
+        rating: Rating,
+        interval: Int64,
+        leech: LeechAction? = nil
+    ) {
         self.revlogID = revlogID
         self.cardID = cardID
         self.rating = rating
         self.interval = interval
+        self.leech = leech
     }
 }
 

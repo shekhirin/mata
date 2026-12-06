@@ -335,7 +335,19 @@ public actor MataCoreFFIClient: MataCoreClient {
         }
         // Anki's revlog convention: days for review cards, negative seconds for steps.
         let interval = result.queue == .review ? result.intervalSecs / 86_400 : -result.intervalSecs
-        return AnswerOutcome(revlogID: result.revlogId, cardID: cardID, rating: rating, interval: interval)
+        let leech: MataUI.LeechAction? = result.leech.map {
+            switch $0 {
+            case .suspend: .suspend
+            case .tagOnly: .tagOnly
+            }
+        }
+        return AnswerOutcome(
+            revlogID: result.revlogId,
+            cardID: cardID,
+            rating: rating,
+            interval: interval,
+            leech: leech
+        )
     }
 
     public func undoLastReview() async throws -> UndoOutcome {

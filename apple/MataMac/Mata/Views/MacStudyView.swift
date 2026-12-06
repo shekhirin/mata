@@ -43,6 +43,10 @@ struct MacStudyView: View {
         return VStack(spacing: 0) {
             card(session: session, client: client)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) {
+                    LeechNoticeView(notice: session.leechNotice)
+                        .padding(.top, Spacing.s)
+                }
             if model.preferences.showsStudyButtons {
                 controls(session: session)
                     .padding(Spacing.m)

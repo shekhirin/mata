@@ -615,14 +615,15 @@ pub(crate) fn plan_answers(
     }))
 }
 
-/// Commits `rating` for `card_id` at `now_ms`; returns the plan applied and the revlog id.
+/// Commits `rating` for `card_id` at `now_ms`; returns the plan applied, revlog id, and
+/// any leech action taken.
 pub(crate) fn answer(
     state: &mut State,
     card_id: i64,
     rating: Rating,
     now_ms: i64,
     answer_ms: i64,
-) -> FfiResult<(Planned, i64)> {
+) -> FfiResult<(Planned, i64, Option<mata_core::LeechAction>)> {
     let card = state
         .col
         .get_card(card_id)?
@@ -659,15 +660,18 @@ pub(crate) fn answer(
     // undo removes the revlog row and the next engine sync rebuilds. Committing through
     // the engine lets it take the answer as one appended row instead of re-reading the
     // whole history at the next ranking.
-    let revlog = state
+    let committed = state
         .model
         .engine
-        .commit_review(&mut state.col, review, &timing)?
-        .revlog;
+        .commit_review(&mut state.col, review, &timing)?;
     // The answer moved the deck, note, preset and user states that every prediction reads,
     // so other cards' recall changed too: the next queue ranks again instead of reusing.
     state.instant_ranking = None;
-    Ok((planned, revlog.id))
+    let mut final_plan = planned;
+    if committed.leech == Some(mata_core::LeechAction::Suspend) {
+        final_plan.queue = -1;
+    }
+    Ok((final_plan, committed.revlog.id, committed.leech))
 }
 
 // ---- queue -----------------------------------------------------------------------------

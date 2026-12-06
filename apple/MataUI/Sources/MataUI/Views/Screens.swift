@@ -138,6 +138,53 @@ public struct CountBadge: View {
     }
 }
 
+/// Brief non-blocking notice shown when an answered card crosses its leech threshold.
+public struct LeechNoticeView: View {
+    var notice: LeechNotice?
+    @State private var shown: LeechNotice?
+
+    /// Long enough to read after answering without lingering over the next card.
+    private static let visibleDuration = Duration.seconds(3)
+
+    public init(notice: LeechNotice?) {
+        self.notice = notice
+    }
+
+    public var body: some View {
+        Group {
+            if let shown {
+                Label(
+                    Self.message(for: shown.action),
+                    systemImage: shown.action == .suspend ? "pause.circle" : "tag"
+                )
+                .font(TypeScale.caption)
+                .padding(.horizontal, Spacing.m)
+                .padding(.vertical, Spacing.xs)
+                .background(.regularMaterial, in: Capsule())
+                .transition(.opacity.combined(with: .move(edge: .top)))
+                .accessibilityIdentifier("study.leechNotice")
+            }
+        }
+        .allowsHitTesting(false)
+        .task(id: notice) {
+            guard let notice else {
+                withAnimation { shown = nil }
+                return
+            }
+            withAnimation { shown = notice }
+            try? await Task.sleep(for: Self.visibleDuration)
+            withAnimation { shown = nil }
+        }
+    }
+
+    public static func message(for action: LeechAction) -> String {
+        switch action {
+        case .tagOnly: String(localized: "Card is a leech")
+        case .suspend: String(localized: "Card is a leech — suspended")
+        }
+    }
+}
+
 // MARK: - Study
 
 public struct StudyView: View {
@@ -191,6 +238,10 @@ public struct StudyView: View {
         VStack(spacing: 0) {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) {
+                    LeechNoticeView(notice: model.leechNotice)
+                        .padding(.top, Spacing.s)
+                }
                 .gesture(swipe)
             if let error = audio.lastError {
                 Text(error)

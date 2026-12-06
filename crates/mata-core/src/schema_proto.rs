@@ -373,6 +373,8 @@ pub struct DeckConfigProto {
     pub other: Vec<u8>,
 }
 
+/// `DeckConfig.Config.LeechAction.SUSPEND`.
+pub const LEECH_ACTION_SUSPEND: i32 = 0;
 /// `DeckConfig.Config.LeechAction.TAG_ONLY`.
 pub const LEECH_ACTION_TAG_ONLY: i32 = 1;
 

@@ -26,9 +26,9 @@ pub mod vocab;
 pub use cardgen::cloze_numbers_in_fields;
 pub use collection::{
     CardFlag, CardRecord, ChangeToken, Collection, DeckRecord, DeleteNotesReport, DuplicateScope,
-    NewNote, NoteKeys, NoteRecord, NotetypeRecord, RemoveDecksReport, ReviewCommit,
-    ReviewLogRecord, TemplateSpec, UndoResult, compute_field_checksum, derive_note_keys,
-    strip_html_for_checksum, validate_card_state,
+    LeechAction, NewNote, NoteKeys, NoteRecord, NotetypeRecord, RemoveDecksReport, ReviewCommit,
+    ReviewCommitOutcome, ReviewLogRecord, TemplateSpec, UndoResult, compute_field_checksum,
+    derive_note_keys, is_leech_lapse, strip_html_for_checksum, validate_card_state,
 };
 pub use error::{MataError, MataResult};
 pub use format::history::NoteRevision;

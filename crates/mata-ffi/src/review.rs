@@ -15,6 +15,22 @@ pub struct IntervalPreview {
     pub easy_secs: i64,
 }
 
+/// Action taken when an answer causes a card to cross its deck preset's leech threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LeechAction {
+    Suspend,
+    TagOnly,
+}
+
+impl From<mata_core::LeechAction> for LeechAction {
+    fn from(value: mata_core::LeechAction) -> Self {
+        match value {
+            mata_core::LeechAction::Suspend => Self::Suspend,
+            mata_core::LeechAction::TagOnly => Self::TagOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ReviewResult {
     pub card_id: i64,
@@ -25,6 +41,8 @@ pub struct ReviewResult {
     /// `cards.due` after the answer: epoch seconds (intraday learning) or day number.
     pub due: i64,
     pub revlog_id: i64,
+    /// Set when this answer triggered a leech on the card.
+    pub leech: Option<LeechAction>,
 }
 
 /// Everything the study screen needs to show the next card, gathered in one worker call:
@@ -48,6 +66,7 @@ pub struct UndoInfo {
 
 fn queue_of(raw: i64) -> FfiResult<CardQueue> {
     Ok(match raw {
+        -1 => CardQueue::Suspended,
         0 => CardQueue::New,
         1 => CardQueue::Learning,
         2 => CardQueue::Review,
@@ -166,7 +185,7 @@ impl ReviewSession {
         self.worker
             .call(move |state| {
                 let now = state.clock.now_epoch_ms();
-                let (planned, revlog_id) =
+                let (planned, revlog_id, leech) =
                     scheduling::answer(state, card_id, rating, now, i64::from(answer_time_ms))?;
                 Ok(ReviewResult {
                     card_id,
@@ -175,6 +194,7 @@ impl ReviewSession {
                     interval_secs: planned.interval_secs,
                     due: planned.due,
                     revlog_id,
+                    leech: leech.map(LeechAction::from),
                 })
             })
             .await

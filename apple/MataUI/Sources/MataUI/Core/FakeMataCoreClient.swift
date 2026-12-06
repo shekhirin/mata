@@ -18,7 +18,12 @@ public actor FakeMataCoreClient: MataCoreClient {
     private var flags: [CardID: CardFlag] = [:]
     private var nextRevlogID: Int64 = 1_700_000_000_000
     public private(set) var answerLog: [(CardID, Rating, timeTakenMs: Int64)] = []
+    private var leechOnAgain: [CardID: LeechAction] = [:]
     public var syncScript: [SyncProgress] = [.connecting, .collection(sentChunks: 1, receivedChunks: 1), .finished(.synced)]
+
+    public func setLeechOnAgain(_ action: LeechAction?, for cardID: CardID) {
+        leechOnAgain[cardID] = action
+    }
 
     public init(decks: [DeckSummary], notetypes: [Notetype], cards: [StudyCard], notes: [Note] = [], media: [String: Data] = [:]) {
         self.deckList = decks
@@ -189,13 +194,20 @@ public actor FakeMataCoreClient: MataCoreClient {
     public func answer(card cardID: CardID, rating: Rating, timeTakenMs: Int64) async throws -> AnswerOutcome {
         guard let (deckID, index) = locate(cardID) else { throw MataCoreError.notFound("card \(cardID)") }
         let card = queues[deckID]!.remove(at: index)
-        if rating == .again {
+        let leech = rating == .again ? leechOnAgain[cardID] : nil
+        if rating == .again && leech != .suspend {
             queues[deckID]!.append(card)
         }
         nextRevlogID += 1
         answered.append((card, deckID, nextRevlogID))
         answerLog.append((cardID, rating, timeTakenMs))
-        return AnswerOutcome(revlogID: nextRevlogID, cardID: cardID, rating: rating, interval: rating == .again ? -600 : Int64(rating.rawValue))
+        return AnswerOutcome(
+            revlogID: nextRevlogID,
+            cardID: cardID,
+            rating: rating,
+            interval: rating == .again ? -600 : Int64(rating.rawValue),
+            leech: leech
+        )
     }
 
     public func undoLastReview() async throws -> UndoOutcome {

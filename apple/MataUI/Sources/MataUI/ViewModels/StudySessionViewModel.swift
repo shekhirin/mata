@@ -114,6 +114,8 @@ public final class StudySessionViewModel {
     public private(set) var remaining: StudyCounts
     /// Reviews the last answer added to the queue, shown beside the review count.
     public private(set) var reviewJoin: ReviewJoin?
+    /// Set when the last answer triggered a leech, shown briefly on screen.
+    public private(set) var leechNotice: LeechNotice?
     /// Set when the user asks to edit the current note; the view presents the editor.
     public var editingNoteID: NoteID?
     public var lastError: String?
@@ -229,8 +231,9 @@ public final class StudySessionViewModel {
         phase = phase.held
         let elapsed = Int64(timer.counted(at: now()) * 1000)
         do {
-            _ = try await client.answer(card: card.id, rating: rating, timeTakenMs: elapsed)
+            let outcome = try await client.answer(card: card.id, rating: rating, timeTakenMs: elapsed)
             reviewedCount += 1
+            leechNotice = outcome.leech.map { LeechNotice(action: $0, answer: reviewedCount) }
             feedback?.didAnswer(rating)
             let before = remaining.reviewCount
             await loadNext()
@@ -254,6 +257,7 @@ public final class StudySessionViewModel {
             _ = try await client.undoLastReview()
             reviewedCount -= 1
             reviewJoin = nil
+            leechNotice = nil
             feedback?.didUndo()
             await loadNext()
         } catch {

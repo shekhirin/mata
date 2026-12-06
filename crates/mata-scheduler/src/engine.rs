@@ -105,6 +105,8 @@ pub struct CommittedReview {
     /// Whether the engine took the answer as an appended row (otherwise the next sync
     /// re-reads the history).
     pub followed: bool,
+    /// Set when the review triggered a leech on the card.
+    pub leech: Option<mata_core::LeechAction>,
 }
 
 pub struct RwkvEngine {
@@ -348,9 +350,13 @@ impl RwkvEngine {
         // Read here, not by the caller, so no other write can slip in between.
         let before = col.change_token()?;
         let card_id = review.card_id;
-        let revlog = col.commit_review(review, None)?;
-        let followed = self.follow_own_answer(col, before, timing, card_id, revlog.id)?;
-        Ok(CommittedReview { revlog, followed })
+        let outcome = col.commit_review_outcome(review, None)?;
+        let followed = self.follow_own_answer(col, before, timing, card_id, outcome.revlog.id)?;
+        Ok(CommittedReview {
+            revlog: outcome.revlog,
+            followed,
+            leech: outcome.leech,
+        })
     }
 
     fn follow_own_answer(

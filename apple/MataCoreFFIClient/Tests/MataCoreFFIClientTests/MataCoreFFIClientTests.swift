@@ -1,6 +1,7 @@
 import Foundation
 import MataCore
 import MataUI
+import SQLite3
 import Testing
 
 @testable import MataCoreFFIClient
@@ -244,4 +245,44 @@ private func estimateAfterOneAnswer(
     #expect(try await client.studyOverview(.collection).counts.total == 0)
     #expect(try await client.nextDayCounts(.collection).total == 0)
     await #expect(throws: MataCoreError.self) { try await client.setDeckNewLimit(japanese.id, -1) }
+}
+
+@MainActor
+@Test func studySessionShowsLeechNoticeThroughRealFFIAndClearsOnUndo() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let deckID: DeckID
+    let noteID: NoteID
+    let cardID: CardID
+    do {
+        let setup = try await openScheduled(dir)
+        let deck = try await setup.createDeck(named: "Leeches")
+        deckID = deck.id
+        let note = try await addBasic(setup, deck: deckID, front: "難", back: "difficult")
+        noteID = note.id
+        cardID = try #require(note.cardIds.first)
+    }
+
+    // Put the card one lapse below the default leech threshold (8) in the review queue.
+    var db: OpaquePointer?
+    #expect(sqlite3_open(dir.appending(path: "collection.anki2").path, &db) == SQLITE_OK)
+    defer { sqlite3_close(db) }
+    let sql = "UPDATE cards SET type = 2, queue = 2, due = 0, ivl = 5, reps = 10, lapses = 7 WHERE id = \(cardID);"
+    #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+
+    let client = try await openScheduled(dir)
+    let session = StudySessionViewModel(deckID: deckID, client: client)
+    await session.start()
+    session.reveal()
+    await session.answer(.again)
+
+    #expect(session.leechNotice == LeechNotice(action: .tagOnly, answer: 1))
+    let tagged = try await client.note(id: noteID)
+    #expect(tagged.tags.contains("leech"))
+
+    await session.undo()
+    #expect(session.leechNotice == nil)
+    let restored = try await client.note(id: noteID)
+    #expect(!restored.tags.contains("leech"))
 }
