@@ -675,6 +675,20 @@ pub(crate) fn answer(
     Ok((final_plan, committed.revlog.id, committed.leech))
 }
 
+/// Undoes the most recent answer in the collection (LIFO), rewinding the RWKV engine in
+/// O(1) when possible so the next queue build stays in RWKV-Instant order instead of
+/// falling back to calendar order while replaying the whole history.
+pub(crate) fn undo(state: &mut State, now_ms: i64) -> FfiResult<mata_scheduler::UndoneReview> {
+    let timing = timing(state, now_ms)?;
+    let undone = state
+        .model
+        .engine
+        .undo_last_review(&mut state.col, &timing)?;
+    state.instant_ranking = None;
+    state.rwkv_rebuild = None;
+    Ok(undone)
+}
+
 /// Records collection-wide `(new, learning, review)` counts right after `revlog_id` when
 /// RWKV-Instant is caught up. Clears `state.instant_ranking` afterwards so a later queue
 /// build scores at its own timestamp rather than reusing `elapsed = 0` recall from the

@@ -14,6 +14,7 @@ mod study_days_dst;
 mod study_session_dst;
 mod sync_dst;
 mod tidy;
+mod undo_rewind_dst;
 mod vocab_dst;
 
 use std::ops::Range;

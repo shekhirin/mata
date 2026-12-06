@@ -126,6 +126,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "browser_and_card_ops",
         run: crate::browser_ops_dst::run_browser_and_card_ops,
     },
+    Scenario {
+        name: "rwkv_undo_rewind",
+        run: crate::undo_rewind_dst::run_rwkv_undo_rewind,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -284,6 +288,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "instant_clock_skew_refused_detected",
         run: crate::instant_skew_dst::canary_instant_clock_skew_refused_detected,
+    },
+    Canary {
+        name: "rwkv_undo_without_rewind_detected",
+        run: crate::undo_rewind_dst::canary_rwkv_undo_without_rewind_detected,
     },
     Canary {
         name: "study_session_counts_skip_held_detected",

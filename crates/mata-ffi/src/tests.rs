@@ -2966,3 +2966,79 @@ async fn review_step_counts_record_undo_and_sync() -> Result<(), MataFfiError> {
     assert_eq!(b.review_step_counts(0, i64::MAX).await?, expected);
     Ok(())
 }
+
+/// Regression: undoing a review must rewind `RwkvEngine` in place instead of starting a
+/// full history rebuild that causes the immediate `next_card` call to fall back to
+/// calendar-due order (different card and sharply lower review count).
+#[tokio::test]
+async fn undo_keeps_rwkv_instant_queue_and_returns_same_card() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("undo-rwkv-rewind");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let col = open_at(dir.path("col"), &clock)?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+
+    // More than REBUILD_ROWS_PER_CHECK (64) reviews so a fallback rebuild cannot finish
+    // within a single zero-duration `next_card` call.
+    let mut card_ids = Vec::with_capacity(70);
+    for i in 0..70 {
+        clock.advance_ms(10);
+        let note = col
+            .add_note(basic(1, basic_id, &format!("q{i}"), &format!("a{i}")))
+            .await?;
+        card_ids.push(note.card_ids[0]);
+    }
+    col.prepare_scheduler(None).await?;
+    let session = col.study_session(StudyScope::Collection).await?;
+    for &cid in &card_ids {
+        clock.advance_ms(1_000);
+        session.answer(cid, Rating::Easy, 1_000).await?;
+    }
+
+    // Advance 30 days so RWKV-Instant recall drops below target retention, while pushing
+    // calendar `due` far into the future so calendar-due order has 0 reviews.
+    clock.advance_ms(30 * DAY_MS);
+    col.worker
+        .call(|state| {
+            state
+                .col
+                .anki_connection()
+                .execute("UPDATE cards SET due = 10000 WHERE queue = 2", [])
+                .map_err(mata_core::MataError::from)?;
+            Ok(())
+        })
+        .await?;
+
+    let before = session
+        .next_card()
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("RWKV-Instant due review"))?;
+    assert!(
+        before.queued.retrievability.is_some(),
+        "expected RWKV-Instant ranked review before answer"
+    );
+    assert!(
+        before.counts.review_count > 10,
+        "expected many RWKV-due reviews, got {}",
+        before.counts.review_count
+    );
+
+    clock.advance_ms(2_000);
+    session.answer(before.card.id, Rating::Good, 2_000).await?;
+    clock.advance_ms(1_000);
+    let undone = session.undo().await?;
+    assert_eq!(undone.card.id, before.card.id);
+
+    // Immediately after undo (no `prepare_scheduler` call), the queue must still be
+    // RWKV-Instant ranked, return the same card, and preserve the review count.
+    let after = session
+        .next_card()
+        .await?
+        .ok_or_else(|| MataFfiError::not_found("RWKV-Instant due review after undo"))?;
+    assert_eq!(after.card.id, before.card.id);
+    assert!(
+        after.queued.retrievability.is_some(),
+        "queue fell back to calendar order after undo"
+    );
+    assert_eq!(after.counts.review_count, before.counts.review_count);
+    Ok(())
+}

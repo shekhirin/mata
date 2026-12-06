@@ -563,3 +563,78 @@ fn rank_instant_handles_clock_skew_behind_latest_review() {
     assert_eq!(ranked.len(), cards.len());
     assert!(ranked.iter().all(|s| s.retrievability.is_finite()));
 }
+
+#[test]
+fn undo_last_review_rewinds_without_rebuild() {
+    let b = bundle(79);
+    let backend = CpuBackend::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    let (mut col, cards) = collection(4);
+    let mut engine = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    let now = T0 + 10 * DAY;
+    let timing = SchedTiming::for_collection(&col, now, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+    engine.sync(&col, &timing).unwrap_or_else(|e| panic!("{e}"));
+
+    // Commit three answers through the engine (including first-ever answers for cards).
+    let mut before_scores = Vec::new();
+    for (i, &card) in cards[..3].iter().enumerate() {
+        let at = now + (i as i64 + 1) * 60_000;
+        let scores = rank_instant(&col, &mut engine, &backend, &cards, at, &config())
+            .unwrap_or_else(|e| panic!("{e}"));
+        before_scores.push((at, scores));
+        let _ = review_card(
+            &mut col,
+            &mut engine,
+            card,
+            Rating::Good,
+            at,
+            3_000,
+            &config(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    // Benign non-history write (flag) between answer and undo still rewinds in place.
+    col.anki_connection()
+        .execute("UPDATE cards SET flags = 2 WHERE id = ?1", [cards[3]])
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    // Unwind all three answers in LIFO order back to 0 reviews without rebuilding.
+    for (at, expected) in before_scores.into_iter().rev() {
+        let undo_timing =
+            SchedTiming::for_collection(&col, at, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+        let undone = engine
+            .undo_last_review(&mut col, &undo_timing)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(undone.rewound, "expected O(1) rewind on undo");
+        assert!(matches!(
+            engine
+                .start_sync(&col, &undo_timing)
+                .unwrap_or_else(|e| panic!("{e}")),
+            SyncStart::Done(SyncOutcome::UpToDate)
+        ));
+        let got = rank_instant(&col, &mut engine, &backend, &cards, at, &config())
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got, expected);
+    }
+
+    // A fresh engine (simulating restart) has no in-memory snapshot, so rewound is false.
+    let at = now + 5 * 60_000;
+    let _ = review_card(
+        &mut col,
+        &mut engine,
+        cards[0],
+        Rating::Good,
+        at,
+        2_000,
+        &config(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let mut restarted = RwkvEngine::new(&b).unwrap_or_else(|e| panic!("{e}"));
+    restarted
+        .sync(&col, &timing)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let undone = restarted
+        .undo_last_review(&mut col, &timing)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!undone.rewound);
+}

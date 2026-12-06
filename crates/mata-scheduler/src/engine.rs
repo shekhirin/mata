@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use mata_core::{
     ChangeToken, Collection, MataError, MataResult, ReviewCommit, ReviewLogRecord, RwkvStateRecord,
-    SidecarStore,
+    SidecarStore, UndoResult,
 };
 
 use crate::bundle::ModelBundle;
@@ -109,6 +109,38 @@ pub struct CommittedReview {
     pub leech: Option<mata_core::LeechAction>,
 }
 
+/// Result of [`RwkvEngine::undo_last_review`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndoneReview {
+    pub undo: UndoResult,
+    /// Whether the engine stepped back in memory from its pre-answer snapshot (otherwise
+    /// the next sync rebuilds from the remaining history).
+    pub rewound: bool,
+}
+
+/// Pre-answer engine state for one followed review, enabling O(1) LIFO undo without
+/// replaying the whole review history.
+struct UndoEntry {
+    review_id: i64,
+    card_id: i64,
+    ids: [i64; 4],
+    prev_streams: [Option<Arc<ModuleState>>; 4],
+    prev_last_touch: [Option<i64>; 4],
+    prev_user: Option<Arc<ModuleState>>,
+    prev_card_memory: Option<CardMemory>,
+    prev_cursor: HistoryCursor,
+    prev_first_day_offset: Option<i64>,
+    prev_previous_day_offset: Option<i64>,
+    prev_today: i64,
+    prev_today_reviews: i64,
+    prev_today_new_cards: i64,
+    prev_review_index: i64,
+    prev_cards_seen: i64,
+    prev_card_features: Option<CardFeatures>,
+    added_id_encodings: Vec<(IdKind, i64)>,
+    prev_id_rng: Option<TorchIdRng>,
+}
+
 pub struct RwkvEngine {
     model: SrsModel,
     model_hash: String,
@@ -127,6 +159,8 @@ pub struct RwkvEngine {
     /// unchanged the history cannot have changed, so `sync` skips re-reading and re-hashing
     /// the whole review log (the dominant cost of every scheduling call otherwise).
     synced_at: Option<(ChangeToken, SchedTiming)>,
+    /// LIFO snapshots for answers applied through [`Self::commit_review`].
+    undo_stack: Vec<UndoEntry>,
 }
 
 /// Result of [`RwkvEngine::start_sync`].
@@ -170,6 +204,7 @@ impl RwkvEngine {
             dirty: Default::default(),
             synced: false,
             synced_at: None,
+            undo_stack: Vec::new(),
         })
     }
 
@@ -200,6 +235,7 @@ impl RwkvEngine {
         self.resident = Default::default();
         self.dirty = Default::default();
         self.synced_at = None;
+        self.undo_stack.clear();
     }
 
     fn states_for(&self, input: &ReviewInput) -> StreamStates<'_> {
@@ -327,6 +363,7 @@ impl RwkvEngine {
             ));
         };
         if outcome != SyncOutcome::UpToDate {
+            self.undo_stack.clear();
             self.persist(col.sidecar())?;
         }
         self.synced = true;
@@ -390,10 +427,149 @@ impl RwkvEngine {
         if !self.load_entities(col.sidecar(), &input)? {
             return Ok(false);
         }
+        let snapshot = self.snapshot_before_apply(review_id, &input);
         self.apply(review_id, &input)?;
         self.persist(col.sidecar())?;
         self.synced_at = Some((col.change_token()?, *timing));
+        self.undo_stack.push(snapshot);
         Ok(true)
+    }
+
+    fn snapshot_before_apply(&self, review_id: i64, input: &ReviewInput) -> UndoEntry {
+        let ids = ids_of(input);
+        let prev_streams = std::array::from_fn(|slot| self.streams[slot].get(&ids[slot]).cloned());
+        let prev_last_touch =
+            std::array::from_fn(|slot| self.last_touch[slot].get(&ids[slot]).copied());
+        let added_id_encodings: Vec<(IdKind, i64)> = [
+            (IdKind::Card, input.card_id),
+            (IdKind::Note, input.note_id),
+            (IdKind::Deck, input.deck_id),
+            (IdKind::Preset, input.preset_id),
+        ]
+        .into_iter()
+        .filter(|key| !self.features.id_encodings.contains_key(key))
+        .collect();
+        let prev_id_rng = (!added_id_encodings.is_empty()).then(|| self.features.id_rng.clone());
+        UndoEntry {
+            review_id,
+            card_id: input.card_id,
+            ids,
+            prev_streams,
+            prev_last_touch,
+            prev_user: self.user.clone(),
+            prev_card_memory: self.cards.get(&input.card_id).cloned(),
+            prev_cursor: self.cursor,
+            prev_first_day_offset: self.features.first_day_offset,
+            prev_previous_day_offset: self.features.previous_day_offset,
+            prev_today: self.features.today,
+            prev_today_reviews: self.features.today_reviews,
+            prev_today_new_cards: self.features.today_new_cards,
+            prev_review_index: self.features.review_index,
+            prev_cards_seen: self.features.cards_seen,
+            prev_card_features: self.features.cards.get(&input.card_id).cloned(),
+            added_id_encodings,
+            prev_id_rng,
+        }
+    }
+
+    /// Undoes the most recent answer in `col` (LIFO) and rewinds the engine in O(1) when
+    /// the undone review was followed by [`Self::commit_review`] with no intervening writes.
+    /// When it cannot rewind (e.g. after a restart or another write), `rewound` is `false`
+    /// and the next sync rebuilds from the remaining history.
+    pub fn undo_last_review(
+        &mut self,
+        col: &mut Collection,
+        timing: &SchedTiming,
+    ) -> MataResult<UndoneReview> {
+        let before = col.change_token()?;
+        // A write that leaves the history alone (a flag, an edit) moves the change token
+        // since the answer; re-syncing confirms the history is still the followed one, so the
+        // snapshot still applies.
+        if self.synced
+            && self.synced_at != Some((before, *timing))
+            && !self.undo_stack.is_empty()
+            && !matches!(
+                self.start_sync(col, timing)?,
+                SyncStart::Done(SyncOutcome::UpToDate)
+            )
+        {
+            self.undo_stack.clear();
+        }
+        let undo = col.undo_last_review()?;
+        let can_rewind = self.synced
+            && self.synced_at == Some((before, *timing))
+            && self
+                .undo_stack
+                .last()
+                .is_some_and(|e| e.review_id == undo.removed_revlog_id);
+        if !can_rewind {
+            self.undo_stack.clear();
+            return Ok(UndoneReview {
+                undo,
+                rewound: false,
+            });
+        }
+        let entry = self
+            .undo_stack
+            .pop()
+            .unwrap_or_else(|| unreachable!("checked above"));
+        self.features.first_day_offset = entry.prev_first_day_offset;
+        self.features.previous_day_offset = entry.prev_previous_day_offset;
+        self.features.today = entry.prev_today;
+        self.features.today_reviews = entry.prev_today_reviews;
+        self.features.today_new_cards = entry.prev_today_new_cards;
+        self.features.review_index = entry.prev_review_index;
+        self.features.cards_seen = entry.prev_cards_seen;
+        match entry.prev_card_features {
+            Some(cf) => {
+                self.features.cards.insert(entry.card_id, cf);
+            }
+            None => {
+                self.features.cards.remove(&entry.card_id);
+            }
+        }
+        for key in entry.added_id_encodings {
+            self.features.id_encodings.remove(&key);
+        }
+        if let Some(rng) = entry.prev_id_rng {
+            self.features.id_rng = rng;
+        }
+        for slot in 0..4 {
+            let id = entry.ids[slot];
+            match (
+                entry.prev_streams[slot].clone(),
+                entry.prev_last_touch[slot],
+            ) {
+                (Some(state), Some(last)) => {
+                    self.streams[slot].insert(id, state);
+                    self.last_touch[slot].insert(id, last);
+                    self.resident[slot].insert(id, ());
+                    self.dirty[slot].insert(id, ());
+                }
+                _ => {
+                    self.streams[slot].remove(&id);
+                    self.last_touch[slot].remove(&id);
+                    self.resident[slot].remove(&id);
+                    self.dirty[slot].remove(&id);
+                }
+            }
+        }
+        self.user = entry.prev_user;
+        match entry.prev_card_memory {
+            Some(mem) => {
+                self.cards.insert(entry.card_id, mem);
+            }
+            None => {
+                self.cards.remove(&entry.card_id);
+            }
+        }
+        self.cursor = entry.prev_cursor;
+        self.persist(col.sidecar())?;
+        self.synced_at = Some((col.change_token()?, *timing));
+        Ok(UndoneReview {
+            undo,
+            rewound: true,
+        })
     }
 
     fn begin_rebuild(

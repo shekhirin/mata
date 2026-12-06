@@ -32,7 +32,7 @@ pub use bundle::{
 pub use engine::{
     CardMemory, CommittedReview, HistoryCursor, QueryCard, QueryRow, RWKV_SCOPE_CARD,
     RWKV_SCOPE_DECK, RWKV_SCOPE_GLOBAL, RWKV_SCOPE_NOTE, RWKV_SCOPE_PRESET, Rebuild, RwkvEngine,
-    SyncOutcome, SyncStart,
+    SyncOutcome, SyncStart, UndoneReview,
 };
 pub use features::{CARD_TYPE_LEARNING_START, FeatureState, ReviewInput};
 pub use fsrs::{

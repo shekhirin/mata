@@ -200,18 +200,16 @@ impl ReviewSession {
             .await
     }
 
-    /// Undoes the most recent answer in the collection (LIFO), restoring the card. RWKV
-    /// state follows on the next scheduling call: its cache is keyed by the review history,
-    /// which no longer contains the undone answer.
+    /// Undoes the most recent answer in the collection (LIFO), restoring the card and
+    /// rewinding the RWKV engine in place when possible.
     pub async fn undo(&self) -> FfiResult<UndoInfo> {
         self.worker
             .call(|state| {
-                let undone = state.col.undo_last_review()?;
-                state.instant_ranking = None;
-                state.rwkv_rebuild = None;
+                let now = state.clock.now_epoch_ms();
+                let undone = scheduling::undo(state, now)?;
                 Ok(UndoInfo {
-                    card: CardInfo::try_from(undone.restored_card)?,
-                    removed_revlog_id: undone.removed_revlog_id,
+                    card: CardInfo::try_from(undone.undo.restored_card)?,
+                    removed_revlog_id: undone.undo.removed_revlog_id,
                 })
             })
             .await
