@@ -115,6 +115,10 @@ pub const SCENARIOS: &[Scenario] = &[
         run: crate::instant_skew_dst::run_instant_clock_skew,
     },
     Scenario {
+        name: "instant_negative_answer_time",
+        run: crate::negative_time_dst::run_instant_negative_answer_time,
+    },
+    Scenario {
         name: "study_session",
         run: crate::study_session_dst::run_study_session,
     },
@@ -312,6 +316,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "instant_clock_skew_refused_detected",
         run: crate::instant_skew_dst::canary_instant_clock_skew_refused_detected,
+    },
+    Canary {
+        name: "instant_negative_answer_time_detected",
+        run: crate::negative_time_dst::canary_instant_negative_answer_time_detected,
     },
     Canary {
         name: "rwkv_undo_without_rewind_detected",

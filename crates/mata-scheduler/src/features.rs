@@ -199,8 +199,10 @@ fn elapsed_days(input: &ReviewInput, elapsed_seconds: i64) -> i64 {
     })
 }
 
+/// `-1` marks a missing elapsed value. Anything below it (malformed history summed into a
+/// cumulative total) encodes the same way rather than taking `ln` of a negative number.
 fn log_elapsed(x: i64) -> f32 {
-    if x == -1 {
+    if x <= -1 {
         0.0
     } else {
         (1.0 + 1e-5 + x as f32).ln()
@@ -258,8 +260,10 @@ impl FeatureState {
                 / ELAPSED_SECONDS_CUMULATIVE_STD,
             cum_sin,
             cum_cos,
+            // A negative revlog `time` (a past clock jump) counts as 0 ms, as Anki's
+            // database check and `anki-rwkv` do: `ln(10 + ms)` is NaN below -10 ms.
             input.duration_millis.map_or(0.0, |ms| {
-                ((10.0 + ms as f32).ln() - DURATION_MEAN) / DURATION_STD
+                ((10.0 + ms.max(0) as f32).ln() - DURATION_MEAN) / DURATION_STD
             }),
         ]);
         let rating = input.ease.unwrap_or(0);
@@ -438,5 +442,33 @@ mod tests {
             features.iter().all(|v| v.is_finite()),
             "skewed query produced non-finite feature: {features:?}"
         );
+    }
+
+    #[test]
+    fn negative_review_duration_encodes_as_zero() {
+        let mut state = FeatureState::default();
+        state.store_review(&answer(1, 3, 10, None));
+        let zero = ReviewInput {
+            duration_millis: Some(0),
+            ..answer(1, 3, 12, Some(2))
+        };
+        for duration in [-3_658, -11, -10, -9, -1] {
+            let negative = ReviewInput {
+                duration_millis: Some(duration),
+                ..zero.clone()
+            };
+            let features = state.features_for(&negative);
+            assert!(
+                features.iter().all(|v| v.is_finite()),
+                "duration {duration}: {features:?}"
+            );
+            assert_eq!(features, state.features_for(&zero), "duration {duration}");
+        }
+    }
+
+    #[test]
+    fn elapsed_below_missing_marker_encodes_as_missing() {
+        assert_eq!(log_elapsed(-2), log_elapsed(-1));
+        assert_eq!(log_elapsed(i64::MIN), 0.0);
     }
 }
