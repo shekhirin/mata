@@ -147,6 +147,21 @@ impl From<CardFlag> for mata_core::CardFlag {
     }
 }
 
+impl From<mata_core::CardFlag> for CardFlag {
+    fn from(flag: mata_core::CardFlag) -> Self {
+        match flag {
+            mata_core::CardFlag::None => Self::None,
+            mata_core::CardFlag::Red => Self::Red,
+            mata_core::CardFlag::Orange => Self::Orange,
+            mata_core::CardFlag::Green => Self::Green,
+            mata_core::CardFlag::Blue => Self::Blue,
+            mata_core::CardFlag::Pink => Self::Pink,
+            mata_core::CardFlag::Turquoise => Self::Turquoise,
+            mata_core::CardFlag::Purple => Self::Purple,
+        }
+    }
+}
+
 /// Anki card lifecycle (`cards.type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum CardKind {
@@ -312,4 +327,268 @@ pub struct VocabRefreshInfo {
     pub pruned: u32,
     /// Call again: the batch bound was reached.
     pub remaining: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SearchMode {
+    Smart,
+    Anki,
+}
+
+impl From<SearchMode> for mata_core::SearchMode {
+    fn from(mode: SearchMode) -> Self {
+        match mode {
+            SearchMode::Smart => Self::Smart,
+            SearchMode::Anki => Self::Anki,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum BrowserSortField {
+    Relevance,
+    SortField,
+    Deck,
+    Notetype,
+    Due,
+    Interval,
+    Lapses,
+    Reps,
+    Modified,
+    Created,
+    Flag,
+}
+
+impl From<BrowserSortField> for mata_core::BrowserSortField {
+    fn from(sort: BrowserSortField) -> Self {
+        match sort {
+            BrowserSortField::Relevance => Self::Relevance,
+            BrowserSortField::SortField => Self::SortField,
+            BrowserSortField::Deck => Self::Deck,
+            BrowserSortField::Notetype => Self::Notetype,
+            BrowserSortField::Due => Self::Due,
+            BrowserSortField::Interval => Self::Interval,
+            BrowserSortField::Lapses => Self::Lapses,
+            BrowserSortField::Reps => Self::Reps,
+            BrowserSortField::Modified => Self::Modified,
+            BrowserSortField::Created => Self::Created,
+            BrowserSortField::Flag => Self::Flag,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SortOrder {
+    Asc,
+    Desc,
+}
+
+impl From<SortOrder> for mata_core::SortOrder {
+    fn from(order: SortOrder) -> Self {
+        match order {
+            SortOrder::Asc => Self::Asc,
+            SortOrder::Desc => Self::Desc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DueKind {
+    NewPosition {
+        position: i64,
+    },
+    LearningEpochSecs {
+        epoch_secs: i64,
+    },
+    ReviewDay {
+        days_since_crt: i64,
+        epoch_secs: i64,
+    },
+}
+
+impl From<mata_core::DueKind> for DueKind {
+    fn from(kind: mata_core::DueKind) -> Self {
+        match kind {
+            mata_core::DueKind::NewPosition(position) => Self::NewPosition { position },
+            mata_core::DueKind::LearningEpochSecs(epoch_secs) => {
+                Self::LearningEpochSecs { epoch_secs }
+            }
+            mata_core::DueKind::ReviewDay {
+                days_since_crt,
+                epoch_secs,
+            } => Self::ReviewDay {
+                days_since_crt,
+                epoch_secs,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CardBrowserRowInfo {
+    pub card_id: i64,
+    pub note_id: i64,
+    pub deck_id: i64,
+    pub deck_name: String,
+    pub notetype_id: i64,
+    pub notetype_name: String,
+    pub template_name: String,
+    pub sort_field: String,
+    pub tags: Vec<String>,
+    pub kind: CardKind,
+    pub queue: CardQueue,
+    pub flag: CardFlag,
+    pub due: i64,
+    pub due_kind: DueKind,
+    pub interval_days: i64,
+    pub reps: i64,
+    pub lapses: i64,
+    pub modified_secs: i64,
+    pub created_secs: i64,
+}
+
+impl TryFrom<mata_core::CardBrowserRow> for CardBrowserRowInfo {
+    type Error = crate::error::MataFfiError;
+
+    fn try_from(row: mata_core::CardBrowserRow) -> Result<Self, Self::Error> {
+        let kind = match row.card_type {
+            0 => CardKind::New,
+            1 => CardKind::Learning,
+            2 => CardKind::Review,
+            3 => CardKind::Relearning,
+            other => {
+                return Err(crate::error::MataFfiError::invalid(format!(
+                    "card {} has unknown type {other}",
+                    row.card_id
+                )));
+            }
+        };
+        let queue = match row.queue {
+            -3 => CardQueue::UserBuried,
+            -2 => CardQueue::SchedulerBuried,
+            -1 => CardQueue::Suspended,
+            0 => CardQueue::New,
+            1 => CardQueue::Learning,
+            2 => CardQueue::Review,
+            3 => CardQueue::DayLearning,
+            4 => CardQueue::Preview,
+            other => {
+                return Err(crate::error::MataFfiError::invalid(format!(
+                    "card {} has unknown queue {other}",
+                    row.card_id
+                )));
+            }
+        };
+        Ok(Self {
+            card_id: row.card_id,
+            note_id: row.note_id,
+            deck_id: row.deck_id,
+            deck_name: row.deck_name,
+            notetype_id: row.notetype_id,
+            notetype_name: row.notetype_name,
+            template_name: row.template_name,
+            sort_field: row.sort_field,
+            tags: row.tags,
+            kind,
+            queue,
+            flag: row.flag.into(),
+            due: row.due,
+            due_kind: row.due_kind.into(),
+            interval_days: row.ivl,
+            reps: row.reps,
+            lapses: row.lapses,
+            modified_secs: row.mod_secs,
+            created_secs: row.created_secs,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CardBrowsePage {
+    pub rows: Vec<CardBrowserRowInfo>,
+    pub total_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NoteBrowserRowInfo {
+    pub note_id: i64,
+    pub notetype_id: i64,
+    pub notetype_name: String,
+    pub sort_field: String,
+    pub tags: Vec<String>,
+    pub card_count: u32,
+    pub deck_names: Vec<String>,
+    pub modified_secs: i64,
+    pub created_secs: i64,
+}
+
+impl From<mata_core::NoteBrowserRow> for NoteBrowserRowInfo {
+    fn from(row: mata_core::NoteBrowserRow) -> Self {
+        Self {
+            note_id: row.note_id,
+            notetype_id: row.notetype_id,
+            notetype_name: row.notetype_name,
+            sort_field: row.sort_field,
+            tags: row.tags,
+            card_count: row.card_count,
+            deck_names: row.deck_names,
+            modified_secs: row.mod_secs,
+            created_secs: row.created_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NoteBrowsePage {
+    pub rows: Vec<NoteBrowserRowInfo>,
+    pub total_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReviewLogEntry {
+    pub id: i64,
+    pub card_id: i64,
+    pub ease: i64,
+    pub interval: i64,
+    pub last_interval: i64,
+    pub ease_permille: i64,
+    pub time_ms: i64,
+    pub review_type: i64,
+}
+
+impl From<mata_core::ReviewLogRecord> for ReviewLogEntry {
+    fn from(r: mata_core::ReviewLogRecord) -> Self {
+        Self {
+            id: r.id,
+            card_id: r.card_id,
+            ease: r.ease,
+            interval: r.ivl,
+            last_interval: r.last_ivl,
+            ease_permille: r.factor,
+            time_ms: r.time_ms,
+            review_type: r.rev_type,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CardDetailInfo {
+    pub card: CardInfo,
+    pub deck_name: String,
+    pub notetype_name: String,
+    pub template_name: String,
+    pub due_kind: DueKind,
+    pub revlog: Vec<ReviewLogEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FindReplaceSummary {
+    pub updated_notes: u64,
+    pub replacements: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CanAddNoteStatus {
+    pub can_add: bool,
+    pub reason: Option<String>,
 }

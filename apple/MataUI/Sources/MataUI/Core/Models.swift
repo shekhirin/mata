@@ -445,39 +445,180 @@ public struct UndoOutcome: Sendable, Hashable {
     }
 }
 
+/// Typed interpretation of Anki's overloaded `cards.due` integer.
+public enum CardDueKind: Sendable, Hashable {
+    case newPosition(Int64)
+    case learning(Date)
+    case reviewDay(daysSinceCrt: Int64, date: Date)
+
+    public var displayText: String {
+        switch self {
+        case .newPosition(let pos):
+            "New #\(pos)"
+        case .learning(let date):
+            date.formatted(date: .abbreviated, time: .shortened)
+        case .reviewDay(_, let date):
+            date.formatted(date: .abbreviated, time: .omitted)
+        }
+    }
+}
+
+/// How a browser query string is interpreted.
+public enum BrowserSearchMode: Sendable, Hashable {
+    case smart
+    case anki
+}
+
+/// Column by which browser results are ordered.
+public enum BrowserSortField: Sendable, Hashable {
+    case relevance
+    case sortField
+    case deck
+    case notetype
+    case due
+    case interval
+    case lapses
+    case reps
+    case modified
+    case created
+    case flag
+}
+
+public enum BrowserSortOrder: Sendable, Hashable {
+    case ascending
+    case descending
+}
+
+public struct BrowseResult<Row: Sendable & Hashable>: Sendable, Hashable {
+    public var rows: [Row]
+    public var totalCount: Int
+
+    public init(rows: [Row], totalCount: Int) {
+        self.rows = rows
+        self.totalCount = totalCount
+    }
+}
+
+public struct DeleteNotesResult: Sendable, Hashable {
+    public var deletedNotes: Int
+    public var deletedCards: Int
+
+    public init(deletedNotes: Int, deletedCards: Int) {
+        self.deletedNotes = deletedNotes
+        self.deletedCards = deletedCards
+    }
+}
+
+public struct FindReplaceResult: Sendable, Hashable {
+    public var updatedNotes: Int
+    public var replacements: Int
+
+    public init(updatedNotes: Int, replacements: Int) {
+        self.updatedNotes = updatedNotes
+        self.replacements = replacements
+    }
+}
+
+/// One note-browser row (Notes mode).
+public struct NoteBrowserRow: Sendable, Hashable, Identifiable {
+    public var id: NoteID
+    public var notetypeID: NotetypeID
+    public var notetypeName: String
+    public var sortField: String
+    public var tags: [String]
+    public var cardCount: Int
+    public var deckNames: [String]
+    public var modifiedSecs: Int64
+    public var createdSecs: Int64
+
+    public init(
+        id: NoteID,
+        notetypeID: NotetypeID,
+        notetypeName: String,
+        sortField: String,
+        tags: [String],
+        cardCount: Int,
+        deckNames: [String],
+        modifiedSecs: Int64 = 0,
+        createdSecs: Int64 = 0
+    ) {
+        self.id = id
+        self.notetypeID = notetypeID
+        self.notetypeName = notetypeName
+        self.sortField = sortField
+        self.tags = tags
+        self.cardCount = cardCount
+        self.deckNames = deckNames
+        self.modifiedSecs = modifiedSecs
+        self.createdSecs = createdSecs
+    }
+}
+
 /// One card-browser row (subset of AnkiConnect `cardsInfo`).
 public struct BrowserRow: Sendable, Hashable, Identifiable {
     public var id: CardID
     public var noteID: NoteID
+    public var deckID: DeckID
     public var deckName: String
+    public var notetypeID: NotetypeID
     public var notetypeName: String
+    public var templateName: String
     /// Sort field with HTML stripped, as Anki's browser shows it.
     public var sortField: String
     public var due: Int64
+    public var dueKind: CardDueKind?
     public var interval: Int64
+    public var reps: Int64
+    public var lapses: Int64
+    public var modifiedSecs: Int64
+    public var createdSecs: Int64
     public var tags: [String]
     public var flag: CardFlag
     public var visibility: CardVisibility
 
+    public var dueDisplayText: String {
+        dueKind?.displayText ?? "\(due)"
+    }
+
+    public var intervalDisplayText: String {
+        interval <= 0 ? "—" : "\(interval)d"
+    }
+
     public init(
         id: CardID,
         noteID: NoteID,
+        deckID: DeckID = 0,
         deckName: String,
+        notetypeID: NotetypeID = 0,
         notetypeName: String,
+        templateName: String = "",
         sortField: String,
         due: Int64,
+        dueKind: CardDueKind? = nil,
         interval: Int64,
+        reps: Int64 = 0,
+        lapses: Int64 = 0,
+        modifiedSecs: Int64 = 0,
+        createdSecs: Int64 = 0,
         tags: [String],
         flag: CardFlag = .none,
         visibility: CardVisibility = .active
     ) {
         self.id = id
         self.noteID = noteID
+        self.deckID = deckID
         self.deckName = deckName
+        self.notetypeID = notetypeID
         self.notetypeName = notetypeName
+        self.templateName = templateName
         self.sortField = sortField
         self.due = due
+        self.dueKind = dueKind
         self.interval = interval
+        self.reps = reps
+        self.lapses = lapses
+        self.modifiedSecs = modifiedSecs
+        self.createdSecs = createdSecs
         self.tags = tags
         self.flag = flag
         self.visibility = visibility

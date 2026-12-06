@@ -89,6 +89,37 @@ struct MacStudyView: View {
                     .help("Undo the last answer (⌘Z)")
                     .accessibilityIdentifier("study.undo")
             }
+            if session.phase.shownCard != nil {
+                ToolbarItem {
+                    Button {
+                        Task { await session.handle(.edit) }
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                    }
+                    .help("Edit Note (E)")
+                    .accessibilityIdentifier("study.edit")
+                }
+                ToolbarItem {
+                    Menu {
+                        Button("Bury Card (-)", systemImage: "eye.slash") {
+                            Task { await session.handle(.bury) }
+                        }
+                        Button("Suspend Card (@)", systemImage: "pause.circle") {
+                            Task { await session.handle(.suspend) }
+                        }
+                        Divider()
+                        Menu("Flag") {
+                            Button("No Flag") { Task { await session.handle(.flag(.none)) } }
+                            ForEach(CardFlag.flags) { flag in
+                                Button(flag.label) { Task { await session.handle(.flag(flag)) } }
+                            }
+                        }
+                    } label: {
+                        Label("Card", systemImage: "ellipsis.circle")
+                    }
+                    .accessibilityIdentifier("study.cardMenu")
+                }
+            }
         }
     }
 

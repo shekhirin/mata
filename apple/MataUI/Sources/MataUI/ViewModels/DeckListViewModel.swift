@@ -137,13 +137,14 @@ public final class DeckListViewModel {
 @MainActor
 @Observable
 public final class BrowserViewModel {
-    /// Anki search syntax, passed through to `Collection::find_cards`.
+    /// Smart search (folded FTS5 for plain text, Anki syntax when operators are present).
     public var query = ""
     public private(set) var rows: [BrowserRow] = []
+    public private(set) var totalCount = 0
     public private(set) var isSearching = false
     public var lastError: String?
 
-    private let client: any MataCoreClient
+    public let client: any MataCoreClient
 
     public init(client: any MataCoreClient) {
         self.client = client
@@ -153,11 +154,20 @@ public final class BrowserViewModel {
         isSearching = true
         defer { isSearching = false }
         do {
-            let ids = try await client.findCards(query: query)
-            rows = try await client.browserRows(for: ids)
+            let page = try await client.browseCards(
+                query: query,
+                mode: .smart,
+                sort: query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .sortField : .relevance,
+                order: .ascending,
+                offset: 0,
+                limit: nil
+            )
+            rows = page.rows
+            totalCount = page.totalCount
             lastError = nil
         } catch {
             rows = []
+            totalCount = 0
             lastError = String(describing: error)
         }
     }
@@ -167,6 +177,16 @@ public final class BrowserViewModel {
     public func apply(_ action: CardStateAction, to cardIDs: [CardID]) async {
         do {
             _ = try await client.apply(action, to: cardIDs)
+        } catch {
+            lastError = String(describing: error)
+            return
+        }
+        await search()
+    }
+
+    public func deleteNotes(_ noteIDs: [NoteID]) async {
+        do {
+            _ = try await client.deleteNotes(noteIDs)
         } catch {
             lastError = String(describing: error)
             return

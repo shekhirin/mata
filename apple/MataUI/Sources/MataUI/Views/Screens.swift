@@ -431,35 +431,130 @@ private struct EditingNote: Identifiable {
 
 public struct BrowserView: View {
     @State private var model: BrowserViewModel
+    @State private var editingNote: EditingNote?
+    @State private var deletingNote: EditingNote?
     @Environment(\.mataTheme) private var theme
 
     public init(client: any MataCoreClient) {
         self._model = State(initialValue: BrowserViewModel(client: client))
     }
 
-    public var body: some View {
-        List(model.rows) { row in
+    @ViewBuilder
+    private func rowView(_ row: BrowserRow) -> some View {
+        Button {
+            editingNote = EditingNote(id: row.noteID)
+        } label: {
             VStack(alignment: .leading, spacing: Spacing.xs) {
-                Text(row.sortField).font(TypeScale.body).lineLimit(1)
-                HStack(spacing: Spacing.s) {
-                    Text("\(row.deckName) · \(row.notetypeName)")
+                HStack(alignment: .firstTextBaseline) {
+                    Text(row.sortField)
+                        .font(TypeScale.body)
+                        .foregroundStyle(theme.palette.text)
+                        .lineLimit(1)
+                    Spacer(minLength: Spacing.s)
+                    Text(row.dueDisplayText)
                         .font(TypeScale.caption)
                         .foregroundStyle(theme.palette.secondaryText)
+                        .monospacedDigit()
+                }
+                HStack(spacing: Spacing.s) {
+                    Text("\(DeckSummary.displayName(row.deckName)) · \(row.notetypeName)")
+                        .font(TypeScale.caption)
+                        .foregroundStyle(theme.palette.secondaryText)
+                        .lineLimit(1)
+                    if row.interval > 0 {
+                        Text(row.intervalDisplayText)
+                            .font(TypeScale.caption)
+                            .foregroundStyle(theme.palette.secondaryText)
+                            .monospacedDigit()
+                    }
                     CardStateBadge(flag: row.flag, visibility: row.visibility)
                 }
             }
-            .contextMenu {
-                CardStateMenuItems(rows: [row]) { action in
-                    Task { await model.apply(action, to: [row.id]) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("browser.row.\(row.id)")
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button("Delete", systemImage: "trash", role: .destructive) {
+                deletingNote = EditingNote(id: row.noteID)
+            }
+            Button(
+                row.visibility == .suspended ? "Unsuspend" : "Suspend",
+                systemImage: row.visibility == .suspended ? "play.circle" : "pause.circle"
+            ) {
+                let action: CardStateAction = row.visibility == .suspended ? .restore : .suspend
+                Task { await model.apply(action, to: [row.id]) }
+            }
+            .tint(.orange)
+        }
+        .contextMenu {
+            Button("Edit Note", systemImage: "pencil") {
+                editingNote = EditingNote(id: row.noteID)
+            }
+            Divider()
+            CardStateMenuItems(rows: [row]) { action in
+                Task { await model.apply(action, to: [row.id]) }
+            }
+            Divider()
+            Button("Delete Note", systemImage: "trash", role: .destructive) {
+                deletingNote = EditingNote(id: row.noteID)
+            }
+        }
+    }
+
+    public var body: some View {
+        List {
+            if !model.rows.isEmpty {
+                Section {
+                    ForEach(model.rows) { row in
+                        rowView(row)
+                    }
+                } header: {
+                    Text("\(model.totalCount) \(model.totalCount == 1 ? "card" : "cards")")
+                        .accessibilityIdentifier("browser.count")
                 }
             }
         }
-        .searchable(text: $model.query, prompt: "deck:Japanese tag:N3 is:due")
+        .searchable(text: $model.query, prompt: "Search text or deck:Japanese is:due")
         .onSubmit(of: .search) { Task { await model.search() } }
         .overlay {
             if let error = model.lastError {
-                Text(error).foregroundStyle(theme.palette.secondaryText)
+                ContentUnavailableView("Search failed", systemImage: "magnifyingglass", description: Text(error))
+            } else if model.isSearching && model.rows.isEmpty {
+                ProgressView()
+            } else if model.rows.isEmpty {
+                ContentUnavailableView.search(text: model.query)
             }
+        }
+        .sheet(item: $editingNote) { note in
+            NavigationStack {
+                NoteEditorView(
+                    model: NoteEditorViewModel(target: .existing(note.id), client: model.client),
+                    onDelete: {
+                        editingNote = nil
+                        Task { await model.search() }
+                    }
+                ) { saved in
+                    editingNote = nil
+                    if saved != nil {
+                        Task { await model.search() }
+                    }
+                }
+            }
+        }
+        .alert("Delete Note?", isPresented: Binding(
+            get: { deletingNote != nil },
+            set: { if !$0 { deletingNote = nil } }
+        )) {
+            Button("Delete", role: .destructive) {
+                if let note = deletingNote {
+                    deletingNote = nil
+                    Task { await model.deleteNotes([note.id]) }
+                }
+            }
+            Button("Cancel", role: .cancel) { deletingNote = nil }
+        } message: {
+            Text("The note and its cards will be moved to Recently Deleted.")
         }
         .task { await model.search() }
     }

@@ -185,16 +185,13 @@ public final class NoteEditorViewModel {
         do {
             switch target {
             case .existing(let id):
-                if values != originalFields {
-                    try await client.updateNoteFields(
+                if values != originalFields || tags != originalTags {
+                    try await client.updateNote(
                         noteID: id,
-                        fields: Dictionary(fields.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
+                        fields: Dictionary(fields.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first }),
+                        tags: tags
                     )
                 }
-                let added = tags.filter { !originalTags.contains($0) }
-                let removed = originalTags.filter { !tags.contains($0) }
-                if !added.isEmpty { try await client.addTags(noteIDs: [id], tags: added) }
-                if !removed.isEmpty { try await client.removeTags(noteIDs: [id], tags: removed) }
                 originalFields = values
                 originalTags = tags
                 phase = .saved(id)
@@ -207,6 +204,44 @@ public final class NoteEditorViewModel {
         } catch {
             lastError = String(describing: error)
             phase = .editing
+        }
+    }
+
+    /// Deletes the existing note (and its cards); returns `true` on success.
+    public func deleteNote() async -> Bool {
+        guard case .existing(let id) = target else { return false }
+        phase = .saving
+        do {
+            _ = try await client.deleteNotes([id])
+            lastError = nil
+            return true
+        } catch {
+            lastError = String(describing: error)
+            phase = .editing
+            return false
+        }
+    }
+
+    /// Prefills a new-note form from an existing template note (AnkiConnect `guiAddCards`).
+    public func prefill(from noteID: NoteID) async {
+        guard isNew else { return }
+        do {
+            let note = try await client.note(id: noteID)
+            if notetypes.isEmpty {
+                notetypes = try await client.notetypes()
+            }
+            guard let notetype = notetypes.first(where: { $0.id == note.notetypeID }) else { return }
+            notetypeID = notetype.id
+            fields = zip(
+                notetype.fields,
+                note.fields + Array(repeating: "", count: max(0, notetype.fields.count - note.fields.count))
+            ).map { EditableField(name: $0, value: $1) }
+            tagsText = note.tags.joined(separator: " ")
+            originalFields = fields.map(\.value)
+            originalTags = note.tags
+            await refreshAudioFields()
+        } catch {
+            lastError = String(describing: error)
         }
     }
 

@@ -48,9 +48,11 @@ pub use sync::{
     SyncHttpTransport, SyncProgress, SyncProgressListener, SyncReport, SyncSettings, SyncStage,
 };
 pub use types::{
-    CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary, FieldValue,
-    ImportSummary, MataVersions, NewNoteInput, NoteInfo, NotetypeInfo, PackageKind,
-    RemoveDecksSummary, RenderedCard, VocabRefreshInfo,
+    BrowserSortField, CanAddNoteStatus, CardBrowsePage, CardBrowserRowInfo, CardDetailInfo,
+    CardFlag, CardInfo, CardKind, CardQueue, CardTemplateInfo, DeckInfo, DeleteNotesSummary,
+    DueKind, FieldValue, FindReplaceSummary, ImportSummary, MataVersions, NewNoteInput,
+    NoteBrowsePage, NoteBrowserRowInfo, NoteInfo, NotetypeInfo, PackageKind, RemoveDecksSummary,
+    RenderedCard, ReviewLogEntry, SearchMode, SortOrder, VocabRefreshInfo,
 };
 
 uniffi::setup_scaffolding!();

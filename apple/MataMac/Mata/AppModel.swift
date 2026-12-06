@@ -268,12 +268,14 @@ final class AppModel {
         await refresh()
     }
 
-    func addNote(deckID: DeckID, notetypeID: NotetypeID, fields: [String], tags: [String]) async throws {
-        guard let collection else { return }
-        _ = try await collection.addNote(input: NewNoteInput(
+    @discardableResult
+    func addNote(deckID: DeckID, notetypeID: NotetypeID, fields: [String], tags: [String]) async throws -> NoteID {
+        guard let collection else { throw MataCoreError.notFound("collection") }
+        let note = try await collection.addNote(input: NewNoteInput(
             deckId: deckID, notetypeId: notetypeID, fields: fields, tags: tags, allowDuplicate: false
         ))
         await refresh()
+        return note.id
     }
 
     // MARK: AnkiConnect

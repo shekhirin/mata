@@ -246,7 +246,6 @@ private func estimateAfterOneAnswer(
     #expect(try await client.nextDayCounts(.collection).total == 0)
     await #expect(throws: MataCoreError.self) { try await client.setDeckNewLimit(japanese.id, -1) }
 }
-
 @MainActor
 @Test func studySessionShowsLeechNoticeThroughRealFFIAndClearsOnUndo() async throws {
     let dir = try temporaryDirectory()
@@ -285,4 +284,59 @@ private func estimateAfterOneAnswer(
     #expect(session.leechNotice == nil)
     let restored = try await client.note(id: noteID)
     #expect(!restored.tags.contains("leech"))
+}
+
+@Test @MainActor func browserAndEditorRealFFIFlow() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await MataCoreFFIClient.open(directory: dir, timeZone: TimeZone(secondsFromGMT: 0)!)
+    let deckA = try await client.createDeck(named: "Japanese::Core")
+    let deckB = try await client.createDeck(named: "Archive")
+    let noteA = try await addBasic(client, deck: deckA.id, front: "<b>カタカナ</b>", back: "katakana").id
+    let noteB = try await addBasic(client, deck: deckA.id, front: "Alpha", back: "first").id
+
+    // Smart search via BrowserViewModel matches hiragana against HTML-wrapped katakana.
+    let browser = BrowserViewModel(client: client)
+    browser.query = "かたかな"
+    await browser.search()
+    #expect(browser.totalCount == 1)
+    #expect(browser.rows.first?.noteID == noteA)
+    #expect(browser.rows.first?.sortField == "カタカナ")
+    #expect(browser.rows.first?.deckName == "Japanese::Core")
+
+    // Atomic edit via NoteEditorViewModel records a single history revision.
+    let editor = NoteEditorViewModel(target: .existing(noteA), client: client)
+    await editor.load()
+    editor.fields[0].value = "<b>カタカナ</b>!"
+    editor.tagsText = "vocab jlpt"
+    await editor.save()
+    #expect(try await client.noteHistory(noteA).count == 1)
+    #expect(try await client.tags().contains("vocab"))
+
+    // Change deck, find & replace, browse notes, then delete via BrowserViewModel.
+    let allCards = try await client.browseCards(
+        query: "", mode: .smart, sort: .sortField, order: .ascending, offset: 0, limit: nil
+    )
+    #expect(allCards.totalCount == 2)
+    let cardB = try #require(allCards.rows.first { $0.noteID == noteB }?.id)
+    #expect(try await client.changeDeck(cardIDs: [cardB], to: deckB.id) == 1)
+    let replaced = try await client.findAndReplace(
+        noteIDs: [noteB], fieldName: "Back", pattern: "first", replacement: "1st", useRegex: false, ignoreCase: false
+    )
+    #expect(replaced.updatedNotes == 1)
+    #expect(try await client.note(id: noteB).fields[1] == "1st")
+
+    let notesPage = try await client.browseNotes(
+        query: "deck:Archive", mode: .anki, sort: .sortField, order: .ascending, offset: 0, limit: nil
+    )
+    #expect(notesPage.totalCount == 1)
+    #expect(notesPage.rows.first?.id == noteB)
+
+    // Delete noteB through BrowserViewModel and confirm the visible list drops it.
+    browser.query = ""
+    await browser.search()
+    #expect(browser.rows.count == 2)
+    await browser.deleteNotes([noteB])
+    #expect(browser.rows.count == 1)
+    #expect(browser.rows.first?.noteID == noteA)
 }

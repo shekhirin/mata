@@ -23,6 +23,8 @@ use crate::schema11::{DECK_NAME_SEPARATOR, human_deck_name, native_deck_name};
 use crate::sidecar::{RWKV_STATE_BYTES_MAX, RwkvStateRecord, SidecarStore};
 use crate::template::renders_with_fields;
 
+mod browser;
+mod card_ops;
 mod card_states;
 mod conflict_resolution;
 mod decks;
@@ -36,6 +38,11 @@ mod search_index;
 mod step_counts;
 mod upstream;
 
+pub use browser::{
+    BrowsePage, BrowserSortField, CardBrowserRow, CardInfoRecord, DueKind, NoteBrowserRow,
+    SearchMode, SortOrder,
+};
+pub use card_ops::FindReplaceReport;
 pub use card_states::CardFlag;
 pub use conflict_resolution::conflict_restorable;
 pub use decks::RemoveDecksReport;

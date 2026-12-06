@@ -402,11 +402,69 @@ public actor MataCoreFFIClient: MataCoreClient {
         MataUI.CardFlag(rawValue: Int(card.flags & 0b111)) ?? .none
     }
 
-    static func visibility(of card: MataCore.CardInfo) -> CardVisibility {
-        switch card.queue {
+    static func visibility(of queue: MataCore.CardQueue) -> CardVisibility {
+        switch queue {
         case .suspended: .suspended
         case .userBuried, .schedulerBuried: .buried
         case .new, .learning, .review, .dayLearning, .preview: .active
+        }
+    }
+
+    static func visibility(of card: MataCore.CardInfo) -> CardVisibility {
+        visibility(of: card.queue)
+    }
+
+    static func mapFlag(_ flag: MataCore.CardFlag) -> MataUI.CardFlag {
+        switch flag {
+        case .none: .none
+        case .red: .red
+        case .orange: .orange
+        case .green: .green
+        case .blue: .blue
+        case .pink: .pink
+        case .turquoise: .turquoise
+        case .purple: .purple
+        }
+    }
+
+    static func mapDueKind(_ kind: MataCore.DueKind) -> MataUI.CardDueKind {
+        switch kind {
+        case .newPosition(let position):
+            .newPosition(position)
+        case .learningEpochSecs(let epochSecs):
+            .learning(Date(timeIntervalSince1970: TimeInterval(epochSecs)))
+        case .reviewDay(let daysSinceCrt, let epochSecs):
+            .reviewDay(daysSinceCrt: daysSinceCrt, date: Date(timeIntervalSince1970: TimeInterval(epochSecs)))
+        }
+    }
+
+    static func mapSearchMode(_ mode: MataUI.BrowserSearchMode) -> MataCore.SearchMode {
+        switch mode {
+        case .smart: .smart
+        case .anki: .anki
+        }
+    }
+
+    static func mapSortField(_ sort: MataUI.BrowserSortField) -> MataCore.BrowserSortField {
+        switch sort {
+        case .relevance: .relevance
+        case .sortField: .sortField
+        case .deck: .deck
+        case .notetype: .notetype
+        case .due: .due
+        case .interval: .interval
+        case .lapses: .lapses
+        case .reps: .reps
+        case .modified: .modified
+        case .created: .created
+        case .flag: .flag
+        }
+    }
+
+    static func mapSortOrder(_ order: MataUI.BrowserSortOrder) -> MataCore.SortOrder {
+        switch order {
+        case .ascending: .asc
+        case .descending: .desc
         }
     }
 
@@ -417,28 +475,95 @@ public actor MataCoreFFIClient: MataCoreClient {
     }
 
     public func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow] {
-        let deckNames = Dictionary(uniqueKeysWithValues: try await decks().map { ($0.id, $0.name) })
-        var rows: [BrowserRow] = []
-        rows.reserveCapacity(cardIDs.count)
-        for id in cardIDs {
-            guard let card = try await mapped({ try await collection.card(cardId: id) }),
-                  let note = try await mapped({ try await collection.note(noteId: card.noteId) })
-            else { continue }
-            let info = try await notetype(note.notetypeId)
-            rows.append(BrowserRow(
-                id: card.id,
-                noteID: note.id,
-                deckName: deckNames[card.deckId] ?? "",
-                notetypeName: info.name,
-                sortField: AnkiFieldText.plainText(note.fields.first ?? ""),
-                due: card.due,
-                interval: card.intervalDays,
-                tags: note.tags,
-                flag: Self.flag(of: card),
-                visibility: Self.visibility(of: card)
-            ))
+        guard !cardIDs.isEmpty else { return [] }
+        let query = "cid:" + cardIDs.map(String.init).joined(separator: ",")
+        let page = try await browseCards(
+            query: query,
+            mode: .anki,
+            sort: .sortField,
+            order: .ascending,
+            offset: 0,
+            limit: nil
+        )
+        let byID = Dictionary(uniqueKeysWithValues: page.rows.map { ($0.id, $0) })
+        return cardIDs.compactMap { byID[$0] }
+    }
+
+    public func browseCards(
+        query: String,
+        mode: MataUI.BrowserSearchMode,
+        sort: MataUI.BrowserSortField,
+        order: MataUI.BrowserSortOrder,
+        offset: Int,
+        limit: Int?
+    ) async throws -> BrowseResult<BrowserRow> {
+        let page = try await mapped {
+            try await collection.browseCards(
+                query: query,
+                mode: Self.mapSearchMode(mode),
+                sort: Self.mapSortField(sort),
+                order: Self.mapSortOrder(order),
+                offset: UInt64(max(0, offset)),
+                limit: limit.map { UInt64(max(0, $0)) }
+            )
         }
-        return rows
+        let rows = page.rows.map { row in
+            BrowserRow(
+                id: row.cardId,
+                noteID: row.noteId,
+                deckID: row.deckId,
+                deckName: row.deckName,
+                notetypeID: row.notetypeId,
+                notetypeName: row.notetypeName,
+                templateName: row.templateName,
+                sortField: row.sortField,
+                due: row.due,
+                dueKind: Self.mapDueKind(row.dueKind),
+                interval: row.intervalDays,
+                reps: row.reps,
+                lapses: row.lapses,
+                modifiedSecs: row.modifiedSecs,
+                createdSecs: row.createdSecs,
+                tags: row.tags,
+                flag: Self.mapFlag(row.flag),
+                visibility: Self.visibility(of: row.queue)
+            )
+        }
+        return BrowseResult(rows: rows, totalCount: Int(page.totalCount))
+    }
+
+    public func browseNotes(
+        query: String,
+        mode: MataUI.BrowserSearchMode,
+        sort: MataUI.BrowserSortField,
+        order: MataUI.BrowserSortOrder,
+        offset: Int,
+        limit: Int?
+    ) async throws -> BrowseResult<NoteBrowserRow> {
+        let page = try await mapped {
+            try await collection.browseNotes(
+                query: query,
+                mode: Self.mapSearchMode(mode),
+                sort: Self.mapSortField(sort),
+                order: Self.mapSortOrder(order),
+                offset: UInt64(max(0, offset)),
+                limit: limit.map { UInt64(max(0, $0)) }
+            )
+        }
+        let rows = page.rows.map { row in
+            NoteBrowserRow(
+                id: row.noteId,
+                notetypeID: row.notetypeId,
+                notetypeName: row.notetypeName,
+                sortField: row.sortField,
+                tags: row.tags,
+                cardCount: Int(row.cardCount),
+                deckNames: row.deckNames,
+                modifiedSecs: row.modifiedSecs,
+                createdSecs: row.createdSecs
+            )
+        }
+        return BrowseResult(rows: rows, totalCount: Int(page.totalCount))
     }
 
     public func note(id: NoteID) async throws -> Note {
@@ -459,12 +584,89 @@ public actor MataCoreFFIClient: MataCoreClient {
         _ = try await mapped { try await collection.updateNoteFields(noteId: noteID, fields: ordered) }
     }
 
+    public func updateNote(noteID: NoteID, fields: [String: String], tags: [String]) async throws {
+        let current = try await note(id: noteID)
+        let names = try await notetype(current.notetypeID).fields
+        let unknown = Set(fields.keys).subtracting(names)
+        guard unknown.isEmpty else {
+            throw MataCoreError.invalidInput("unknown fields: \(unknown.sorted().joined(separator: ", "))")
+        }
+        let ordered = names.enumerated().map { index, name in fields[name] ?? current.fields[index] }
+        _ = try await mapped {
+            try await collection.updateNote(noteId: noteID, fields: ordered, tags: tags)
+        }
+    }
+
+    public func deleteNotes(_ noteIDs: [NoteID]) async throws -> DeleteNotesResult {
+        let summary = try await mapped { try await collection.deleteNotes(noteIds: noteIDs) }
+        return DeleteNotesResult(
+            deletedNotes: Int(summary.deletedNotes),
+            deletedCards: Int(summary.deletedCards)
+        )
+    }
+
     public func addTags(noteIDs: [NoteID], tags: [String]) async throws {
         try await mapped { try await collection.addTags(noteIds: noteIDs, tags: tags) }
     }
 
     public func removeTags(noteIDs: [NoteID], tags: [String]) async throws {
         try await mapped { try await collection.removeTags(noteIds: noteIDs, tags: tags) }
+    }
+
+    public func tags() async throws -> [String] {
+        try await mapped { try await collection.tags() }
+    }
+
+    public func changeDeck(cardIDs: [CardID], to deckID: DeckID) async throws -> Int {
+        Int(try await mapped { try await collection.changeDeck(cardIds: cardIDs, targetDeckId: deckID) })
+    }
+
+    public func forgetCards(_ cardIDs: [CardID], restoreOriginalPosition: Bool) async throws -> Int {
+        Int(try await mapped {
+            try await collection.forgetCards(cardIds: cardIDs, restoreOriginalPosition: restoreOriginalPosition)
+        })
+    }
+
+    public func repositionNewCards(
+        _ cardIDs: [CardID],
+        start: Int64,
+        step: Int64,
+        randomize: Bool,
+        shift: Bool
+    ) async throws -> Int {
+        Int(try await mapped {
+            try await collection.repositionNewCards(
+                cardIds: cardIDs,
+                start: start,
+                step: step,
+                randomize: randomize,
+                shift: shift
+            )
+        })
+    }
+
+    public func findAndReplace(
+        noteIDs: [NoteID],
+        fieldName: String?,
+        pattern: String,
+        replacement: String,
+        useRegex: Bool,
+        ignoreCase: Bool
+    ) async throws -> FindReplaceResult {
+        let summary = try await mapped {
+            try await collection.findAndReplace(
+                noteIds: noteIDs,
+                fieldName: fieldName,
+                pattern: pattern,
+                replacement: replacement,
+                useRegex: useRegex,
+                ignoreCase: ignoreCase
+            )
+        }
+        return FindReplaceResult(
+            updatedNotes: Int(summary.updatedNotes),
+            replacements: Int(summary.replacements)
+        )
     }
 
     public func mediaData(named filename: String) async throws -> Data? {

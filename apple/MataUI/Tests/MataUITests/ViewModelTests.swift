@@ -446,12 +446,71 @@ private actor PhaseProbeClient: MataCoreClient {
     func setFlag(_ flag: CardFlag, on cardIDs: [CardID]) async throws -> Int { try await inner.setFlag(flag, on: cardIDs) }
     func findCards(query: String) async throws -> [CardID] { try await inner.findCards(query: query) }
     func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow] { try await inner.browserRows(for: cardIDs) }
+    func browseCards(
+        query: String,
+        mode: BrowserSearchMode,
+        sort: BrowserSortField,
+        order: BrowserSortOrder,
+        offset: Int,
+        limit: Int?
+    ) async throws -> BrowseResult<BrowserRow> {
+        try await inner.browseCards(query: query, mode: mode, sort: sort, order: order, offset: offset, limit: limit)
+    }
+    func browseNotes(
+        query: String,
+        mode: BrowserSearchMode,
+        sort: BrowserSortField,
+        order: BrowserSortOrder,
+        offset: Int,
+        limit: Int?
+    ) async throws -> BrowseResult<NoteBrowserRow> {
+        try await inner.browseNotes(query: query, mode: mode, sort: sort, order: order, offset: offset, limit: limit)
+    }
     func note(id: NoteID) async throws -> Note { try await inner.note(id: id) }
     func updateNoteFields(noteID: NoteID, fields: [String: String]) async throws {
         try await inner.updateNoteFields(noteID: noteID, fields: fields)
     }
+    func updateNote(noteID: NoteID, fields: [String: String], tags: [String]) async throws {
+        try await inner.updateNote(noteID: noteID, fields: fields, tags: tags)
+    }
+    func deleteNotes(_ noteIDs: [NoteID]) async throws -> DeleteNotesResult {
+        try await inner.deleteNotes(noteIDs)
+    }
     func addTags(noteIDs: [NoteID], tags: [String]) async throws { try await inner.addTags(noteIDs: noteIDs, tags: tags) }
     func removeTags(noteIDs: [NoteID], tags: [String]) async throws { try await inner.removeTags(noteIDs: noteIDs, tags: tags) }
+    func tags() async throws -> [String] { try await inner.tags() }
+    func changeDeck(cardIDs: [CardID], to deckID: DeckID) async throws -> Int {
+        try await inner.changeDeck(cardIDs: cardIDs, to: deckID)
+    }
+    func forgetCards(_ cardIDs: [CardID], restoreOriginalPosition: Bool) async throws -> Int {
+        try await inner.forgetCards(cardIDs, restoreOriginalPosition: restoreOriginalPosition)
+    }
+    func repositionNewCards(
+        _ cardIDs: [CardID],
+        start: Int64,
+        step: Int64,
+        randomize: Bool,
+        shift: Bool
+    ) async throws -> Int {
+        try await inner.repositionNewCards(cardIDs, start: start, step: step, randomize: randomize, shift: shift)
+    }
+    func findAndReplace(
+        noteIDs: [NoteID],
+        fieldName: String?,
+        pattern: String,
+        replacement: String,
+        useRegex: Bool,
+        ignoreCase: Bool
+    ) async throws -> FindReplaceResult {
+        try await inner.findAndReplace(
+            noteIDs: noteIDs,
+            fieldName: fieldName,
+            pattern: pattern,
+            replacement: replacement,
+            useRegex: useRegex,
+            ignoreCase: ignoreCase
+        )
+    }
     func mediaData(named filename: String) async throws -> Data? { try await inner.mediaData(named: filename) }
     nonisolated func sync() -> AsyncThrowingStream<SyncProgress, Error> { inner.sync() }
     nonisolated func fullSync(_ direction: FullSyncDirection) -> AsyncThrowingStream<SyncProgress, Error> {

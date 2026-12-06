@@ -122,6 +122,10 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "leech_reviews",
         run: crate::leech_dst::run_leech_reviews,
     },
+    Scenario {
+        name: "browser_and_card_ops",
+        run: crate::browser_ops_dst::run_browser_and_card_ops,
+    },
 ];
 
 pub const CANARIES: &[Canary] = &[
@@ -236,6 +240,10 @@ pub const CANARIES: &[Canary] = &[
     Canary {
         name: "backup_unguarded_detected",
         run: crate::backup_dst::canary_backup_unguarded_detected,
+    },
+    Canary {
+        name: "browser_ops_forget_unsuspend_detected",
+        run: crate::browser_ops_dst::canary_browser_ops_forget_unsuspend_detected,
     },
     Canary {
         name: "backup_two_way_media_detected",

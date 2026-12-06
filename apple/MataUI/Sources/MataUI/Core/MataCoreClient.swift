@@ -48,15 +48,51 @@ public protocol MataCoreClient: Sendable {
     func restoreCards(_ cardIDs: [CardID]) async throws -> Int
     func setFlag(_ flag: CardFlag, on cardIDs: [CardID]) async throws -> Int
 
-    // Browser (`Collection::find_cards` with Anki search syntax + card info).
+    // Browser (`Collection::find_cards` / `browse_cards` / `browse_notes`).
     func findCards(query: String) async throws -> [CardID]
     func browserRows(for cardIDs: [CardID]) async throws -> [BrowserRow]
+    func browseCards(
+        query: String,
+        mode: BrowserSearchMode,
+        sort: BrowserSortField,
+        order: BrowserSortOrder,
+        offset: Int,
+        limit: Int?
+    ) async throws -> BrowseResult<BrowserRow>
+    func browseNotes(
+        query: String,
+        mode: BrowserSearchMode,
+        sort: BrowserSortField,
+        order: BrowserSortOrder,
+        offset: Int,
+        limit: Int?
+    ) async throws -> BrowseResult<NoteBrowserRow>
 
-    // Notes (`get_note`, `update_note_fields`, `add_tags`, `remove_tags`).
+    // Notes & batch card ops.
     func note(id: NoteID) async throws -> Note
     func updateNoteFields(noteID: NoteID, fields: [String: String]) async throws
+    func updateNote(noteID: NoteID, fields: [String: String], tags: [String]) async throws
+    func deleteNotes(_ noteIDs: [NoteID]) async throws -> DeleteNotesResult
     func addTags(noteIDs: [NoteID], tags: [String]) async throws
     func removeTags(noteIDs: [NoteID], tags: [String]) async throws
+    func tags() async throws -> [String]
+    func changeDeck(cardIDs: [CardID], to deckID: DeckID) async throws -> Int
+    func forgetCards(_ cardIDs: [CardID], restoreOriginalPosition: Bool) async throws -> Int
+    func repositionNewCards(
+        _ cardIDs: [CardID],
+        start: Int64,
+        step: Int64,
+        randomize: Bool,
+        shift: Bool
+    ) async throws -> Int
+    func findAndReplace(
+        noteIDs: [NoteID],
+        fieldName: String?,
+        pattern: String,
+        replacement: String,
+        useRegex: Bool,
+        ignoreCase: Bool
+    ) async throws -> FindReplaceResult
 
     // Media (`MediaStore::get_media`); `nil` when the file is absent.
     func mediaData(named filename: String) async throws -> Data?

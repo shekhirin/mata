@@ -20,8 +20,10 @@ use crate::sync::{
     SyncSettings,
 };
 use crate::types::{
-    CardFlag, CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, ImportSummary, NewNoteInput,
-    NoteInfo, NotetypeInfo, RemoveDecksSummary, RenderedCard, VocabRefreshInfo,
+    BrowserSortField, CanAddNoteStatus, CardBrowsePage, CardBrowserRowInfo, CardDetailInfo,
+    CardFlag, CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, FindReplaceSummary,
+    ImportSummary, NewNoteInput, NoteBrowsePage, NoteBrowserRowInfo, NoteInfo, NotetypeInfo,
+    RemoveDecksSummary, RenderedCard, ReviewLogEntry, SearchMode, SortOrder, VocabRefreshInfo,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
 
@@ -402,6 +404,116 @@ impl MataCollection {
             .await
     }
 
+    /// Single-call card browser projection with smart FTS5/Anki search, sorting, and pagination.
+    pub async fn browse_cards(
+        &self,
+        query: String,
+        mode: SearchMode,
+        sort: BrowserSortField,
+        order: SortOrder,
+        offset: u64,
+        limit: Option<u64>,
+    ) -> FfiResult<CardBrowsePage> {
+        self.worker
+            .call(move |state| {
+                let page = state.col.browse_cards(
+                    &query,
+                    mode.into(),
+                    sort.into(),
+                    order.into(),
+                    offset as usize,
+                    limit.map(|l| l as usize),
+                    state.clock.as_ref(),
+                )?;
+                let rows = page
+                    .rows
+                    .into_iter()
+                    .map(CardBrowserRowInfo::try_from)
+                    .collect::<FfiResult<Vec<_>>>()?;
+                Ok(CardBrowsePage {
+                    rows,
+                    total_count: page.total_count as u64,
+                })
+            })
+            .await
+    }
+
+    /// Single-call note browser projection (Notes mode) with sorting and pagination.
+    pub async fn browse_notes(
+        &self,
+        query: String,
+        mode: SearchMode,
+        sort: BrowserSortField,
+        order: SortOrder,
+        offset: u64,
+        limit: Option<u64>,
+    ) -> FfiResult<NoteBrowsePage> {
+        self.worker
+            .call(move |state| {
+                let page = state.col.browse_notes(
+                    &query,
+                    mode.into(),
+                    sort.into(),
+                    order.into(),
+                    offset as usize,
+                    limit.map(|l| l as usize),
+                    state.clock.as_ref(),
+                )?;
+                Ok(NoteBrowsePage {
+                    rows: page
+                        .rows
+                        .into_iter()
+                        .map(NoteBrowserRowInfo::from)
+                        .collect(),
+                    total_count: page.total_count as u64,
+                })
+            })
+            .await
+    }
+
+    /// Groups of duplicate note ids for `notetype_id` whose folded `field_ids` match.
+    pub async fn find_duplicates(
+        &self,
+        notetype_id: i64,
+        field_ids: Vec<i64>,
+    ) -> FfiResult<Vec<Vec<i64>>> {
+        self.worker
+            .call(move |state| Ok(state.col.find_duplicates(notetype_id, &field_ids)?))
+            .await
+    }
+
+    /// Checks whether a note can be added (non-empty first field and not a duplicate).
+    pub async fn can_add_note(&self, input: NewNoteInput) -> FfiResult<CanAddNoteStatus> {
+        self.worker
+            .call(move |state| {
+                let note = NewNote {
+                    deck_id: input.deck_id,
+                    notetype_id: input.notetype_id,
+                    fields: &input.fields,
+                    tags: &input.tags,
+                    allow_duplicate: input.allow_duplicate,
+                };
+                let status = state.col.can_add_note(
+                    &note,
+                    input.allow_duplicate,
+                    mata_core::DuplicateScope::Collection {
+                        check_all_models: false,
+                    },
+                )?;
+                Ok(match status {
+                    Ok(()) => CanAddNoteStatus {
+                        can_add: true,
+                        reason: None,
+                    },
+                    Err(reason) => CanAddNoteStatus {
+                        can_add: false,
+                        reason: Some(reason),
+                    },
+                })
+            })
+            .await
+    }
+
     // ---- notes -------------------------------------------------------------------------
 
     /// Adds a note (duplicate check across the whole collection unless `allow_duplicate`).
@@ -443,6 +555,53 @@ impl MataCollection {
                     .update_note_fields(note_id, &fields, state.clock.as_ref())?;
                 note_info(&state.col, note_id)?
                     .ok_or_else(|| MataFfiError::not_found(format!("note {note_id}")))
+            })
+            .await
+    }
+
+    /// Atomically replaces a note's fields and tags in one transaction (single history revision).
+    pub async fn update_note(
+        &self,
+        note_id: i64,
+        fields: Vec<String>,
+        tags: Vec<String>,
+    ) -> FfiResult<NoteInfo> {
+        self.worker
+            .call(move |state| {
+                state
+                    .col
+                    .update_note(note_id, &fields, &tags, state.clock.as_ref())?;
+                note_info(&state.col, note_id)?
+                    .ok_or_else(|| MataFfiError::not_found(format!("note {note_id}")))
+            })
+            .await
+    }
+
+    /// Runs literal or regex find-and-replace across `note_ids`.
+    pub async fn find_and_replace(
+        &self,
+        note_ids: Vec<i64>,
+        field_name: Option<String>,
+        pattern: String,
+        replacement: String,
+        use_regex: bool,
+        ignore_case: bool,
+    ) -> FfiResult<FindReplaceSummary> {
+        self.worker
+            .call(move |state| {
+                let report = state.col.find_and_replace(
+                    &note_ids,
+                    field_name.as_deref(),
+                    &pattern,
+                    &replacement,
+                    use_regex,
+                    ignore_case,
+                    state.clock.as_ref(),
+                )?;
+                Ok(FindReplaceSummary {
+                    updated_notes: report.updated_notes as u64,
+                    replacements: report.replacements as u64,
+                })
             })
             .await
     }
@@ -526,6 +685,76 @@ impl MataCollection {
                     .col
                     .set_card_flag(&card_ids, flag.into(), state.clock.as_ref())?
                     as u64)
+            })
+            .await
+    }
+
+    /// Moves cards to `target_deck_id` (refuses filtered decks); returns how many changed.
+    pub async fn change_deck(&self, card_ids: Vec<i64>, target_deck_id: i64) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| {
+                Ok(state
+                    .col
+                    .change_deck(&card_ids, target_deck_id, state.clock.as_ref())?
+                    as u64)
+            })
+            .await
+    }
+
+    /// Resets cards back to New (preserving suspended state and revlog); returns how many changed.
+    pub async fn forget_cards(
+        &self,
+        card_ids: Vec<i64>,
+        restore_original_position: bool,
+    ) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| {
+                Ok(state.col.forget_cards(
+                    &card_ids,
+                    restore_original_position,
+                    state.clock.as_ref(),
+                )? as u64)
+            })
+            .await
+    }
+
+    /// Repositions new cards (`type == 0`); returns how many changed.
+    pub async fn reposition_new_cards(
+        &self,
+        card_ids: Vec<i64>,
+        start: i64,
+        step: i64,
+        randomize: bool,
+        shift: bool,
+    ) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| {
+                Ok(state.col.reposition_new_cards(
+                    &card_ids,
+                    start,
+                    step,
+                    randomize,
+                    shift,
+                    state.rng.as_mut(),
+                    state.clock.as_ref(),
+                )? as u64)
+            })
+            .await
+    }
+
+    /// Detailed card inspector data (card state, names, typed due, and revlog).
+    pub async fn card_detail(&self, card_id: i64) -> FfiResult<CardDetailInfo> {
+        self.worker
+            .call(move |state| {
+                let info = state.col.card_info(card_id)?;
+                Ok(CardDetailInfo {
+                    card: CardInfo::try_from(info.card)?,
+                    deck_name: info.deck_name,
+                    notetype_name: info.notetype_name,
+                    template_name: info.template_name,
+                    due_kind: info.due_kind.into(),
+                    revlog: info.revlog.into_iter().map(ReviewLogEntry::from).collect(),
+                })
             })
             .await
     }

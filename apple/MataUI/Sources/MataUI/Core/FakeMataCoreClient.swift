@@ -246,6 +246,66 @@ public actor FakeMataCoreClient: MataCoreClient {
         }
     }
 
+    public func browseCards(
+        query: String,
+        mode: BrowserSearchMode,
+        sort: BrowserSortField,
+        order: BrowserSortOrder,
+        offset: Int,
+        limit: Int?
+    ) async throws -> BrowseResult<BrowserRow> {
+        let ids = try await findCards(query: query)
+        var rows = try await browserRows(for: ids)
+        rows.sort { a, b in
+            let asc: Bool = switch sort {
+            case .relevance, .sortField: a.sortField.localizedCaseInsensitiveCompare(b.sortField) == .orderedAscending
+            case .deck: a.deckName.localizedCaseInsensitiveCompare(b.deckName) == .orderedAscending
+            case .notetype: a.notetypeName.localizedCaseInsensitiveCompare(b.notetypeName) == .orderedAscending
+            case .due: a.due < b.due
+            case .interval: a.interval < b.interval
+            case .lapses: a.lapses < b.lapses
+            case .reps: a.reps < b.reps
+            case .modified: a.modifiedSecs < b.modifiedSecs
+            case .created: a.createdSecs < b.createdSecs
+            case .flag: a.flag.rawValue < b.flag.rawValue
+            }
+            return order == .ascending ? asc : !asc
+        }
+        let total = rows.count
+        guard offset < total else { return BrowseResult(rows: [], totalCount: total) }
+        let end = limit.map { min(total, offset + $0) } ?? total
+        return BrowseResult(rows: Array(rows[offset..<end]), totalCount: total)
+    }
+
+    public func browseNotes(
+        query: String,
+        mode: BrowserSearchMode,
+        sort: BrowserSortField,
+        order: BrowserSortOrder,
+        offset: Int,
+        limit: Int?
+    ) async throws -> BrowseResult<NoteBrowserRow> {
+        let cards = try await browseCards(query: query, mode: mode, sort: .sortField, order: order, offset: 0, limit: nil).rows
+        var grouped: [NoteID: [BrowserRow]] = [:]
+        for c in cards { grouped[c.noteID, default: []].append(c) }
+        let rows: [NoteBrowserRow] = grouped.keys.sorted().compactMap { nid in
+            guard let list = grouped[nid], let first = list.first else { return nil }
+            return NoteBrowserRow(
+                id: nid,
+                notetypeID: first.notetypeID,
+                notetypeName: first.notetypeName,
+                sortField: first.sortField,
+                tags: first.tags,
+                cardCount: list.count,
+                deckNames: Array(Set(list.map(\.deckName))).sorted()
+            )
+        }
+        let total = rows.count
+        guard offset < total else { return BrowseResult(rows: [], totalCount: total) }
+        let end = limit.map { min(total, offset + $0) } ?? total
+        return BrowseResult(rows: Array(rows[offset..<end]), totalCount: total)
+    }
+
     public func note(id: NoteID) async throws -> Note {
         guard let note = notes[id] else { throw MataCoreError.notFound("note \(id)") }
         return note
@@ -265,6 +325,46 @@ public actor FakeMataCoreClient: MataCoreClient {
         notes[noteID] = note
     }
 
+    public func updateNote(noteID: NoteID, fields: [String: String], tags: [String]) async throws {
+        guard var note = notes[noteID],
+              let notetype = notetypeList.first(where: { $0.id == note.notetypeID })
+        else { throw MataCoreError.notFound("note \(noteID)") }
+        for (name, value) in fields {
+            guard let index = notetype.fields.firstIndex(of: name) else {
+                throw MataCoreError.invalidInput("unknown field \(name)")
+            }
+            note.fields[index] = value
+        }
+        note.tags = Array(Set(tags)).sorted()
+        if let previous = notes[noteID], previous != note { layer.record(previous) }
+        notes[noteID] = note
+    }
+
+    public func deleteNotes(_ noteIDs: [NoteID]) async throws -> DeleteNotesResult {
+        var deletedNotes = 0
+        var deletedCards = 0
+        let idSet = Set(noteIDs)
+        for nid in idSet where notes[nid] != nil {
+            if let existing = notes.removeValue(forKey: nid) {
+                layer.record(existing)
+            }
+            deletedNotes += 1
+        }
+        for (deckID, list) in queues {
+            let kept = list.filter { !idSet.contains($0.noteID) }
+            deletedCards += list.count - kept.count
+            queues[deckID] = kept
+        }
+        let prevAnswered = answered.count
+        answered.removeAll { idSet.contains($0.card.noteID) }
+        deletedCards += prevAnswered - answered.count
+        for (cid, entry) in hidden where idSet.contains(entry.card.noteID) {
+            hidden.removeValue(forKey: cid)
+            deletedCards += 1
+        }
+        return DeleteNotesResult(deletedNotes: deletedNotes, deletedCards: deletedCards)
+    }
+
     public func addTags(noteIDs: [NoteID], tags: [String]) async throws {
         for id in noteIDs {
             guard var note = notes[id] else { throw MataCoreError.notFound("note \(id)") }
@@ -279,6 +379,88 @@ public actor FakeMataCoreClient: MataCoreClient {
             note.tags.removeAll { tags.contains($0) }
             notes[id] = note
         }
+    }
+
+    public func tags() async throws -> [String] {
+        Array(Set(notes.values.flatMap(\.tags))).sorted()
+    }
+
+    public func changeDeck(cardIDs: [CardID], to deckID: DeckID) async throws -> Int {
+        guard deckList.contains(where: { $0.id == deckID }) else {
+            throw MataCoreError.notFound("deck \(deckID)")
+        }
+        var moved = 0
+        let idSet = Set(cardIDs)
+        for (srcDeck, var cards) in queues where srcDeck != deckID {
+            let toMove = cards.filter { idSet.contains($0.id) }
+            guard !toMove.isEmpty else { continue }
+            cards.removeAll { idSet.contains($0.id) }
+            queues[srcDeck] = cards
+            queues[deckID, default: []].append(contentsOf: toMove)
+            moved += toMove.count
+        }
+        return moved
+    }
+
+    public func forgetCards(_ cardIDs: [CardID], restoreOriginalPosition: Bool) async throws -> Int {
+        let idSet = Set(cardIDs)
+        var reset = 0
+        for cid in idSet {
+            if let idx = answered.firstIndex(where: { $0.card.id == cid }) {
+                let entry = answered.remove(at: idx)
+                queues[entry.deckID, default: []].append(entry.card)
+                reset += 1
+            }
+        }
+        return reset
+    }
+
+    public func repositionNewCards(
+        _ cardIDs: [CardID],
+        start: Int64,
+        step: Int64,
+        randomize: Bool,
+        shift: Bool
+    ) async throws -> Int {
+        cardIDs.count
+    }
+
+    public func findAndReplace(
+        noteIDs: [NoteID],
+        fieldName: String?,
+        pattern: String,
+        replacement: String,
+        useRegex: Bool,
+        ignoreCase: Bool
+    ) async throws -> FindReplaceResult {
+        var updatedNotes = 0
+        var replacements = 0
+        for nid in Set(noteIDs) {
+            guard var note = notes[nid],
+                  let nt = notetypeList.first(where: { $0.id == note.notetypeID })
+            else { continue }
+            var changed = false
+            for (idx, name) in nt.fields.enumerated() where idx < note.fields.count {
+                if let fieldName, fieldName != name { continue }
+                let options: String.CompareOptions = {
+                    var o: String.CompareOptions = []
+                    if useRegex { o.insert(.regularExpression) }
+                    if ignoreCase { o.insert(.caseInsensitive) }
+                    return o
+                }()
+                let next = note.fields[idx].replacingOccurrences(of: pattern, with: replacement, options: options)
+                if next != note.fields[idx] {
+                    note.fields[idx] = next
+                    changed = true
+                    replacements += 1
+                }
+            }
+            if changed {
+                notes[nid] = note
+                updatedNotes += 1
+            }
+        }
+        return FindReplaceResult(updatedNotes: updatedNotes, replacements: replacements)
     }
 
     public func mediaData(named filename: String) async throws -> Data? {

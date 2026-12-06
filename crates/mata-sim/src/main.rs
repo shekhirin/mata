@@ -1,5 +1,6 @@
 mod backup_approval_dst;
 mod backup_dst;
+mod browser_ops_dst;
 mod hostile;
 mod http_server;
 mod instant_skew_dst;

@@ -130,26 +130,20 @@ import MataUI
 }
 
 @MainActor
-@Suite struct NoteDraftTests {
-    private let basic = Notetype(id: 1, name: "Basic", fields: ["Front", "Back"], templates: [])
-
-    @Test func padsAndTruncatesToNotetypeFields() {
-        let draft = NoteDraft()
-        draft.reset(to: basic, values: ["猫"])
-        #expect(draft.values == ["猫", ""])
-        draft.reset(to: basic, values: ["a", "b", "c"])
-        #expect(draft.values == ["a", "b"])
-    }
-
-    @Test func requiresNonEmptyFirstFieldAndSplitsTags() {
-        let draft = NoteDraft()
-        draft.reset(to: basic)
-        #expect(!draft.canSave)
-        draft.values[0] = "  "
-        #expect(!draft.canSave)
-        draft.values[0] = "犬"
-        draft.tagsText = " animal  n5 "
-        #expect(draft.canSave)
-        #expect(draft.tags == ["animal", "n5"])
+@Suite struct NoteEditorMacTests {
+    @Test func prefillPopulatesNewNoteFieldsAndTags() async throws {
+        let basic = Notetype(id: 1, name: "Basic", fields: ["Front", "Back"], templates: [])
+        let fake = FakeMataCoreClient(
+            decks: [DeckSummary(id: 1, name: "Default", newCount: 1, learnCount: 0, reviewCount: 0, cardCount: 1)],
+            notetypes: [basic],
+            cards: [],
+            notes: [Note(id: 42, notetypeID: 1, fields: ["犬", "dog"], tags: ["animal", "n5"])]
+        )
+        let vm = NoteEditorViewModel(target: .new(notetypeID: nil, deckID: nil), client: fake) { _, _, _, _ in 999 }
+        await vm.load()
+        await vm.prefill(from: 42)
+        #expect(vm.canSave)
+        #expect(vm.fields.map { $0.value } == ["犬", "dog"])
+        #expect(vm.tagsText == "animal n5")
     }
 }
