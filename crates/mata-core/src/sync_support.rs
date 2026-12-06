@@ -1472,6 +1472,28 @@ pub fn restore_from_files(
     install_replacement(col, &anki)
 }
 
+/// An in-memory copy of `col`, Anki database and Mata layer both, for a sync session to
+/// work on. `col` is committed: it passed the checks [`replace_from_sqlite_bytes`] makes
+/// on foreign bytes when it was written, and its layer already describes its rows.
+/// Copying the layer rather than converting the copy from scratch skips rebuilding the
+/// search index for every note, which was nearly all of the server's `/sync/start`.
+pub fn clone_in_memory(col: &Collection, clock: &dyn Clock) -> MataResult<Collection> {
+    let mut copy = Collection::open_in_memory(clock)?;
+    for schema in [rusqlite::MAIN_DB, c"mata"] {
+        let backup = Backup::new_with_names(
+            col.anki_connection(),
+            schema,
+            copy.anki_connection_mut(),
+            schema,
+        )?;
+        backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None)?;
+    }
+    // The copied headers carry the source's journal mode; see `format::attach`.
+    crate::format::pin_rollback_journal(copy.anki_connection())?;
+    copy.refresh_id_floor()?;
+    Ok(copy)
+}
+
 /// Pages copied per backup step; the copy runs to completion either way, so this
 /// trades nothing but how often SQLite checks for concurrent writers.
 const BACKUP_PAGES_PER_STEP: std::os::raw::c_int = 1024;
@@ -1657,6 +1679,57 @@ mod tests {
             compute_sanity_counts(&local, &clock)?
                 .matches_remote(&compute_sanity_counts(&remote, &clock)?)
         );
+        Ok(())
+    }
+
+    /// A sync session's copy answers like the collection it came from, search index
+    /// included, and nothing written to it reaches the source before commit.
+    #[test]
+    fn clone_in_memory_copies_both_layers_and_stays_detached() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(13);
+        let mut src = Collection::open_in_memory(&clock)?;
+        let deck = src.create_deck("Clone", &clock)?;
+        let nt = src.create_notetype(
+            "Basic",
+            &["Front".to_string(), "Back".to_string()],
+            &[TemplateSpec {
+                name: "Card 1".to_string(),
+                qfmt: "{{Front}}".to_string(),
+                afmt: "{{Back}}".to_string(),
+            }],
+            &clock,
+        )?;
+        let mut add = |col: &mut Collection, clock: &mut DeterministicClock, front: &str| {
+            clock.advance_ms(100);
+            let fields = vec![front.to_string(), "back".to_string()];
+            col.add_note(
+                &NewNote {
+                    deck_id: deck.id,
+                    notetype_id: nt.id,
+                    fields: &fields,
+                    tags: &[],
+                    allow_duplicate: false,
+                },
+                clock,
+                &mut rng,
+            )
+            .map(|(note, _)| note.id)
+        };
+        let kept = add(&mut src, &mut clock, "neko")?;
+
+        let mut copy = clone_in_memory(&src, &clock)?;
+        assert_eq!(copy.find_notes("neko", &clock)?, vec![kept]);
+        assert!(
+            compute_sanity_counts(&copy, &clock)?
+                .matches_remote(&compute_sanity_counts(&src, &clock)?)
+        );
+
+        let added = add(&mut copy, &mut clock, "inu")?;
+        assert_ne!(added, kept);
+        assert_eq!(copy.find_notes("inu", &clock)?, vec![added]);
+        assert!(src.find_notes("inu", &clock)?.is_empty());
+        assert_eq!(src.find_notes("", &clock)?, vec![kept]);
         Ok(())
     }
 

@@ -94,6 +94,25 @@ impl InMemoryMediaStore {
         self.files.is_empty()
     }
 
+    /// Replaces a file's bytes with as many others without moving its stamp, as a copy
+    /// that preserves modification times does. Simulations use it to prove that a scan
+    /// which trusts stamps is caught when it misses an edit.
+    pub fn overwrite_keeping_stamp(&mut self, filename: &str, bytes: &[u8]) -> MataResult<()> {
+        validate_media_filename(filename)?;
+        let Some(file) = self.files.get_mut(filename) else {
+            return Err(MataError::NotFound(format!("media file '{filename}'")));
+        };
+        if file.len() != bytes.len() {
+            return Err(MataError::InvalidInput(format!(
+                "overwriting '{filename}' in place needs {} bytes, got {}",
+                file.len(),
+                bytes.len()
+            )));
+        }
+        file.copy_from_slice(bytes);
+        Ok(())
+    }
+
     fn stamp_of(&self, name: &str) -> MataResult<MediaStamp> {
         let (Some(bytes), Some(&modified)) = (self.files.get(name), self.versions.get(name)) else {
             unreachable!("every stored file has a version");

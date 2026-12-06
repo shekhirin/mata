@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use mata_core::{
     ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, LocalPending,
     SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, SyncChunkData, apply_changes_from_peer,
-    apply_chunk_from_peer, apply_graves, clear_config_usns, compute_sanity_counts,
+    apply_chunk_from_peer, apply_graves, clear_config_usns, clone_in_memory, compute_sanity_counts,
     derive_note_keys, export_sqlite_bytes, export_sqlite_file, extract_changes_since_usn,
     extract_chunk, extract_graves_since_usn, mark_synced_as_server, record_graves,
     replace_all_config, replace_from_sqlite_bytes, replace_from_sqlite_file,
@@ -250,8 +250,8 @@ impl CollectionSyncServer {
         // `client_usn >= 0` was checked above, so this cannot underflow.
         let since_usn = i64::from(req.client_usn) - 1;
 
-        let mut working = Collection::open_in_memory(clock)?;
-        replace_from_sqlite_bytes(&mut working, &export_sqlite_bytes(col)?)?;
+        let mut working =
+            tracing::info_span!("sync.copy_collection").in_scope(|| clone_in_memory(col, clock))?;
         // Rows written locally since the last sync (e.g. via AnkiConnect) get the
         // usn they will carry after `finish`, so peers receive final usns.
         mark_synced_as_server(&mut working, pending_usn, markers.modified_ms)?;
@@ -473,8 +473,10 @@ impl CollectionSyncServer {
                 )?;
             }
         }
-        let bytes = export_sqlite_bytes(&session.working)?;
-        replace_from_sqlite_bytes(col, &bytes).map_err(SyncError::from_peer_data)?;
+        tracing::info_span!("sync.commit").in_scope(|| {
+            let bytes = export_sqlite_bytes(&session.working)?;
+            replace_from_sqlite_bytes(col, &bytes).map_err(SyncError::from_peer_data)
+        })?;
         Ok(now_ms)
     }
 

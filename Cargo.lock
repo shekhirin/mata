@@ -1155,6 +1155,7 @@ dependencies = [
  "sha1",
  "sha2",
  "thiserror",
+ "tracing",
  "unicode-normalization",
  "zip",
  "zstd",

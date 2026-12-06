@@ -1,15 +1,17 @@
 //! Server half of Media Sync (`/msync/*`) plus the zip codecs both sides use.
 //!
-//! The server keeps a media index (`fname -> sha1, size, usn`) beside the media
-//! folder. The folder is the source of truth: other writers (the AnkiConnect
+//! The server keeps a media index (`fname -> sha1, size, usn, stamp`) beside the
+//! media folder. The folder is the source of truth: other writers (the AnkiConnect
 //! daemon) touch it directly, so the index is reconciled against the store
-//! before it is read.
+//! before it is read. Reconciling rehashes only files whose [`MediaStamp`] moved
+//! since the index last read them: hashing the whole folder on every media request
+//! took seconds per sync once it held a few gigabytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
-use mata_core::{MEDIA_FILE_BYTES_MAX, MediaStore, validate_media_filename};
+use mata_core::{MEDIA_FILE_BYTES_MAX, MediaStamp, MediaStore, validate_media_filename};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -84,6 +86,17 @@ pub struct MediaIndex {
     conn: Connection,
 }
 
+/// What one [`MediaIndex::reconcile`] did, for tracing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    /// Files in the store.
+    pub files: u64,
+    /// Files read and hashed because their stamp moved or was never taken.
+    pub hashed: u64,
+    /// Index entries that got a new usn: added, modified or deleted files.
+    pub changed: u64,
+}
+
 impl MediaIndex {
     pub fn open(path: &Path) -> SyncResult<Self> {
         Self::init(Connection::open(path)?)
@@ -108,6 +121,19 @@ impl MediaIndex {
              ) STRICT;
              INSERT OR IGNORE INTO meta (id, last_usn) VALUES (1, 0);",
         )?;
+        // Indexes written before stamps gain them empty: each file is hashed once more,
+        // then stamped.
+        let stamped: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('media') WHERE name = 'stamp_len'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !stamped {
+            conn.execute_batch(
+                "ALTER TABLE media ADD COLUMN stamp_len INTEGER;
+                 ALTER TABLE media ADD COLUMN stamp_modified INTEGER;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -141,17 +167,33 @@ impl MediaIndex {
         Ok(tx.query_row("SELECT last_usn FROM meta WHERE id = 1", [], |r| r.get(0))?)
     }
 
+    /// `stamp` is the file's stamp from before its bytes were read, or `None` when
+    /// unknown: the next reconcile then rehashes it.
     fn set_entry(
         tx: &rusqlite::Transaction<'_>,
         fname: &str,
         sha1: &str,
         size: usize,
+        stamp: Option<MediaStamp>,
     ) -> SyncResult<()> {
         let usn = Self::bump_usn(tx)?;
         let size = i64::try_from(size).map_err(|e| SyncError::Internal(e.to_string()))?;
+        let (stamp_len, stamp_modified) = stamp_columns(stamp)?;
         tx.execute(
-            "INSERT OR REPLACE INTO media (fname, sha1, size, usn) VALUES (?1, ?2, ?3, ?4)",
-            (fname, sha1, size, usn),
+            "INSERT OR REPLACE INTO media (fname, sha1, size, usn, stamp_len, stamp_modified)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (fname, sha1, size, usn, stamp_len, stamp_modified),
+        )?;
+        Ok(())
+    }
+
+    /// Records that the file still holds what the index says, under a new stamp
+    /// (e.g. rewritten with the same bytes): no usn, since peers have nothing to fetch.
+    fn restamp(tx: &rusqlite::Transaction<'_>, fname: &str, stamp: MediaStamp) -> SyncResult<()> {
+        let (stamp_len, stamp_modified) = stamp_columns(Some(stamp))?;
+        tx.execute(
+            "UPDATE media SET stamp_len = ?2, stamp_modified = ?3 WHERE fname = ?1",
+            (fname, stamp_len, stamp_modified),
         )?;
         Ok(())
     }
@@ -159,39 +201,81 @@ impl MediaIndex {
     fn mark_deleted(tx: &rusqlite::Transaction<'_>, fname: &str) -> SyncResult<()> {
         let usn = Self::bump_usn(tx)?;
         tx.execute(
-            "UPDATE media SET sha1 = '', size = 0, usn = ?2 WHERE fname = ?1",
+            "UPDATE media SET sha1 = '', size = 0, usn = ?2, stamp_len = NULL,
+                 stamp_modified = NULL
+             WHERE fname = ?1",
             (fname, usn),
         )?;
         Ok(())
     }
 
     /// Brings the index in line with the media store: new or modified files get
-    /// a fresh usn, files that disappeared become deletions.
-    pub fn reconcile(&mut self, store: &dyn MediaStore) -> SyncResult<()> {
-        let mut on_disk = BTreeMap::new();
-        for fname in store.list_media()? {
-            if let Some(bytes) = store.get_media(&fname)? {
-                on_disk.insert(fname, (sha1_hex(&bytes), bytes.len()));
-            }
-        }
+    /// a fresh usn, files that disappeared become deletions. Only files whose stamp
+    /// differs from the one recorded when the index last read them are read again;
+    /// any write moves a stamp (see [`MediaStamp`]), as Anki's own media check assumes.
+    pub fn reconcile(&mut self, store: &dyn MediaStore) -> SyncResult<Reconciled> {
+        let span = tracing::info_span!(
+            "media.reconcile",
+            files = tracing::field::Empty,
+            hashed = tracing::field::Empty,
+            changed = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let listing = store.list_media_stamped()?;
         let tx = self.conn.transaction()?;
-        let indexed: BTreeMap<String, String> = {
-            let mut stmt = tx.prepare("SELECT fname, sha1 FROM media WHERE size > 0")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let indexed: BTreeMap<String, (String, Option<MediaStamp>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT fname, sha1, stamp_len, stamp_modified FROM media WHERE size > 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let stamp = match (r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?) {
+                    (Some(len), Some(modified)) => u64::try_from(len)
+                        .ok()
+                        .map(|len| MediaStamp { len, modified }),
+                    _ => None,
+                };
+                Ok((r.get(0)?, (r.get(1)?, stamp)))
+            })?;
             rows.collect::<Result<_, _>>()?
         };
-        for (fname, (sha1, size)) in &on_disk {
-            if indexed.get(fname) != Some(sha1) {
-                Self::set_entry(&tx, fname, sha1, *size)?;
+        let mut done = Reconciled {
+            files: u64::try_from(listing.len()).unwrap_or(u64::MAX),
+            ..Reconciled::default()
+        };
+        let mut present = BTreeSet::new();
+        for (fname, stamp) in &listing {
+            let known = indexed.get(fname);
+            if known.is_some_and(|(_, known_stamp)| *known_stamp == Some(*stamp)) {
+                present.insert(fname.as_str());
+                continue;
+            }
+            // Gone since the listing: the deletion pass below records it.
+            let Some(bytes) = store.get_media(fname)? else {
+                continue;
+            };
+            present.insert(fname.as_str());
+            done.hashed += 1;
+            let sha1 = sha1_hex(&bytes);
+            // The stamp predates the read, so a write racing it moves the stamp again
+            // and the next reconcile rereads the file.
+            if known.is_some_and(|(known_sha1, _)| *known_sha1 == sha1) {
+                Self::restamp(&tx, fname, *stamp)?;
+            } else {
+                Self::set_entry(&tx, fname, &sha1, bytes.len(), Some(*stamp))?;
+                done.changed += 1;
             }
         }
         for fname in indexed.keys() {
-            if !on_disk.contains_key(fname) {
+            if !present.contains(fname.as_str()) {
                 Self::mark_deleted(&tx, fname)?;
+                done.changed += 1;
             }
         }
         tx.commit()?;
-        Ok(())
+        span.record("files", done.files);
+        span.record("hashed", done.hashed);
+        span.record("changed", done.changed);
+        Ok(done)
     }
 
     pub fn changes_since(&self, last_usn: i64) -> SyncResult<Vec<MediaChange>> {
@@ -222,7 +306,9 @@ impl MediaIndex {
                         store
                             .put_media(fname, data)
                             .map_err(SyncError::from_peer_data)?;
-                        Self::set_entry(&tx, fname, &sha1, data.len())?;
+                        // Unstamped: a stamp read now could already cover another
+                        // writer's change, so the next reconcile hashes it once.
+                        Self::set_entry(&tx, fname, &sha1, data.len(), None)?;
                     }
                 }
                 UploadedChange::Delete { fname } => {
@@ -288,6 +374,14 @@ pub fn zip_files_for_upload(changes: &[UploadedChange]) -> SyncResult<Vec<u8>> {
     zip.write_all(&serde_json::to_vec(&meta).map_err(|e| SyncError::Internal(e.to_string()))?)
         .map_err(|e| SyncError::Internal(e.to_string()))?;
     Ok(zip.finish().map_err(zip_err)?.into_inner())
+}
+
+fn stamp_columns(stamp: Option<MediaStamp>) -> SyncResult<(Option<i64>, Option<i64>)> {
+    let Some(stamp) = stamp else {
+        return Ok((None, None));
+    };
+    let len = i64::try_from(stamp.len).map_err(|e| SyncError::Internal(e.to_string()))?;
+    Ok((Some(len), Some(stamp.modified)))
 }
 
 fn zip_err(err: zip::result::ZipError) -> SyncError {
@@ -449,6 +543,122 @@ mod tests {
             changes,
             vec![MediaChange("a.mp3".to_string(), 3, String::new())]
         );
+        Ok(())
+    }
+
+    /// Counts file reads, which is what reconciling costs on a large folder.
+    struct CountingReads {
+        inner: InMemoryMediaStore,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl MediaStore for CountingReads {
+        fn put_media(&mut self, filename: &str, bytes: &[u8]) -> mata_core::MataResult<()> {
+            self.inner.put_media(filename, bytes)
+        }
+        fn get_media(&self, filename: &str) -> mata_core::MataResult<Option<Vec<u8>>> {
+            self.reads.set(self.reads.get() + 1);
+            self.inner.get_media(filename)
+        }
+        fn list_media(&self) -> mata_core::MataResult<Vec<String>> {
+            self.inner.list_media()
+        }
+        fn delete_media(&mut self, filename: &str) -> mata_core::MataResult<bool> {
+            self.inner.delete_media(filename)
+        }
+        fn list_media_stamped(&self) -> mata_core::MataResult<Vec<(String, MediaStamp)>> {
+            self.inner.list_media_stamped()
+        }
+        fn media_stamp(&self, filename: &str) -> mata_core::MataResult<Option<MediaStamp>> {
+            self.inner.media_stamp(filename)
+        }
+    }
+
+    /// Reconciling an unchanged folder reads no file (it read and hashed every file on
+    /// every media request); a same-size edit, an identical rewrite, an uploaded file
+    /// and a deletion are each read at most once and still land in the index.
+    #[test]
+    fn reconcile_rereads_only_restamped_files() -> SyncResult<()> {
+        let mut index = MediaIndex::open_in_memory()?;
+        let mut store = CountingReads {
+            inner: InMemoryMediaStore::new(),
+            reads: std::cell::Cell::new(0),
+        };
+        for i in 0..10 {
+            store.put_media(&format!("f{i}.mp3"), format!("v{i}").as_bytes())?;
+        }
+        let first = index.reconcile(&store)?;
+        assert_eq!((first.files, first.hashed, first.changed), (10, 10, 10));
+        let usn = index.last_usn()?;
+
+        store.reads.set(0);
+        assert_eq!(index.reconcile(&store)?.hashed, 0);
+        assert_eq!(store.reads.get(), 0);
+        assert_eq!(index.last_usn()?, usn);
+
+        // Same size, new bytes: only the stamp tells it apart.
+        store.put_media("f1.mp3", b"w1")?;
+        // Same bytes rewritten: read once, but peers have nothing new to fetch.
+        store.put_media("f2.mp3", b"v2")?;
+        store.delete_media("f3.mp3")?;
+        let edited = index.reconcile(&store)?;
+        assert_eq!((edited.hashed, edited.changed), (2, 2));
+        assert_eq!(store.reads.get(), 2);
+        let changes = index.changes_since(usn)?;
+        assert_eq!(
+            changes,
+            vec![
+                MediaChange("f1.mp3".to_string(), usn + 1, sha1_hex(b"w1")),
+                MediaChange("f3.mp3".to_string(), usn + 2, String::new()),
+            ]
+        );
+
+        let upload = [UploadedChange::AddOrReplace {
+            fname: "up.mp3".to_string(),
+            data: b"up".to_vec(),
+        }];
+        index.apply_upload(&mut store, &upload)?;
+        let usn = index.last_usn()?;
+        store.reads.set(0);
+        assert_eq!(index.reconcile(&store)?.changed, 0);
+        assert_eq!(index.reconcile(&store)?.hashed, 0);
+        assert_eq!(
+            store.reads.get(),
+            1,
+            "an uploaded file is stamped once, unchanged"
+        );
+        assert_eq!(index.last_usn()?, usn);
+        Ok(())
+    }
+
+    /// An index written before stamps gains them without handing peers a single change.
+    #[test]
+    fn unstamped_index_is_stamped_without_new_usns() -> SyncResult<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE media (
+                 fname TEXT NOT NULL PRIMARY KEY,
+                 sha1 TEXT NOT NULL,
+                 size INTEGER NOT NULL,
+                 usn INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE meta (
+                 id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+                 last_usn INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO meta (id, last_usn) VALUES (1, 1);",
+        )?;
+        conn.execute(
+            "INSERT INTO media (fname, sha1, size, usn) VALUES ('a.mp3', ?1, 3, 1)",
+            [sha1_hex(b"aaa")],
+        )?;
+        let mut index = MediaIndex::init(conn)?;
+        let mut store = InMemoryMediaStore::new();
+        store.put_media("a.mp3", b"aaa")?;
+        let done = index.reconcile(&store)?;
+        assert_eq!((done.hashed, done.changed), (1, 0));
+        assert_eq!(index.last_usn()?, 1);
+        assert_eq!(index.reconcile(&store)?.hashed, 0);
         Ok(())
     }
 

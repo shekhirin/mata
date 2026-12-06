@@ -234,6 +234,10 @@ pub const CANARIES: &[Canary] = &[
         run: crate::media_dst::canary_media_deletion_left_on_disk_detected,
     },
     Canary {
+        name: "media_server_edit_unstamped_detected",
+        run: crate::media_dst::canary_media_server_edit_unstamped_detected,
+    },
+    Canary {
         name: "layer_http_swallowed_rows_detected",
         run: crate::layer_dst::canary_layer_http_swallowed_rows_detected,
     },

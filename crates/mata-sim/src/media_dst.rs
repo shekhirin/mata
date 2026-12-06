@@ -4,7 +4,10 @@
 //! as a single file are refused), and other apps add, edit in place and delete files
 //! behind Mata's back. Each sync is what the apps do: the media index scans the folder,
 //! the collection and the Mata layer sync (which carries the index's `media_files`), then
-//! media sync runs on the index's hashes and the index records what it wrote.
+//! media sync runs on the index's hashes and the index records what it wrote. Apps on
+//! the server (`mata-server`'s AnkiConnect daemon, a shell) also edit the server's folder
+//! behind its media index, in place and at the same size, so only the index's stamps
+//! tell the edit apart.
 //!
 //! Invariants:
 //! - throughout: a device tombstones only names it once had on disk; a file another
@@ -13,7 +16,8 @@
 //!   server deletion never stays behind to be uploaded again (issue #69);
 //! - throughout: Mata refuses a new name exactly when a live entry folds to it;
 //! - once every device has synced without loss: every folder equals the server's, so a
-//!   same-name edit reached every device, and every device's index describes its folder
+//!   same-name edit, on a device or on the server, reached every device, and every
+//!   device's index describes its folder
 //!   exactly, so the shared hashes agree everywhere.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +62,9 @@ enum Fault {
     /// Media sync's deletions report success but leave the file, as Anki's client does
     /// for a batch whose first file is already gone (issue #69).
     DeletionsLeftOnDisk,
+    /// The server's in-place edits leave the file's stamp where it was, so the server's
+    /// index, which rehashes only files whose stamp moved, never sees them.
+    ServerEditKeepsStamp,
 }
 
 /// The folder media sync writes to, which loses its deletions under
@@ -234,9 +241,10 @@ fn sync_device(
                 }
             }
         }
-        Fault::None | Fault::TombstoneMissing | Fault::DeletionsLeftOnDisk => {
-            dev.media_state.adopt_scan(&scanned.on_disk)
-        }
+        Fault::None
+        | Fault::TombstoneMissing
+        | Fault::DeletionsLeftOnDisk
+        | Fault::ServerEditKeepsStamp => dev.media_state.adopt_scan(&scanned.on_disk),
     }
 
     let synced = tolerate(
@@ -342,7 +350,7 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
         let device = rng.next_range_u64(DEVICES as u64) as usize;
         let content = format!("d{device}s{step}").into_bytes();
         let dev = &mut devices[device];
-        match rng.next_range_u64(10) {
+        match rng.next_range_u64(11) {
             0..=2 => {
                 let name = pick(&mut rng, NAMES);
                 let rivals: Vec<String> = dev
@@ -388,6 +396,29 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
                             .map_err(s)?;
                     } else {
                         dev.media.delete_media(name).map_err(s)?;
+                    }
+                }
+            }
+            6 => {
+                // An app on the server edits or deletes one of its files.
+                let media = &mut server.user_mut(USER).map_err(s)?.media;
+                let names = media.list_media().map_err(s)?;
+                if !names.is_empty() {
+                    let name = &names[rng.next_range_u64(names.len() as u64) as usize];
+                    if rng.next_range_u64(4) == 0 {
+                        media.delete_media(name).map_err(s)?;
+                    } else {
+                        let mut bytes = media
+                            .get_media(name)
+                            .map_err(s)?
+                            .ok_or_else(|| format!("{label}: server lost {name:?}"))?;
+                        let at = rng.next_range_u64(bytes.len() as u64) as usize;
+                        bytes[at] = bytes[at].wrapping_add(1);
+                        if fault == Fault::ServerEditKeepsStamp {
+                            media.overwrite_keeping_stamp(name, &bytes).map_err(s)?;
+                        } else {
+                            media.put_media(name, &bytes).map_err(s)?;
+                        }
                     }
                 }
             }
@@ -478,6 +509,15 @@ pub fn canary_media_deletion_left_on_disk_detected() -> Result<(), String> {
         "canary_media_deletion_left_on_disk_detected",
         Fault::DeletionsLeftOnDisk,
         "leaving a server deletion on disk",
+    )
+}
+
+/// A server whose index misses an in-place edit to its folder must be caught.
+pub fn canary_media_server_edit_unstamped_detected() -> Result<(), String> {
+    canary(
+        "canary_media_server_edit_unstamped_detected",
+        Fault::ServerEditKeepsStamp,
+        "a server folder edit its index never saw",
     )
 }
 
