@@ -77,8 +77,14 @@ final class StudyFlowUITests: XCTestCase {
         XCTAssertTrue(show.waitForExistence(timeout: 10), "tapping the right half should answer Good")
         XCTAssertTrue(app.buttons["study.undo"].isEnabled)
 
-        // Browser lists the imported notes.
+        // The deck's heatmap counts the answer that stuck and the seconds it took.
         app.navigationBars.buttons.element(boundBy: 0).tap()
+        let caption = app.staticTexts["activity.caption"]
+        if !caption.waitForExistence(timeout: 5) { app.swipeUp() }
+        let studied = NSPredicate(format: "label MATCHES '1 today · [0-9]+ s · 1-day streak'")
+        wait(for: [expectation(for: studied, evaluatedWith: caption)], timeout: 10)
+
+        // Browser lists the imported notes.
         app.tabBars.buttons["Browse"].tap()
         XCTAssertTrue(app.staticTexts["山"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["猫"].exists)

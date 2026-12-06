@@ -64,10 +64,16 @@ public struct ReviewActivityView: View {
 
     private func caption(_ activity: ReviewActivity) -> Text {
         guard let picked, let day = try? activity.day(daysAgo: picked, in: calendar) else {
-            return Text("\(activity.today) today · \(activity.currentStreak)-day streak")
+            let today = Text("\(activity.today) today")
+            let streak = Text("\(activity.currentStreak)-day streak")
+            return Self.studyTime(reviews: activity.today, ms: activity.todayAnswerMs)
+                .map { Text("\(today) · \($0) · \(streak)") } ?? Text("\(today) · \(streak)")
         }
         let date = Text(day.start, format: .dateTime.day().month(.abbreviated).year())
-        let reviews = Text(day.reviews == 1 ? "1 review" : "\(day.reviews) reviews")
+        var reviews = Text(day.reviews == 1 ? "1 review" : "\(day.reviews) reviews")
+        if let time = Self.studyTime(reviews: day.reviews, ms: day.answerMs) {
+            reviews = Text("\(reviews) · \(time)")
+        }
         let detail: Text? = switch (picked, day.cardsLeft) {
         // Today is still going: the queue, not this count, says what is left.
         case (0, _), (_, nil): nil
@@ -75,6 +81,12 @@ public struct ReviewActivityView: View {
         case (_, let left?): Text("\(left) left")
         }
         return detail.map { Text("\(date): \(reviews) · \($0)") } ?? Text("\(date): \(reviews)")
+    }
+
+    /// A day without answers took no time worth saying; an unknown time says nothing.
+    private static func studyTime(reviews: Int, ms: Int?) -> Text? {
+        guard reviews > 0, let ms else { return nil }
+        return Text(verbatim: StudyTimeLabel.format(ms: ms))
     }
 
     /// The fill runs from red (little of the day done) through orange to green (done).
@@ -184,7 +196,8 @@ extension View {
     let counts = (0..<(53 * 7)).map { day in day % 9 == 4 ? 0 : day % 17 == 3 ? 1 : (day * 37) % 60 }
     let left = (0..<(53 * 7)).map { day -> Int? in day % 5 == 1 || day % 17 == 3 ? (day * 13) % 60 + 1 : 0 }
     let activity = try? ReviewActivity(
-        todayStart: .now, rolloverHour: 4, dailyReviews: counts, dailyCardsLeft: left, streakBeforeToday: 12
+        todayStart: .now, rolloverHour: 4, dailyReviews: counts, dailyCardsLeft: left,
+        dailyAnswerMs: counts.map { $0 * 7_300 }, streakBeforeToday: 12
     )
     return List {
         Section("Activity") {

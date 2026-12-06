@@ -177,10 +177,12 @@ private func estimateAfterOneAnswer(
     let deck = try await client.createDeck(named: "Streak")
     let note = try await addBasic(client, deck: deck.id, front: "日", back: "day")
     let cardID = try #require(note.cardIds.first)
-    _ = try await client.answer(card: cardID, rating: .good, timeTakenMs: 1_000)
+    _ = try await client.answer(card: cardID, rating: .good, timeTakenMs: 1_400)
 
     let today = try await client.reviewActivity(days: 3)
     #expect(today.dailyReviews == [0, 0, 1])
+    #expect(today.dailyAnswerMs == [0, 0, 1_400])
+    #expect(today.todayAnswerMs == 1_400)
     #expect(today.currentStreak == 1)
     #expect(today.rolloverHour == 4)
 

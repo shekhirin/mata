@@ -33,20 +33,22 @@ private func london() throws -> Calendar {
     let start = Date(timeIntervalSince1970: 1_700_000_000)
 
     func activity(
-        _ counts: [Int], cardsLeft: [Int?]? = nil, streakBeforeToday: Int = 0, todayStart: Date? = nil
+        _ counts: [Int], cardsLeft: [Int?]? = nil, answerMs: [Int?]? = nil, streakBeforeToday: Int = 0,
+        todayStart: Date? = nil
     ) throws -> ReviewActivity {
         try ReviewActivity(
-            todayStart: todayStart ?? start, rolloverHour: 7,
-            dailyReviews: counts, dailyCardsLeft: cardsLeft, streakBeforeToday: streakBeforeToday
+            todayStart: todayStart ?? start, rolloverHour: 7, dailyReviews: counts, dailyCardsLeft: cardsLeft,
+            dailyAnswerMs: answerMs, streakBeforeToday: streakBeforeToday
         )
     }
 
     @Test func aPickedDayCarriesItsDateAndCounts() throws {
         let calendar = try london()
         let todayStart = try StudyCalendar(calendar: calendar, rolloverHour: 7).dayStart(containing: start)
-        let days = try activity([4, 9, 2], cardsLeft: [0, 3, nil], todayStart: todayStart)
+        let days = try activity([4, 9, 2], cardsLeft: [0, 3, nil], answerMs: [30_000, 95_000, 8_000], todayStart: todayStart)
         let yesterday = try #require(try days.day(daysAgo: 1, in: calendar))
-        #expect(yesterday == ReviewDay(start: todayStart - 86_400, reviews: 9, cardsLeft: 3))
+        #expect(yesterday == ReviewDay(start: todayStart - 86_400, reviews: 9, cardsLeft: 3, answerMs: 95_000))
+        #expect(days.todayAnswerMs == 8_000)
         #expect(try days.day(daysAgo: 0, in: calendar)?.cardsLeft == nil)
         #expect(try days.day(daysAgo: 3, in: calendar) == nil)
     }
@@ -93,12 +95,36 @@ private func london() throws -> Calendar {
         #expect(later.mark(daysAgo: 1) == .unfinished(completion: 0.6))
     }
 
+    @Test func answerTimeShiftsWithTheDays() throws {
+        let calendar = try london()
+        let todayStart = try StudyCalendar(calendar: calendar, rolloverHour: 7).dayStart(containing: start)
+        let snapshot = try activity([1, 2, 3], answerMs: [5_000, nil, 9_000], todayStart: todayStart)
+        let later = try snapshot.asOf(todayStart + 86_400 + 60, in: calendar)
+        #expect(later.dailyAnswerMs == [nil, 9_000, 0])
+        #expect(later.todayAnswerMs == 0)
+        #expect(throws: ReviewActivity.Failure.misalignedAnswerTime(reviews: 2, answerTime: 3)) {
+            try activity([1, 2], answerMs: [0, 0, 0])
+        }
+    }
+
+    @Test func studyTimeReadsInTheLargestUsefulUnit() {
+        #expect(StudyTimeLabel.format(ms: 0) == "0 s")
+        #expect(StudyTimeLabel.format(ms: 40_400) == "40 s")
+        #expect(StudyTimeLabel.format(ms: 59_499) == "59 s")
+        #expect(StudyTimeLabel.format(ms: 59_500) == "1 min")
+        #expect(StudyTimeLabel.format(ms: 18 * 60_000 + 29_000) == "18 min")
+        #expect(StudyTimeLabel.format(ms: 59 * 60_000 + 30_000) == "1 h")
+        #expect(StudyTimeLabel.format(ms: 65 * 60_000) == "1 h 5 min")
+    }
+
     @Test func snapshotsFromBeforeCardsLeftDecodeAsUnknown() throws {
         let old = #"{"todayStart":1700000000,"rolloverHour":7,"dailyReviews":[1,2],"streakBeforeToday":0}"#
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         let decoded = try decoder.decode(ReviewActivity.self, from: Data(old.utf8))
         #expect(decoded.dailyCardsLeft == [nil, nil])
+        #expect(decoded.dailyAnswerMs == [nil, nil])
+        #expect(decoded.todayAnswerMs == nil)
     }
 
     @Test func laterDaysShiftHistoryAndStartEmpty() throws {

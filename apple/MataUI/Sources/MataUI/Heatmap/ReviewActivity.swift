@@ -51,6 +51,15 @@ public struct ReviewDay: Sendable, Equatable {
     public var reviews: Int
     /// Reviews and learning cards left at the end of the day; `nil` when nobody knows.
     public var cardsLeft: Int?
+    /// Time spent answering, in milliseconds; `nil` when the snapshot predates it.
+    public var answerMs: Int?
+
+    public init(start: Date, reviews: Int, cardsLeft: Int?, answerMs: Int?) {
+        self.start = start
+        self.reviews = reviews
+        self.cardsLeft = cardsLeft
+        self.answerMs = answerMs
+    }
 }
 
 /// How a study day that had answers fell short (today: so far); finished days have no
@@ -72,43 +81,54 @@ public struct ReviewActivity: Codable, Sendable, Equatable {
     /// Reviews and learning cards left at the end of each day of `dailyReviews`, aligned
     /// with it; `nil` where nobody knows (no Mata device studied a tracked day).
     public var dailyCardsLeft: [Int?]
+    /// Milliseconds spent answering on each day of `dailyReviews` (Anki's `revlog.time`,
+    /// capped per answer by its deck's options), aligned with it; `nil` where a widget
+    /// snapshot written before study time existed doesn't know.
+    public var dailyAnswerMs: [Int?]
     /// Consecutive studied days ending yesterday, over the whole history: the heatmap's
     /// window is only what fits on screen.
     public var streakBeforeToday: Int
 
     public enum Failure: Error, Equatable {
         case misalignedCardsLeft(reviews: Int, cardsLeft: Int)
+        case misalignedAnswerTime(reviews: Int, answerTime: Int)
     }
 
-    /// `dailyCardsLeft` `nil` leaves every day unknown.
+    /// `dailyCardsLeft` or `dailyAnswerMs` `nil` leaves every day unknown.
     public init(
         todayStart: Date, rolloverHour: Int, dailyReviews: [Int], dailyCardsLeft: [Int?]? = nil,
-        streakBeforeToday: Int
+        dailyAnswerMs: [Int?]? = nil, streakBeforeToday: Int
     ) throws {
         let cardsLeft = dailyCardsLeft ?? Array(repeating: nil, count: dailyReviews.count)
         guard cardsLeft.count == dailyReviews.count else {
             throw Failure.misalignedCardsLeft(reviews: dailyReviews.count, cardsLeft: cardsLeft.count)
         }
+        let answerMs = dailyAnswerMs ?? Array(repeating: nil, count: dailyReviews.count)
+        guard answerMs.count == dailyReviews.count else {
+            throw Failure.misalignedAnswerTime(reviews: dailyReviews.count, answerTime: answerMs.count)
+        }
         self.todayStart = todayStart
         self.rolloverHour = rolloverHour
         self.dailyReviews = dailyReviews
         self.dailyCardsLeft = cardsLeft
+        self.dailyAnswerMs = answerMs
         self.streakBeforeToday = streakBeforeToday
     }
 
     private enum CodingKeys: String, CodingKey {
-        case todayStart, rolloverHour, dailyReviews, dailyCardsLeft, streakBeforeToday
+        case todayStart, rolloverHour, dailyReviews, dailyCardsLeft, dailyAnswerMs, streakBeforeToday
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        // Snapshots written before cards left existed lack them: every day is unknown
-        // until the app rewrites the snapshot.
+        // Snapshots written before cards left or answer time existed lack them: every day
+        // is unknown until the app rewrites the snapshot.
         try self.init(
             todayStart: c.decode(Date.self, forKey: .todayStart),
             rolloverHour: c.decode(Int.self, forKey: .rolloverHour),
             dailyReviews: c.decode([Int].self, forKey: .dailyReviews),
             dailyCardsLeft: c.decodeIfPresent([Int?].self, forKey: .dailyCardsLeft),
+            dailyAnswerMs: c.decodeIfPresent([Int?].self, forKey: .dailyAnswerMs),
             streakBeforeToday: c.decode(Int.self, forKey: .streakBeforeToday)
         )
     }
@@ -134,11 +154,15 @@ public struct ReviewActivity: Codable, Sendable, Equatable {
         return ReviewDay(
             start: try study.dayStart(todayStart, offsetBy: -daysAgo),
             reviews: dailyReviews[index],
-            cardsLeft: dailyCardsLeft[index]
+            cardsLeft: dailyCardsLeft[index],
+            answerMs: dailyAnswerMs[index]
         )
     }
 
     public var today: Int { dailyReviews.last ?? 0 }
+
+    /// Milliseconds spent answering today so far; `nil` when unknown.
+    public var todayAnswerMs: Int? { dailyAnswerMs.last ?? 0 }
 
     /// Consecutive study days with answers up to today. A day without answers yet still
     /// counts as "today" for the streak (as the Review Heatmap add-on shows it), so the
@@ -163,6 +187,7 @@ public struct ReviewActivity: Codable, Sendable, Equatable {
             rolloverHour: rolloverHour,
             dailyReviews: dailyReviews.dropFirst(dropped) + Array(repeating: 0, count: dropped),
             dailyCardsLeft: dailyCardsLeft.dropFirst(dropped) + Array(repeating: nil, count: dropped),
+            dailyAnswerMs: dailyAnswerMs.dropFirst(dropped) + Array(repeating: 0, count: dropped),
             // Only the snapshot's today can join the streak; every later day is unstudied.
             streakBeforeToday: elapsed == 1 && today > 0 ? currentStreak : 0
         )
@@ -170,5 +195,18 @@ public struct ReviewActivity: Codable, Sendable, Equatable {
 
     private func study(_ calendar: Calendar) -> StudyCalendar {
         StudyCalendar(calendar: calendar, rolloverHour: rolloverHour)
+    }
+}
+
+/// How long a day's answers took, for a caption: seconds under a minute, then whole
+/// minutes, then hours and minutes.
+public enum StudyTimeLabel {
+    public static func format(ms: Int) -> String {
+        let seconds = (ms + 500) / 1000
+        if seconds < 60 { return "\(seconds) s" }
+        let minutes = (seconds + 30) / 60
+        if minutes < 60 { return "\(minutes) min" }
+        let (hours, rest) = minutes.quotientAndRemainder(dividingBy: 60)
+        return rest == 0 ? "\(hours) h" : "\(hours) h \(rest) min"
     }
 }

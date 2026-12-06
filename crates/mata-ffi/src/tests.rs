@@ -11,7 +11,7 @@ use mata_sync::memory::InMemorySyncServer;
 use mata_sync::{SyncEndpoint, SyncHeader, SyncRequest};
 
 use crate::ankiconnect::{AnkiConnectGuiCallbacks, AnkiConnectSettings};
-use crate::collection::MataCollection;
+use crate::collection::{DayReviews, MataCollection};
 use crate::error::MataFfiError;
 use crate::scheduling::{QueueCounts, QueueKind, QueuedCard, Rating, StudyScope};
 use crate::sync::{
@@ -2403,33 +2403,58 @@ async fn deck_statistics_cover_only_the_decks_cards() -> Result<(), MataFfiError
         .await?
         .card_ids[0];
     let session = col.review_session(1).await?;
-    session.answer(in_sub, Rating::Again, 1_000).await?;
-    session.answer(elsewhere, Rating::Again, 1_000).await?;
-    session.answer(elsewhere, Rating::Again, 1_000).await?;
+    session.answer(in_sub, Rating::Again, 1_500).await?;
+    session.answer(elsewhere, Rating::Again, 2_000).await?;
+    session.answer(elsewhere, Rating::Again, 3_000).await?;
     clock.advance_days(1);
     let start = START_MS / 1000;
     let starts: Vec<i64> = (0..=2).map(|n| start - 3600 + n * DAY_SECS).collect();
-    assert_eq!(col.review_counts(starts.clone()).await?, vec![3, 0]);
+    let none = DayReviews {
+        reviews: 0,
+        answer_ms: 0,
+    };
     assert_eq!(
-        col.deck_review_counts(kanji, starts.clone()).await?,
-        vec![1, 0]
+        col.daily_reviews(starts.clone()).await?,
+        vec![
+            DayReviews {
+                reviews: 3,
+                answer_ms: 6_500
+            },
+            none
+        ]
     );
     assert_eq!(
-        col.deck_review_counts(other, starts.clone()).await?,
-        vec![2, 0]
+        col.deck_daily_reviews(kanji, starts.clone()).await?,
+        vec![
+            DayReviews {
+                reviews: 1,
+                answer_ms: 1_500
+            },
+            none
+        ]
+    );
+    assert_eq!(
+        col.deck_daily_reviews(other, starts.clone()).await?,
+        vec![
+            DayReviews {
+                reviews: 2,
+                answer_ms: 5_000
+            },
+            none
+        ]
     );
     // Each deck's card is still in its learning step at the day's end.
     assert_eq!(col.deck_cards_left(kanji, starts.clone()).await?[0], 1);
     assert_eq!(col.deck_cards_left(other, starts.clone()).await?[0], 1);
     assert!(matches!(
-        col.deck_review_counts(-5, starts).await,
+        col.deck_daily_reviews(-5, starts).await,
         Err(MataFfiError::NotFound { .. })
     ));
     Ok(())
 }
 
 #[tokio::test]
-async fn review_counts_follow_the_callers_day_starts() -> Result<(), MataFfiError> {
+async fn daily_reviews_follow_the_callers_day_starts() -> Result<(), MataFfiError> {
     let dir = TempDir::new("activity");
     let (col, clock) = open(&dir)?;
     assert_eq!(col.rollover_hour().await?, 4);
@@ -2441,19 +2466,29 @@ async fn review_counts_follow_the_callers_day_starts() -> Result<(), MataFfiErro
     let session = col.review_session(1).await?;
     // 22:13 UTC: two answers, then one two days later.
     session.answer(cards[0], Rating::Again, 1_000).await?;
-    session.answer(cards[1], Rating::Good, 1_000).await?;
+    session.answer(cards[1], Rating::Good, 4_000).await?;
     clock.advance_days(2);
-    session.answer(cards[2], Rating::Good, 1_000).await?;
+    // Longer than the default options' 60-second cap, which upstream records instead.
+    session.answer(cards[2], Rating::Good, 90_000).await?;
 
     let start = START_MS / 1000;
     let day = |n: i64| start - 3600 + n * DAY_SECS;
+    let days = |reviews: &[(u32, u64)]| -> Vec<DayReviews> {
+        reviews
+            .iter()
+            .map(|&(reviews, answer_ms)| DayReviews { reviews, answer_ms })
+            .collect()
+    };
     assert_eq!(
-        col.review_counts((0..=4).map(day).collect()).await?,
-        vec![2, 0, 1, 0]
+        col.daily_reviews((0..=4).map(day).collect()).await?,
+        days(&[(2, 5_000), (0, 0), (1, 60_000), (0, 0)])
     );
     // Boundaries off the 24-hour grid (as across a DST change) are taken as given.
     let short_first = vec![day(0) + 3600 + 60, day(1), day(3)];
-    assert_eq!(col.review_counts(short_first).await?, vec![0, 1]);
+    assert_eq!(
+        col.daily_reviews(short_first).await?,
+        days(&[(0, 0), (1, 60_000)])
+    );
 
     for bad in [
         vec![],
@@ -2462,12 +2497,12 @@ async fn review_counts_follow_the_callers_day_starts() -> Result<(), MataFfiErro
         vec![day(0), day(0)],
     ] {
         assert!(matches!(
-            col.review_counts(bad).await,
+            col.daily_reviews(bad).await,
             Err(MataFfiError::InvalidInput { .. })
         ));
     }
     assert!(matches!(
-        col.review_counts(vec![0, i64::MAX]).await,
+        col.daily_reviews(vec![0, i64::MAX]).await,
         Err(MataFfiError::InvalidInput { .. })
     ));
     Ok(())

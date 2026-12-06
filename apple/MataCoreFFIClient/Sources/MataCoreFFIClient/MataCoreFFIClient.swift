@@ -82,8 +82,8 @@ public actor MataCoreFFIClient: MataCoreClient {
 
     // MARK: Statistics
 
-    /// Answers on each of the last `days` study days in `scope`, today last, with the
-    /// streak over the whole history. Study days follow `calendar`'s time zone rules, DST
+    /// Answers and their time on each of the last `days` study days in `scope`, today
+    /// last, with the streak over the whole history. Study days follow `calendar`'s time zone rules, DST
     /// changes included. A deck counts its own cards, and rebuilds every day's cards left
     /// from the review log (recorded days count the whole collection).
     public func reviewActivity(
@@ -93,9 +93,9 @@ public actor MataCoreFFIClient: MataCoreClient {
         let rolloverHour = Int(try await mapped { try await collection.rolloverHour() })
         let study = StudyCalendar(calendar: calendar, rolloverHour: rolloverHour)
         let todayStart = try study.dayStart(containing: now)
-        let window = try await reviewCounts(scope, study, days: days, endingWith: todayStart)
+        let window = try await dailyReviews(scope, study, days: days, endingWith: todayStart)
         var streak = 0
-        var history = window.dropLast()
+        var history = window.map(\.reviews).dropLast()
         var historyStart = try study.dayStart(todayStart, offsetBy: 1 - days)
         // Older history in windows of the same size until an unstudied day ends the streak;
         // every day before the first review is unstudied, so the walk ends.
@@ -104,14 +104,20 @@ public actor MataCoreFFIClient: MataCoreClient {
             streak += studied
             if studied < history.count { break }
             let previous = try study.dayStart(historyStart, offsetBy: -1)
-            history = try await reviewCounts(scope, study, days: days, endingWith: previous)[...]
+            history = try await dailyReviews(scope, study, days: days, endingWith: previous).map(\.reviews)[...]
             historyStart = try study.dayStart(historyStart, offsetBy: -days)
         }
         return try MataUI.ReviewActivity(
             todayStart: todayStart,
             rolloverHour: rolloverHour,
-            dailyReviews: window,
+            dailyReviews: window.map(\.reviews),
             dailyCardsLeft: try await cardsLeft(scope, study, days: days, endingWith: todayStart),
+            dailyAnswerMs: try window.map { day in
+                guard let ms = Int(exactly: day.answerMs) else {
+                    throw MataCoreError.invalidInput("\(day.answerMs) ms of answers on one day")
+                }
+                return ms
+            },
             streakBeforeToday: streak
         )
     }
@@ -139,19 +145,21 @@ public actor MataCoreFFIClient: MataCoreClient {
         return left.map { $0.map(Int.init) }
     }
 
-    /// Answers on the `days` study days ending with the one starting at `lastStart`.
-    private func reviewCounts(
+    /// Answers and their time on the `days` study days ending with the one starting at
+    /// `lastStart`.
+    private func dailyReviews(
         _ scope: MataUI.StudyScope, _ study: StudyCalendar, days: Int, endingWith lastStart: Date
-    ) async throws -> [Int] {
+    ) async throws -> [(reviews: Int, answerMs: UInt64)] {
         let starts = try (0...days).map { day in
             Int64(try study.dayStart(lastStart, offsetBy: day + 1 - days).timeIntervalSince1970)
         }
-        switch scope {
+        let days = switch scope {
         case .collection:
-            return try await mapped { try await collection.reviewCounts(dayStarts: starts) }.map(Int.init)
+            try await mapped { try await collection.dailyReviews(dayStarts: starts) }
         case .deck(let deckID):
-            return try await mapped { try await collection.deckReviewCounts(deckId: deckID, dayStarts: starts) }.map(Int.init)
+            try await mapped { try await collection.deckDailyReviews(deckId: deckID, dayStarts: starts) }
         }
+        return days.map { (reviews: Int($0.reviews), answerMs: $0.answerMs) }
     }
 
     // MARK: Decks & notetypes

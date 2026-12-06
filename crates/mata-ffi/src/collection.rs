@@ -35,6 +35,14 @@ pub struct StudyOverview {
     pub estimated_secs: Option<u64>,
 }
 
+/// One study day's answers and the time they took, as Anki's `revlog` records it: each
+/// answer's time on screen, capped by its deck's `maxTaken`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct DayReviews {
+    pub reviews: u32,
+    pub answer_ms: u64,
+}
+
 /// Cards homed in each deck itself (cards in a filtered deck count there).
 fn cards_per_deck(col: &Collection) -> FfiResult<BTreeMap<i64, i64>> {
     let mut stmt = col
@@ -589,29 +597,19 @@ impl MataCollection {
             .await
     }
 
-    /// Answers on each study day between consecutive `day_starts` (epoch seconds, strictly
-    /// increasing), so n + 1 boundaries count n days. The caller supplies the boundaries
-    /// because a study day spans 23 or 25 hours across a DST change, and the core only
-    /// knows the device's current UTC offset, not its zone's rules.
-    pub async fn review_counts(&self, day_starts: Vec<i64>) -> FfiResult<Vec<u32>> {
-        if day_starts.len() < 2 {
-            return Err(MataFfiError::invalid(
-                "review counts need the start and end of at least one day",
-            ));
-        }
-        if let Some(pair) = day_starts.windows(2).find(|pair| pair[0] >= pair[1]) {
-            return Err(MataFfiError::invalid(format!(
-                "day starts must increase, but {} is followed by {}",
-                pair[0], pair[1]
-            )));
-        }
+    /// Answers and their time on each study day between consecutive `day_starts` (epoch
+    /// seconds, strictly increasing), so n + 1 boundaries cover n days. The caller supplies
+    /// the boundaries because a study day spans 23 or 25 hours across a DST change, and the
+    /// core only knows the device's current UTC offset, not its zone's rules.
+    pub async fn daily_reviews(&self, day_starts: Vec<i64>) -> FfiResult<Vec<DayReviews>> {
+        validate_day_starts(&day_starts)?;
         self.worker
-            .call(move |state| daily_review_counts(&state.col, &day_starts))
+            .call(move |state| collection_daily_reviews(&state.col, &day_starts))
             .await
     }
 
     /// Reviews and learning cards left at the end of each study day bounded by
-    /// `day_starts` (as for `review_counts`), named by `civil_days` (days since 1970-01-01
+    /// `day_starts` (as for `daily_reviews`), named by `civil_days` (days since 1970-01-01
     /// of each day's local start date). Days a device recorded since tracking began use
     /// the fewest it saw, and `None` when no Mata device studied; earlier days, or every
     /// day when the sync server keeps none, are rebuilt from the review log.
@@ -639,19 +637,19 @@ impl MataCollection {
             .await
     }
 
-    /// As `review_counts`, for one deck and its subdecks: answers on cards that live there
+    /// As `daily_reviews`, for one deck and its subdecks: answers on cards that live there
     /// now (a filtered deck's cards count in their home deck). Deleted cards' answers are
     /// gone from every deck.
-    pub async fn deck_review_counts(
+    pub async fn deck_daily_reviews(
         &self,
         deck_id: i64,
         day_starts: Vec<i64>,
-    ) -> FfiResult<Vec<u32>> {
+    ) -> FfiResult<Vec<DayReviews>> {
         validate_day_starts(&day_starts)?;
         self.worker
             .call(move |state| {
                 let cards = deck_cards(&state.col, deck_id, false)?;
-                deck_daily_review_counts(&state.col, &cards, &day_starts)
+                deck_daily_reviews(&state.col, &cards, &day_starts)
             })
             .await
     }
@@ -893,29 +891,48 @@ pub(crate) fn note_info(col: &Collection, note_id: i64) -> FfiResult<Option<Note
     Ok(Some(NoteInfo::new(note, card_ids)))
 }
 
-/// Answers per day between consecutive `day_starts` (validated as increasing). Ease 0
-/// marks upstream's manual and rescheduled entries, which are not answers. Reviews stamped
-/// after the last boundary (another device's clock running ahead) belong to no day yet.
-fn daily_review_counts(col: &Collection, day_starts: &[i64]) -> FfiResult<Vec<u32>> {
-    // Revlog ids are epoch milliseconds; the primary key makes each range count a seek.
-    let to_id = |secs: i64| {
-        secs.checked_mul(1000)
-            .ok_or_else(|| MataFfiError::invalid(format!("day start {secs} is out of range")))
-    };
+/// Answers and their time per day between consecutive `day_starts` (validated as
+/// increasing). Ease 0 marks upstream's manual and rescheduled entries, which are not
+/// answers. Reviews stamped after the last boundary (another device's clock running ahead)
+/// belong to no day yet.
+fn collection_daily_reviews(col: &Collection, day_starts: &[i64]) -> FfiResult<Vec<DayReviews>> {
+    // Revlog ids are epoch milliseconds; the primary key makes each range a seek.
     let mut stmt = col
         .anki_connection()
-        .prepare("SELECT COUNT(*) FROM revlog WHERE id >= ?1 AND id < ?2 AND ease > 0")
+        .prepare(
+            "SELECT COUNT(*), COALESCE(SUM(time), 0), MIN(time) FROM revlog
+             WHERE id >= ?1 AND id < ?2 AND ease > 0",
+        )
         .map_err(MataError::from)?;
     day_starts
         .windows(2)
         .map(|day| {
-            let count: i64 = stmt
-                .query_row([to_id(day[0])?, to_id(day[1])?], |row| row.get(0))
+            let (count, total, shortest): (i64, i64, Option<i64>) = stmt
+                .query_row([revlog_id_at(day[0])?, revlog_id_at(day[1])?], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
                 .map_err(MataError::from)?;
-            u32::try_from(count)
-                .map_err(|_| MataFfiError::invalid(format!("{count} reviews on one day")))
+            if let Some(time) = shortest {
+                answer_ms(time)?;
+            }
+            Ok(DayReviews {
+                reviews: u32::try_from(count)
+                    .map_err(|_| MataFfiError::invalid(format!("{count} reviews on one day")))?,
+                answer_ms: answer_ms(total)?,
+            })
         })
         .collect()
+}
+
+fn revlog_id_at(secs: i64) -> FfiResult<i64> {
+    secs.checked_mul(1000)
+        .ok_or_else(|| MataFfiError::invalid(format!("day start {secs} is out of range")))
+}
+
+/// Upstream reads `revlog.time` as unsigned milliseconds, so a negative one is corrupt.
+fn answer_ms(time: i64) -> FfiResult<u64> {
+    u64::try_from(time)
+        .map_err(|_| MataFfiError::invalid(format!("review log time {time} ms is negative")))
 }
 
 fn daily_cards_left(
@@ -1023,39 +1040,52 @@ fn deck_cards(col: &Collection, deck_id: i64, unsuspended_only: bool) -> FfiResu
     Ok(cards)
 }
 
-fn deck_daily_review_counts(
+fn deck_daily_reviews(
     col: &Collection,
     cards: &BTreeSet<i64>,
     day_starts: &[i64],
-) -> FfiResult<Vec<u32>> {
-    let to_id = |secs: i64| {
-        secs.checked_mul(1000)
-            .ok_or_else(|| MataFfiError::invalid(format!("day start {secs} is out of range")))
-    };
+) -> FfiResult<Vec<DayReviews>> {
     let (first, last) = (
-        to_id(day_starts[0])?,
-        to_id(day_starts[day_starts.len() - 1])?,
+        revlog_id_at(day_starts[0])?,
+        revlog_id_at(day_starts[day_starts.len() - 1])?,
     );
     let mut stmt = col
         .anki_connection()
-        .prepare("SELECT id, cid FROM revlog WHERE id >= ?1 AND id < ?2 AND ease > 0")
+        .prepare("SELECT id, cid, time FROM revlog WHERE id >= ?1 AND id < ?2 AND ease > 0")
         .map_err(MataError::from)?;
     let rows = stmt
         .query_map([first, last], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .map_err(MataError::from)?;
-    let mut counts = vec![0u32; day_starts.len() - 1];
+    let mut days = vec![
+        DayReviews {
+            reviews: 0,
+            answer_ms: 0,
+        };
+        day_starts.len() - 1
+    ];
     for row in rows {
-        let (id_ms, card) = row.map_err(MataError::from)?;
+        let (id_ms, card, time) = row.map_err(MataError::from)?;
         if !cards.contains(&card) {
             continue;
         }
         let secs = id_ms.div_euclid(1000);
-        let day = day_starts.partition_point(|&start| start <= secs) - 1;
-        counts[day] += 1;
+        let day = &mut days[day_starts.partition_point(|&start| start <= secs) - 1];
+        day.reviews = day
+            .reviews
+            .checked_add(1)
+            .ok_or_else(|| MataFfiError::invalid("more than u32::MAX reviews on one day"))?;
+        day.answer_ms = day
+            .answer_ms
+            .checked_add(answer_ms(time)?)
+            .ok_or_else(|| MataFfiError::invalid("one day's review time overflows u64 ms"))?;
     }
-    Ok(counts)
+    Ok(days)
 }
 
 /// Styling for `notetype_id`, loading every notetype config once per cache generation.

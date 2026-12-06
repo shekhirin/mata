@@ -28,7 +28,16 @@ public struct ReviewHeatmap: View {
                 .modifier(PickDay(geometry: geometry, selection: selection))
         }
         .accessibilityElement()
-        .accessibilityLabel(Text("Reviews: \(activity.today) today, \(activity.currentStreak)-day streak"))
+        .accessibilityLabel(accessibilitySummary)
+    }
+
+    private var accessibilitySummary: Text {
+        let streak = Text("\(activity.currentStreak)-day streak")
+        guard activity.today > 0, let ms = activity.todayAnswerMs else {
+            return Text("Reviews: \(activity.today) today, \(streak)")
+        }
+        let time = Text(verbatim: StudyTimeLabel.format(ms: ms))
+        return Text("Reviews: \(activity.today) today in \(time), \(streak)")
     }
 
     private func canvas(_ geometry: HeatmapGeometry?) -> some View {
