@@ -745,8 +745,9 @@ pub(crate) fn undo(state: &mut State, now_ms: i64) -> FfiResult<mata_scheduler::
     Ok(undone)
 }
 
-/// Records collection-wide `(new, learning, review)` counts right after `revlog_id` when
-/// RWKV-Instant is caught up, and returns them as a replay checkpoint when `checkpoint` is
+/// Records collection-wide `(new, learning, review)` counts right after `revlog_id`, and
+/// their split by home deck, when RWKV-Instant is caught up, and returns them as a replay
+/// checkpoint when `checkpoint` is
 /// set. Clears `state.instant_ranking` afterwards so a later queue build scores at its own
 /// timestamp rather than reusing `elapsed = 0` recall from the moment of the answer.
 fn record_step_counts(
@@ -763,12 +764,16 @@ fn record_step_counts(
         return Ok(None);
     }
     let counts = queue.queue.counts()?;
-    state.col.record_step_counts(mata_core::StepCounts {
-        revlog_id,
-        new_count: counts.new_count,
-        learn_count: counts.learn_count,
-        review_count: counts.review_count,
-    })?;
+    let decks = deck_queue_counts(&state.col, &queue.queue)?;
+    state.col.record_step_counts_with_decks(
+        mata_core::StepCounts {
+            revlog_id,
+            new_count: counts.new_count,
+            learn_count: counts.learn_count,
+            review_count: counts.review_count,
+        },
+        &decks,
+    )?;
     if !checkpoint {
         return Ok(None);
     }
@@ -778,6 +783,41 @@ fn record_step_counts(
         counts,
         queue.borderline,
     )?))
+}
+
+/// What is left in `queue` split by each card's home deck (a filtered deck's cards count
+/// where they came from, as the deck statistics do), ascending by deck id.
+fn deck_queue_counts(
+    col: &Collection,
+    queue: &StudyQueue,
+) -> FfiResult<Vec<mata_core::DeckQueueCounts>> {
+    let mut stmt = col
+        .anki_connection()
+        .prepare("SELECT CASE WHEN odid != 0 THEN odid ELSE did END FROM cards WHERE id = ?1")
+        .map_err(MataError::from)?;
+    let mut by_deck: BTreeMap<i64, mata_core::DeckQueueCounts> = BTreeMap::new();
+    for card in queue.left() {
+        let deck_id: i64 = stmt
+            .query_row([card.card_id], |row| row.get(0))
+            .map_err(MataError::from)?;
+        let entry = by_deck
+            .entry(deck_id)
+            .or_insert(mata_core::DeckQueueCounts {
+                deck_id,
+                new_count: 0,
+                learn_count: 0,
+                review_count: 0,
+            });
+        let slot = match card.kind {
+            QueueKind::New => &mut entry.new_count,
+            QueueKind::Learning => &mut entry.learn_count,
+            QueueKind::Review => &mut entry.review_count,
+        };
+        *slot = slot.checked_add(1).ok_or_else(|| {
+            MataFfiError::invalid(format!("deck {deck_id} queues more than u32 cards"))
+        })?;
+    }
+    Ok(by_deck.into_values().collect())
 }
 
 // ---- queue -----------------------------------------------------------------------------

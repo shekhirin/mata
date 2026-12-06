@@ -137,6 +137,36 @@ public actor MataCoreFFIClient: MataCoreClient {
         )
     }
 
+    /// The answers concerning `scope` on the study day `daysAgo` days before today, each
+    /// with the queue left after it where a Mata device recorded it.
+    public func studyDay(
+        _ scope: MataUI.StudyScope, daysAgo: Int, now: Date = .now, calendar: Calendar = .current
+    ) async throws -> MataUI.StudyDay {
+        guard daysAgo >= 0 else { throw MataCoreError.invalidInput("a study day \(daysAgo) days ago is in the future") }
+        let rolloverHour = Int(try await mapped { try await collection.rolloverHour() })
+        let study = StudyCalendar(calendar: calendar, rolloverHour: rolloverHour)
+        let start = try study.dayStart(try study.dayStart(containing: now), offsetBy: -daysAgo)
+        let end = try study.dayStart(start, offsetBy: 1)
+        let steps = try await mapped {
+            try await collection.studySteps(
+                scope: Self.ffiScope(scope),
+                fromMs: Int64(start.timeIntervalSince1970 * 1000),
+                toMs: Int64(end.timeIntervalSince1970 * 1000)
+            )
+        }
+        return MataUI.StudyDay(start: start, end: end, steps: try steps.map { step in
+            guard let rating = MataUI.Rating(rawValue: Int(step.rating)) else {
+                throw MataCoreError.invalidInput("answer \(step.answeredAtMs) has rating \(step.rating)")
+            }
+            return MataUI.StudyStep(
+                answeredAt: Date(timeIntervalSince1970: Double(step.answeredAtMs) / 1000),
+                rating: rating,
+                inScope: step.inScope,
+                left: step.left.map(Self.counts)
+            )
+        })
+    }
+
     /// Cards left at the end of the `days` study days ending with the one starting at
     /// `lastStart`, each named by its start's local date as the core records days.
     private func cardsLeft(

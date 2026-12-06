@@ -3206,6 +3206,83 @@ async fn review_step_counts_record_undo_and_sync() -> Result<(), MataFfiError> {
     Ok(())
 }
 
+#[tokio::test]
+async fn study_steps_sum_deck_subtrees_and_mark_answers_in_scope() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("study-steps");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let col = open_at(dir.path("a"), &clock)?;
+    without_repeat_spacing(&col).await?;
+    let basic_id = notetype_id(&col, "Basic").await?;
+    let japanese = col.create_deck("Japanese".to_string()).await?;
+    let kaishi = col.create_deck("Japanese::Kaishi".to_string()).await?;
+    let spanish = col.create_deck("Spanish".to_string()).await?;
+    let add = async |deck: i64, front: &str| -> Result<i64, MataFfiError> {
+        Ok(col
+            .add_note(basic(deck, basic_id, front, "ans"))
+            .await?
+            .card_ids[0])
+    };
+    let k0 = add(kaishi, "k0").await?;
+    let k1 = add(kaishi, "k1").await?;
+    let s0 = add(spanish, "s0").await?;
+    add(spanish, "s1").await?;
+    col.prepare_scheduler(None).await?;
+    let session = col.study_session(StudyScope::Collection).await?;
+    let japanese_scope = StudyScope::Deck { deck_id: japanese };
+    let spanish_scope = StudyScope::Deck { deck_id: spanish };
+
+    let mut answers = Vec::new();
+    for (card, rating) in [(k0, Rating::Good), (s0, Rating::Again), (k1, Rating::Easy)] {
+        let result = session.answer(card, rating, 1_000).await?;
+        let japanese_left = col.study_overview(japanese_scope).await?.counts;
+        let spanish_left = col.study_overview(spanish_scope).await?.counts;
+        answers.push((
+            result.revlog_id,
+            session.counts().await?,
+            japanese_left,
+            spanish_left,
+        ));
+        clock.advance_ms(1_000);
+    }
+
+    let collection = col.study_steps(StudyScope::Collection, 0, i64::MAX).await?;
+    let expected: Vec<_> = answers
+        .iter()
+        .zip([3, 1, 4])
+        .map(|(&(id, left, _, _), rating)| crate::StudyStep {
+            answered_at_ms: id,
+            rating,
+            in_scope: true,
+            left: Some(left),
+        })
+        .collect();
+    assert_eq!(collection, expected);
+
+    // Spanish answers still step the Japanese queue (shared model state), so they stay in
+    // the deck's chart, marked as answered elsewhere.
+    let japanese_steps = col.study_steps(japanese_scope, 0, i64::MAX).await?;
+    let in_scope: Vec<_> = japanese_steps.iter().map(|s| s.in_scope).collect();
+    assert_eq!(in_scope, [true, false, true]);
+    let left: Vec<_> = japanese_steps.iter().map(|s| s.left).collect();
+    assert_eq!(left, answers.iter().map(|a| Some(a.2)).collect::<Vec<_>>());
+    let spanish_steps = col.study_steps(spanish_scope, 0, i64::MAX).await?;
+    let left: Vec<_> = spanish_steps.iter().map(|s| s.left).collect();
+    assert_eq!(left, answers.iter().map(|a| Some(a.3)).collect::<Vec<_>>());
+    for steps in [&japanese_steps, &spanish_steps] {
+        for (step, sum) in steps.iter().zip(&answers) {
+            assert_eq!(step.answered_at_ms, sum.0);
+        }
+    }
+
+    // A window only returns what it covers, and an inverted one is refused.
+    let middle = col
+        .study_steps(StudyScope::Collection, answers[1].0, answers[2].0)
+        .await?;
+    assert_eq!(middle, expected[1..2]);
+    assert!(col.study_steps(StudyScope::Collection, 2, 1).await.is_err());
+    Ok(())
+}
+
 /// Regression: undoing a review must rewind `RwkvEngine` in place instead of starting a
 /// full history rebuild that causes the immediate `next_card` call to fall back to
 /// calendar-due order (different card and sharply lower review count).

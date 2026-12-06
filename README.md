@@ -7,13 +7,14 @@
 Spaced repetition for iPhone and Mac on your existing Anki collection. Native SwiftUI apps, a self-hostable sync server, and AnkiConnect for Yomitan, on one Rust core.
 
 <p align="center">
-  <img src="docs/screenshots/ios-today.png" width="24%" alt="Today: cards due across decks, and the decks under it">
-  <img src="docs/screenshots/ios-deck.png" width="24%" alt="A deck page with its review heatmap and study streak">
-  <img src="docs/screenshots/ios-answer.png" width="24%" alt="A Kaishi vocabulary card answered, with furigana and an example sentence">
-  <img src="docs/screenshots/ios-answer-dark.png" width="24%" alt="The same card in dark mode">
+  <img src="docs/screenshots/ios-today.png" width="19%" alt="Today: cards due across decks, and the decks under it">
+  <img src="docs/screenshots/ios-deck.png" width="19%" alt="A deck page with what is due and its Study button">
+  <img src="docs/screenshots/ios-stats.png" width="19%" alt="A deck's statistics: today's due cards against Good answers, and its review heatmap and streak">
+  <img src="docs/screenshots/ios-answer.png" width="19%" alt="A Kaishi vocabulary card answered, with furigana and an example sentence">
+  <img src="docs/screenshots/ios-answer-dark.png" width="19%" alt="The same card in dark mode">
 </p>
 <p align="center">
-  <img src="docs/screenshots/macos-deck.png" width="49%" alt="The Mac app: deck sidebar, deck overview and heatmap, scheduler running on Metal">
+  <img src="docs/screenshots/macos-deck.png" width="49%" alt="The Mac app: deck sidebar and deck overview, scheduler running on Metal">
   <img src="docs/screenshots/macos-study.png" width="49%" alt="Studying on the Mac, with keyboard hints under the answer buttons">
 </p>
 

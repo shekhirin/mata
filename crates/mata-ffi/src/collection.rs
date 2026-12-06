@@ -46,6 +46,22 @@ pub struct DayReviews {
     pub answer_ms: u64,
 }
 
+/// One answer and what was left to study right after it, for charting a study day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct StudyStep {
+    /// The answer's `revlog.id`: when it was given, in epoch milliseconds.
+    pub answered_at_ms: i64,
+    /// Anki's ease: 1 Again, 2 Hard, 3 Good, 4 Easy.
+    pub rating: u8,
+    /// Whether the card lives in the scope now. Answers elsewhere still move the scope's
+    /// counts (RWKV states are shared), so they are steps without being the scope's answers.
+    pub in_scope: bool,
+    /// The scope's queue right after the answer, when the answering Mata device recorded
+    /// it: `None` for answers from Anki, from before recording began, or given while the
+    /// model was still catching up.
+    pub left: Option<QueueCounts>,
+}
+
 /// Cards homed in each deck itself (cards in a filtered deck count there).
 fn cards_per_deck(col: &Collection) -> FfiResult<BTreeMap<i64, i64>> {
     let mut stmt = col
@@ -1000,6 +1016,24 @@ impl MataCollection {
             .await
     }
 
+    /// Every answer in `[from_ms, to_ms)` that concerns `scope`, oldest first: the scope's
+    /// own answers, and answers elsewhere after which the scope's queue was recorded.
+    pub async fn study_steps(
+        &self,
+        scope: StudyScope,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> FfiResult<Vec<StudyStep>> {
+        if to_ms < from_ms {
+            return Err(MataFfiError::invalid(format!(
+                "study step range [{from_ms}, {to_ms}) is inverted"
+            )));
+        }
+        self.worker
+            .call(move |state| study_steps(&state.col, scope, from_ms, to_ms))
+            .await
+    }
+
     /// The built-in model (SM113) and the backend it runs on: Metal when the device has it,
     /// the CPU reference otherwise.
     pub async fn model(&self) -> FfiResult<ModelInfo> {
@@ -1336,17 +1370,7 @@ fn logged_reviews(col: &Collection) -> FfiResult<Vec<mata_core::LoggedReview>> {
 /// deck belongs to the deck it came from (`odid`). `unsuspended_only` leaves out cards
 /// suspended now, which owe nothing.
 fn deck_cards(col: &Collection, deck_id: i64, unsuspended_only: bool) -> FfiResult<BTreeSet<i64>> {
-    let decks = col.list_decks()?;
-    let root = decks
-        .iter()
-        .find(|deck| deck.id == deck_id)
-        .ok_or_else(|| MataFfiError::not_found(format!("deck {deck_id}")))?;
-    let prefix = format!("{}::", root.name);
-    let subtree: BTreeSet<i64> = decks
-        .iter()
-        .filter(|deck| deck.id == deck_id || deck.name.starts_with(&prefix))
-        .map(|deck| deck.id)
-        .collect();
+    let subtree = deck_subtree(col, deck_id)?;
     let mut stmt = col
         .anki_connection()
         .prepare("SELECT id, CASE WHEN odid != 0 THEN odid ELSE did END, queue FROM cards")
@@ -1368,6 +1392,107 @@ fn deck_cards(col: &Collection, deck_id: i64, unsuspended_only: bool) -> FfiResu
         }
     }
     Ok(cards)
+}
+
+fn study_steps(
+    col: &Collection,
+    scope: StudyScope,
+    from_ms: i64,
+    to_ms: i64,
+) -> FfiResult<Vec<StudyStep>> {
+    let to_counts = |new_count: u32, learn_count: u32, review_count: u32| QueueCounts {
+        new_count,
+        learn_count,
+        review_count,
+    };
+    // Per scope: which cards are its own, and the queue left after each recorded answer.
+    let (cards, left): (Option<BTreeSet<i64>>, BTreeMap<i64, QueueCounts>) = match scope {
+        StudyScope::Collection => (
+            None,
+            col.step_counts_in_range(from_ms, to_ms)?
+                .into_iter()
+                .map(|s| {
+                    (
+                        s.revlog_id,
+                        to_counts(s.new_count, s.learn_count, s.review_count),
+                    )
+                })
+                .collect(),
+        ),
+        StudyScope::Deck { deck_id } => {
+            let subtree = deck_subtree(col, deck_id)?;
+            let mut left = BTreeMap::new();
+            for step in col.deck_step_counts_in_range(from_ms, to_ms)? {
+                let mut sum = to_counts(0, 0, 0);
+                for deck in step.decks.iter().filter(|d| subtree.contains(&d.deck_id)) {
+                    let add = |a: u32, b: u32| {
+                        a.checked_add(b).ok_or_else(|| {
+                            MataFfiError::invalid(format!(
+                                "deck {deck_id} queues more than u32 cards after revlog {}",
+                                step.revlog_id
+                            ))
+                        })
+                    };
+                    sum = to_counts(
+                        add(sum.new_count, deck.new_count)?,
+                        add(sum.learn_count, deck.learn_count)?,
+                        add(sum.review_count, deck.review_count)?,
+                    );
+                }
+                left.insert(step.revlog_id, sum);
+            }
+            (Some(deck_cards(col, deck_id, false)?), left)
+        }
+    };
+    let mut stmt = col
+        .anki_connection()
+        .prepare(
+            "SELECT id, cid, ease FROM revlog WHERE id >= ?1 AND id < ?2 AND ease > 0 ORDER BY id",
+        )
+        .map_err(MataError::from)?;
+    let rows = stmt
+        .query_map([from_ms, to_ms], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(MataError::from)?;
+    let mut steps = Vec::new();
+    for row in rows {
+        let (id, card, ease) = row.map_err(MataError::from)?;
+        let rating = u8::try_from(ease)
+            .ok()
+            .filter(|e| (1..=4).contains(e))
+            .ok_or_else(|| MataFfiError::invalid(format!("revlog {id} has ease {ease}")))?;
+        let in_scope = cards.as_ref().is_none_or(|cards| cards.contains(&card));
+        let left = left.get(&id).copied();
+        if in_scope || left.is_some() {
+            steps.push(StudyStep {
+                answered_at_ms: id,
+                rating,
+                in_scope,
+                left,
+            });
+        }
+    }
+    Ok(steps)
+}
+
+/// `deck_id` and every deck under it, by name as Anki nests them.
+fn deck_subtree(col: &Collection, deck_id: i64) -> FfiResult<BTreeSet<i64>> {
+    let decks = col.list_decks()?;
+    let root = decks
+        .iter()
+        .find(|deck| deck.id == deck_id)
+        .ok_or_else(|| MataFfiError::not_found(format!("deck {deck_id}")))?;
+    let prefix = format!("{}::", root.name);
+    Ok(decks
+        .iter()
+        .filter(|deck| deck.id == deck_id || deck.name.starts_with(&prefix))
+        .map(|deck| deck.id)
+        .collect())
 }
 
 fn deck_daily_reviews(

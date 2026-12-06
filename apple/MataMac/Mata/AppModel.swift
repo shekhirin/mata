@@ -25,7 +25,7 @@ enum SyncPhase: Sendable, Hashable {
 /// A window the app wants opened. Views own `openWindow`, so the model publishes requests
 /// and a long-lived view (the menu bar label) performs them.
 struct WindowRequest: Identifiable, Equatable {
-    enum Target: String { case main, browser, addNote = "add-note", deleted, tags, emptyCards = "empty-cards", duplicates }
+    enum Target: String { case main, browser, addNote = "add-note", deleted, tags, emptyCards = "empty-cards", duplicates, stats }
     let id = UUID()
     let target: Target
 }
@@ -59,6 +59,8 @@ final class AppModel {
     private(set) var decks: [DeckSummary] = []
     private(set) var notetypes: [Notetype] = []
     var selectedDeckID: DeckID?
+    /// What the Statistics window shows; its toolbar button points it at the selected deck.
+    var statsScope: MataUI.StudyScope = .collection
     /// Deck being studied in the main window, or `nil` for the overview.
     var studyingDeckID: DeckID?
     private(set) var statusMessage: String?

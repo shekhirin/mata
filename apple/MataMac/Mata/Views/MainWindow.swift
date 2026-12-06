@@ -15,6 +15,7 @@ struct MainWindow: View {
     @Environment(AppModel.self) private var model
     @AppStorage("vocabDisplay") private var vocabDisplay = VocabDisplayOptions()
     @Environment(\.mataTheme) private var theme
+    @Environment(\.openWindow) private var openWindow
     @State private var isDropTargeted = false
 
     var body: some View {
@@ -52,6 +53,14 @@ struct MainWindow: View {
                     .accessibilityIdentifier("toolbar.conflicts")
                 }
                 SyncToolbarButton()
+                Button {
+                    model.statsScope = model.selectedDeckID.map(MataUI.StudyScope.deck) ?? .collection
+                    openWindow(id: WindowRequest.Target.stats.rawValue)
+                } label: {
+                    Label("Statistics", systemImage: "chart.xyaxis.line")
+                }
+                .help("Study statistics for the selected deck")
+                .accessibilityIdentifier("toolbar.stats")
             }
         }
         .sheet(isPresented: syncSheetBinding) { SyncSheet().environment(model) }
@@ -386,11 +395,6 @@ struct DeckOverview: View {
     var deck: DeckSummary
     @Environment(AppModel.self) private var model
     @Environment(\.mataTheme) private var theme
-    @State private var activity: ReviewActivityLoad = .loading
-    @State private var pickedDay: Int?
-
-    /// A year of weeks, as much as the heatmap fits in any window.
-    private static let activityDays: UInt32 = 53 * 7
 
     var body: some View {
         VStack(spacing: Spacing.l) {
@@ -419,24 +423,9 @@ struct DeckOverview: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(deck.dueCount == 0)
                 .accessibilityIdentifier("deck.study")
-            ReviewActivityView(load: activity, picked: $pickedDay, height: 120)
-                .frame(maxWidth: 720)
-                .padding(.horizontal, Spacing.xl)
-                .accessibilityIdentifier("deck.activity")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.palette.background)
-        // The deck's counts change with every answer and sync, and so may its history.
-        .task(id: deck) { await loadActivity() }
-    }
-
-    private func loadActivity() async {
-        guard let client = model.client else { return }
-        do {
-            activity = .loaded(try await client.reviewActivity(.deck(deck.id), days: Self.activityDays))
-        } catch {
-            activity = .failed(AppModel.describe(error))
-        }
     }
 
     private func stat(_ title: String, _ value: Int, _ color: Color) -> some View {

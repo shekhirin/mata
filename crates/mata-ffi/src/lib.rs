@@ -32,7 +32,7 @@ pub use backup::{
     BackupCounts, BackupDecision, BackupDeckShrink, BackupFinding, BackupInfo, BackupPhase,
     BackupReport, BackupResolution, BlockedBackup,
 };
-pub use collection::{MataCollection, StudyOverview};
+pub use collection::{MataCollection, StudyOverview, StudyStep};
 pub use error::MataFfiError;
 pub use layer::{
     CardHiddenState, ConflictSubject, ConflictValue, FieldKindInfo, GroupFieldInfo, NoteLinkInfo,

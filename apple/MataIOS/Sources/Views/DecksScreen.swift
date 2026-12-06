@@ -9,6 +9,7 @@ enum AppRoute: Hashable {
     case study(StudyScope, title: String)
     case browse
     case settings
+    case stats(StudyScope)
 }
 
 /// Today (the whole collection) at the root, with decks, study, browse and settings pushed on top.
@@ -37,6 +38,8 @@ struct CollectionNavigation: View {
                         BrowseScreen(client: client)
                     case .settings:
                         SettingsScreen()
+                    case .stats(let scope):
+                        StatsScreen(client: client, decks: decks.decks, scope: scope)
                     }
                 }
         }
@@ -59,11 +62,6 @@ struct DeckPage: View {
     @State private var newDeckName: String?
     @State private var pendingEdit: PendingDeckEdit?
     @State private var showingOptions = false
-    @State private var activity: ReviewActivityLoad = .loading
-    @State private var pickedDay: Int?
-
-    /// A year of weeks, as much as the heatmap fits on any screen.
-    private static let activityDays: UInt32 = 53 * 7
 
     private var deck: DeckSummary? { deckID.flatMap(decks.deck) }
     private var scope: StudyScope { deckID.map(StudyScope.deck) ?? .collection }
@@ -75,14 +73,12 @@ struct DeckPage: View {
 
     var body: some View {
         prompts(sheets(list))
-            .clearsHeatmapPick($pickedDay)
             .refreshable {
                 if app.isLoggedIn { await app.sync?.sync() }
                 await decks.load()
                 await decks.loadOverview(scope)
             }
             .task(id: app.countsVersion) { await decks.loadOverview(scope) }
-            .task(id: app.collectionVersion) { await loadActivity() }
             // A deck deleted (here or by sync) takes its page with it.
             .onChange(of: decks.decks) {
                 if deckID != nil && deck == nil { dismiss() }
@@ -144,12 +140,6 @@ struct DeckPage: View {
                     LabeledContent("Cards", value: deck.cardCount.formatted())
                 }
             }
-            if !(isRoot && decks.decks.isEmpty) {
-                Section("Activity") {
-                    ReviewActivityView(load: activity, picked: $pickedDay)
-                        .accessibilityIdentifier("deck.activity")
-                }
-            }
         }
         .overlay {
             if isRoot && decks.decks.isEmpty {
@@ -172,14 +162,6 @@ struct DeckPage: View {
     /// down; earlier systems get a list row while the sync runs.
     private static var showsProgressAsSubtitle: Bool {
         if #available(iOS 26.0, *) { true } else { false }
-    }
-
-    private func loadActivity() async {
-        do {
-            activity = .loaded(try await client.reviewActivity(scope, days: Self.activityDays))
-        } catch {
-            activity = .failed(SyncCoordinator.describe(error))
-        }
     }
 
     private func sheets(_ content: some View) -> some View {
@@ -344,7 +326,9 @@ struct DeckPage: View {
                 Button("Browse", systemImage: "magnifyingglass") { path.append(.browse) }
                     .accessibilityIdentifier("decks.browse")
             }
+            ToolbarItem(placement: .topBarTrailing) { statsButton }
         } else {
+            ToolbarItem(placement: .topBarTrailing) { statsButton }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Deck Options", systemImage: "slider.horizontal.3") { showingOptions = true }
                     .accessibilityIdentifier("deck.options")
@@ -362,6 +346,11 @@ struct DeckPage: View {
             }
             .accessibilityIdentifier("decks.add")
         }
+    }
+
+    private var statsButton: some View {
+        Button("Statistics", systemImage: "chart.xyaxis.line") { path.append(.stats(scope)) }
+            .accessibilityIdentifier("decks.stats")
     }
 
     /// Deck edits change counts the rest of the app shows (badge, widgets, sync state).

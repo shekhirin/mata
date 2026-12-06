@@ -823,7 +823,7 @@ fn same_second_lww_edits_advance_mod_and_replicate() -> MataResult<()> {
 
 #[test]
 fn step_counts_replicate_across_devices() -> MataResult<()> {
-    use crate::StepCounts;
+    use crate::{DeckQueueCounts, DeckStepCounts, StepCounts};
     let mut f = fixture()?;
     let (_, cards_a) = f.add(&["a", "1"], &[])?;
     let (_, cards_b) = f.add(&["b", "2"], &[])?;
@@ -846,16 +846,38 @@ fn step_counts_replicate_across_devices() -> MataResult<()> {
     };
     let _ = (cards_a, cards_b);
     f.col.record_step_counts(s1)?;
-    other.record_step_counts(s2)?;
+    let s2_decks = [
+        DeckQueueCounts {
+            deck_id: 1,
+            new_count: 9,
+            learn_count: 0,
+            review_count: 20,
+        },
+        DeckQueueCounts {
+            deck_id: 7,
+            new_count: 0,
+            learn_count: 2,
+            review_count: 4,
+        },
+    ];
+    other.record_step_counts_with_decks(s2, &s2_decks)?;
 
     exchange(&f.col, &server, now)?;
     exchange(&other, &server, now)?;
     exchange(&f.col, &server, now)?;
 
     let expected = vec![s1, s2];
-    assert_eq!(server.step_counts_in_range(now, now + 1_000)?, expected);
-    assert_eq!(f.col.step_counts_in_range(now, now + 1_000)?, expected);
-    assert_eq!(other.step_counts_in_range(now, now + 1_000)?, expected);
+    let expected_decks = vec![DeckStepCounts {
+        revlog_id: s2.revlog_id,
+        decks: s2_decks.to_vec(),
+    }];
+    for col in [&server, &f.col, &other] {
+        assert_eq!(col.step_counts_in_range(now, now + 1_000)?, expected);
+        assert_eq!(
+            col.deck_step_counts_in_range(now, now + 1_000)?,
+            expected_decks
+        );
+    }
     Ok(())
 }
 

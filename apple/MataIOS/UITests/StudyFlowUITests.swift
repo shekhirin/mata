@@ -78,14 +78,32 @@ final class StudyFlowUITests: XCTestCase {
         XCTAssertTrue(show.waitForExistence(timeout: 10), "tapping the right half should answer Good")
         XCTAssertTrue(app.buttons["study.undo"].isEnabled)
 
-        // The deck's heatmap counts the answer that stuck and the seconds it took.
+        // The deck's statistics open on the deck: today's chart of the answers that
+        // stuck, and the heatmap counting them and the seconds they took.
         app.navigationBars.buttons.element(boundBy: 0).tap()
+        let stats = app.buttons["decks.stats"]
+        XCTAssertTrue(stats.waitForExistence(timeout: 10))
+        stats.tap()
+        XCTAssertTrue(app.navigationBars["Statistics"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["stats.deck"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["stats.deck"].label.contains("iOS UI Test"), app.buttons["stats.deck"].label)
+        XCTAssertEqual(app.staticTexts["stats.day"].label, "Today")
+        XCTAssertTrue(app.otherElements["stats.chart"].waitForExistence(timeout: 10), "no study-day chart")
+        XCTAssertFalse(app.buttons["stats.nextDay"].isEnabled)
         let caption = app.staticTexts["activity.caption"]
         if !caption.waitForExistence(timeout: 5) { app.swipeUp() }
         let studied = NSPredicate(format: "label MATCHES '1 today · [0-9]+ s · 1-day streak'")
         wait(for: [expectation(for: studied, evaluatedWith: caption)], timeout: 10)
+        snapshot("04-stats")
+
+        // Yesterday has nothing to chart.
+        if !app.buttons["stats.previousDay"].isHittable { app.swipeDown() }
+        app.buttons["stats.previousDay"].tap()
+        XCTAssertTrue(app.staticTexts["stats.noAnswers"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["stats.day"].label, "Yesterday")
 
         // Browser lists the imported notes.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         let browse = app.navigationBars.buttons["decks.browse"]
         XCTAssertTrue(browse.waitForExistence(timeout: 10))
@@ -93,7 +111,7 @@ final class StudyFlowUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["山"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["猫"].exists)
         XCTAssertTrue(app.staticTexts["犬"].exists)
-        snapshot("04-browse")
+        snapshot("05-browse")
     }
 
     /// Long-press a deck → Delete… → confirm: the deck leaves the list and its cards the
@@ -182,6 +200,9 @@ final class StudyFlowUITests: XCTestCase {
         let alert = app.alerts["Import complete"]
         XCTAssertTrue(alert.waitForExistence(timeout: 30), "import did not complete")
         alert.buttons["OK"].tap()
+        let stats = app.buttons["decks.stats"]
+        XCTAssertTrue(stats.waitForExistence(timeout: 10))
+        stats.tap()
         let heatmap = app.otherElements["activity.heatmap"]
         let caption = app.staticTexts["activity.caption"]
         XCTAssertTrue(heatmap.waitForExistence(timeout: 10))
@@ -199,7 +220,7 @@ final class StudyFlowUITests: XCTestCase {
         XCTAssertFalse(caption.label.contains("today"), caption.label)
         snapshot("07-heatmap-scrub")
 
-        app.staticTexts["study.dueCount"].tap()
+        app.staticTexts["stats.day"].tap()
         XCTAssertTrue(caption.label.contains("today"), "a tap outside should clear the pick: \(caption.label)")
     }
 

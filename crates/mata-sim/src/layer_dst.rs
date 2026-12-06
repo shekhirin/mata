@@ -20,8 +20,8 @@ use mata_core::collection::TemplateSpec;
 use mata_core::format::field_types::FieldKind;
 use mata_core::format::links::LinkKind;
 use mata_core::{
-    Collection, DeterministicClock, DeterministicRng, NewNote, ReviewCommit, ReviewKind,
-    RevlogInterval, Rng, SYNC_CHUNK_BYTES_MAX, StepCounts,
+    Collection, DeckQueueCounts, DeterministicClock, DeterministicRng, NewNote, ReviewCommit,
+    ReviewKind, RevlogInterval, Rng, SYNC_CHUNK_BYTES_MAX, StepCounts,
 };
 use mata_sync::client::ClientError;
 use mata_sync::framing::{decode_body, encode_body};
@@ -155,13 +155,19 @@ enum Repair {
     Disabled,
 }
 
-/// Whether the undo delete trigger on `mata.review_step_counts` stays installed.
+/// Whether the undo delete triggers on `mata.review_step_counts` and
+/// `mata.review_step_deck_counts` stay installed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StepCountUndo {
     Enabled,
-    /// Canary: drops the trigger so undone reviews leak orphaned step counts.
+    /// Canary: drops the collection trigger so undone reviews leak orphaned step counts.
     DropTrigger,
+    /// Canary: drops the per-deck trigger so undone reviews leak orphaned deck splits.
+    DropDeckTrigger,
 }
+
+/// The two home decks recorded step counts are split across.
+const STEP_DECKS: [i64; 2] = [1, 1_700_000_000_000];
 
 struct LossyLink<'a> {
     server: &'a mut dyn SimServer,
@@ -425,12 +431,15 @@ fn simulate_with(
         client.full_download(&mut t, &mut col).map_err(s)?;
         devices.push(col);
     }
-    if step_undo == StepCountUndo::DropTrigger {
+    let dropped = match step_undo {
+        StepCountUndo::Enabled => None,
+        StepCountUndo::DropTrigger => Some("mata_review_step_counts_on_revlog_delete"),
+        StepCountUndo::DropDeckTrigger => Some("mata_review_step_deck_counts_on_revlog_delete"),
+    };
+    if let Some(trigger) = dropped {
         for col in &devices {
             col.anki_connection()
-                .execute_batch(
-                    "DROP TRIGGER IF EXISTS temp.mata_review_step_counts_on_revlog_delete;",
-                )
+                .execute_batch(&format!("DROP TRIGGER IF EXISTS temp.{trigger};"))
                 .map_err(s)?;
         }
     }
@@ -561,13 +570,30 @@ fn simulate_with(
                         None,
                     )
                     .map_err(|e| format!("{label}: {e}"))?;
-                col.record_step_counts(StepCounts {
+                let counts = StepCounts {
                     revlog_id: rev.id,
                     new_count: rng.next_range_u64(20) as u32,
                     learn_count: rng.next_range_u64(10) as u32,
                     review_count: rng.next_range_u64(100) as u32,
-                })
-                .map_err(|e| format!("{label}: {e}"))?;
+                };
+                // Split without drawing, so seeds replay as before the deck split existed.
+                let split = |n: u32| [n / 2, n - n / 2];
+                let (new, learn, review) = (
+                    split(counts.new_count),
+                    split(counts.learn_count),
+                    split(counts.review_count),
+                );
+                let decks: Vec<DeckQueueCounts> = (0..STEP_DECKS.len())
+                    .map(|i| DeckQueueCounts {
+                        deck_id: STEP_DECKS[i],
+                        new_count: new[i],
+                        learn_count: learn[i],
+                        review_count: review[i],
+                    })
+                    .filter(|d| d.new_count + d.learn_count + d.review_count > 0)
+                    .collect();
+                col.record_step_counts_with_decks(counts, &decks)
+                    .map_err(|e| format!("{label}: {e}"))?;
                 if rng.next_range_u64(3) == 0 {
                     col.undo_last_review()
                         .map_err(|e| format!("{label}: undo: {e}"))?;
@@ -685,6 +711,10 @@ const VIEWS: &[(&str, &str)] = &[
         "step counts",
         "SELECT revlog_id, new_count, learn_count, review_count FROM mata.review_step_counts ORDER BY revlog_id",
     ),
+    (
+        "deck step counts",
+        "SELECT revlog_id, decks FROM mata.review_step_deck_counts ORDER BY revlog_id",
+    ),
 ];
 
 fn check_converged(
@@ -726,19 +756,34 @@ fn check_converged(
             return Err(format!("{label}: the edit writing {value:?} was destroyed"));
         }
     }
-    let orphans = rows(
-        server,
-        "SELECT revlog_id FROM mata.review_step_counts WHERE revlog_id NOT IN (SELECT id FROM revlog)",
-    )?;
-    if !orphans.is_empty() {
-        return Err(format!(
-            "{label}: orphaned step counts without revlog: {orphans:?}"
-        ));
+    for table in ["review_step_counts", "review_step_deck_counts"] {
+        let orphans = rows(
+            server,
+            &format!(
+                "SELECT revlog_id FROM mata.{table} WHERE revlog_id NOT IN (SELECT id FROM revlog)"
+            ),
+        )?;
+        if !orphans.is_empty() {
+            return Err(format!(
+                "{label}: orphaned {table} rows without revlog: {orphans:?}"
+            ));
+        }
     }
+    let deck_rows: Vec<_> = server
+        .deck_step_counts_in_range(0, i64::MAX)
+        .map_err(s)?
+        .into_iter()
+        .map(|row| row.revlog_id)
+        .collect();
     for &revlog_id in expected_step_counts {
         if server.step_count_for(revlog_id).map_err(s)?.is_none() {
             return Err(format!(
                 "{label}: committed step count for revlog {revlog_id} was lost"
+            ));
+        }
+        if deck_rows.binary_search(&revlog_id).is_err() {
+            return Err(format!(
+                "{label}: committed deck step counts for revlog {revlog_id} were lost"
             ));
         }
     }
@@ -842,6 +887,28 @@ pub fn canary_layer_step_counts_orphan_detected() -> Result<(), String> {
                 Hostility::None,
                 Repair::Enabled,
                 StepCountUndo::DropTrigger,
+                &mut server,
+            ))
+        },
+    )
+}
+
+/// Without the per-deck undo trigger, undone reviews leak orphaned deck splits that the
+/// convergence invariant must catch even though the collection-wide rows are clean.
+pub fn canary_layer_step_deck_counts_orphan_detected() -> Result<(), String> {
+    canary(
+        "layer_step_deck_counts_orphan_detected",
+        "orphaned deck step counts from undone reviews",
+        |seed| {
+            let clock = DeterministicClock::new(START_MS);
+            let mut server = InMemorySyncServer::new(clock, seed, 1);
+            server.add_user(USER, PASSWORD).map_err(s)?;
+            Ok(simulate_with(
+                seed,
+                Link::Faithful,
+                Hostility::None,
+                Repair::Enabled,
+                StepCountUndo::DropDeckTrigger,
                 &mut server,
             ))
         },

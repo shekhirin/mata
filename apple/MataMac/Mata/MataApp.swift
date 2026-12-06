@@ -23,6 +23,13 @@ struct MataApp: App {
         }
         .keyboardShortcut("b", modifiers: [.command, .shift])
 
+        Window("Statistics", id: WindowRequest.Target.stats.rawValue) {
+            StatsWindow()
+                .environment(model)
+                .mataAppearance(model.preferences.theme)
+                .frame(minWidth: 520, minHeight: 560)
+        }
+
         Window("Add Note", id: WindowRequest.Target.addNote.rawValue) {
             AddNoteWindow()
                 .environment(model)

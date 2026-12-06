@@ -224,6 +224,34 @@ private func estimateAfterOneAnswer(
     await #expect(throws: MataCoreError.self) { try await client.reviewActivity(days: 0) }
 }
 
+@Test func studyDayCarriesEachAnswersQueueAndScope() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir, timeZone: .current)
+    let japanese = try await client.createDeck(named: "Japanese")
+    let spanish = try await client.createDeck(named: "Spanish")
+    let kanji = try #require(try await addBasic(client, deck: japanese.id, front: "日", back: "day").cardIds.first)
+    _ = try await addBasic(client, deck: japanese.id, front: "月", back: "moon")
+    let word = try #require(try await addBasic(client, deck: spanish.id, front: "sol", back: "sun").cardIds.first)
+    _ = try await client.nextCard(in: .collection)
+    _ = try await client.answer(card: kanji, rating: .good, timeTakenMs: 1_000)
+    _ = try await client.answer(card: word, rating: .again, timeTakenMs: 1_000)
+
+    let all = try await client.studyDay(.collection, daysAgo: 0)
+    #expect(all.steps.map(\.rating) == [.good, .again])
+    #expect(all.steps.allSatisfy { $0.inScope && $0.left != nil })
+    #expect(all.start <= all.steps[0].answeredAt && all.steps[1].answeredAt < all.end)
+
+    let deck = try await client.studyDay(.deck(japanese.id), daysAgo: 0)
+    #expect(deck.steps.map(\.inScope) == [true, false])
+    // Only the Japanese cards: one new card left, the answered one learning.
+    #expect(deck.steps.last?.left?.newCount == 1)
+    #expect(deck.steps.last.map { $0.left!.total } == 2)
+
+    #expect(try await client.studyDay(.collection, daysAgo: 1).steps.isEmpty)
+    await #expect(throws: MataCoreError.self) { try await client.studyDay(.collection, daysAgo: -1) }
+}
+
 @Test func intervalLabels() {
     #expect(IntervalLabel.format(seconds: 60) == "1m")
     #expect(IntervalLabel.format(seconds: 330) == "6m")
