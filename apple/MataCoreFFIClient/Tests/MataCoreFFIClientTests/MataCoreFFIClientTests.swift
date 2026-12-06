@@ -53,8 +53,9 @@ private func addBasic(_ client: MataCoreFFIClient, deck: DeckID, front: String, 
     let undo = try await core.undoLastReview()
     #expect(undo.restoredCardID == card.id)
     #expect(undo.removedRevlogID == easy.revlogID)
-    // Back in learning, but its Good answer was under 30 s ago: spacing still holds it.
-    #expect(try await core.nextCard(in: .deck(deck.id)) == nil)
+    // Back in learning, its Good answer under 30 s ago. Spacing would hold it, but with
+    // nothing else left to show the queue releases it rather than end the session.
+    #expect(try await core.nextCard(in: .deck(deck.id))?.id == card.id)
 
     try await core.updateNoteFields(noteID: note.id, fields: ["Back": "水 (water)"])
     #expect(try await core.note(id: note.id).fields == ["<b>水</b>", "水 (water)"])
