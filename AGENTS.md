@@ -71,7 +71,7 @@ Correctness is verified primarily through seeded simulation and differential tes
 
 ## Apple App Tests
 
-`scripts/check` runs only the `MataUI` and `MataCoreFFI` Swift package tests. It neither builds nor tests the apps. When `apple/**` or `crates/mata-ffi` changes, also run the touched app's tests (inside `nix develop`, after `scripts/build-xcframework.sh` if any Rust changed since the last build):
+`scripts/check` runs only the `MataUI`, `MataCoreFFI` and `MataCoreFFIClient` Swift package tests. It neither builds nor tests the apps. When `apple/**` or `crates/mata-ffi` changes, also run the touched app's tests (inside `nix develop`, after `scripts/build-xcframework.sh` if any Rust changed since the last build):
 
 - iOS: `cd apple/MataIOS && xcodegen generate && xcodebuild -project MataIOS.xcodeproj -scheme Mata -destination 'platform=iOS Simulator,name=mata-<topic>' -derivedDataPath ../../output/ios-dd test`. Add `-only-testing:MataTests` or `-only-testing:MataUITests/<Class>/<test>` to narrow it.
 - macOS: `cd apple/MataMac && xcodegen generate && xcodebuild -project Mata.xcodeproj -scheme Mata -destination 'platform=macOS' -derivedDataPath ../../output/mac-dd test`.

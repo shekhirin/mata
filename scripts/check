@@ -110,9 +110,14 @@ if [ "$is_darwin" -eq 1 ] && { [ "$full" -eq 1 ] || touches crates/mata-metal/ c
 fi
 run_swift_ui=0
 run_swift_ffi=0
+run_swift_ffi_client=0
 if [ "$is_darwin" -eq 1 ] && [ -d apple ]; then
   touches apple/MataUI/ && run_swift_ui=1
   touches apple/MataCoreFFI/ crates/mata-ffi/ scripts/build-xcframework.sh && run_swift_ffi=1
+  # The client's tests drive the real core, so core and scheduler behaviour changes reach
+  # them too, not only the bridge and the packages it links.
+  touches apple/MataCoreFFIClient/ apple/MataCoreFFI/ apple/MataUI/ crates/mata-ffi/ \
+    crates/mata-core/ crates/mata-scheduler/ scripts/build-xcframework.sh && run_swift_ffi_client=1
 fi
 
 if [ "$plan" -eq 1 ]; then
@@ -134,6 +139,7 @@ if [ "$plan" -eq 1 ]; then
   elif [ "$full" -eq 1 ]; then echo "PLAN  metal-parity (skipped: no Metal on this host)"; fi
   [ "$run_swift_ui" -eq 1 ] && echo "PLAN  swift-mataui (swift test apple/MataUI)"
   [ "$run_swift_ffi" -eq 1 ] && echo "PLAN  swift-ffi    (xcframework + swift test apple/MataCoreFFI)"
+  [ "$run_swift_ffi_client" -eq 1 ] && echo "PLAN  swift-client (xcframework + swift test apple/MataCoreFFIClient)"
   if [ "$full" -eq 1 ]; then
     echo "PLAN  nix-flake    (scripts/flake-check: nix flake check --offline on tracked files)"
     echo "PLAN  jj-status    (no stray DB/package artifacts)"
@@ -180,6 +186,11 @@ xcode() {
 
 swift_test() { (cd "$1" && xcode swift test); }
 ffi_swift_test() { bash scripts/build-xcframework.sh && swift_test apple/MataCoreFFI; }
+# Reuses the xcframework swift-ffi just built when that step ran.
+ffi_client_swift_test() {
+  if [ "$run_swift_ffi" -eq 0 ]; then bash scripts/build-xcframework.sh || return; fi
+  swift_test apple/MataCoreFFIClient
+}
 
 # Stray artifacts the repo must never carry (AGENTS.md: personal collections and harness
 # state stay in ignored output/).
@@ -259,6 +270,7 @@ fi
 
 [ "$run_swift_ui" -eq 1 ] && run_step swift-mataui swift_test apple/MataUI
 [ "$run_swift_ffi" -eq 1 ] && run_step swift-ffi ffi_swift_test
+[ "$run_swift_ffi_client" -eq 1 ] && run_step swift-client ffi_client_swift_test
 
 if [ "$full" -eq 1 ]; then
   if ! command -v nix >/dev/null 2>&1; then
