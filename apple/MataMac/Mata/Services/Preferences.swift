@@ -70,6 +70,15 @@ final class Preferences {
     }
 }
 
+extension AnswerButtons {
+    var keyRangeHint: String {
+        switch self {
+        case .two: "1–2"
+        case .four: "1–4"
+        }
+    }
+}
+
 /// What the embedded AnkiConnect server should look like. Validation lives here so the
 /// settings UI and the server controller agree on what is acceptable.
 struct AnkiConnectConfiguration: Sendable, Hashable {

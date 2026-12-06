@@ -87,6 +87,11 @@ import MataUI
         preferences.answerButtons = .four
         #expect(store.string(forKey: SharedSetting.answerButtons.key) == "four")
     }
+
+    @Test func answerButtonKeyRangeHintsMatchMode() {
+        #expect(AnswerButtons.two.keyRangeHint == "1–2")
+        #expect(AnswerButtons.four.keyRangeHint == "1–4")
+    }
 }
 
 @MainActor

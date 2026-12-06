@@ -152,7 +152,8 @@ struct MacStudyView: View {
             if let error = session.lastError {
                 Text(error).lineLimit(1)
             }
-            Text("Space reveal · 1–4 answer · ⌘Z undo · E edit · Esc decks")
+            Text("Space reveal · \(model.preferences.answerButtons.keyRangeHint) answer · ⌘Z undo · E edit · Esc decks")
+                .accessibilityIdentifier("study.keyHints")
         }
         .font(.caption)
         .foregroundStyle(theme.palette.secondaryText)

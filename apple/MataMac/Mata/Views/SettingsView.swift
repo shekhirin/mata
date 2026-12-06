@@ -30,7 +30,7 @@ struct GeneralSettings: View {
             }
             Toggle(isOn: $preferences.showsStudyButtons) {
                 Text("Show study buttons")
-                Text("Without them, Space shows the answer and 1–4 answer.")
+                Text("Without them, Space shows the answer and \(preferences.answerButtons.keyRangeHint) answer.")
             }
         }
         .formStyle(.grouped)
