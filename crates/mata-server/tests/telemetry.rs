@@ -9,6 +9,8 @@ use std::sync::mpsc;
 type TestResult = Result<(), String>;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mata-server");
+/// The trace id of the W3C example traceparent.
+const CLIENT_TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
 
 struct Server {
     child: Child,
@@ -113,6 +115,16 @@ fn requests_become_metrics_and_json_logs() -> TestResult {
         .call()
         .map_err(|e| e.to_string())?;
     assert_eq!(health.status().as_u16(), 200);
+    // What a Mata app sends with every request of one sync.
+    let joined = agent
+        .get(format!("http://{}/health", server.sync))
+        .header(
+            "traceparent",
+            format!("00-{CLIENT_TRACE}-b7ad6b7169203331-01"),
+        )
+        .call()
+        .map_err(|e| e.to_string())?;
+    assert_eq!(joined.status().as_u16(), 200);
     let made_up = agent
         .get(format!("http://{}/no/such/path", server.sync))
         .call()
@@ -173,6 +185,7 @@ fn requests_become_metrics_and_json_logs() -> TestResult {
     let _ = server.child.wait();
     let logs = server.stderr.recv().map_err(|e| e.to_string())?;
     let mut lines = 0;
+    let mut joined_lines = 0;
     for line in logs.lines() {
         let value: serde_json::Value =
             serde_json::from_str(line).map_err(|e| format!("not JSON: {line:?}: {e}"))?;
@@ -181,9 +194,17 @@ fn requests_become_metrics_and_json_logs() -> TestResult {
                 return Err(format!("log line without {key}: {line}"));
             }
         }
+        if value.get("trace_id").and_then(|v| v.as_str()) == Some(CLIENT_TRACE) {
+            joined_lines += 1;
+        }
         lines += 1;
     }
     assert!(lines > 0, "debug logging wrote nothing");
+    // Exactly the one request that carried it: a client's trace never leaks into others.
+    assert_eq!(
+        joined_lines, 1,
+        "the request with a traceparent joined the client's trace:\n{logs}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

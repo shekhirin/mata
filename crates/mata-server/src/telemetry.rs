@@ -18,12 +18,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use mata_sync::SyncEndpoint;
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use opentelemetry::propagation::{Extractor, TextMapPropagator as _};
 use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Instrument as _, Subscriber, field};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
@@ -351,6 +354,15 @@ pub async fn track(State(listener): State<Listener>, req: Request, next: Next) -
         http.route = route,
         http.response.status_code = field::Empty,
     );
+    // A Mata app sends one W3C traceparent for all the requests of a sync, so they
+    // land in one trace. The app exports no spans of its own: the parent stays a
+    // remote id that only groups them.
+    let parent = TraceContextPropagator::new().extract(&Headers(req.headers()));
+    if parent.span().span_context().is_valid() {
+        // Fails only without the OpenTelemetry layer (no tracing installed), where
+        // there is no trace to join.
+        let _ = span.set_parent(parent);
+    }
     let started = Instant::now();
     let response = next.run(req).instrument(span.clone()).await;
     let elapsed = started.elapsed();
@@ -391,6 +403,19 @@ pub async fn track(State(listener): State<Listener>, req: Request, next: Next) -
             .increment(bytes);
     }
     response
+}
+
+/// Request headers as an OpenTelemetry propagation carrier.
+struct Headers<'a>(&'a header::HeaderMap);
+
+impl Extractor for Headers<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(|value| value.to_str().ok())
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(header::HeaderName::as_str).collect()
+    }
 }
 
 /// A status as a label, without allocating one per request.

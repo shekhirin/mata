@@ -189,7 +189,13 @@ pub(crate) fn status(
     transport: Option<Arc<dyn SyncHttpTransport>>,
 ) -> FfiResult<BackupReport> {
     let http = sync::Http::new(transport)?;
-    let mut t = sync::Transport::new(&http, &settings.endpoint, None, None)?;
+    let mut t = sync::Transport::new(
+        &http,
+        &settings.endpoint,
+        None,
+        None,
+        sync::TraceParent::new(),
+    )?;
     match client(settings).backup_status(&mut t) {
         Ok(BackupStatusOutcome::Unsupported) => Ok(BackupReport::Unsupported),
         Ok(BackupStatusOutcome::Status(status)) => Ok(BackupReport::Status {
@@ -206,7 +212,13 @@ pub(crate) fn resolve(
     transport: Option<Arc<dyn SyncHttpTransport>>,
 ) -> FfiResult<BackupDecision> {
     let http = sync::Http::new(transport)?;
-    let mut t = sync::Transport::new(&http, &settings.endpoint, None, None)?;
+    let mut t = sync::Transport::new(
+        &http,
+        &settings.endpoint,
+        None,
+        None,
+        sync::TraceParent::new(),
+    )?;
     let resolution = match resolution {
         BackupResolution::Upload => backup::Resolution::Upload,
         BackupResolution::Keep => backup::Resolution::Keep,

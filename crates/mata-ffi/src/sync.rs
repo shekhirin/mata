@@ -368,10 +368,35 @@ fn stage_of(endpoint: SyncEndpoint) -> SyncStage {
     }
 }
 
+/// The W3C `traceparent` header every request of one sync operation carries, so a
+/// Mata server files them, media phase included, under one trace. Only random ids:
+/// the app exports no spans, and servers that do not trace (AnkiWeb) ignore it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TraceParent(String);
+
+impl TraceParent {
+    pub(crate) const HEADER: &'static str = "traceparent";
+
+    pub(crate) fn new() -> Self {
+        let trace = (u128::from(random_u64()) << 64) | u128::from(random_u64());
+        // Version 00, sampled: a server that traces at all keeps the whole sync.
+        Self(format!("00-{trace:032x}-{:016x}-01", random_u64()))
+    }
+}
+
+/// Process-seeded randomness from std's hasher keys, which is all ids need: they only
+/// have to differ, and nothing about them is secret. All-zero ids (invalid, so a
+/// server starts its own trace) are as likely as any other 64-bit value.
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(())
+}
+
 /// Adapts an HTTP transport to `mata-sync`'s framed requests, reporting progress and
 /// honouring cancellation between requests.
 pub(crate) struct Transport<'a> {
     http: &'a Http,
+    pub(crate) trace: TraceParent,
     base: String,
     /// The endpoint the caller configured; `base` differs after a followed redirect.
     configured: String,
@@ -392,10 +417,12 @@ impl<'a> Transport<'a> {
         endpoint: &str,
         cancel: Option<&'a SyncCancellation>,
         listener: Option<&'a dyn SyncProgressListener>,
+        trace: TraceParent,
     ) -> FfiResult<Self> {
         let base = base_url(endpoint)?;
         Ok(Self {
             http,
+            trace,
             configured: base.clone(),
             base,
             cancel,
@@ -450,6 +477,10 @@ impl SyncTransport for Transport<'_> {
                 value: header.to_json(),
             });
         }
+        headers.push(HttpHeader {
+            name: TraceParent::HEADER.to_string(),
+            value: self.trace.0.clone(),
+        });
         let url = format!("{}{}", self.base, request.endpoint.path());
         let response = match self.http.post(&url, headers, request.body) {
             Ok(response) => response,
@@ -646,7 +677,7 @@ pub(crate) fn login(
     transport: Option<Arc<dyn SyncHttpTransport>>,
 ) -> FfiResult<String> {
     let http = Http::new(transport)?;
-    let mut t = Transport::new(&http, endpoint, None, None)?;
+    let mut t = Transport::new(&http, endpoint, None, None, TraceParent::new())?;
     let client = SyncClient::login(&mut t, username, password, client_version())
         .map_err(|err| map_client_error(err, None, t.failure.take()))?;
     Ok(client.host_key().to_string())
@@ -666,6 +697,8 @@ fn after_collection_change(state: &mut State) -> FfiResult<()> {
 pub(crate) struct MediaPlan {
     /// Sync base for media: the account's host after any redirect `meta` followed.
     pub base: String,
+    /// The collection phase's trace: media is the same sync.
+    pub trace: TraceParent,
     pub state: ClientMediaState,
     pub index: MediaIndexWork,
 }
@@ -710,6 +743,7 @@ fn media_plan(
     }
     Ok(Some(MediaPlan {
         base: t.base.clone(),
+        trace: t.trace.clone(),
         state: load_media_state(state)?,
         index: MediaIndexWork::Unscanned(state.col.media_disk_state()?),
     }))
@@ -729,7 +763,7 @@ pub(crate) fn sync_media_detached(
     let http = Http::new(transport)?;
     // No listener on the transport: its per-request reports carry no totals and would
     // flicker the UI between "N/M" and an indeterminate state.
-    let mut t = Transport::new(&http, &plan.base, cancel, None)?;
+    let mut t = Transport::new(&http, &plan.base, cancel, None, plan.trace.clone())?;
     let mut media = mata_core::FsMediaStore::open_dir_tagged(media_root, "sync")?;
     // The index's hashes replace the client's scan, so a file edited under the same
     // name (which keeps Anki's size-and-mtime check guessing) is hashed and uploaded.
@@ -902,7 +936,13 @@ pub(crate) fn sync(
     cancel: Option<&SyncCancellation>,
 ) -> FfiResult<CollectionPhase> {
     let http = Http::new(transport)?;
-    let mut t = Transport::new(&http, &settings.endpoint, cancel, listener)?;
+    let mut t = Transport::new(
+        &http,
+        &settings.endpoint,
+        cancel,
+        listener,
+        TraceParent::new(),
+    )?;
     t.report(SyncStage::Connecting);
     let client = SyncClient::from_host_key(&settings.host_key, client_version());
     let mut outcome = client.sync(
@@ -1047,7 +1087,13 @@ pub(crate) fn full_sync(
     cancel: Option<&SyncCancellation>,
 ) -> FfiResult<CollectionPhase> {
     let http = Http::new(transport)?;
-    let mut t = Transport::new(&http, &settings.endpoint, cancel, listener)?;
+    let mut t = Transport::new(
+        &http,
+        &settings.endpoint,
+        cancel,
+        listener,
+        TraceParent::new(),
+    )?;
     t.report(SyncStage::Connecting);
     let client = SyncClient::from_host_key(&settings.host_key, client_version());
     let result = match direction {

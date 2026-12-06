@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -1794,6 +1794,117 @@ async fn templates_render_special_fields() -> Result<(), MataFfiError> {
         rendered.answer_html,
         "n5 noun|Mining|日本語::Mining|Mining|Recognition|flag0"
     );
+    Ok(())
+}
+
+/// Records the `traceparent` of every request, by endpoint, on its way to `MemoryHttp`.
+struct TracedHttp {
+    inner: MemoryHttp,
+    seen: Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl TracedHttp {
+    /// The requests since the last call: one operation's.
+    fn take(&self) -> Vec<(String, Option<String>)> {
+        self.seen
+            .lock()
+            .map(|mut seen| std::mem::take(&mut *seen))
+            .unwrap_or_default()
+    }
+}
+
+impl SyncHttpTransport for TracedHttp {
+    fn post(
+        &self,
+        url: String,
+        headers: Vec<HttpHeader>,
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, MataFfiError> {
+        let trace = headers
+            .iter()
+            .find(|h| h.name == crate::sync::TraceParent::HEADER)
+            .map(|h| h.value.clone());
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push((url.clone(), trace));
+        }
+        self.inner.post(url, headers, body)
+    }
+}
+
+/// The one trace id an operation's requests share, checking each is a well-formed,
+/// sampled W3C traceparent.
+fn one_trace(requests: &[(String, Option<String>)]) -> String {
+    assert!(!requests.is_empty(), "the operation sent requests");
+    let ids: BTreeSet<String> = requests
+        .iter()
+        .map(|(url, trace)| {
+            let trace = trace
+                .as_deref()
+                .unwrap_or_else(|| panic!("{url} without traceparent"));
+            let parts: Vec<&str> = trace.split('-').collect();
+            assert_eq!(parts.len(), 4, "{trace}");
+            assert_eq!((parts[0], parts[3]), ("00", "01"), "{trace}");
+            assert_eq!((parts[1].len(), parts[2].len()), (32, 16), "{trace}");
+            assert!(
+                parts[1..3].iter().all(|p| p
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                "{trace}"
+            );
+            parts[1].to_string()
+        })
+        .collect();
+    assert_eq!(ids.len(), 1, "one operation, one trace: {requests:?}");
+    ids.into_iter().next().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn each_sync_is_one_trace_media_included() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("sync-trace");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let col = open_at(dir.path("a"), &clock)?;
+    let traced = Arc::new(TracedHttp {
+        inner: MemoryHttp::new(&clock)?,
+        seen: Mutex::new(Vec::new()),
+    });
+    let http: Arc<dyn SyncHttpTransport> = traced.clone();
+    let settings = SyncSettings {
+        sync_media: true,
+        ..logged_in(&http).await?
+    };
+    let login = one_trace(&traced.take());
+
+    let basic_id = notetype_id(&col, "Basic").await?;
+    col.add_note(basic(1, basic_id, "海", "sea")).await?;
+    col.store_media("sea.mp3".to_string(), vec![1, 2, 3])
+        .await?;
+    col.full_sync(
+        settings.clone(),
+        FullSyncDirection::Upload,
+        Some(http.clone()),
+        None,
+        None,
+    )
+    .await?;
+    let upload_requests = traced.take();
+    assert!(
+        upload_requests
+            .iter()
+            .any(|(url, _)| url.contains("/msync/")),
+        "the upload synced media too: {upload_requests:?}"
+    );
+    let upload = one_trace(&upload_requests);
+
+    clock.advance_ms(1_000);
+    col.add_note(basic(1, basic_id, "山", "mountain")).await?;
+    let report = col
+        .sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    assert!(report.media_synced);
+    let incremental = one_trace(&traced.take());
+
+    let ids = BTreeSet::from([login, upload, incremental]);
+    assert_eq!(ids.len(), 3, "every operation starts its own trace");
     Ok(())
 }
 
