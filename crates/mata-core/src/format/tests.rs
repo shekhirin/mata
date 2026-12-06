@@ -519,6 +519,38 @@ fn replayed_schema_ops_keep_the_notetype_mtime() -> MataResult<()> {
 }
 
 #[test]
+fn replayed_schema_ops_do_not_bump_collection_mod() -> MataResult<()> {
+    use crate::format::schema::{self, NotetypeUsn};
+    let mut f = fixture()?;
+    f.sync_at(4)?;
+    let peer = twin(&f)?;
+    let server = twin(&f)?;
+    let col_mod = |col: &Collection| -> MataResult<i64> {
+        Ok(col
+            .anki_connection()
+            .query_row("SELECT mod FROM col WHERE id = 1", [], |r| r.get(0))?)
+    };
+    let before_peer = col_mod(&peer)?;
+    let before_server = col_mod(&server)?;
+    f.tick();
+    f.col
+        .add_field(f.notetype, "Notes", 1, &f.clock, &mut f.rng)?;
+    let ops = f.col.pending_schema_ops()?;
+    let later = f.clock.now_epoch_ms() + 60_000;
+    for op in &ops {
+        schema::replay(server.anki_connection(), op, NotetypeUsn::Server, 7, later)?;
+        schema::replay(peer.anki_connection(), op, NotetypeUsn::Keep, 7, later)?;
+    }
+    assert_eq!(col_mod(&server)?, before_server);
+    assert_eq!(col_mod(&peer)?, before_peer);
+    assert_eq!(
+        schema::current_scm(peer.anki_connection())?,
+        schema::current_scm(f.col.anki_connection())?
+    );
+    Ok(())
+}
+
+#[test]
 fn a_schema_op_that_does_not_advance_the_stamp_is_refused() -> MataResult<()> {
     use crate::format::schema::{self, NotetypeUsn, SchemaOp, SchemaOpRecord};
     let f = fixture()?;

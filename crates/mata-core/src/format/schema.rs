@@ -551,7 +551,7 @@ pub(crate) fn replay_in_transaction(
     rec: &SchemaOpRecord,
     notetype_usn: NotetypeUsn,
     lusn: i64,
-    now_ms: i64,
+    _now_ms: i64,
 ) -> MataResult<()> {
     // A chain is walked by growing stamps (`chain_from`); an op that does not advance
     // the stamp would leave every device behind it unable to catch up but by full sync.
@@ -562,10 +562,10 @@ pub(crate) fn replay_in_transaction(
         )));
     }
     apply(conn, &rec.op, notetype_usn, rec.mod_secs)?;
-    conn.execute(
-        "UPDATE col SET scm = ?1, mod = MAX(mod, ?2) WHERE id = 1",
-        (rec.after_scm, now_ms),
-    )?;
+    // A replay only advances the schema stamp, not `col.mod`: Anki's `/sync/start`
+    // compares `col.mod` (`lnewer`) to decide whose `config` table wins, so bumping
+    // `col.mod` to local time on a clean peer makes it clobber the server's config.
+    conn.execute("UPDATE col SET scm = ?1 WHERE id = 1", [rec.after_scm])?;
     record(conn, rec, lusn)
 }
 

@@ -9,11 +9,11 @@ use std::collections::BTreeSet;
 
 use mata_core::{
     ChunkCursor, Clock, Collection, CollectionChanges, GraveBatch, LocalPending,
-    SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, SyncChunkData, apply_changes, apply_chunk_from_peer,
-    apply_graves, clear_config_usns, compute_sanity_counts, derive_note_keys, export_sqlite_bytes,
-    export_sqlite_file, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
-    mark_synced_as_server, record_graves, replace_all_config, replace_from_sqlite_bytes,
-    replace_from_sqlite_file,
+    SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, SyncChunkData, apply_changes_from_peer,
+    apply_chunk_from_peer, apply_graves, clear_config_usns, compute_sanity_counts,
+    derive_note_keys, export_sqlite_bytes, export_sqlite_file, extract_changes_since_usn,
+    extract_chunk, extract_graves_since_usn, mark_synced_as_server, record_graves,
+    replace_all_config, replace_from_sqlite_bytes, replace_from_sqlite_file,
 };
 use rusqlite::OptionalExtension;
 
@@ -308,7 +308,12 @@ impl CollectionSyncServer {
                 clear_config_usns(&mut s.working)?;
             }
             let incoming_config = std::mem::take(&mut incoming.config);
-            apply_changes(&mut s.working, &incoming).map_err(SyncError::from_peer_data)?;
+            apply_changes_from_peer(
+                &mut s.working,
+                &incoming,
+                LocalPending::AfterUsn(s.since_usn),
+            )
+            .map_err(SyncError::from_peer_data)?;
             if changes.config.is_some() {
                 replace_all_config(&mut s.working, &incoming_config)
                     .map_err(SyncError::from_peer_data)?;

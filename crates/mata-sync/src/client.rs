@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mata_core::format::exchange::{self, LayerResponse, Outbox};
 use mata_core::{
-    ChunkCursor, Clock, Collection, CollectionSnapshot, DiskFile, MataError, MediaApplied,
-    MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, StudyDays, apply_changes,
-    apply_chunk_merging_pending, apply_graves, clear_config_usns, compute_sanity_counts,
-    export_sqlite_bytes, extract_changes_since_usn, extract_chunk, extract_graves_since_usn,
-    mark_synced, media_sha1_from_hex, media_sha1_hex, prepare_full_upload, replace_all_config,
-    replace_from_sqlite_bytes,
+    ChunkCursor, Clock, Collection, CollectionSnapshot, DiskFile, LocalPending, MataError,
+    MediaApplied, MediaStamp, MediaStore, Rng, SYNC_CHUNK_BYTES_MAX, SYNC_DB_BYTES_MAX, StudyDays,
+    apply_changes_from_peer, apply_chunk_merging_pending, apply_graves, clear_config_usns,
+    compute_sanity_counts, export_sqlite_bytes, extract_changes_since_usn, extract_chunk,
+    extract_graves_since_usn, mark_synced, media_sha1_from_hex, media_sha1_hex,
+    prepare_full_upload, replace_all_config, replace_from_sqlite_bytes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -551,7 +551,7 @@ impl SyncClient {
         }
         let mut incoming_rows = changes_from_wire(&incoming, server_usn, clock.now_epoch_secs())?;
         let incoming_config = std::mem::take(&mut incoming_rows.config);
-        apply_changes(col, &incoming_rows)?;
+        apply_changes_from_peer(col, &incoming_rows, LocalPending::Unsynced)?;
         if incoming.config.is_some() {
             replace_all_config(col, &incoming_config)?;
         }

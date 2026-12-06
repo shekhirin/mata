@@ -644,18 +644,78 @@ pub fn clear_config_usns(col: &mut Collection) -> MataResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameConflict {
+    /// Server side (and plain `apply_changes`): existing holder keeps the name,
+    /// incoming row gets `+` appended until unique (matches upstream's sync server).
+    RenameIncoming,
+    /// Client side: incoming server row keeps its name, existing local holder gets `+`
+    /// appended so client and server converge on the same id -> name mapping.
+    RenameExisting,
+}
+
 pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataResult<()> {
+    apply_changes_with(
+        col,
+        changes,
+        NameConflict::RenameIncoming,
+        |_existing_usn, existing_mtime, incoming_mtime| existing_mtime <= incoming_mtime,
+    )
+}
+
+/// Applies unchunked changes from a sync peer so both ends converge on ties and name
+/// collisions:
+/// - On a same-second `mtime_secs` tie between two pending edits, the server keeps its
+///   copy (matching upstream's sync server) and the client takes the server's copy,
+///   instead of both overwriting each other and swapping rows permanently.
+/// - On a deck or notetype name collision between distinct ids, the server renames the
+///   incoming row (`+`) and the client renames its colliding local row (`+`) so both
+///   sides agree on which id owns the unsuffixed name.
+pub fn apply_changes_from_peer(
+    col: &mut Collection,
+    changes: &CollectionChanges,
+    pending: LocalPending,
+) -> MataResult<()> {
+    match pending {
+        LocalPending::AfterUsn(_) => apply_changes_with(
+            col,
+            changes,
+            NameConflict::RenameIncoming,
+            |existing_usn, existing_mtime, incoming_mtime| {
+                !pending.contains(existing_usn) || existing_mtime < incoming_mtime
+            },
+        ),
+        LocalPending::Unsynced => apply_changes_with(
+            col,
+            changes,
+            NameConflict::RenameExisting,
+            |existing_usn, existing_mtime, incoming_mtime| {
+                !pending.contains(existing_usn) || existing_mtime <= incoming_mtime
+            },
+        ),
+    }
+}
+
+fn apply_changes_with<F>(
+    col: &mut Collection,
+    changes: &CollectionChanges,
+    conflict: NameConflict,
+    should_replace: F,
+) -> MataResult<()>
+where
+    F: Fn(i64, i64, i64) -> bool,
+{
     let tx = col.anki_connection_mut().unchecked_transaction()?;
 
     for dc in &changes.deck_config {
-        let existing_mtime: Option<i64> = tx
+        let existing: Option<(i64, i64)> = tx
             .query_row(
-                "SELECT mtime_secs FROM deck_config WHERE id = ?1",
+                "SELECT mtime_secs, usn FROM deck_config WHERE id = ?1",
                 [dc.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if existing_mtime.is_none_or(|m| m <= dc.mtime_secs) {
+        if existing.is_none_or(|(m, u)| should_replace(u, m, dc.mtime_secs)) {
             tx.execute(
                 "INSERT OR REPLACE INTO deck_config (id, name, mtime_secs, usn, config)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -665,15 +725,15 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
     }
 
     for deck in &changes.decks {
-        let existing_mtime: Option<i64> = tx
+        let existing: Option<(i64, i64)> = tx
             .query_row(
-                "SELECT mtime_secs FROM decks WHERE id = ?1",
+                "SELECT mtime_secs, usn FROM decks WHERE id = ?1",
                 [deck.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if existing_mtime.is_none_or(|m| m <= deck.mtime_secs) {
-            let name = unique_name(&tx, "decks", deck.id, &deck.name)?;
+        if existing.is_none_or(|(m, u)| should_replace(u, m, deck.mtime_secs)) {
+            let name = resolve_name(&tx, "decks", deck.id, &deck.name, conflict)?;
             tx.execute(
                 "INSERT OR REPLACE INTO decks (id, name, mtime_secs, usn, common, kind)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -697,15 +757,15 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
             .iter()
             .filter(|t| t.ntid == nt.id)
             .collect();
-        let existing_mtime: Option<i64> = tx
+        let existing: Option<(i64, i64)> = tx
             .query_row(
-                "SELECT mtime_secs FROM notetypes WHERE id = ?1",
+                "SELECT mtime_secs, usn FROM notetypes WHERE id = ?1",
                 [nt.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(existing) = existing_mtime {
-            if existing > nt.mtime_secs {
+        if let Some((existing_mtime, existing_usn)) = existing {
+            if !should_replace(existing_usn, existing_mtime, nt.mtime_secs) {
                 continue;
             }
             let count = |table: &str| -> MataResult<usize> {
@@ -725,7 +785,7 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
                 )));
             }
         }
-        let name = unique_name(&tx, "notetypes", nt.id, &nt.name)?;
+        let name = resolve_name(&tx, "notetypes", nt.id, &nt.name, conflict)?;
         tx.execute(
             "INSERT OR REPLACE INTO notetypes (id, name, mtime_secs, usn, config)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -774,6 +834,48 @@ pub fn apply_changes(col: &mut Collection, changes: &CollectionChanges) -> MataR
     tx.commit()?;
     col.refresh_id_floor()?;
     Ok(())
+}
+
+fn resolve_name(
+    conn: &Connection,
+    table: &str,
+    id: i64,
+    name: &str,
+    conflict: NameConflict,
+) -> MataResult<String> {
+    match conflict {
+        NameConflict::RenameIncoming => unique_name(conn, table, id, name),
+        NameConflict::RenameExisting => {
+            let holder: Option<(i64, String)> = conn
+                .query_row(
+                    &format!("SELECT id, name FROM {table} WHERE name = ?1 AND id != ?2 LIMIT 1"),
+                    (name, id),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((holder_id, holder_name)) = holder {
+                let mut candidate = format!("{holder_name}+");
+                loop {
+                    let taken: Option<i64> = conn
+                        .query_row(
+                            &format!("SELECT id FROM {table} WHERE name = ?1 AND id != ?2 LIMIT 1"),
+                            (&candidate, holder_id),
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if taken.is_none() {
+                        break;
+                    }
+                    candidate.push('+');
+                }
+                conn.execute(
+                    &format!("UPDATE {table} SET name = ?1 WHERE id = ?2"),
+                    (&candidate, holder_id),
+                )?;
+            }
+            Ok(name.to_string())
+        }
+    }
 }
 
 /// Upstream's `ensure_*_name_unique`: append `+` while another object owns the
@@ -1822,7 +1924,6 @@ mod tests {
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
-
     #[test]
     fn prepare_full_upload_advances_scm_and_mod() -> MataResult<()> {
         let clock = DeterministicClock::new(1_700_000_000_000);
@@ -1875,6 +1976,84 @@ mod tests {
         assert!(replace_from_sqlite_bytes(&mut dst, &bytes).is_err());
         assert_eq!(sort_field(&dst, kept)?, "kept");
         dst.sanity_check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn peer_changes_converge_on_concurrent_deck_name_collision() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = Collection::open_in_memory(&clock)?;
+        let mut client = Collection::open_in_memory(&clock)?;
+        replace_from_sqlite_bytes(&mut client, &export_sqlite_bytes(&server)?)?;
+
+        // Server received device A's "Mata" deck at usn 5.
+        let deck_a = server.create_deck("Mata", &clock)?;
+        mark_synced_as_server(&mut server, 5, clock.now_epoch_ms())?;
+
+        // Client concurrently created its own "Mata" deck locally (usn -1) with a new id.
+        clock.advance_ms(2_000);
+        let deck_b = client.create_deck("Mata", &clock)?;
+        assert_ne!(deck_a.id, deck_b.id);
+
+        let outgoing = extract_changes_since_usn(&client, -2)?;
+        let server_reply = extract_changes_since_usn(&server, 0)?;
+        apply_changes_from_peer(&mut server, &outgoing, LocalPending::AfterUsn(0))?;
+        apply_changes_from_peer(&mut client, &server_reply, LocalPending::Unsynced)?;
+
+        let name = |col: &Collection, id: i64| -> MataResult<String> {
+            Ok(col.anki_connection().query_row(
+                "SELECT name FROM decks WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?)
+        };
+        assert_eq!(name(&server, deck_a.id)?, "Mata");
+        assert_eq!(name(&server, deck_b.id)?, "Mata+");
+        assert_eq!(name(&client, deck_a.id)?, "Mata");
+        assert_eq!(name(&client, deck_b.id)?, "Mata+");
+        Ok(())
+    }
+
+    #[test]
+    fn peer_changes_converge_on_same_second_notetype_tie() -> MataResult<()> {
+        let mut clock = DeterministicClock::new(1_700_000_000_000);
+        let mut server = Collection::open_in_memory(&clock)?;
+        let nt = server.create_notetype(
+            "Cloze",
+            &["Text".to_string(), "Extra".to_string()],
+            &[TemplateSpec {
+                name: "Cloze".to_string(),
+                qfmt: "{{cloze:Text}}".to_string(),
+                afmt: "{{cloze:Text}}<br>{{Extra}}".to_string(),
+            }],
+            &clock,
+        )?;
+        mark_synced_as_server(&mut server, 1, clock.now_epoch_ms())?;
+        let mut client = Collection::open_in_memory(&clock)?;
+        replace_from_sqlite_bytes(&mut client, &export_sqlite_bytes(&server)?)?;
+
+        // Both server (from another device) and client rename field 0 in the same second.
+        clock.advance_ms(5_000);
+        let field_id =
+            nt.field_ids[0].ok_or_else(|| MataError::NotFound("field id".to_string()))?;
+        server.rename_field(nt.id, field_id, "ServerName", &clock)?;
+        mark_synced_as_server(&mut server, 2, clock.now_epoch_ms())?;
+        client.rename_field(nt.id, field_id, "ClientName", &clock)?;
+
+        let outgoing = extract_changes_since_usn(&client, -2)?;
+        let server_reply = extract_changes_since_usn(&server, 1)?;
+        apply_changes_from_peer(&mut server, &outgoing, LocalPending::AfterUsn(1))?;
+        apply_changes_from_peer(&mut client, &server_reply, LocalPending::Unsynced)?;
+
+        let field0 = |col: &Collection| -> MataResult<String> {
+            Ok(col.anki_connection().query_row(
+                "SELECT name FROM fields WHERE ntid = ?1 AND ord = 0",
+                [nt.id],
+                |r| r.get(0),
+            )?)
+        };
+        assert_eq!(field0(&server)?, "ServerName");
+        assert_eq!(field0(&client)?, "ServerName");
         Ok(())
     }
 }
