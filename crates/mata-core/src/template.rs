@@ -199,6 +199,37 @@ fn parse_inner<'a>(
     }
 }
 
+/// What a template refers to, for upstream's notetype checks (rslib
+/// `notetype/mod.rs` `ensure_template_fields_exist` and the cloze check).
+#[derive(Debug, Default)]
+pub(crate) struct TemplateRefs {
+    /// Keys of replacements and of section tags, whatever their filters.
+    pub keys: std::collections::BTreeSet<String>,
+    /// Whether a replacement goes through the `cloze` filter.
+    pub cloze: bool,
+}
+
+pub(crate) fn template_refs(template: &str) -> MataResult<TemplateRefs> {
+    fn walk(nodes: &[Node], refs: &mut TemplateRefs) {
+        for node in nodes {
+            match node {
+                Node::Text(_) | Node::Comment(_) => {}
+                Node::Replacement { key, filters } => {
+                    refs.keys.insert(key.clone());
+                    refs.cloze |= filters.iter().any(|f| f == "cloze");
+                }
+                Node::Conditional { key, children, .. } => {
+                    refs.keys.insert(key.clone());
+                    walk(children, refs);
+                }
+            }
+        }
+    }
+    let mut refs = TemplateRefs::default();
+    walk(&parse(template)?, &mut refs);
+    Ok(refs)
+}
+
 /// Whether `template` shows any field content when exactly `nonempty` fields are filled,
 /// judged structurally as upstream does (a replacement counts whatever its filters do).
 /// With `check_negated` false, `{{^F}}` sections count even when `F` is filled: the

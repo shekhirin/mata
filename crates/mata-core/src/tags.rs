@@ -112,16 +112,18 @@ pub(crate) fn replacement_name(raw: &str) -> MataResult<String> {
     Ok(normalize_tag_name(raw))
 }
 
-/// A tag name to match against, as upstream normalizes it. An empty one would match no
-/// component, and upstream then rewrites notes without changing their tags; Mata rejects
-/// it instead (a deliberate difference: no caller means it).
+/// A tag name to match against. Upstream's `TagMatcher` takes it as given, without
+/// normalizing: `x::::y` matches no note, as notes store `x::blank::y`. An empty one
+/// would match no component, and upstream then rewrites notes without changing their
+/// tags; Mata rejects it instead (a deliberate difference: no caller means it).
 pub(crate) fn match_name(raw: &str) -> MataResult<String> {
-    if raw.trim_matches(is_tag_separator).is_empty() {
+    let name = raw.trim_matches(is_tag_separator);
+    if name.is_empty() {
         return Err(MataError::InvalidInput(
             "tag name must not be empty".to_string(),
         ));
     }
-    Ok(normalize_tag_name(raw))
+    Ok(name.to_string())
 }
 
 /// Upstream `PrefixReplacer::replace`: each tag under `old` gets `new` in place of its
@@ -191,7 +193,11 @@ pub(crate) fn used_with_parents<'a>(
 }
 
 fn sorted_unique(tags: impl IntoIterator<Item = String>) -> Vec<String> {
-    let set: BTreeSet<UniCase<String>> = tags.into_iter().map(UniCase::new).collect();
+    // Of tags equal but for case the first stays, as upstream's dedup keeps it.
+    let mut set = BTreeSet::new();
+    for tag in tags {
+        set.insert(UniCase::new(tag));
+    }
     set.into_iter().map(UniCase::into_inner).collect()
 }
 
@@ -224,9 +230,12 @@ pub(crate) fn register_all(
 /// Upstream `add_missing_tags`: `None` when the note already has every tag (it is then
 /// left untouched, mtime and usn included).
 pub(crate) fn add_missing(note_tags: &str, registered: &[String]) -> Option<Vec<String>> {
-    let mut have: BTreeSet<UniCase<String>> = split_tags(note_tags)
-        .map(|t| UniCase::new(t.to_string()))
-        .collect();
+    // Inserted one by one: of tags equal but for case, upstream keeps the first, and
+    // collecting into a set keeps the last.
+    let mut have = BTreeSet::new();
+    for tag in split_tags(note_tags) {
+        have.insert(UniCase::new(tag.to_string()));
+    }
     let mut changed = false;
     for tag in registered {
         changed |= have.insert(UniCase::new(tag.clone()));

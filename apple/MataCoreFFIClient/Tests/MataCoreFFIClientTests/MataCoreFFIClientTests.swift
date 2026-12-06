@@ -469,3 +469,45 @@ private func estimateAfterOneAnswer(
     await #expect(throws: MataCoreError.self) { try await client.note(id: second.id) }
 }
 
+
+@Test @MainActor func cardTemplateEditorThroughRealFFI() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir)
+    let deck = try await client.createDeck(named: "Mining")
+    let note = try await addBasic(client, deck: deck.id, front: "飲む", back: "to drink")
+    let model = NotetypeTemplatesModel(notetypeID: note.notetypeId, client: client)
+    await model.load()
+    #expect(model.name == "Basic")
+    #expect(model.templates.map(\.name) == ["Card 1"])
+
+    let front = TemplateSpec(name: "Recognition", qfmt: "Q: {{Front}}", afmt: "{{FrontSide}}<hr id=answer>{{Back}}")
+    #expect(await model.save(front, at: 0))
+    #expect(await model.saveCSS(".card { color: teal; }"))
+    let card = try #require(try await client.collection.findCards(query: "nid:\(note.id)").first)
+    let shown = try await client.collection.renderCard(cardId: card)
+    #expect(shown.questionHtml.contains("Q: 飲む"))
+    #expect(shown.templateName == "Recognition")
+    #expect(shown.css.contains("teal"))
+
+    #expect(await model.addTemplate())
+    #expect(model.templates.map(\.name) == ["Recognition", "Card 2"])
+    #expect(try await client.collection.findCards(query: "nid:\(note.id)").count == 2)
+    #expect(await model.removeTemplate(at: 0))
+    #expect(model.templates.map(\.name) == ["Card 2"])
+    #expect(try await client.collection.findCards(query: "nid:\(note.id)").count == 1)
+    #expect(!(await model.removeTemplate(at: 0)))
+    #expect(model.lastError != nil)
+
+    #expect(await model.rename(to: "Vocab"))
+    #expect(try await client.notetypes().contains { $0.name == "Vocab" })
+    let copy = try #require(await model.clone(named: "Vocab copy"))
+    #expect(copy.templates.map(\.name) == ["Card 2"])
+    #expect(try await client.notetypeCSS(copy.id) == ".card { color: teal; }")
+    #expect(await model.delete())
+    #expect(model.deleted == DeleteNotesResult(deletedNotes: 1, deletedCards: 1))
+    let names = try await client.notetypes().map(\.name)
+    #expect(names.contains("Vocab copy") && !names.contains("Vocab"))
+    await #expect(throws: MataCoreError.self) { try await client.note(id: note.id) }
+}
+

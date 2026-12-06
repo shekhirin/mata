@@ -27,8 +27,8 @@ const MISSING_PARENT_LOOKUPS_MAX: usize = 11;
 /// time of day, below it on a day number.
 const DUE_EPOCH_SECS_MIN: i64 = 1_000_000_000;
 
-const GRAVE_CARD: i64 = 0;
-const GRAVE_NOTE: i64 = 1;
+pub(super) const GRAVE_CARD: i64 = 0;
+pub(super) const GRAVE_NOTE: i64 = 1;
 const GRAVE_DECK: i64 = 2;
 
 /// What [`Collection::remove_decks`] removed.
@@ -231,7 +231,7 @@ pub(super) fn insert_normal_deck(
     })
 }
 
-fn add_grave(conn: &Connection, oid: i64, kind: i64) -> MataResult<()> {
+pub(super) fn add_grave(conn: &Connection, oid: i64, kind: i64) -> MataResult<()> {
     conn.execute(
         "INSERT OR REPLACE INTO graves (oid, type, usn) VALUES (?1, ?2, -1)",
         (oid, kind),

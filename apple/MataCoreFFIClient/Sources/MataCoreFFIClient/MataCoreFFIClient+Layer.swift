@@ -165,6 +165,60 @@ extension MataCoreFFIClient: MataLayerClient {
         }.map(Self.field)
     }
 
+    // MARK: Card types
+
+    static func template(_ spec: TemplateSpec) -> CardTemplateInfo {
+        CardTemplateInfo(name: spec.name, questionFormat: spec.qfmt, answerFormat: spec.afmt)
+    }
+
+    /// Card-type edits change templates and styling, which the cache and render styles hold.
+    private func editNotetype(_ body: () async throws -> NotetypeInfo) async throws -> Notetype {
+        let info = try await mapped(body)
+        notetypeCache = [:]
+        return Notetype(info: info, css: try await notetypeCSS(info.id))
+    }
+
+    public func notetypeCSS(_ notetypeID: NotetypeID) async throws -> String {
+        try await mapped { try await collection.notetypeCss(notetypeId: notetypeID) }
+    }
+
+    public func setNotetypeCSS(_ css: String, of notetypeID: NotetypeID) async throws {
+        try await mapped { try await collection.setNotetypeCss(notetypeId: notetypeID, css: css) }
+        notetypeCache = [:]
+    }
+
+    public func updateCardTemplate(_ template: TemplateSpec, at ord: Int, in notetypeID: NotetypeID) async throws -> Notetype {
+        let ord = try Self.ord(ord)
+        let template = Self.template(template)
+        return try await editNotetype {
+            try await collection.updateCardTemplate(notetypeId: notetypeID, ord: ord, template: template)
+        }
+    }
+
+    public func addCardTemplate(_ template: TemplateSpec, to notetypeID: NotetypeID) async throws -> Notetype {
+        let template = Self.template(template)
+        return try await editNotetype { try await collection.addCardTemplate(notetypeId: notetypeID, template: template) }
+    }
+
+    public func removeCardTemplate(at ord: Int, from notetypeID: NotetypeID) async throws -> Notetype {
+        let ord = try Self.ord(ord)
+        return try await editNotetype { try await collection.removeCardTemplate(notetypeId: notetypeID, ord: ord) }
+    }
+
+    public func renameNotetype(_ notetypeID: NotetypeID, to name: String) async throws -> Notetype {
+        try await editNotetype { try await collection.renameNotetype(notetypeId: notetypeID, name: name) }
+    }
+
+    public func cloneNotetype(_ notetypeID: NotetypeID, named name: String) async throws -> Notetype {
+        try await editNotetype { try await collection.cloneNotetype(notetypeId: notetypeID, name: name) }
+    }
+
+    public func deleteNotetype(_ notetypeID: NotetypeID) async throws -> DeleteNotesResult {
+        let summary = try await mapped { try await collection.deleteNotetype(notetypeId: notetypeID) }
+        notetypeCache = [:]
+        return DeleteNotesResult(deletedNotes: Int(summary.deletedNotes), deletedCards: Int(summary.deletedCards))
+    }
+
     // MARK: Links
 
     static func linkKind(_ kind: MataUI.NoteLinkKind) -> MataCore.NoteLinkKind {

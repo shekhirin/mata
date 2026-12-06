@@ -13,7 +13,7 @@ use mata_core::sync_support::{
 use crate::collection::MataCollection;
 use crate::error::MataFfiError;
 use crate::layer::{ConflictSubject, ConflictValue, FieldKindInfo, NoteLinkKind};
-use crate::types::{NewNoteInput, NoteInfo};
+use crate::types::{CardTemplateInfo, NewNoteInput, NoteInfo};
 
 const START_MS: i64 = 1_700_000_000_000;
 const DAY_MS: i64 = 86_400_000;
@@ -341,5 +341,100 @@ async fn links_both_directions() -> Result<(), MataFfiError> {
             .await?
     );
     assert!(f.col.note_links(a.id).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn card_template_editor_round_trip() -> Result<(), MataFfiError> {
+    let f = with_basic("templates").await?;
+    let note = f.add("山", "mountain").await?;
+    let card = f.col.find_cards(format!("nid:{}", note.id)).await?[0];
+    let before = f.col.render_card(card).await?;
+    assert!(before.question_html.contains("山"));
+
+    f.col
+        .set_notetype_css(f.basic, ".card { color: teal; }".to_string())
+        .await?;
+    assert_eq!(f.col.notetype_css(f.basic).await?, ".card { color: teal; }");
+    assert!(
+        f.col.render_card(card).await?.css.contains("teal"),
+        "the render cache picks up the new styling"
+    );
+
+    let nt = f
+        .col
+        .update_card_template(
+            f.basic,
+            0,
+            CardTemplateInfo {
+                name: "Recognition".to_string(),
+                question_format: "Q: {{Front}}".to_string(),
+                answer_format: "{{FrontSide}}<hr id=answer>{{Back}}".to_string(),
+            },
+        )
+        .await?;
+    assert_eq!(nt.templates[0].name, "Recognition");
+    let shown = f.col.render_card(card).await?;
+    assert!(shown.question_html.contains("Q: 山"));
+    assert_eq!(shown.template_name, "Recognition");
+
+    let nt = f
+        .col
+        .add_card_template(
+            f.basic,
+            CardTemplateInfo {
+                name: "Recall".to_string(),
+                question_format: "{{Back}}".to_string(),
+                answer_format: "{{Front}}".to_string(),
+            },
+        )
+        .await?;
+    assert_eq!(nt.templates.len(), 2);
+    let cards = f.col.find_cards(format!("nid:{}", note.id)).await?;
+    assert_eq!(
+        cards.len(),
+        2,
+        "the new card type makes a card for the note"
+    );
+
+    let nt = f.col.remove_card_template(f.basic, 0).await?;
+    assert_eq!(nt.templates.len(), 1);
+    assert_eq!(nt.templates[0].name, "Recall");
+    let cards = f.col.find_cards(format!("nid:{}", note.id)).await?;
+    assert_eq!(cards.len(), 1);
+    assert!(
+        f.col
+            .render_card(cards[0])
+            .await?
+            .question_html
+            .contains("mountain"),
+        "the remaining card renders with the remaining card type"
+    );
+    assert!(matches!(
+        f.col.remove_card_template(f.basic, 0).await,
+        Err(MataFfiError::InvalidInput { .. })
+    ));
+
+    let renamed = f.col.rename_notetype(f.basic, "Vocab".to_string()).await?;
+    assert_eq!(renamed.name, "Vocab");
+    let copy = f
+        .col
+        .clone_notetype(f.basic, "Vocab copy".to_string())
+        .await?;
+    assert_ne!(copy.id, f.basic);
+    assert_eq!(copy.templates, renamed.templates);
+    assert_eq!(f.col.notetype_css(copy.id).await?, ".card { color: teal; }");
+    let deleted = f.col.delete_notetype(f.basic).await?;
+    assert_eq!(deleted.deleted_notes, 1);
+    assert_eq!(deleted.deleted_cards, 1);
+    let names: Vec<String> = f
+        .col
+        .notetypes()
+        .await?
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    assert!(names.contains(&"Vocab copy".to_string()));
+    assert!(!names.contains(&"Vocab".to_string()));
     Ok(())
 }

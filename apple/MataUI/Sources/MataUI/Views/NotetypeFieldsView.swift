@@ -23,13 +23,14 @@ public struct NotetypeFieldEditorList: View {
                 NavigationLink(notetype.name) {
                     NotetypeFieldsView(
                         model: NotetypeFieldsModel(notetypeID: notetype.id, client: client),
+                        templates: NotetypeTemplatesModel(notetypeID: notetype.id, client: client),
                         title: notetype.name, mataServer: mataServer, onChange: onChange
                     )
                 }
                 .accessibilityIdentifier("fields.notetype.\(notetype.name)")
             }
         }
-        .navigationTitle("Fields")
+        .navigationTitle("Fields & Templates")
         .task {
             do {
                 notetypes = try await client.notetypes()
@@ -40,9 +41,11 @@ public struct NotetypeFieldEditorList: View {
     }
 }
 
-/// One note type's fields: add, rename, reorder, remove, and what kind each holds.
+/// One note type's fields (add, rename, reorder, remove, and what kind each holds), its card
+/// types and styling, and the note type itself.
 public struct NotetypeFieldsView: View {
     @State private var model: NotetypeFieldsModel
+    @State private var templates: NotetypeTemplatesModel
     let title: String
     let mataServer: FeatureSupport?
     let onChange: () -> Void
@@ -50,10 +53,21 @@ public struct NotetypeFieldsView: View {
     @State private var renaming: NotetypeField?
     @State private var renameText = ""
     @State private var removing: NotetypeField?
+    @State private var removingTemplate: Int?
+    @State private var notetypeAction: NotetypeAction?
+    @State private var notetypeName = ""
+    @State private var confirmingDelete = false
     @Environment(\.mataTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
 
-    public init(model: NotetypeFieldsModel, title: String, mataServer: FeatureSupport?, onChange: @escaping () -> Void = {}) {
+    private enum NotetypeAction { case rename, clone }
+
+    public init(
+        model: NotetypeFieldsModel, templates: NotetypeTemplatesModel, title: String,
+        mataServer: FeatureSupport?, onChange: @escaping () -> Void = {}
+    ) {
         self._model = State(initialValue: model)
+        self._templates = State(initialValue: templates)
         self.title = title
         self.mataServer = mataServer
         self.onChange = onChange
@@ -98,11 +112,105 @@ public struct NotetypeFieldsView: View {
             if let error = model.lastError {
                 Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("fields.error") }
             }
+            Section {
+                ForEach(Array(templates.templates.enumerated()), id: \.offset) { ord, template in
+                    NavigationLink {
+                        CardTemplateEditor(model: templates, ord: ord)
+                    } label: {
+                        Text(template.name)
+                    }
+                    .accessibilityIdentifier("templates.card.\(template.name)")
+                    .contextMenu {
+                        Button("Remove…", systemImage: "trash", role: .destructive) { removingTemplate = ord }
+                            .disabled(templates.templates.count <= 1)
+                    }
+                }
+                Button("Add Card Type", systemImage: "plus") { Task { await templates.addTemplate() } }
+                    .disabled(templates.isWorking || templates.templates.isEmpty)
+                    .accessibilityIdentifier("templates.add")
+                NavigationLink {
+                    NotetypeStylingEditor(model: templates)
+                } label: {
+                    Label("Styling", systemImage: "paintbrush")
+                }
+                .accessibilityIdentifier("templates.styling")
+            } header: {
+                Text("Card Types")
+            } footer: {
+                Text("Each card type makes one card per note. Changes save as you type.")
+            }
+            if let error = templates.lastError {
+                Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("templates.error") }
+            }
+            Section("Note Type") {
+                Button("Rename…", systemImage: "pencil") {
+                    notetypeName = templates.name
+                    notetypeAction = .rename
+                }
+                .accessibilityIdentifier("notetype.rename")
+                Button("Clone…", systemImage: "plus.square.on.square") {
+                    notetypeName = templates.name + " copy"
+                    notetypeAction = .clone
+                }
+                .accessibilityIdentifier("notetype.clone")
+                Button("Delete…", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                    .accessibilityIdentifier("notetype.delete")
+            }
         }
         .formStyle(.grouped)
-        .navigationTitle(title)
-        .task { await model.load() }
+        .navigationTitle(templates.name.isEmpty ? title : templates.name)
+        .task {
+            await model.load()
+            await templates.load()
+        }
         .onChange(of: model.edits) { onChange() }
+        .onChange(of: templates.edits) { onChange() }
+        .onChange(of: templates.deleted) { if templates.deleted != nil { dismiss() } }
+        .alert(
+            notetypeAction == .clone ? "Clone Note Type" : "Rename Note Type",
+            isPresented: Binding(get: { notetypeAction != nil }, set: { if !$0 { notetypeAction = nil } })
+        ) {
+            TextField("Name", text: $notetypeName)
+                .accessibilityIdentifier("notetype.nameText")
+            Button("Cancel", role: .cancel) { notetypeAction = nil }
+            Button(notetypeAction == .clone ? "Clone" : "Rename") {
+                let (action, name) = (notetypeAction, notetypeName)
+                notetypeAction = nil
+                Task {
+                    if action == .clone {
+                        _ = await templates.clone(named: name)
+                    } else {
+                        await templates.rename(to: name)
+                    }
+                }
+            }
+            .accessibilityIdentifier("notetype.nameConfirm")
+        } message: {
+            Text(notetypeAction == .clone ? "The copy has the same fields, card types and styling, and no notes." : "")
+        }
+        .confirmationDialog(
+            "Delete \(templates.name)?",
+            isPresented: $confirmingDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Note Type and Its Notes", role: .destructive) { Task { await templates.delete() } }
+                .accessibilityIdentifier("notetype.deleteConfirm")
+        } message: {
+            Text("Every note of this type and all their cards are deleted.")
+        }
+        .confirmationDialog(
+            "Remove \(removingTemplate.flatMap { templates.templates.indices.contains($0) ? templates.templates[$0].name : nil } ?? "card type")?",
+            isPresented: Binding(get: { removingTemplate != nil }, set: { if !$0 { removingTemplate = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Remove Card Type", role: .destructive) {
+                guard let ord = removingTemplate else { return }
+                Task { await templates.removeTemplate(at: ord) }
+                removingTemplate = nil
+            }
+        } message: {
+            Text("Every card made from this card type is deleted, with its review history.")
+        }
         .alert("Rename Field", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameText)
                 .accessibilityIdentifier("fields.renameText")
@@ -182,5 +290,123 @@ private struct FieldRow: View {
             }
             .accessibilityIdentifier("fields.menu.\(field.name)")
         }
+    }
+}
+
+/// One card type's name, front and back templates, saved as they change.
+struct CardTemplateEditor: View {
+    let model: NotetypeTemplatesModel
+    let ord: Int
+    @State private var draft = TemplateSpec(name: "", qfmt: "", afmt: "")
+    @State private var loaded = false
+    @State private var confirmingRemove = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Form {
+            Section("Name") {
+                TextField("Name", text: $draft.name)
+                    .accessibilityIdentifier("template.name")
+            }
+            Section("Front Template") {
+                TemplateTextEditor(text: $draft.qfmt)
+                    .accessibilityIdentifier("template.front")
+            }
+            Section("Back Template") {
+                TemplateTextEditor(text: $draft.afmt)
+                    .accessibilityIdentifier("template.back")
+            }
+            if let error = model.lastError {
+                Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("template.error") }
+            }
+            Section {
+                Button("Remove Card Type…", systemImage: "trash", role: .destructive) { confirmingRemove = true }
+                    .disabled(model.templates.count <= 1)
+            } footer: {
+                Text("Fields go in double braces, like {{Front}}; {{FrontSide}} shows the front on the back.")
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(draft.name.isEmpty ? "Card Type" : draft.name)
+        .onAppear {
+            guard !loaded, model.templates.indices.contains(ord) else { return }
+            draft = model.templates[ord]
+            loaded = true
+        }
+        .task(id: draft) {
+            guard loaded else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            await model.save(draft, at: ord)
+        }
+        .onDisappear {
+            guard loaded else { return }
+            let (draft, ord) = (draft, ord)
+            Task { await model.save(draft, at: ord) }
+        }
+        .confirmationDialog("Remove \(draft.name)?", isPresented: $confirmingRemove, titleVisibility: .visible) {
+            Button("Remove Card Type", role: .destructive) {
+                loaded = false
+                Task {
+                    if await model.removeTemplate(at: ord) { dismiss() }
+                }
+            }
+        } message: {
+            Text("Every card made from this card type is deleted, with its review history.")
+        }
+    }
+}
+
+/// The CSS every card type of the notetype shares, saved as it changes.
+struct NotetypeStylingEditor: View {
+    let model: NotetypeTemplatesModel
+    @State private var draft = ""
+    @State private var loaded = false
+
+    var body: some View {
+        Form {
+            Section {
+                TemplateTextEditor(text: $draft)
+                    .accessibilityIdentifier("styling.css")
+            } footer: {
+                Text("Shared by every card type of this note type.")
+            }
+            if let error = model.lastError {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Styling")
+        .onAppear {
+            guard !loaded else { return }
+            draft = model.css
+            loaded = true
+        }
+        .task(id: draft) {
+            guard loaded else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            await model.saveCSS(draft)
+        }
+        .onDisappear {
+            guard loaded else { return }
+            let draft = draft
+            Task { await model.saveCSS(draft) }
+        }
+    }
+}
+
+/// Monospaced, uncorrected text for template and CSS source.
+private struct TemplateTextEditor: View {
+    @Binding var text: String
+
+    var body: some View {
+        TextEditor(text: $text)
+            .font(.system(.body, design: .monospaced))
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+            .frame(minHeight: 160)
     }
 }

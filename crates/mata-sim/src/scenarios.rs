@@ -262,6 +262,10 @@ pub const CANARIES: &[Canary] = &[
         run: crate::maintenance_dst::canary_maintenance_tag_rename_detected,
     },
     Canary {
+        name: "maintenance_template_removal_detected",
+        run: crate::maintenance_dst::canary_maintenance_template_removal_detected,
+    },
+    Canary {
         name: "maintenance_empty_cards_keep_notes_detected",
         run: crate::maintenance_dst::canary_maintenance_empty_cards_keep_notes_detected,
     },

@@ -133,6 +133,42 @@ import Testing
         #expect(model.lastError == nil)
     }
 
+    // MARK: Card types
+
+    @Test func templateEditorSavesCardTypesStylingAndTheNotetype() async throws {
+        let fake = client()
+        let model = NotetypeTemplatesModel(notetypeID: basic.id, client: fake)
+        await model.load()
+        #expect(model.name == "Basic")
+        #expect(model.templates.map(\.name) == ["Card 1"])
+
+        #expect(await model.save(TemplateSpec(name: "Card 1", qfmt: "{{Front}}", afmt: "{{Back}}"), at: 0))
+        #expect(model.edits == 0, "an unchanged card type is not saved")
+        #expect(await model.save(TemplateSpec(name: "Recognition", qfmt: "Q {{Front}}", afmt: "{{Back}}"), at: 0))
+        #expect(model.templates.first?.qfmt == "Q {{Front}}")
+        #expect(await model.addTemplate())
+        #expect(model.templates.map(\.name) == ["Recognition", "Card 2"])
+        #expect(model.templates.last?.qfmt == "{{Back}}", "a new card type asks for another field")
+        #expect(!(await model.save(TemplateSpec(name: "Recognition", qfmt: "{{Back}}", afmt: ""), at: 1)))
+        #expect(model.lastError != nil, "card type names are unique")
+        #expect(model.templates.last?.name == "Card 2", "a failed save keeps the stored version")
+        #expect(await model.removeTemplate(at: 0))
+        #expect(model.templates.map(\.name) == ["Card 2"])
+        #expect(!(await model.removeTemplate(at: 0)), "the last card type stays")
+
+        #expect(await model.saveCSS(".card { color: red }"))
+        #expect(try await fake.notetypeCSS(basic.id) == ".card { color: red }")
+        #expect(await model.rename(to: "Vocab"))
+        #expect(model.name == "Vocab")
+        let copy = try #require(await model.clone(named: "Vocab 2"))
+        #expect(copy.templates == model.templates)
+        #expect(await model.delete())
+        #expect(model.deleted == DeleteNotesResult(deletedNotes: 2, deletedCards: 2))
+        #expect(try await fake.notetypes().map(\.name) == ["Vocab 2"])
+        let last = NotetypeTemplatesModel(notetypeID: copy.id, client: fake)
+        #expect(!(await last.delete()), "the last notetype stays")
+    }
+
     @Test func fieldSyncNoteFollowsTheServer() {
         #expect(NotetypeFieldsView.syncNote(.supported).contains("Mata sync server"))
         #expect(NotetypeFieldsView.syncNote(.unsupported).contains("full sync"))

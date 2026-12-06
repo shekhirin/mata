@@ -183,7 +183,7 @@ struct CardSettingsTab: View {
                         NavigationLink("Note Types") {
                             NotetypeSettingsView(client: client, settings: rendering)
                         }
-                        NavigationLink("Fields") {
+                        NavigationLink("Fields & Templates") {
                             NotetypeFieldEditorList(client: client, mataServer: model.serverFeatures?.studyDays) {
                                 Task { await model.refresh() }
                             }

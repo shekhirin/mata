@@ -85,6 +85,10 @@ def deck_id(name):
     return did
 
 
+NOTETYPE_OPS = ('rename_notetype', 'clone_notetype', 'delete_notetype', 'set_css',
+                'add_template', 'update_template', 'remove_template')
+
+
 def apply_one(op):
     kind = op['op']
     c = col()
@@ -152,6 +156,39 @@ def apply_one(op):
             c.sched.unsuspend_cards(cids)
             return None
         return c.set_user_flag_for_cards(op['flag'], cids).count
+    if kind in NOTETYPE_OPS:
+        mm = c.models
+        m = mm.by_name(op['notetype'])
+        if m is None:
+            raise KeyError('no notetype ' + op['notetype'])
+        if kind == 'rename_notetype':
+            m['name'] = op['name']
+            mm.update_dict(m)
+        elif kind == 'clone_notetype':
+            # aqt's Models dialog clones through `copy`, then names the copy.
+            clone = mm.copy(m, add=False)
+            clone['name'] = op['name']
+            mm.add_dict(clone)
+        elif kind == 'delete_notetype':
+            mm.remove(m['id'])
+            return {'deleted': m['id']}
+        elif kind == 'set_css':
+            m['css'] = op['css']
+            mm.update_dict(m)
+        elif kind == 'add_template':
+            t = mm.new_template(op['name'])
+            t['qfmt'], t['afmt'] = op['qfmt'], op['afmt']
+            mm.add_template(m, t)
+            mm.update_dict(m)
+        elif kind == 'update_template':
+            t = m['tmpls'][op['ord']]
+            t['name'], t['qfmt'], t['afmt'] = op['name'], op['qfmt'], op['afmt']
+            mm.update_dict(m)
+        elif kind == 'remove_template':
+            mm.remove_template(m, m['tmpls'][op['ord']])
+            mm.update_dict(m)
+        # Every card, so the caller can name the ones a template op generated.
+        return {'cards': c.db.all('select id, nid, ord from cards order by id')}
     if kind == 'put_media':
         return c.media.write_data(op['name'], base64.b64decode(op['data']))
     if kind == 'trash_media':
@@ -184,7 +221,8 @@ def op_apply(req):
     # Each op answers separately: a rejected op must not hide the ones after it.
     out = []
     for op in req['ops']:
-        if op['op'] in ('add_deck', 'add_notetype', 'add_note'):
+        if op['op'] in ('add_deck', 'add_notetype', 'add_note', 'clone_notetype', 'add_template',
+                        'update_template', 'remove_template'):
             wait_past_issued_ids()
         try:
             result = apply_one(op)

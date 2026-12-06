@@ -210,6 +210,90 @@ extension FakeMataCoreClient: MataLayerClient {
         return fields(at: index)
     }
 
+    // MARK: Card types
+
+    public func notetypeCSS(_ notetypeID: NotetypeID) async throws -> String {
+        notetypeList[try notetypeIndex(notetypeID)].css
+    }
+
+    public func setNotetypeCSS(_ css: String, of notetypeID: NotetypeID) async throws {
+        notetypeList[try notetypeIndex(notetypeID)].css = css
+    }
+
+    private func checkTemplate(_ template: TemplateSpec, at index: Int, replacing ord: Int?) throws -> TemplateSpec {
+        let name = template.name.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { throw MataCoreError.invalidInput("card type name cannot be empty") }
+        let others = notetypeList[index].templates.enumerated().filter { $0.offset != ord }
+        guard !others.contains(where: { $0.element.name == name }) else {
+            throw MataCoreError.invalidInput("card type name \(name) already used")
+        }
+        guard template.qfmt.contains("{{") else {
+            throw MataCoreError.invalidInput("the front of card type \(name) uses no field")
+        }
+        return TemplateSpec(name: name, qfmt: template.qfmt, afmt: template.afmt)
+    }
+
+    public func updateCardTemplate(_ template: TemplateSpec, at ord: Int, in notetypeID: NotetypeID) async throws -> Notetype {
+        let index = try notetypeIndex(notetypeID)
+        guard notetypeList[index].templates.indices.contains(ord) else {
+            throw MataCoreError.invalidInput("card type position \(ord)")
+        }
+        notetypeList[index].templates[ord] = try checkTemplate(template, at: index, replacing: ord)
+        return notetypeList[index]
+    }
+
+    public func addCardTemplate(_ template: TemplateSpec, to notetypeID: NotetypeID) async throws -> Notetype {
+        let index = try notetypeIndex(notetypeID)
+        notetypeList[index].templates.append(try checkTemplate(template, at: index, replacing: nil))
+        return notetypeList[index]
+    }
+
+    public func removeCardTemplate(at ord: Int, from notetypeID: NotetypeID) async throws -> Notetype {
+        let index = try notetypeIndex(notetypeID)
+        guard notetypeList[index].templates.indices.contains(ord) else {
+            throw MataCoreError.invalidInput("card type position \(ord)")
+        }
+        guard notetypeList[index].templates.count > 1 else {
+            throw MataCoreError.invalidInput("a notetype needs at least one card type")
+        }
+        notetypeList[index].templates.remove(at: ord)
+        return notetypeList[index]
+    }
+
+    private func checkNotetypeName(_ name: String, except id: NotetypeID?) throws -> String {
+        let name = name.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { throw MataCoreError.invalidInput("notetype name cannot be empty") }
+        guard !notetypeList.contains(where: { $0.name == name && $0.id != id }) else {
+            throw MataCoreError.invalidInput("notetype name \(name) already used")
+        }
+        return name
+    }
+
+    public func renameNotetype(_ notetypeID: NotetypeID, to name: String) async throws -> Notetype {
+        let index = try notetypeIndex(notetypeID)
+        notetypeList[index].name = try checkNotetypeName(name, except: notetypeID)
+        return notetypeList[index]
+    }
+
+    public func cloneNotetype(_ notetypeID: NotetypeID, named name: String) async throws -> Notetype {
+        let index = try notetypeIndex(notetypeID)
+        var copy = notetypeList[index]
+        copy.name = try checkNotetypeName(name, except: nil)
+        copy.id = (notetypeList.map(\.id).max() ?? 0) + 1
+        copy.fieldIDs = copy.fields.map { _ in layer.allocate() }
+        notetypeList.append(copy)
+        return copy
+    }
+
+    public func deleteNotetype(_ notetypeID: NotetypeID) async throws -> DeleteNotesResult {
+        let index = try notetypeIndex(notetypeID)
+        guard notetypeList.count > 1 else { throw MataCoreError.invalidInput("the last notetype cannot be deleted") }
+        let doomed = notes.values.filter { $0.notetypeID == notetypeID }.map(\.id)
+        let result = try await deleteNotes(doomed)
+        notetypeList.remove(at: index)
+        return result
+    }
+
     // MARK: Links
 
     private func preview(_ noteID: NoteID) -> String {

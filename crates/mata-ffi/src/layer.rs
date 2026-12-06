@@ -3,7 +3,7 @@
 
 use std::num::NonZeroU32;
 
-use mata_core::collection::{HistoryRetention, conflict_restorable};
+use mata_core::collection::{HistoryRetention, TemplateSpec, conflict_restorable};
 use mata_core::format::conflicts::{ConflictPart, LostValue, SyncConflict};
 use mata_core::format::field_types::{FieldKind, FieldType, GroupField, ScalarKind};
 use mata_core::format::links::{LinkKind, NoteLink};
@@ -12,7 +12,7 @@ use mata_core::{CardRecord, Collection, NoteRevision, StepCounts, strip_html_for
 
 use crate::collection::{MataCollection, note_info};
 use crate::error::{FfiResult, MataFfiError};
-use crate::types::{CardFlag, NoteInfo};
+use crate::types::{CardFlag, CardTemplateInfo, DeleteNotesSummary, NoteInfo, NotetypeInfo};
 use crate::worker::State;
 
 /// Collection-wide queue counts recorded immediately after one review step.
@@ -463,6 +463,14 @@ fn link_info(col: &Collection, note_id: i64, link: NoteLink) -> FfiResult<NoteLi
     })
 }
 
+fn template_spec(t: CardTemplateInfo) -> TemplateSpec {
+    TemplateSpec {
+        name: t.name,
+        qfmt: t.question_format,
+        afmt: t.answer_format,
+    }
+}
+
 /// A schema change rewrites templates and field lists, so cached styles go stale.
 fn after_schema_change(state: &mut State) {
     state.notetype_styles = None;
@@ -714,6 +722,133 @@ impl MataCollection {
                     }
                 }
                 notetype_fields(&state.col, notetype_id)
+            })
+            .await
+    }
+
+    // ---- card templates & styling ------------------------------------------------------
+
+    /// The notetype's shared CSS, which every card type of it renders with.
+    pub async fn notetype_css(&self, notetype_id: i64) -> FfiResult<String> {
+        self.worker
+            .call(move |state| Ok(state.col.notetype_css(notetype_id)?))
+            .await
+    }
+
+    /// Like Anki's styling edits this is a schema change: an Anki server's next sync is full.
+    pub async fn set_notetype_css(&self, notetype_id: i64, css: String) -> FfiResult<()> {
+        self.worker
+            .call(move |state| {
+                state
+                    .col
+                    .set_notetype_css(notetype_id, &css, state.clock.as_ref())?;
+                after_schema_change(state);
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn rename_notetype(&self, notetype_id: i64, name: String) -> FfiResult<NotetypeInfo> {
+        self.worker
+            .call(move |state| {
+                let nt = state.col.rename_notetype(
+                    notetype_id,
+                    &name,
+                    state.clock.as_ref(),
+                    state.rng.as_mut(),
+                )?;
+                after_schema_change(state);
+                Ok(nt.into())
+            })
+            .await
+    }
+
+    /// Saves a card type's name and templates; notes gain the cards the new front asks for,
+    /// as in Anki, but existing cards stay even when their front now renders empty.
+    pub async fn update_card_template(
+        &self,
+        notetype_id: i64,
+        ord: u32,
+        template: CardTemplateInfo,
+    ) -> FfiResult<NotetypeInfo> {
+        self.worker
+            .call(move |state| {
+                let nt = state.col.update_card_template(
+                    notetype_id,
+                    ord,
+                    &template_spec(template),
+                    state.clock.as_ref(),
+                )?;
+                after_schema_change(state);
+                Ok(nt.into())
+            })
+            .await
+    }
+
+    pub async fn add_card_template(
+        &self,
+        notetype_id: i64,
+        template: CardTemplateInfo,
+    ) -> FfiResult<NotetypeInfo> {
+        self.worker
+            .call(move |state| {
+                let nt = state.col.add_card_template(
+                    notetype_id,
+                    &template_spec(template),
+                    state.clock.as_ref(),
+                    state.rng.as_mut(),
+                )?;
+                after_schema_change(state);
+                Ok(nt.into())
+            })
+            .await
+    }
+
+    /// Deletes the card type and every card made from it; refused for the last one.
+    pub async fn remove_card_template(
+        &self,
+        notetype_id: i64,
+        ord: u32,
+    ) -> FfiResult<NotetypeInfo> {
+        self.worker
+            .call(move |state| {
+                let nt = state
+                    .col
+                    .remove_card_template(notetype_id, ord, state.clock.as_ref())?;
+                after_schema_change(state);
+                Ok(nt.into())
+            })
+            .await
+    }
+
+    /// A copy of the notetype under `name`, without its notes.
+    pub async fn clone_notetype(&self, notetype_id: i64, name: String) -> FfiResult<NotetypeInfo> {
+        self.worker
+            .call(move |state| {
+                let nt = state.col.clone_notetype(
+                    notetype_id,
+                    &name,
+                    state.clock.as_ref(),
+                    state.rng.as_mut(),
+                )?;
+                after_schema_change(state);
+                Ok(nt.into())
+            })
+            .await
+    }
+
+    /// Deletes the notetype with all its notes and cards; refused for the last notetype.
+    pub async fn delete_notetype(&self, notetype_id: i64) -> FfiResult<DeleteNotesSummary> {
+        self.worker
+            .call(move |state| {
+                let report = state
+                    .col
+                    .delete_notetype(notetype_id, state.clock.as_ref())?;
+                after_schema_change(state);
+                Ok(DeleteNotesSummary {
+                    deleted_notes: report.deleted_notes as u64,
+                    deleted_cards: report.deleted_cards as u64,
+                })
             })
             .await
     }

@@ -336,6 +336,143 @@ public final class NotetypeFieldsModel {
     }
 }
 
+/// One notetype's card types and styling, and the notetype itself: renamed, cloned, deleted.
+/// Editors save as they go; a save that fails keeps the stored version and reports why.
+@MainActor
+@Observable
+public final class NotetypeTemplatesModel {
+    public let notetypeID: NotetypeID
+    public private(set) var name = ""
+    public private(set) var templates: [TemplateSpec] = []
+    public private(set) var fields: [String] = []
+    /// The stored styling; `saveCSS` replaces it.
+    public private(set) var css = ""
+    public private(set) var lastError: String?
+    public private(set) var isWorking = false
+    /// Set once the notetype is deleted, so its screen can close.
+    public private(set) var deleted: DeleteNotesResult?
+    /// Bumped by each schema edit, so the app can reload what shows notetypes.
+    public private(set) var edits = 0
+    private let client: any MataLayerClient
+
+    public init(notetypeID: NotetypeID, client: any MataLayerClient) {
+        self.notetypeID = notetypeID
+        self.client = client
+    }
+
+    public func load() async {
+        do {
+            guard let notetype = try await client.notetypes().first(where: { $0.id == notetypeID }) else {
+                throw MataCoreError.notFound("notetype \(notetypeID)")
+            }
+            show(notetype)
+            css = try await client.notetypeCSS(notetypeID)
+            lastError = nil
+        } catch {
+            lastError = LayerText.describe(error)
+        }
+    }
+
+    /// Saves a card type unless it is unchanged; true when it is stored.
+    @discardableResult
+    public func save(_ template: TemplateSpec, at ord: Int) async -> Bool {
+        guard templates.indices.contains(ord), templates[ord] != template else { return true }
+        return await edit { [client, notetypeID] in try await client.updateCardTemplate(template, at: ord, in: notetypeID) }
+    }
+
+    /// Adds a card type asking for one field and answering with another (Basic gets its
+    /// reverse card); fronts must differ, so it takes the first field no front asks alone.
+    @discardableResult
+    public func addTemplate() async -> Bool {
+        let fronts = Set(templates.map(\.qfmt))
+        let order = fields.count > 1 ? [fields[1], fields[0]] + fields.dropFirst(2) : fields
+        guard let field = order.first(where: { !fronts.contains("{{\($0)}}") }) else {
+            lastError = "Every field already has a card type asking for it; edit one of them instead."
+            return false
+        }
+        let answer = fields.first { $0 != field }.map { "\n\n<hr id=answer>\n\n{{\($0)}}" } ?? ""
+        let names = Set(templates.map(\.name))
+        var number = templates.count + 1
+        while names.contains("Card \(number)") { number += 1 }
+        let template = TemplateSpec(name: "Card \(number)", qfmt: "{{\(field)}}", afmt: "{{FrontSide}}" + answer)
+        return await edit { [client, notetypeID] in try await client.addCardTemplate(template, to: notetypeID) }
+    }
+
+    @discardableResult
+    public func removeTemplate(at ord: Int) async -> Bool {
+        await edit { [client, notetypeID] in try await client.removeCardTemplate(at: ord, from: notetypeID) }
+    }
+
+    @discardableResult
+    public func saveCSS(_ css: String) async -> Bool {
+        guard css != self.css else { return true }
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            try await client.setNotetypeCSS(css, of: notetypeID)
+            self.css = css
+            lastError = nil
+            edits += 1
+            return true
+        } catch {
+            lastError = LayerText.describe(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func rename(to name: String) async -> Bool {
+        guard name != self.name else { return true }
+        return await edit { [client, notetypeID] in try await client.renameNotetype(notetypeID, to: name) }
+    }
+
+    /// The copy, which the caller opens or lists; this model stays on the original.
+    public func clone(named name: String) async -> Notetype? {
+        do {
+            let copy = try await client.cloneNotetype(notetypeID, named: name)
+            lastError = nil
+            edits += 1
+            return copy
+        } catch {
+            lastError = LayerText.describe(error)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func delete() async -> Bool {
+        do {
+            deleted = try await client.deleteNotetype(notetypeID)
+            lastError = nil
+            edits += 1
+            return true
+        } catch {
+            lastError = LayerText.describe(error)
+            return false
+        }
+    }
+
+    private func show(_ notetype: Notetype) {
+        name = notetype.name
+        fields = notetype.fields
+        templates = notetype.templates
+    }
+
+    private func edit(_ body: @escaping @Sendable () async throws -> Notetype) async -> Bool {
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            show(try await body())
+            lastError = nil
+            edits += 1
+            return true
+        } catch {
+            lastError = LayerText.describe(error)
+            return false
+        }
+    }
+}
+
 /// A note's links, and finding the note to link next.
 @MainActor
 @Observable

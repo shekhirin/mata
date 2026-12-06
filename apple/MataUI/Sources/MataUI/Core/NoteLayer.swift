@@ -246,6 +246,21 @@ public protocol MataLayerClient: MataCoreClient {
     func removeField(_ fieldID: Int64, from notetypeID: NotetypeID) async throws -> [NotetypeField]
     func setFieldKind(_ kind: FieldKind, of fieldID: Int64, in notetypeID: NotetypeID) async throws -> [NotetypeField]
 
+    // Card types, styling and the notetype itself (`Collection::update_card_template`, …).
+    // Like field edits these are schema changes: an Anki server's next sync is a full sync.
+    func notetypeCSS(_ notetypeID: NotetypeID) async throws -> String
+    func setNotetypeCSS(_ css: String, of notetypeID: NotetypeID) async throws
+    /// Each card-type edit returns the notetype afterwards.
+    func updateCardTemplate(_ template: TemplateSpec, at ord: Int, in notetypeID: NotetypeID) async throws -> Notetype
+    func addCardTemplate(_ template: TemplateSpec, to notetypeID: NotetypeID) async throws -> Notetype
+    /// Deletes the card type with every card made from it; refused for the last one.
+    func removeCardTemplate(at ord: Int, from notetypeID: NotetypeID) async throws -> Notetype
+    func renameNotetype(_ notetypeID: NotetypeID, to name: String) async throws -> Notetype
+    /// A copy without notes.
+    func cloneNotetype(_ notetypeID: NotetypeID, named name: String) async throws -> Notetype
+    /// Deletes the notetype with its notes and cards; refused for the last notetype.
+    func deleteNotetype(_ notetypeID: NotetypeID) async throws -> DeleteNotesResult
+
     // Note links (`Collection::note_links`, `link_notes`, `unlink_notes`).
     func noteLinks(_ noteID: NoteID) async throws -> [NoteLink]
     func linkNote(_ noteID: NoteID, to otherNoteID: NoteID, kind: NoteLinkKind) async throws -> NoteLink

@@ -1,7 +1,8 @@
 //! Seeded DST for Phase 4 collection maintenance: search operators that split states
 //! (`is:buried-manually`/`-sibling`, `prop:pos`, `prop:rated`) checked against the
 //! card rows; the tag manager's collection-wide ops checked against the notes they
-//! match; and empty-card removal checked against the fields; plus a canary per
+//! match; empty-card removal checked against the fields; and card type edits checked
+//! against the cards they add, remove and move; plus a canary per
 //! invariant proving the checker catches a violation.
 
 use std::collections::BTreeSet;
@@ -20,6 +21,8 @@ enum Fault {
     RenameMissesNote,
     /// Empty-card removal that ignores "keep notes" and deletes all-empty notes.
     EmptyCardsIgnoreKeepNotes,
+    /// A card type removal that leaves one later card at its old ordinal.
+    TemplateRemovalSkipsShift,
 }
 
 struct World {
@@ -480,6 +483,135 @@ fn check_empty_cards(w: &mut World, seed: u64, fault: Fault) -> Result<(), Strin
     Ok(())
 }
 
+type CardMap = std::collections::BTreeMap<i64, (i64, i64)>;
+
+/// Every card of the world's notes as id → (note, ordinal).
+fn card_map(w: &World) -> Result<CardMap, String> {
+    Ok(all_cards(w)?
+        .into_iter()
+        .map(|c| (c.id, (c.note_id, c.ord)))
+        .collect())
+}
+
+fn scm(w: &World) -> Result<i64, String> {
+    w.col
+        .anki_connection()
+        .query_row("SELECT scm FROM col WHERE id = 1", [], |r| r.get(0))
+        .map_err(err)
+}
+
+/// Adds, edits and removes card types of "Two Way", checking each against the fields:
+/// existing cards never move or vanish except the removed type's, which leave graves,
+/// later types' cards move down one ordinal keeping their ids, and every note gets the
+/// cards a new or edited type's front fills.
+fn check_card_types(w: &mut World, seed: u64, fault: Fault) -> Result<(), String> {
+    let ctx = |what: &str| format!("seed {seed} card types: {what}");
+    let id = w.notetype.id;
+    let spec = |name: &str, qfmt: &str| TemplateSpec {
+        name: name.to_string(),
+        qfmt: qfmt.to_string(),
+        afmt: "{{Front}}".to_string(),
+    };
+    let filled = |s: &str| !s.replace("<br>", "").trim().is_empty();
+    // A new type, then an edit that fills more notes: cards are only ever added.
+    for (step, qfmt) in [(0, "{{Extra}}"), (1, "{{Back}}{{Extra}}")] {
+        let before = card_map(w)?;
+        w.clock.advance_ms(1_000);
+        let edited = if step == 0 {
+            w.col
+                .add_card_template(id, &spec("Extra", qfmt), &w.clock, &mut w.rng)
+        } else {
+            w.col
+                .update_card_template(id, 2, &spec("Extra", qfmt), &w.clock)
+        }
+        .map_err(err)?;
+        if edited.templates.len() != 3 {
+            return Err(ctx(&format!(
+                "{} card types after step {step}",
+                edited.templates.len()
+            )));
+        }
+        let after = card_map(w)?;
+        for (card, place) in &before {
+            if after.get(card) != Some(place) {
+                return Err(ctx(&format!(
+                    "step {step} moved card {card}: {:?}",
+                    after.get(card)
+                )));
+            }
+        }
+        for &nid in &w.note_ids {
+            let Some(note) = w.col.get_note(nid).map_err(err)? else {
+                continue;
+            };
+            let wants = if step == 0 {
+                filled(&note.fields[2])
+            } else {
+                filled(&note.fields[1]) || filled(&note.fields[2])
+            };
+            let has = after.values().any(|&(n, ord)| n == nid && ord == 2);
+            // Only a new or edited type adds; a card that exists already stays.
+            if wants && !has || has && !wants && !before.values().any(|&(n, o)| n == nid && o == 2)
+            {
+                return Err(ctx(&format!(
+                    "step {step}: note {nid} has the Extra card: {has}, fields fill it: {wants}"
+                )));
+            }
+        }
+    }
+    // Removing a type: its cards go with graves; later cards move down, keeping ids.
+    let before = card_map(w)?;
+    let scm_before = scm(w)?;
+    let removed_ord = w.rng.next_range_u64(3) as i64;
+    w.clock.advance_ms(1_000);
+    w.col
+        .remove_card_template(id, removed_ord as u32, &w.clock)
+        .map_err(err)?;
+    if fault == Fault::TemplateRemovalSkipsShift {
+        w.col
+            .anki_connection()
+            .execute(
+                "UPDATE cards SET ord = ord + 1 WHERE id = (SELECT MIN(id) FROM cards WHERE ord >= ?1)",
+                [removed_ord],
+            )
+            .map_err(err)?;
+    }
+    let after = card_map(w)?;
+    let graves: BTreeSet<i64> = {
+        let conn = w.col.anki_connection();
+        let mut stmt = conn
+            .prepare("SELECT oid FROM graves WHERE type = 0")
+            .map_err(err)?;
+        stmt.query_map([], |r| r.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?
+    };
+    for (card, &(nid, ord)) in &before {
+        let expected = match ord.cmp(&removed_ord) {
+            std::cmp::Ordering::Less => Some((nid, ord)),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some((nid, ord - 1)),
+        };
+        if after.get(card).copied() != expected {
+            return Err(ctx(&format!(
+                "removing ordinal {removed_ord}: card {card} at {:?}, expected {expected:?}",
+                after.get(card)
+            )));
+        }
+        if expected.is_none() && !graves.contains(card) {
+            return Err(ctx(&format!("removed card {card} left no grave")));
+        }
+    }
+    if after.len() != before.len() - before.values().filter(|p| p.1 == removed_ord).count() {
+        return Err(ctx("removing a card type added cards"));
+    }
+    if scm(w)? <= scm_before {
+        return Err(ctx("removing a card type kept the schema stamp"));
+    }
+    Ok(())
+}
+
 fn check_seed(seed: u64, fault: Fault) -> Result<Vec<u8>, String> {
     let mut w = setup(seed)?;
     let count = 6 + w.rng.next_range_u64(8) as usize;
@@ -487,6 +619,7 @@ fn check_seed(seed: u64, fault: Fault) -> Result<Vec<u8>, String> {
     check_search(&mut w, seed, fault)?;
     check_tags(&mut w, seed, fault)?;
     check_empty_cards(&mut w, seed, fault)?;
+    check_card_types(&mut w, seed, fault)?;
     export_sqlite_bytes(&w.col).map_err(err)
 }
 
@@ -520,6 +653,13 @@ pub fn canary_maintenance_empty_cards_keep_notes_detected() -> Result<(), String
     caught(
         Fault::EmptyCardsIgnoreKeepNotes,
         "empty-card removal deleting notes it was told to keep",
+    )
+}
+
+pub fn canary_maintenance_template_removal_detected() -> Result<(), String> {
+    caught(
+        Fault::TemplateRemovalSkipsShift,
+        "a card type removal leaving a later card at its old ordinal",
     )
 }
 

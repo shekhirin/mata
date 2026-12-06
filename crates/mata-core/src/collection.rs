@@ -34,6 +34,7 @@ mod history_retention;
 mod links;
 mod media_index;
 mod noop_writes;
+mod notetype_ops;
 mod schema_ops;
 mod search_index;
 mod step_counts;

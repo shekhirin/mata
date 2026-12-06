@@ -106,7 +106,7 @@ struct SettingsScreen: View {
                         NotetypeSettingsView(client: client, settings: rendering)
                     }
                     .accessibilityIdentifier("settings.notetypes")
-                    NavigationLink("Fields") {
+                    NavigationLink("Fields & Templates") {
                         NotetypeFieldEditorList(client: client, mataServer: app.serverFeatures?.studyDays) {
                             app.collectionChanged()
                         }

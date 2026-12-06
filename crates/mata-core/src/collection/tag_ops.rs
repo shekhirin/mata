@@ -437,4 +437,22 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Upstream keeps the first of tags equal but for case, and matches names as given
+    /// (`output/p4/probe_tags7.py`, `probe_tags8.py`).
+    #[test]
+    fn case_twins_keep_the_first_and_matches_do_not_normalize() -> MataResult<()> {
+        let mut f = Fixture::new()?;
+        let id = f.add("a::b Vocab x::::y")?;
+        assert_eq!(f.col.rename_tag("A::b", "VOCAB", &f.clock)?, 1);
+        f.col.add_tags(&[id], &["leech".to_string()], &f.clock)?;
+        assert_eq!(f.notes()?[0].0, " leech VOCAB x::blank::y ");
+        assert_eq!(f.col.delete_tags(&["x::::y".to_string()], &f.clock)?, 0);
+        assert_eq!(f.col.rename_tag("x::::y", "z", &f.clock)?, 0);
+        assert_eq!(
+            f.col.delete_tags(&["X::blank::y".to_string()], &f.clock)?,
+            1
+        );
+        Ok(())
+    }
 }

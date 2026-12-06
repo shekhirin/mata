@@ -14,7 +14,7 @@ use crate::oracle::{OracleEnv, Pylib};
 const BASE_MS: i64 = 1_700_000_000_000;
 const STEP_MS: i64 = 1_000;
 pub const SEEDS: u64 = 8;
-const OPS_PER_SEED: usize = 40;
+const OPS_PER_SEED: usize = 80;
 
 /// Decks, including names upstream normalizes (case, whitespace, empty segments).
 const DECK_NAMES: &[&str] = &[
@@ -134,6 +134,60 @@ enum Op {
         cards: Vec<(usize, i64)>,
         change: CardChange,
     },
+    /// The card template & styling editor and the notetype manager. Notetypes are named
+    /// like decks; new names never clash, because a clash takes a random suffix.
+    RenameNotetype {
+        notetype: String,
+        name: String,
+    },
+    CloneNotetype {
+        notetype: String,
+        name: String,
+    },
+    DeleteNotetype(String),
+    SetCss {
+        notetype: String,
+        css: String,
+    },
+    AddTemplate {
+        notetype: String,
+        template: (String, String, String),
+    },
+    UpdateTemplate {
+        notetype: String,
+        ord: u32,
+        template: (String, String, String),
+    },
+    RemoveTemplate {
+        notetype: String,
+        ord: u32,
+    },
+}
+
+impl Op {
+    /// Ops after which a note may have gained cards, or kept cards at other ordinals.
+    fn reshapes_cards(&self) -> bool {
+        matches!(
+            self,
+            Op::AddTemplate { .. } | Op::UpdateTemplate { .. } | Op::RemoveTemplate { .. }
+        )
+    }
+}
+
+/// Template sides built from a notetype's fields: valid ones, ones only a cloze notetype
+/// takes, and ones both sides must reject (no field, unknown field, bad syntax).
+fn template_side(rng: &mut DeterministicRng, fields: &[String]) -> String {
+    let f = |rng: &mut DeterministicRng| fields[pick(rng, fields.len())].clone();
+    match pick(rng, 10) {
+        0 => "no fields".to_string(),
+        1 => "{{Nope}}".to_string(),
+        2 => format!("{{{{#{0}}}}}x", f(rng)),
+        3 => format!("{{{{cloze:{}}}}}", f(rng)),
+        4 => format!("{{{{#{0}}}}}{{{{{1}}}}}{{{{/{0}}}}}", f(rng), f(rng)),
+        5 => format!("{{{{FrontSide}}}}<hr id=answer>{{{{{}}}}}", f(rng)),
+        6 => format!("{{{{^{0}}}}}{{{{Tags}}}}{{{{/{0}}}}}", f(rng)),
+        _ => format!("{{{{{}}}}}", f(rng)),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -170,7 +224,7 @@ impl Pair<'_> {
                 .collect();
             set.into_iter().collect()
         };
-        match pick(seed_rng, 15) {
+        match pick(seed_rng, 17) {
             0 => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
             1 if step % 7 == 1 => {
                 let n = 1 + pick(seed_rng, 3);
@@ -297,8 +351,69 @@ impl Pair<'_> {
                 },
                 _ => Op::ClearUnusedTags,
             },
+            15 | 16 => {
+                let types = self.col.list_notetypes().unwrap_or_default();
+                let nt = &types[pick(seed_rng, types.len())];
+                let notetype = if pick(seed_rng, 12) == 0 {
+                    format!("Missing {step}")
+                } else {
+                    nt.name.clone()
+                };
+                let tmpl = |rng: &mut DeterministicRng, name: String| {
+                    (
+                        name,
+                        template_side(rng, &nt.fields),
+                        template_side(rng, &nt.fields),
+                    )
+                };
+                let ord = |rng: &mut DeterministicRng| pick(rng, nt.templates.len() + 1) as u32;
+                match pick(seed_rng, 9) {
+                    0 => Op::RenameNotetype {
+                        notetype,
+                        name: format!("Renamed {step}"),
+                    },
+                    1 => Op::CloneNotetype {
+                        notetype,
+                        name: format!("Clone {step}"),
+                    },
+                    // Mata keeps the last notetype where upstream re-adds a stock one.
+                    2 if types.len() > 1 => Op::DeleteNotetype(notetype),
+                    3 => Op::SetCss {
+                        notetype,
+                        css: format!(".card {{ color: #{step:06x}; }}"),
+                    },
+                    4 | 5 => Op::AddTemplate {
+                        notetype,
+                        template: tmpl(seed_rng, format!("Card {step}")),
+                    },
+                    6 => Op::RemoveTemplate {
+                        notetype,
+                        ord: ord(seed_rng),
+                    },
+                    _ => {
+                        let ord = ord(seed_rng);
+                        let name = nt
+                            .templates
+                            .get(ord as usize)
+                            .map_or_else(|| format!("Card {step}"), |t| t.name.clone());
+                        Op::UpdateTemplate {
+                            notetype,
+                            ord,
+                            template: tmpl(seed_rng, name),
+                        }
+                    }
+                }
+            }
             _ => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
         }
+    }
+
+    fn mata_notetype_id(col: &Collection, name: &str) -> Result<i64, String> {
+        Ok(col
+            .get_notetype_by_name(name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no notetype {name}"))?
+            .id)
     }
 
     fn mata_card_ids(&self, cards: &[(usize, i64)]) -> Result<Vec<i64>, String> {
@@ -462,6 +577,50 @@ impl Pair<'_> {
                 self.changed = Some(changed);
                 Ok(None)
             }
+            Op::RenameNotetype { notetype, name } => {
+                let id = Self::mata_notetype_id(col, notetype)?;
+                col.rename_notetype(id, name, clock, &mut self.rng)
+                    .map(|_| None)
+                    .map_err(err)
+            }
+            Op::CloneNotetype { notetype, name } => {
+                let id = Self::mata_notetype_id(col, notetype)?;
+                col.clone_notetype(id, name, clock, &mut self.rng)
+                    .map(|_| None)
+                    .map_err(err)
+            }
+            Op::DeleteNotetype(notetype) => {
+                let id = Self::mata_notetype_id(col, notetype)?;
+                col.delete_notetype(id, clock).map(|_| None).map_err(err)
+            }
+            Op::SetCss { notetype, css } => {
+                let id = Self::mata_notetype_id(col, notetype)?;
+                col.set_notetype_css(id, css, clock)
+                    .map(|_| None)
+                    .map_err(err)
+            }
+            Op::AddTemplate { notetype, template } => {
+                let id = Self::mata_notetype_id(col, notetype)?;
+                col.add_card_template(id, &spec(template), clock, &mut self.rng)
+                    .map(|_| None)
+                    .map_err(err)
+            }
+            Op::UpdateTemplate {
+                notetype,
+                ord,
+                template,
+            } => {
+                let id = Self::mata_notetype_id(col, notetype)?;
+                col.update_card_template(id, *ord, &spec(template), clock)
+                    .map(|_| None)
+                    .map_err(err)
+            }
+            Op::RemoveTemplate { notetype, ord } => {
+                let id = Self::mata_notetype_id(col, notetype)?;
+                col.remove_card_template(id, *ord, clock)
+                    .map(|_| None)
+                    .map_err(err)
+            }
         }
     }
 
@@ -521,6 +680,35 @@ impl Pair<'_> {
                 };
                 json!({"op": "card_state", "cards": cards, "change": change, "flag": flag})
             }
+            Op::RenameNotetype { notetype, name } => {
+                json!({"op": "rename_notetype", "notetype": notetype, "name": name})
+            }
+            Op::CloneNotetype { notetype, name } => {
+                json!({"op": "clone_notetype", "notetype": notetype, "name": name})
+            }
+            Op::DeleteNotetype(notetype) => {
+                json!({"op": "delete_notetype", "notetype": notetype})
+            }
+            Op::SetCss { notetype, css } => {
+                json!({"op": "set_css", "notetype": notetype, "css": css})
+            }
+            Op::AddTemplate {
+                notetype,
+                template: (n, q, a),
+            } => {
+                json!({"op": "add_template", "notetype": notetype, "name": n, "qfmt": q, "afmt": a})
+            }
+            Op::UpdateTemplate {
+                notetype,
+                ord,
+                template: (n, q, a),
+            } => json!({
+                "op": "update_template", "notetype": notetype, "ord": ord,
+                "name": n, "qfmt": q, "afmt": a,
+            }),
+            Op::RemoveTemplate { notetype, ord } => {
+                json!({"op": "remove_template", "notetype": notetype, "ord": ord})
+            }
         })
     }
 
@@ -540,6 +728,11 @@ impl Pair<'_> {
                 mata_decks.push(row.map_err(|e| e.to_string())?);
             }
         }
+        // Likewise a removed notetype, so config values that still name it resolve.
+        let mata_notetype = match op {
+            Op::DeleteNotetype(name) => Self::mata_notetype_id(&self.col, name).ok(),
+            _ => None,
+        };
         self.changed = None;
         let mata = self.apply_mata(op);
         // Only a removal that ran: upstream reports its decks only then.
@@ -618,6 +811,30 @@ impl Pair<'_> {
                 }
             }
         }
+        // Template ops generate cards for existing notes; name each new one after the
+        // step that made it, as ordinals shift when a card type is removed.
+        if op.reshapes_cards() {
+            let mata_cards = all_cards(self.col.anki_connection())?;
+            name_cards(&mut self.msyms, &self.mata, mata_cards, step);
+            if let Ok(reply) = &upstream {
+                let cards = reply["cards"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| Some((c[0].as_i64()?, c[1].as_i64()?, c[2].as_i64()?)))
+                    .collect();
+                name_cards(&mut self.usyms, &self.upstream, cards, step);
+            }
+        }
+        if let (Op::DeleteNotetype(name), Ok(_), Ok(reply)) = (op, &mata, &upstream) {
+            let symbol = format!("nt:{name}#deleted");
+            if let Some(id) = mata_notetype {
+                self.msyms.insert(Kind::Notetype, id, symbol.clone());
+            }
+            if let Some(id) = reply["deleted"].as_i64() {
+                self.usyms.insert(Kind::Notetype, id, symbol);
+            }
+        }
         if let (Op::RemoveDecks(_), Ok(reply)) = (op, &upstream) {
             for deck in reply["decks"].as_array().into_iter().flatten() {
                 if let (Some(id), Some(name)) = (deck[0].as_i64(), deck[1].as_str())
@@ -647,6 +864,36 @@ impl Pair<'_> {
             )),
         }
         Ok(())
+    }
+}
+
+fn spec((name, qfmt, afmt): &(String, String, String)) -> TemplateSpec {
+    TemplateSpec {
+        name: name.clone(),
+        qfmt: qfmt.clone(),
+        afmt: afmt.clone(),
+    }
+}
+
+/// Every card as `(id, note id, ordinal)`.
+fn all_cards(conn: &rusqlite::Connection) -> Result<Vec<(i64, i64, i64)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, nid, ord FROM cards ORDER BY id")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+fn name_cards(syms: &mut Symbols, side: &Side, cards: Vec<(i64, i64, i64)>, step: usize) {
+    for (id, nid, ord) in cards {
+        if syms.get(Kind::Card, id).is_some() {
+            continue;
+        }
+        if let Some(k) = side.notes.iter().position(|n| *n == Some(nid)) {
+            syms.insert(Kind::Card, id, format!("note#{k}/c{ord}@{step}"));
+        }
     }
 }
 
