@@ -22,7 +22,10 @@
 //! - an answer leaves the card in the queue the answer reported; undo restores the card
 //!   exactly, and an immediate undo, once the model has caught up, the exact queue (order
 //!   and recall scores) the session had before the answer;
-//! - cards buried on an earlier study day are unburied once a queue is built today;
+//! - cards buried on an earlier study day are unburied once a queue is built today. A
+//!   time-zone change can move the study day back; upstream then keeps `lastUnburied` at
+//!   the later day and unburies only past it, so a bury counts from the latest day a queue
+//!   was built on;
 //! - the whole run (every queue, count and answer) replays bit-identically from its seed.
 
 use std::collections::BTreeSet;
@@ -113,6 +116,8 @@ struct Run {
 
     /// The study day cards were last buried on, until they are restored.
     buried_on: Option<i64>,
+    /// The latest study day a queue was built on (and so buried cards came back on).
+    latest_day: i64,
     /// The latest answer and its card as it was before, while nothing else touched it.
     undoable: Option<CardInfo>,
 }
@@ -184,6 +189,7 @@ impl Run {
             col,
             trace: Vec::new(),
             buried_on: None,
+            latest_day: 0,
             undoable: None,
         };
         run.populate().await?;
@@ -423,7 +429,9 @@ impl Run {
             ));
         }
 
-        let mut line = format!("{step} {scope:?} {total:?} q=");
+        self.latest_day = self.latest_day.max(view.today);
+
+        let mut line = format!("{step} day {} {scope:?} {total:?} q=", view.today);
         for q in cards.iter().chain(&held) {
             line.push_str(&format!(
                 "{}:{:?}:{:?},",
@@ -589,7 +597,8 @@ impl Run {
                 match op {
                     0 => {
                         self.col.bury_cards(ids).await.map_err(err("bury"))?;
-                        self.buried_on.get_or_insert(view.today);
+                        self.buried_on
+                            .get_or_insert(view.today.max(self.latest_day));
                     }
                     1 => {
                         self.col.suspend_cards(ids).await.map_err(err("suspend"))?;
