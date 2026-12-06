@@ -424,7 +424,7 @@ pub fn upload_snapshot(
     // The upload marks pending rows synced in the collection it reads: that must be a
     // copy, never the collection the snapshot came from.
     let mut copy = detached(&snapshot.sqlite, clock)?;
-    client.full_upload(transport, &mut copy)?;
+    client.full_upload(transport, &mut copy, clock)?;
     let mut held = Collection::open_in_memory(clock)?;
     client.full_download(transport, &mut held)?;
     if content_digest(&held)? != snapshot.summary.digest {

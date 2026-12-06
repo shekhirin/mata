@@ -193,7 +193,7 @@ impl MataDevice {
                 server_empty: true, ..
             }) => self
                 .client
-                .full_upload(t, &mut self.col)
+                .full_upload(t, &mut self.col, &self.clock)
                 .map_err(|e| format!("mata full upload: {e}"))?,
             Err(ClientError::FullSyncRequired { .. }) => self
                 .client

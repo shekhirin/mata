@@ -307,8 +307,12 @@ def op_sync(req):
     if required in ('FULL_UPLOAD', 'FULL_DOWNLOAD', 'FULL_SYNC'):
         upload = {'FULL_UPLOAD': True, 'FULL_DOWNLOAD': False}.get(required, req.get('prefer_upload', False))
         c.close_for_full_sync()
-        c.full_upload_or_download(auth=state['auth'], server_usn=out.server_media_usn, upload=upload)
-        c.reopen(after_full_sync=True)
+        try:
+            c.full_upload_or_download(auth=state['auth'], server_usn=out.server_media_usn, upload=upload)
+        finally:
+            # Mirrors aqt/sync.py: rslib reopens the backend before returning even on error,
+            # so pylib must reattach `c.db` or every subsequent oracle call hits `None`.
+            c.reopen(after_full_sync=True)
     if req.get('media'):
         c.sync_media(state['auth'])
         while c.media_sync_status().active:

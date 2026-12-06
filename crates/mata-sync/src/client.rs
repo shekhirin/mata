@@ -744,8 +744,9 @@ impl SyncClient {
         &self,
         transport: &mut dyn SyncTransport,
         col: &mut Collection,
+        clock: &dyn Clock,
     ) -> ClientResult<()> {
-        prepare_full_upload(col)?;
+        prepare_full_upload(col, clock.now_epoch_ms())?;
         let bytes = export_sqlite_bytes(col)?;
         let reply = self.call(transport, SyncEndpoint::Upload, "", &bytes)?;
         if reply != b"OK" {
@@ -1322,7 +1323,11 @@ mod redirect_tests {
         server.add_user("alice", "pw")?;
         let client = SyncClient::login(&mut server, "alice", "pw", "test")?;
         let col = Collection::open_in_memory(&clock)?;
-        client.full_upload(&mut server, &mut Collection::open_in_memory(&clock)?)?;
+        client.full_upload(
+            &mut server,
+            &mut Collection::open_in_memory(&clock)?,
+            &clock,
+        )?;
         Ok((server, col, clock, client))
     }
 

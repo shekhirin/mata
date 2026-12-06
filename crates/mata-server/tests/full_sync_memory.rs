@@ -270,7 +270,7 @@ fn full_sync_of_a_large_collection_stays_within_a_bounded_server_peak() -> TestR
         .map_err(|e| e.to_string())?;
     let baseline = peak_bytes(server.child.id())?;
     device
-        .full_upload(&mut Http::new(&server.addr), &mut col)
+        .full_upload(&mut Http::new(&server.addr), &mut col, &clock)
         .map_err(|e| e.to_string())?;
     drop(col);
     let after_upload = peak_bytes(server.child.id())?;

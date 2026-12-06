@@ -346,7 +346,7 @@ impl World {
         }
         self.with_retries(0, "full upload", |dev, net| {
             let client = dev.client.as_ref().ok_or(ClientError::MediaSanityFailed)?;
-            client.full_upload(net, &mut dev.col)
+            client.full_upload(net, &mut dev.col, &dev.clock)
         })?;
         for idx in 1..DEVICES {
             self.with_retries(idx, "full download", |dev, net| {

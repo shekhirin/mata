@@ -310,7 +310,9 @@ fn simulate(seed: u64, fault: Fault) -> Result<(), String> {
             rng: &mut rng,
             faults: false,
         };
-        clients[0].full_upload(&mut t, &mut first).map_err(s)?;
+        clients[0]
+            .full_upload(&mut t, &mut first, &clock)
+            .map_err(s)?;
     }
     let mut cols = vec![first];
     for client in &clients[1..] {

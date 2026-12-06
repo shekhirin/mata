@@ -1051,7 +1051,9 @@ pub(crate) fn full_sync(
     t.report(SyncStage::Connecting);
     let client = SyncClient::from_host_key(&settings.host_key, client_version());
     let result = match direction {
-        FullSyncDirection::Upload => client.full_upload(&mut t, &mut state.col),
+        FullSyncDirection::Upload => {
+            client.full_upload(&mut t, &mut state.col, state.clock.as_ref())
+        }
         FullSyncDirection::Download => client.full_download(&mut t, &mut state.col),
     };
     result.map_err(|err| map_client_error(err, cancel, t.failure.take()))?;

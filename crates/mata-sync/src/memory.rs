@@ -183,7 +183,7 @@ mod tests {
 
         let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
         let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
-        ca.full_upload(&mut server, &mut a)?;
+        ca.full_upload(&mut server, &mut a, &clock)?;
 
         let mut b = Collection::open_in_memory(&clock)?;
         cb.full_download(&mut server, &mut b)?;
@@ -273,7 +273,7 @@ mod tests {
         note(&mut a, nt.id, "one", &clock, &mut rng);
         let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
         let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
-        ca.full_upload(&mut server, &mut a)?;
+        ca.full_upload(&mut server, &mut a, &clock)?;
         let mut b = Collection::open_in_memory(&clock)?;
         cb.full_download(&mut server, &mut b)?;
 
@@ -628,7 +628,7 @@ mod tests {
         let shared = note(&mut a, nt.id, "one", &clock, &mut rng);
         let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
         let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
-        ca.full_upload(&mut server, &mut a)?;
+        ca.full_upload(&mut server, &mut a, &clock)?;
         let mut b = Collection::open_in_memory(&clock)?;
         cb.full_download(&mut server, &mut b)?;
 
@@ -733,7 +733,7 @@ mod tests {
         let shared = note(&mut a, nt.id, "one", &clock, &mut rng);
         let ca = SyncClient::login(&mut server, "alice", "pw", "test-a")?;
         let cb = SyncClient::login(&mut server, "alice", "pw", "test-b")?;
-        ca.full_upload(&mut server, &mut a)?;
+        ca.full_upload(&mut server, &mut a, &clock)?;
         let mut b = Collection::open_in_memory(&clock)?;
         cb.full_download(&mut server, &mut b)?;
 

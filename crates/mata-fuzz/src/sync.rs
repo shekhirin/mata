@@ -115,7 +115,7 @@ impl Session {
                     dev.client = Some(SyncClient::login(&mut net, USER, PASSWORD, CLIENT_VERSION)?);
                     Ok(())
                 }
-                Op::Upload => client(dev)?.full_upload(&mut net, &mut dev.col),
+                Op::Upload => client(dev)?.full_upload(&mut net, &mut dev.col, &clock),
                 Op::Download => client(dev)?.full_download(&mut net, &mut dev.col),
                 Op::Sync => match client(dev)?.sync(&mut net, &mut dev.col, &clock, &mut dev.rng) {
                     // A mutated request may legitimately have changed the server schema

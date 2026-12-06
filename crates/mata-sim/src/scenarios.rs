@@ -1394,7 +1394,7 @@ fn canary_sync_usn_regression_detected() -> Result<(), String> {
         SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
     let mut col = sim_collection_with_note(&clock, 79)?;
     client
-        .full_upload(&mut server, &mut col)
+        .full_upload(&mut server, &mut col, &clock)
         .map_err(|e| e.to_string())?;
     col.create_deck("Bump", &clock).map_err(|e| e.to_string())?;
     client
@@ -1426,7 +1426,7 @@ fn canary_sync_stale_finish_rejected() -> Result<(), String> {
         SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
     let mut col = sim_collection_with_note(&clock, 92)?;
     client
-        .full_upload(&mut server, &mut col)
+        .full_upload(&mut server, &mut col, &clock)
         .map_err(|e| e.to_string())?;
 
     let request = |endpoint, body: &[u8]| -> Result<SyncRequest, String> {
@@ -1477,7 +1477,7 @@ fn canary_sync_stale_start_after_abort_rejected() -> Result<(), String> {
         SyncClient::login(&mut server, "canary", "pw", "canary").map_err(|e| e.to_string())?;
     let mut col = sim_collection_with_note(&clock, 94)?;
     client
-        .full_upload(&mut server, &mut col)
+        .full_upload(&mut server, &mut col, &clock)
         .map_err(|e| e.to_string())?;
 
     let request = |endpoint, body: &[u8]| -> Result<SyncRequest, String> {

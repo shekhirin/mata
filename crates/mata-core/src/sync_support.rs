@@ -1169,9 +1169,11 @@ pub fn mark_synced(col: &mut Collection, new_usn: i64, synced_mod_ms: i64) -> Ma
 
 /// Readies a collection to be uploaded whole (upstream `before_upload`): the
 /// server stores the file as sent, so the uploader does the bookkeeping. Nothing
-/// is pending any more (usns 0), deletions are moot (graves cleared), and the
-/// usn moves past every stamp in the file so the next session's rows sort after.
-pub fn prepare_full_upload(col: &mut Collection) -> MataResult<()> {
+/// is pending any more (usns 0), deletions are moot (graves cleared), the usn
+/// moves past every stamp in the file so the next session's rows sort after, and
+/// `scm` advances so peers that synced before the upload must take a full sync
+/// rather than attempting an incremental sync against a replaced collection.
+pub fn prepare_full_upload(col: &mut Collection, now_ms: i64) -> MataResult<()> {
     let tx = col.anki_connection_mut().unchecked_transaction()?;
     tx.execute("DELETE FROM graves", [])?;
     for table in ["notes", "cards", "revlog", "templates", "config"] {
@@ -1181,8 +1183,8 @@ pub fn prepare_full_upload(col: &mut Collection) -> MataResult<()> {
         tx.execute(&format!("UPDATE {table} SET usn = 0 WHERE usn != 0"), [])?;
     }
     tx.execute(
-        "UPDATE col SET usn = usn + 1, ls = mod, dty = 0 WHERE id = 1",
-        [],
+        "UPDATE col SET usn = usn + 1, scm = MAX(scm + 1, ?1), mod = MAX(mod + 1, ?1), ls = MAX(mod + 1, ?1), dty = 0 WHERE id = 1",
+        [now_ms],
     )?;
     tx.commit()?;
     col.clear_undo_checkpoints()?;
@@ -1407,6 +1409,14 @@ fn open_replacement_file(path: &Path) -> MataResult<Connection> {
 }
 
 fn validate_replacement(src: &Connection) -> MataResult<()> {
+    // Reject bit-corrupted SQLite pages (indexes, freelists, untouched tables)
+    // before installing the replacement into the live collection.
+    let integrity: String = src.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        return Err(MataError::SchemaViolation(format!(
+            "SQLite integrity check: {integrity}"
+        )));
+    }
     verify_schema_v18(src)?;
     sanity_check_conn(src)?;
     let mut stmt = src.prepare(
@@ -1810,6 +1820,61 @@ mod tests {
         assert_eq!(layer_marker(&col)?, Some(3));
         col.sanity_check()?;
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_full_upload_advances_scm_and_mod() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let (mut col, _) = basic_collection(&clock, "word")?;
+        let markers = |c: &Collection| -> MataResult<(i64, i64, i64, i64)> {
+            Ok(c.anki_connection().query_row(
+                "SELECT scm, mod, ls, usn FROM col WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        };
+        let (before_scm, _, _, before_usn) = markers(&col)?;
+
+        prepare_full_upload(&mut col, before_scm + 5_000)?;
+        let (after_scm, after_mod, after_ls, after_usn) = markers(&col)?;
+        assert_eq!(after_scm, before_scm + 5_000);
+        assert_eq!(after_mod, before_scm + 5_000);
+        assert_eq!(after_ls, before_scm + 5_000);
+        assert_eq!(after_usn, before_usn + 1);
+
+        // Even when the caller's clock has not advanced, scm still moves forward so
+        // peers from before the upload are forced onto a full sync.
+        prepare_full_upload(&mut col, after_scm)?;
+        let (again_scm, again_mod, again_ls, again_usn) = markers(&col)?;
+        assert_eq!(again_scm, after_scm + 1);
+        assert_eq!(again_mod, after_mod + 1);
+        assert_eq!(again_ls, after_mod + 1);
+        assert_eq!(again_usn, after_usn + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replace_from_sqlite_bytes_rejects_corrupt_index_page() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let (src, _) = basic_collection(&clock, "source")?;
+        let mut bytes = export_sqlite_bytes(&src)?;
+        // Corrupt the final page (an index/leaf page outside sqlite_master) so header
+        // and schema checks alone would miss it without PRAGMA integrity_check.
+        let page_size: i64 = src
+            .anki_connection()
+            .query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let page_size = usize::try_from(page_size)
+            .map_err(|e| MataError::InvalidInput(format!("page_size: {e}")))?;
+        assert!(bytes.len() >= page_size * 2);
+        let last_page = bytes.len() - page_size;
+        for b in &mut bytes[last_page..] {
+            *b ^= 0xff;
+        }
+        let (mut dst, kept) = basic_collection(&clock, "kept")?;
+        assert!(replace_from_sqlite_bytes(&mut dst, &bytes).is_err());
+        assert_eq!(sort_field(&dst, kept)?, "kept");
+        dst.sanity_check()?;
         Ok(())
     }
 }

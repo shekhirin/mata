@@ -144,7 +144,7 @@ fn simulate(seed: u64, backup: Backup) -> Result<(), String> {
     let client =
         SyncClient::login(&mut mata, USER, PASSWORD, "device").map_err(e("device login"))?;
     client
-        .full_upload(&mut mata, &mut col)
+        .full_upload(&mut mata, &mut col, &clock)
         .map_err(e("seed upload"))?;
     let mut device = Device {
         col,
@@ -200,7 +200,7 @@ fn simulate(seed: u64, backup: Backup) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 device
                     .client
-                    .full_upload(&mut mata, &mut device.col)
+                    .full_upload(&mut mata, &mut device.col, &clock)
                     .map_err(e("reset upload"))?;
             }
             _ => {
@@ -236,7 +236,7 @@ fn simulate(seed: u64, backup: Backup) -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     Some(
                         backup_client
-                            .full_upload(&mut link, &mut copy)
+                            .full_upload(&mut link, &mut copy, &clock)
                             .map_err(BackupError::from),
                     )
                 } else {

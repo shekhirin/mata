@@ -239,7 +239,7 @@ fn backups_mirror_hold_shrinks_for_approval_and_follow_decisions() {
     let device = SyncClient::login(&mut Http::new(&mata.addr), "alice", "pw", "test")
         .unwrap_or_else(|e| panic!("{e}"));
     device
-        .full_upload(&mut Http::new(&mata.addr), &mut col)
+        .full_upload(&mut Http::new(&mata.addr), &mut col, &clock)
         .unwrap_or_else(|e| panic!("{e}"));
     let mut media = InMemoryMediaStore::new();
     media
@@ -266,7 +266,7 @@ fn backups_mirror_hold_shrinks_for_approval_and_follow_decisions() {
     col.delete_notes(&notes, &clock)
         .unwrap_or_else(|e| panic!("{e}"));
     device
-        .full_upload(&mut Http::new(&mata.addr), &mut col)
+        .full_upload(&mut Http::new(&mata.addr), &mut col, &clock)
         .unwrap_or_else(|e| panic!("{e}"));
     let mut blocked = None;
     wait_for("the wipe to be held", || {
@@ -326,7 +326,7 @@ fn backups_mirror_hold_shrinks_for_approval_and_follow_decisions() {
     col.add_note(&new, &clock, &mut rng)
         .unwrap_or_else(|e| panic!("{e}"));
     device
-        .full_upload(&mut Http::new(&mata.addr), &mut col)
+        .full_upload(&mut Http::new(&mata.addr), &mut col, &clock)
         .unwrap_or_else(|e| panic!("{e}"));
     let mut fresh = None;
     wait_for("the new snapshot to be held", || {
