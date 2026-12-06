@@ -258,6 +258,10 @@ pub const CANARIES: &[Canary] = &[
         run: crate::maintenance_dst::canary_maintenance_sibling_search_detected,
     },
     Canary {
+        name: "maintenance_tag_rename_detected",
+        run: crate::maintenance_dst::canary_maintenance_tag_rename_detected,
+    },
+    Canary {
         name: "backup_two_way_media_detected",
         run: crate::backup_dst::canary_backup_two_way_media_detected,
     },

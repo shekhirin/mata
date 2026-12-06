@@ -78,6 +78,19 @@ struct SettingsScreen: View {
                 }
             }
 
+            if let client = app.client {
+                Section {
+                    NavigationLink("Tags") {
+                        TagManagerView(model: TagManagerModel(client: client)) { app.collectionChanged() }
+                    }
+                    .accessibilityIdentifier("settings.tags")
+                } header: {
+                    Text("Collection")
+                } footer: {
+                    Text("Rename, merge, or delete tags across every note.")
+                }
+            }
+
             if let client = app.client, let rendering = app.rendering {
                 Section {
                     VocabDisplaySettings(options: $vocabDisplay)

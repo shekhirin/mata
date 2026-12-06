@@ -35,6 +35,12 @@ struct MataApp: App {
                 .mataAppearance(model.preferences.theme)
         }
 
+        Window("Tags", id: WindowRequest.Target.tags.rawValue) {
+            TagsWindow()
+                .environment(model)
+                .mataAppearance(model.preferences.theme)
+        }
+
         Settings {
             SettingsView()
                 .environment(model)
@@ -102,6 +108,7 @@ struct MataCommands: Commands {
                 openWindow(id: WindowRequest.Target.main.rawValue)
             }
             Button("Recently Deleted…") { openWindow(id: WindowRequest.Target.deleted.rawValue) }
+            Button("Tags…") { openWindow(id: WindowRequest.Target.tags.rawValue) }
             Button("Sync") { Task { await model.sync() } }
                 .keyboardShortcut("y", modifiers: [.command])
                 .disabled(!model.isLoggedIn || model.syncPhase.isRunning)

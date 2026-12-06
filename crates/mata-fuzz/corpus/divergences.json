@@ -171,6 +171,13 @@
       ],
       "pattern": "seed * fsrs answer * card * FSRS sub-day interval: *",
       "why": "Upstream's FSRS can schedule an interval under a day as a (re)learning delay with no step left; Mata's FSRS-5 shadow is day-granular and graduates the card to a one-day review. Only that answer's card and revlog row differ, reported as this one line."
+    },
+    {
+      "suites": [
+        "diff/core-ops"
+      ],
+      "pattern": "seed * op *: upstream accepted, mata rejected: invalid input: tag name must not be empty",
+      "why": "Upstream's tag rename and remove build an empty matcher from an empty (or blank) tag name that matches every note: it rewrites them all (new mod, usn -1) without changing a tag, and so pushes the whole collection on the next sync. Mata rejects the empty name instead; the tag manager never sends one, and the collections stay identical."
     }
   ]
 }

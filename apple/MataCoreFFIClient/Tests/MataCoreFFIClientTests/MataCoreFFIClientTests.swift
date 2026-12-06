@@ -392,3 +392,39 @@ private func estimateAfterOneAnswer(
     #expect(markup == "<img src=\"run.png\">")
     #expect(try await client.mediaData(named: "run.png") == payload)
 }
+
+@Test @MainActor func tagManagerRenameMergeDeleteThroughRealFFI() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir)
+    let deck = try await client.createDeck(named: "Mining")
+    let a = try await addBasic(client, deck: deck.id, front: "飲む", back: "to drink")
+    let b = try await addBasic(client, deck: deck.id, front: "走る", back: "to run")
+    try await client.addTags(noteIDs: [a.id], tags: ["jp::verb"])
+    try await client.addTags(noteIDs: [b.id], tags: ["verbs"])
+
+    let model = TagManagerModel(client: client)
+    await model.load()
+    #expect(model.tags.map(\.name) == ["jp", "jp::verb", "swift", "verbs"])
+    #expect(model.tags.map(\.noteCount) == [1, 1, 2, 1])
+    #expect(model.tags[1].leaf == "verb" && model.tags[1].depth == 1)
+
+    let verbs = try #require(model.tags.first { $0.name == "verbs" })
+    #expect(model.merges(verbs, into: "jp::verb"))
+    #expect(await model.rename(verbs, to: "jp::verb"))
+    #expect(model.lastResult == "Renamed on 1 note")
+    #expect(model.tags.map(\.name) == ["jp", "jp::verb", "swift"])
+    #expect(model.tags.first { $0.name == "jp::verb" }?.noteCount == 2)
+
+    let jp = try #require(model.tags.first { $0.name == "jp" })
+    #expect(await model.delete([jp]))
+    #expect(model.lastResult == "Removed from 2 notes")
+    #expect(model.tags.map(\.name) == ["swift"])
+    #expect(try await client.note(id: b.id).tags == ["swift"])
+
+    model.filter = "SW"
+    #expect(model.shown.map(\.name) == ["swift"])
+    #expect(!(await model.rename(model.tags[0], to: "a b")))
+    #expect(model.lastError?.hasSuffix("replacement name can not contain a space") == true)
+}
+

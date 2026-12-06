@@ -23,7 +23,8 @@ use crate::types::{
     BrowserSortField, CanAddNoteStatus, CardBrowsePage, CardBrowserRowInfo, CardDetailInfo,
     CardFlag, CardInfo, DeckInfo, DeleteNotesSummary, FieldValue, FindReplaceSummary,
     ImportSummary, NewNoteInput, NoteBrowsePage, NoteBrowserRowInfo, NoteInfo, NotetypeInfo,
-    RemoveDecksSummary, RenderedCard, ReviewLogEntry, SearchMode, SortOrder, VocabRefreshInfo,
+    RemoveDecksSummary, RenderedCard, ReviewLogEntry, SearchMode, SortOrder, TagUsageInfo,
+    VocabRefreshInfo,
 };
 use crate::worker::{NotetypeStyle, State, Worker};
 
@@ -637,6 +638,46 @@ impl MataCollection {
     /// All tags in the collection, sorted.
     pub async fn tags(&self) -> FfiResult<Vec<String>> {
         self.worker.call(|state| Ok(state.col.list_tags()?)).await
+    }
+
+    /// Every tag with how many notes `tag:NAME` finds, for the tag manager.
+    pub async fn tag_usage(&self) -> FfiResult<Vec<TagUsageInfo>> {
+        self.worker
+            .call(|state| {
+                Ok(state
+                    .col
+                    .tag_usage()?
+                    .into_iter()
+                    .map(|t| TagUsageInfo {
+                        name: t.name,
+                        note_count: t.note_count,
+                    })
+                    .collect())
+            })
+            .await
+    }
+
+    /// Renames `old` and the tags nested under it on every note (onto an existing tag, a
+    /// merge); returns how many notes changed.
+    pub async fn rename_tag(&self, old: String, new: String) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| Ok(state.col.rename_tag(&old, &new, state.clock.as_ref())? as u64))
+            .await
+    }
+
+    /// Deletes the tags and the tags nested under them from every note and the tag list;
+    /// returns how many notes changed.
+    pub async fn delete_tags(&self, tags: Vec<String>) -> FfiResult<u64> {
+        self.worker
+            .call(move |state| Ok(state.col.delete_tags(&tags, state.clock.as_ref())? as u64))
+            .await
+    }
+
+    /// Drops tags no note uses from the tag list; returns how many.
+    pub async fn clear_unused_tags(&self) -> FfiResult<u64> {
+        self.worker
+            .call(|state| Ok(state.col.clear_unused_tags(state.clock.as_ref())? as u64))
+            .await
     }
 
     // ---- cards & rendering -------------------------------------------------------------

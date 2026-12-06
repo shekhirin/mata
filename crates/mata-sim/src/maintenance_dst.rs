@@ -1,6 +1,7 @@
 //! Seeded DST for Phase 4 collection maintenance: search operators that split states
 //! (`is:buried-manually`/`-sibling`, `prop:pos`, `prop:rated`) checked against the
-//! card rows, plus a canary per invariant proving the checker catches a violation.
+//! card rows, and the tag manager's collection-wide ops checked against the notes they
+//! match, plus a canary per invariant proving the checker catches a violation.
 
 use std::collections::BTreeSet;
 
@@ -14,6 +15,8 @@ enum Fault {
     None,
     /// A broken `is:buried-sibling` that also matches manually buried cards.
     SiblingSearchMatchesManual,
+    /// A broken tag rename that leaves the old tag on one of the notes it matched.
+    RenameMissesNote,
 }
 
 struct World {
@@ -218,11 +221,157 @@ fn check_search(w: &mut World, seed: u64, fault: Fault) -> Result<(), String> {
     Ok(())
 }
 
+/// Upstream's tag matching: the tag itself or one nested under it, ignoring case.
+fn under(tag: &str, prefix: &str) -> bool {
+    let (tag, prefix) = (tag.to_lowercase(), prefix.to_lowercase());
+    tag == prefix || tag.starts_with(&format!("{prefix}::"))
+}
+
+type NoteTags = Vec<(i64, Vec<String>, i64)>;
+
+fn note_tags(w: &World) -> Result<NoteTags, String> {
+    let mut out = Vec::new();
+    for &nid in &w.note_ids {
+        let note = w
+            .col
+            .get_note(nid)
+            .map_err(err)?
+            .ok_or_else(|| format!("note {nid} vanished"))?;
+        out.push((nid, note.tags, note.usn));
+    }
+    Ok(out)
+}
+
+fn registered(w: &World) -> Result<Vec<String>, String> {
+    let conn = w.col.anki_connection();
+    let mut stmt = conn.prepare("SELECT tag FROM tags").map_err(err)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
+fn tagged(notes: &NoteTags, prefix: &str) -> BTreeSet<i64> {
+    notes
+        .iter()
+        .filter(|(_, tags, _)| tags.iter().any(|t| under(t, prefix)))
+        .map(|(id, _, _)| *id)
+        .collect()
+}
+
+/// Random tag manager ops (renames that merge and reparent, deletes, clearing unused
+/// tags), each checked against the notes' tags before it: exactly the matched notes
+/// change, the old names are gone, nothing else moves, and every tag a note uses stays
+/// registered (what Anki's sync and "check database" expect).
+fn check_tags(w: &mut World, seed: u64, fault: Fault) -> Result<(), String> {
+    const NAMES: [&str; 8] = [
+        "jlpt",
+        "JLPT::n3",
+        "verb",
+        "Verb::irregular",
+        "grammar",
+        "misc::old",
+        "jlpt::n5",
+        "misc",
+    ];
+    for step in 0..12 {
+        w.clock.advance_ms(60_000);
+        let before = note_tags(w)?;
+        let pick =
+            |rng: &mut DeterministicRng| NAMES[rng.next_range_u64(NAMES.len() as u64) as usize];
+        let op = w.rng.next_range_u64(4);
+        let ctx = |what: &str| format!("seed {seed} step {step}: {what}");
+        // Notes the op may change, and the prefixes that must match nothing afterwards.
+        let (touched, gone) = match op {
+            0 | 1 => {
+                let (old, new) = (pick(&mut w.rng), pick(&mut w.rng));
+                if under(old, new) || under(new, old) {
+                    continue;
+                }
+                let matched = tagged(&before, old);
+                let mut changed = w.col.rename_tag(old, new, &w.clock).map_err(err)?;
+                if fault == Fault::RenameMissesNote
+                    && let Some(&first) = matched.first()
+                {
+                    w.col
+                        .add_tags(&[first], &[old.to_string()], &w.clock)
+                        .map_err(err)?;
+                    changed = matched.len();
+                }
+                if changed != matched.len() {
+                    return Err(ctx(&format!(
+                        "rename {old} -> {new} reported {changed} notes, {} matched",
+                        matched.len()
+                    )));
+                }
+                let after = note_tags(w)?;
+                let want: BTreeSet<i64> = tagged(&before, new).union(&matched).copied().collect();
+                if tagged(&after, new) != want {
+                    return Err(ctx(&format!(
+                        "rename {old} -> {new} lost or invented notes"
+                    )));
+                }
+                (matched, Some(old))
+            }
+            2 => {
+                let name = pick(&mut w.rng);
+                let matched = tagged(&before, name);
+                let changed = w
+                    .col
+                    .delete_tags(&[name.to_string()], &w.clock)
+                    .map_err(err)?;
+                if changed != matched.len() {
+                    return Err(ctx(&format!("delete {name} reported {changed} notes")));
+                }
+                if registered(w)?.iter().any(|t| under(t, name)) {
+                    return Err(ctx(&format!("delete {name} left it registered")));
+                }
+                (matched, Some(name))
+            }
+            _ => {
+                w.col.clear_unused_tags(&w.clock).map_err(err)?;
+                let after = note_tags(w)?;
+                for tag in registered(w)? {
+                    if tagged(&after, &tag).is_empty() {
+                        return Err(ctx(&format!("clear unused kept unused {tag}")));
+                    }
+                }
+                (BTreeSet::new(), None)
+            }
+        };
+        let after = note_tags(w)?;
+        if let Some(name) = gone
+            && !tagged(&after, name).is_empty()
+        {
+            return Err(ctx(&format!(
+                "{name} is still on notes {:?}",
+                tagged(&after, name)
+            )));
+        }
+        for (b, a) in before.iter().zip(&after) {
+            if !touched.contains(&b.0) && b != a {
+                return Err(ctx(&format!("note {} changed without matching", b.0)));
+            }
+            if touched.contains(&b.0) && a.2 != -1 {
+                return Err(ctx(&format!("note {} changed without usn -1", b.0)));
+            }
+        }
+        let names = registered(w)?;
+        for (_, tags, _) in &after {
+            for tag in tags {
+                if !names.iter().any(|r| r.to_lowercase() == tag.to_lowercase()) {
+                    return Err(ctx(&format!("note tag {tag} is not registered")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_seed(seed: u64, fault: Fault) -> Result<Vec<u8>, String> {
     let mut w = setup(seed)?;
     let count = 6 + w.rng.next_range_u64(8) as usize;
     add_notes(&mut w, count)?;
     check_search(&mut w, seed, fault)?;
+    check_tags(&mut w, seed, fault)?;
     export_sqlite_bytes(&w.col).map_err(err)
 }
 
@@ -243,6 +392,13 @@ fn caught(fault: Fault, what: &str) -> Result<(), String> {
     } else {
         Err(format!("canary failed: {what} was not caught"))
     }
+}
+
+pub fn canary_maintenance_tag_rename_detected() -> Result<(), String> {
+    caught(
+        Fault::RenameMissesNote,
+        "a tag rename leaving the old tag on a note",
+    )
 }
 
 pub fn canary_maintenance_sibling_search_detected() -> Result<(), String> {

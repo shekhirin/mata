@@ -47,6 +47,22 @@ const FIELD_TEXTS: &[&str] = &[
 const TAGS: &[&str] = &[
     "vocab", "Vocab", "a::b", "a::B", "日本", "x_y", "leech", "marked",
 ];
+/// Tag manager names: existing tags in other cases, parents, merges onto existing tags,
+/// and names upstream normalizes or rejects.
+const TAG_RENAMES: &[&str] = &[
+    "vocab",
+    "VOCAB",
+    "a",
+    "A::b",
+    "a::b::c",
+    "日本::語",
+    "marked",
+    " leech ",
+    "x::::y",
+    "new",
+    "two words",
+    "",
+];
 
 struct Side {
     notes: Vec<Option<i64>>,
@@ -89,6 +105,14 @@ enum Op {
     DeleteNotes(Vec<usize>),
     AddTags(Vec<usize>, Vec<String>),
     RemoveTags(Vec<usize>, Vec<String>),
+    /// The tag manager's collection-wide ops (upstream `rename_tags`, `remove_tags`,
+    /// `clear_unused_tags`); each answers how many notes or tags changed.
+    RenameTag {
+        old: String,
+        new: String,
+    },
+    DeleteTags(Vec<String>),
+    ClearUnusedTags,
     /// Decks are named rather than indexed: both sides resolve the name when the op runs,
     /// so a deck an earlier rename or removal moved away is missing on both.
     RenameDeck {
@@ -142,7 +166,7 @@ impl Pair<'_> {
                 .collect();
             set.into_iter().collect()
         };
-        match pick(seed_rng, 14) {
+        match pick(seed_rng, 15) {
             0 => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
             1 if step % 7 == 1 => {
                 let n = 1 + pick(seed_rng, 3);
@@ -258,6 +282,14 @@ impl Pair<'_> {
                     change,
                 }
             }
+            14 => match pick(seed_rng, 3) {
+                0 => Op::RenameTag {
+                    old: TAG_RENAMES[pick(seed_rng, TAG_RENAMES.len())].to_string(),
+                    new: TAG_RENAMES[pick(seed_rng, TAG_RENAMES.len())].to_string(),
+                },
+                1 => Op::DeleteTags(some(seed_rng, TAG_RENAMES, 2)),
+                _ => Op::ClearUnusedTags,
+            },
             _ => Op::AddDeck(DECK_NAMES[pick(seed_rng, DECK_NAMES.len())].to_string()),
         }
     }
@@ -366,6 +398,21 @@ impl Pair<'_> {
                 .remove_tags(&Self::ids(&self.mata, n), t, clock)
                 .map(|()| None)
                 .map_err(err),
+            Op::RenameTag { old, new } => {
+                let n = col.rename_tag(old, new, clock).map_err(err)?;
+                self.changed = Some(n);
+                Ok(None)
+            }
+            Op::DeleteTags(t) => {
+                let n = col.delete_tags(t, clock).map_err(err)?;
+                self.changed = Some(n);
+                Ok(None)
+            }
+            Op::ClearUnusedTags => {
+                let n = col.clear_unused_tags(clock).map_err(err)?;
+                self.changed = Some(n);
+                Ok(None)
+            }
             Op::RenameDeck { deck, name } => {
                 let id = Self::mata_deck_id(col, deck)?;
                 col.rename_deck(id, name, clock).map(|_| None).map_err(err)
@@ -433,6 +480,9 @@ impl Pair<'_> {
             Op::DeleteNotes(n) => json!({"op": "delete_notes", "notes": ids(n)}),
             Op::AddTags(n, t) => json!({"op": "add_tags", "notes": ids(n), "tags": t}),
             Op::RemoveTags(n, t) => json!({"op": "remove_tags", "notes": ids(n), "tags": t}),
+            Op::RenameTag { old, new } => json!({"op": "rename_tag", "old": old, "new": new}),
+            Op::DeleteTags(t) => json!({"op": "delete_tags", "tags": t}),
+            Op::ClearUnusedTags => json!({"op": "clear_unused_tags"}),
             Op::RenameDeck { deck, name } => {
                 json!({"op": "rename_deck", "deck": deck, "name": name})
             }
@@ -562,12 +612,13 @@ impl Pair<'_> {
                 }
             }
         }
-        // Upstream's unsuspend/unbury reports no count; the others must agree on theirs.
+        // Upstream's unsuspend/unbury reports no count; the others (card states, tag
+        // manager ops) must agree on theirs.
         if let (Some(m), Ok(Value::Number(u))) = (self.changed, &upstream)
             && u.as_u64() != Some(m as u64)
         {
             self.failures.push(format!(
-                "seed {seed} op {step} {op:?}: mata changed {m} cards, upstream {u}"
+                "seed {seed} op {step} {op:?}: mata changed {m}, upstream {u}"
             ));
         }
         match (&mata, &upstream) {
@@ -648,7 +699,7 @@ pub fn core_ops() -> SuiteResult {
         let mut usyms = pair.usyms.clone();
         let mata = canon::dump(pair.col.anki_connection(), &mut msyms, Guids::Symbolic)?;
         let upstream = upstream_dump(pair.up, &work, &mut usyms, Guids::Symbolic)?;
-        failures.extend(pair.failures);
+        failures.extend(divergences.filter(pair.failures));
         accepted += pair.accepted;
         rejected += pair.rejected;
         failures.extend(

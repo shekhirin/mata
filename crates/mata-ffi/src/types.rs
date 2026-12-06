@@ -29,6 +29,13 @@ pub struct DeckInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TagUsageInfo {
+    pub name: String,
+    /// Notes with the tag or a tag nested under it.
+    pub note_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct CardTemplateInfo {
     pub name: String,
     pub question_format: String,

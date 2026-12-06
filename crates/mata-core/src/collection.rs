@@ -36,6 +36,7 @@ mod noop_writes;
 mod schema_ops;
 mod search_index;
 mod step_counts;
+mod tag_ops;
 mod upstream;
 
 pub use browser::{
@@ -47,6 +48,7 @@ pub use card_states::CardFlag;
 pub use conflict_resolution::conflict_restorable;
 pub use decks::RemoveDecksReport;
 pub use history_retention::HistoryRetention;
+pub use tag_ops::TagUsage;
 
 /// Upstream's per-template card requirements (`Notetype.Config.reqs`), which older
 /// clients use to decide which cards a note generates: upstream's

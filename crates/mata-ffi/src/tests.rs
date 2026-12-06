@@ -19,7 +19,7 @@ use crate::sync::{
     ServerFeatures, StudyDaysInfo, StudyDaysSync, SyncCancellation, SyncHttpTransport,
     SyncProgress, SyncProgressListener, SyncSettings, SyncStage,
 };
-use crate::types::{CardFlag, CardKind, CardQueue, NewNoteInput};
+use crate::types::{CardFlag, CardKind, CardQueue, NewNoteInput, TagUsageInfo};
 
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
@@ -1525,6 +1525,34 @@ async fn media_and_tags_roundtrip() -> Result<(), MataFfiError> {
     assert!(col.tags().await?.contains(&"jlpt::n5".to_string()));
     col.remove_tags(vec![note.id], vec!["jlpt::n5".to_string()])
         .await?;
+    col.add_tags(vec![note.id], vec!["Vocab::N5".to_string()])
+        .await?;
+    assert_eq!(
+        col.rename_tag("vocab".to_string(), "jlpt".to_string())
+            .await?,
+        1
+    );
+    assert_eq!(
+        col.note(note.id).await?.map(|n| n.tags),
+        Some(vec!["ffi".to_string(), "jlpt::N5".to_string()])
+    );
+    let usage = col.tag_usage().await?;
+    assert!(usage.contains(&TagUsageInfo {
+        name: "jlpt".to_string(),
+        note_count: 1
+    }));
+    assert_eq!(
+        col.clear_unused_tags().await?,
+        0,
+        "jlpt is the parent of jlpt::N5"
+    );
+    assert_eq!(col.delete_tags(vec!["JLPT".to_string()]).await?, 1);
+    assert!(
+        !col.tags()
+            .await?
+            .iter()
+            .any(|t| t.to_lowercase().starts_with("jlpt"))
+    );
     let updated = col
         .update_note_fields(note.id, vec!["c".to_string(), "d".to_string()])
         .await?;

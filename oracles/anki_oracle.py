@@ -112,6 +112,12 @@ def apply_one(op):
         return c.tags.bulk_add(op['notes'], ' '.join(op['tags'])).count
     if kind == 'remove_tags':
         return c.tags.bulk_remove(op['notes'], ' '.join(op['tags'])).count
+    if kind == 'rename_tag':
+        return c.tags.rename(op['old'], op['new']).count
+    if kind == 'delete_tags':
+        return c.tags.remove(' '.join(op['tags'])).count
+    if kind == 'clear_unused_tags':
+        return c.tags.clear_unused_tags().count
     if kind == 'rename_deck':
         c.decks.rename(deck_id(op['deck']), op['name'])
         return None

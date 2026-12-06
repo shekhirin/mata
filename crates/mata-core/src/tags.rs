@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 use unicase::UniCase;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::error::MataResult;
+use crate::error::{MataError, MataResult};
 
 const TAG_PARENT_SEPARATOR: &str = "::";
 
@@ -60,25 +60,134 @@ fn register(conn: &Connection, raw: &str, usn: i64) -> MataResult<String> {
     if let Some(existing) = registered_case(conn, &name)? {
         return Ok(existing);
     }
-    let mut adjusted = name.clone();
-    let mut parent = name.as_str();
-    while let Some((prefix, _)) = parent.rsplit_once(TAG_PARENT_SEPARATOR) {
-        if let Some(parent_case) = registered_case(conn, prefix)? {
-            let depth = parent_case.matches(TAG_PARENT_SEPARATOR).count() + 1;
-            let rest: Vec<&str> = name.split(TAG_PARENT_SEPARATOR).skip(depth).collect();
-            adjusted = format!(
-                "{parent_case}{TAG_PARENT_SEPARATOR}{}",
-                rest.join(TAG_PARENT_SEPARATOR)
-            );
-            break;
-        }
-        parent = prefix;
-    }
+    let adjusted = adjusted_case_for_parents(conn, &name)?;
     conn.execute(
         "INSERT OR REPLACE INTO tags (tag, usn, collapsed) VALUES (?1, ?2, 1)",
         (&adjusted, usn),
     )?;
     Ok(adjusted)
+}
+
+/// Upstream `adjusted_case_for_parents`: `name` with its prefix rewritten to the case of
+/// its nearest registered parent; the last component keeps its own case.
+pub(crate) fn adjusted_case_for_parents(conn: &Connection, name: &str) -> MataResult<String> {
+    let mut parent = name;
+    while let Some((prefix, _)) = parent.rsplit_once(TAG_PARENT_SEPARATOR) {
+        if let Some(parent_case) = registered_case(conn, prefix)? {
+            let depth = parent_case.matches(TAG_PARENT_SEPARATOR).count() + 1;
+            let rest: Vec<&str> = name.split(TAG_PARENT_SEPARATOR).skip(depth).collect();
+            return Ok(format!(
+                "{parent_case}{TAG_PARENT_SEPARATOR}{}",
+                rest.join(TAG_PARENT_SEPARATOR)
+            ));
+        }
+        parent = prefix;
+    }
+    Ok(name.to_string())
+}
+
+/// Whether `tag` is `prefix` or nested under it, ignoring case (upstream `TagMatcher` and
+/// `PrefixReplacer` match whole `::` components, never part of one).
+pub(crate) fn is_under(tag: &str, prefix: &str) -> bool {
+    UniCase::new(tag) == UniCase::new(prefix)
+        || tag.get(..prefix.len()).is_some_and(|p| {
+            UniCase::new(p) == UniCase::new(prefix)
+                && tag[prefix.len()..].starts_with(TAG_PARENT_SEPARATOR)
+        })
+}
+
+/// Upstream `rename_tag`'s check of the replacement name: no separators (rejected before
+/// normalizing, which would silently split nothing), not empty.
+pub(crate) fn replacement_name(raw: &str) -> MataResult<String> {
+    if raw.chars().any(is_tag_separator) {
+        return Err(MataError::InvalidInput(
+            "replacement name can not contain a space".to_string(),
+        ));
+    }
+    if raw.is_empty() {
+        return Err(MataError::InvalidInput(
+            "replacement name must not be empty".to_string(),
+        ));
+    }
+    Ok(normalize_tag_name(raw))
+}
+
+/// A tag name to match against, as upstream normalizes it. An empty one would match no
+/// component, and upstream then rewrites notes without changing their tags; Mata rejects
+/// it instead (a deliberate difference: no caller means it).
+pub(crate) fn match_name(raw: &str) -> MataResult<String> {
+    if raw.trim_matches(is_tag_separator).is_empty() {
+        return Err(MataError::InvalidInput(
+            "tag name must not be empty".to_string(),
+        ));
+    }
+    Ok(normalize_tag_name(raw))
+}
+
+/// Upstream `PrefixReplacer::replace`: each tag under `old` gets `new` in place of its
+/// prefix, in place and without re-sorting or deduplicating; `None` when none matched.
+pub(crate) fn replace_prefix(note_tags: &str, old: &str, new: &str) -> Option<Vec<String>> {
+    let tags: Vec<&str> = split_tags(note_tags).collect();
+    if !tags.iter().any(|t| is_under(t, old)) {
+        return None;
+    }
+    Some(
+        tags.into_iter()
+            .map(|t| {
+                if is_under(t, old) {
+                    format!("{new}{}", &t[old.len()..])
+                } else {
+                    t.to_string()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The registered tags `select` accepts.
+pub(crate) fn registered_matching(
+    conn: &Connection,
+    select: impl Fn(&str) -> bool,
+) -> MataResult<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT tag FROM tags ORDER BY tag")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let tag = row?;
+        if select(&tag) {
+            out.push(tag);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn unregister(conn: &Connection, tag: &str) -> MataResult<()> {
+    conn.execute("DELETE FROM tags WHERE tag = ?1", [tag])?;
+    Ok(())
+}
+
+/// Registers a tag a rename produced, as upstream's `register_tag_string`.
+pub(crate) fn register_renamed(conn: &Connection, tag: &str, usn: i64) -> MataResult<()> {
+    register(conn, tag, usn).map(|_| ())
+}
+
+/// Every tag the notes use and all their parents, ignoring case: what "clear unused
+/// tags" keeps registered.
+pub(crate) fn used_with_parents<'a>(
+    note_tags: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<UniCase<String>> {
+    let mut used = BTreeSet::new();
+    for raw in note_tags {
+        for tag in split_tags(raw) {
+            let mut name = tag;
+            used.insert(UniCase::new(name.to_string()));
+            while let Some((parent, _)) = name.rsplit_once(TAG_PARENT_SEPARATOR) {
+                used.insert(UniCase::new(parent.to_string()));
+                name = parent;
+            }
+        }
+    }
+    used
 }
 
 fn sorted_unique(tags: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -128,19 +237,8 @@ pub(crate) fn add_missing(note_tags: &str, registered: &[String]) -> Option<Vec<
 /// Upstream `TagMatcher::remove`: drops tags equal to (case-insensitively) or nested
 /// under any of `remove`, keeping the rest in order; `None` when nothing matched.
 pub(crate) fn remove_matching(note_tags: &str, remove: &[String]) -> Option<Vec<String>> {
-    let targets: Vec<UniCase<&str>> = remove
-        .iter()
-        .flat_map(|t| split_tags(t))
-        .map(UniCase::new)
-        .collect();
-    let matches = |tag: &str| {
-        targets.iter().any(|t| {
-            UniCase::new(tag) == *t
-                || tag.get(..t.len()).is_some_and(|p| {
-                    UniCase::new(p) == *t && tag[t.len()..].starts_with(TAG_PARENT_SEPARATOR)
-                })
-        })
-    };
+    let targets: Vec<&str> = remove.iter().flat_map(|t| split_tags(t)).collect();
+    let matches = |tag: &str| targets.iter().any(|t| is_under(tag, t));
     let tags: Vec<&str> = split_tags(note_tags).collect();
     if !tags.iter().any(|t| matches(t)) {
         return None;
