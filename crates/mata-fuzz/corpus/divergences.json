@@ -98,6 +98,14 @@
       "suites": [
         "diff/sync"
       ],
+      "pattern": "seed * lockstep #* injected /*: status: mata 400 upstream * (mata \"bad request: invalid json: trailing characters*",
+      "why": "The same difference when the bytes after the frame are a whole second frame (the tee's byte mutation copied the frame, e.g. `{}` twice): upstream decodes only the first frame and parses `{}`; mata-sync decodes concatenated frames as one body, as the zstd format defines them, so it parses `{}{}` and answers 400 for the trailing JSON. No client sends two frames, so the second is corruption. Only some random seeds reach it (issue 10, seed 2486865359213744423); mata-sync framing::tests::zstd_cut_frames_and_trailing_bytes_are_refused pins the concatenation.",
+      "gate": false
+    },
+    {
+      "suites": [
+        "diff/sync"
+      ],
       "pattern": "seed * lockstep #* /sync/*: *lastUnburied*: mata <absent> upstream *",
       "why": "Upstream's server runs the desktop scheduler's day-rollover unbury at /sync/start (unbury_if_day_rolled_over), which writes lastUnburied in the server's own timezone; mata-server runs no scheduler. Each client unburies on its own rollover, and upstream's unbury does not mark cards modified, so no card state travels either way."
     },
