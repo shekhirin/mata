@@ -24,6 +24,7 @@ pub mod merge;
 pub mod replicate;
 pub mod schema;
 pub mod search;
+pub mod step_counts;
 pub mod upstream;
 
 #[cfg(test)]
@@ -72,6 +73,7 @@ pub const COMPONENTS: &[&Component] = &[
     &upstream::COMPONENT,
     &field_types::COMPONENT,
     &links::COMPONENT,
+    &step_counts::COMPONENT,
 ];
 
 /// Sum of all component versions: changes whenever any component's schema does, for

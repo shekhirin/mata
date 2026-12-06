@@ -230,6 +230,10 @@ pub const CANARIES: &[Canary] = &[
         run: crate::layer_dst::canary_layer_unrepaired_chunks_detected,
     },
     Canary {
+        name: "layer_step_counts_orphan_detected",
+        run: crate::layer_dst::canary_layer_step_counts_orphan_detected,
+    },
+    Canary {
         name: "backup_unguarded_detected",
         run: crate::backup_dst::canary_backup_unguarded_detected,
     },

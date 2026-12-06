@@ -20,7 +20,8 @@ use mata_core::collection::TemplateSpec;
 use mata_core::format::field_types::FieldKind;
 use mata_core::format::links::LinkKind;
 use mata_core::{
-    Collection, DeterministicClock, DeterministicRng, NewNote, Rng, SYNC_CHUNK_BYTES_MAX,
+    Collection, DeterministicClock, DeterministicRng, NewNote, ReviewCommit, ReviewKind,
+    RevlogInterval, Rng, SYNC_CHUNK_BYTES_MAX, StepCounts,
 };
 use mata_sync::client::ClientError;
 use mata_sync::framing::{decode_body, encode_body};
@@ -152,6 +153,14 @@ enum Repair {
     Enabled,
     /// Canary: the check is skipped, so a skipped chunk stays skipped.
     Disabled,
+}
+
+/// Whether the undo delete trigger on `mata.review_step_counts` stays installed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StepCountUndo {
+    Enabled,
+    /// Canary: drops the trigger so undone reviews leak orphaned step counts.
+    DropTrigger,
 }
 
 struct LossyLink<'a> {
@@ -319,6 +328,24 @@ fn simulate(
     repair: Repair,
     server: &mut dyn SimServer,
 ) -> Result<(), String> {
+    simulate_with(
+        seed,
+        link,
+        hostility,
+        repair,
+        StepCountUndo::Enabled,
+        server,
+    )
+}
+
+fn simulate_with(
+    seed: u64,
+    link: Link,
+    hostility: Hostility,
+    repair: Repair,
+    step_undo: StepCountUndo,
+    server: &mut dyn SimServer,
+) -> Result<(), String> {
     let mut rng = DeterministicRng::from_seed(seed ^ 0x1A7E_5000_0000_0001);
     let mut clock = DeterministicClock::new(START_MS);
     let clients: Vec<SyncClient> = (0..DEVICES)
@@ -348,9 +375,10 @@ fn simulate(
         .map_err(s)?
         .id;
     let mut notes = Vec::new();
+    let mut cards = Vec::new();
     for i in 0..NOTES {
         let fields = vec![format!("front {i}"), format!("back {i}")];
-        let (note, _) = first
+        let (note, note_cards) = first
             .add_note(
                 &NewNote {
                     deck_id: 1,
@@ -364,6 +392,7 @@ fn simulate(
             )
             .map_err(s)?;
         notes.push(note.id);
+        cards.push(note_cards[0].id);
         clock.advance_ms(1);
     }
     {
@@ -389,8 +418,18 @@ fn simulate(
         client.full_download(&mut t, &mut col).map_err(s)?;
         devices.push(col);
     }
+    if step_undo == StepCountUndo::DropTrigger {
+        for col in &devices {
+            col.anki_connection()
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS temp.mata_review_step_counts_on_revlog_delete;",
+                )
+                .map_err(s)?;
+        }
+    }
 
     let mut written: Vec<String> = Vec::new();
+    let mut expected_step_counts: Vec<i64> = Vec::new();
     for step in 0..80 {
         clock.advance_ms(1 + rng.next_range_u64(3_000) as i64);
         server.set_now(&clock);
@@ -411,9 +450,11 @@ fn simulate(
             continue;
         }
         let device = rng.next_range_u64(DEVICES as u64) as usize;
-        let note = notes[rng.next_range_u64(NOTES as u64) as usize];
+        let note_idx = rng.next_range_u64(NOTES as u64) as usize;
+        let note = notes[note_idx];
+        let card_id = cards[note_idx];
         let col = &mut devices[device];
-        match rng.next_range_u64(10) {
+        match rng.next_range_u64(11) {
             0..=3 => {
                 let mut fields = col
                     .get_note(note)
@@ -486,6 +527,44 @@ fn simulate(
                         .map_err(|e| format!("{label}: {e}"))?;
                 }
             }
+            8 => {
+                let now_ms = mata_core::Clock::now_epoch_ms(&clock);
+                let rev = col
+                    .commit_review(
+                        ReviewCommit {
+                            card_id,
+                            now_epoch_ms: now_ms,
+                            ease: 3,
+                            kind: ReviewKind::Learning,
+                            time_ms: 1_000,
+                            revlog_ivl: RevlogInterval::Days(1),
+                            revlog_last_ivl: RevlogInterval::Days(0),
+                            next_card_type: 2,
+                            next_queue: 2,
+                            next_due: 1,
+                            next_ivl: 1,
+                            next_factor: 2500,
+                            next_reps: 1,
+                            next_lapses: 0,
+                            next_left: 0,
+                        },
+                        None,
+                    )
+                    .map_err(|e| format!("{label}: {e}"))?;
+                col.record_step_counts(StepCounts {
+                    revlog_id: rev.id,
+                    new_count: rng.next_range_u64(20) as u32,
+                    learn_count: rng.next_range_u64(10) as u32,
+                    review_count: rng.next_range_u64(100) as u32,
+                })
+                .map_err(|e| format!("{label}: {e}"))?;
+                if rng.next_range_u64(3) == 0 {
+                    col.undo_last_review()
+                        .map_err(|e| format!("{label}: undo: {e}"))?;
+                } else {
+                    expected_step_counts.push(rev.id);
+                }
+            }
             _ => {
                 // Session keys come from this: every sync draws its own.
                 let mut sync_rng = DeterministicRng::from_seed(rng.next_u64());
@@ -533,7 +612,13 @@ fn simulate(
     }
     let label = format!("seed {seed} healed");
     server.observe(&clock, &mut |server_col| {
-        check_converged(&devices, server_col, &written, &label)
+        check_converged(
+            &devices,
+            server_col,
+            &written,
+            &expected_step_counts,
+            &label,
+        )
     })
 }
 
@@ -586,12 +671,17 @@ const VIEWS: &[(&str, &str)] = &[
         "links",
         "SELECT id, kind, deleted FROM mata.note_links ORDER BY id",
     ),
+    (
+        "step counts",
+        "SELECT revlog_id, new_count, learn_count, review_count FROM mata.review_step_counts ORDER BY revlog_id",
+    ),
 ];
 
 fn check_converged(
     devices: &[Collection],
     server: &Collection,
     written: &[String],
+    expected_step_counts: &[i64],
     label: &str,
 ) -> Result<(), String> {
     for (name, sql) in VIEWS {
@@ -624,6 +714,22 @@ fn check_converged(
     for value in written {
         if !kept.iter().any(|k| k.contains(value.as_str())) {
             return Err(format!("{label}: the edit writing {value:?} was destroyed"));
+        }
+    }
+    let orphans = rows(
+        server,
+        "SELECT revlog_id FROM mata.review_step_counts WHERE revlog_id NOT IN (SELECT id FROM revlog)",
+    )?;
+    if !orphans.is_empty() {
+        return Err(format!(
+            "{label}: orphaned step counts without revlog: {orphans:?}"
+        ));
+    }
+    for &revlog_id in expected_step_counts {
+        if server.step_count_for(revlog_id).map_err(s)?.is_none() {
+            return Err(format!(
+                "{label}: committed step count for revlog {revlog_id} was lost"
+            ));
         }
     }
     Ok(())
@@ -704,6 +810,28 @@ pub fn canary_layer_unrepaired_chunks_detected() -> Result<(), String> {
                 Link::DuplicateChunks,
                 Hostility::None,
                 Repair::Disabled,
+                &mut server,
+            ))
+        },
+    )
+}
+
+/// Without the undo delete trigger, undone reviews leak orphaned step counts that must be
+/// caught by the convergence invariant.
+pub fn canary_layer_step_counts_orphan_detected() -> Result<(), String> {
+    canary(
+        "layer_step_counts_orphan_detected",
+        "orphaned step counts from undone reviews",
+        |seed| {
+            let clock = DeterministicClock::new(START_MS);
+            let mut server = InMemorySyncServer::new(clock, seed, 1);
+            server.add_user(USER, PASSWORD).map_err(s)?;
+            Ok(simulate_with(
+                seed,
+                Link::Faithful,
+                Hostility::None,
+                Repair::Enabled,
+                StepCountUndo::DropTrigger,
                 &mut server,
             ))
         },

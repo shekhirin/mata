@@ -667,11 +667,38 @@ pub(crate) fn answer(
     // The answer moved the deck, note, preset and user states that every prediction reads,
     // so other cards' recall changed too: the next queue ranks again instead of reusing.
     state.instant_ranking = None;
+    record_step_counts(state, committed.revlog.id, now_ms, timing)?;
     let mut final_plan = planned;
     if committed.leech == Some(mata_core::LeechAction::Suspend) {
         final_plan.queue = -1;
     }
     Ok((final_plan, committed.revlog.id, committed.leech))
+}
+
+/// Records collection-wide `(new, learning, review)` counts right after `revlog_id` when
+/// RWKV-Instant is caught up. Clears `state.instant_ranking` afterwards so a later queue
+/// build scores at its own timestamp rather than reusing `elapsed = 0` recall from the
+/// moment of the answer.
+fn record_step_counts(
+    state: &mut State,
+    revlog_id: i64,
+    now_ms: i64,
+    timing: SchedTiming,
+) -> FfiResult<()> {
+    let queue = queue_at(state, StudyScope::Collection, now_ms, timing);
+    state.instant_ranking = None;
+    let queue = queue?;
+    if !queue.reviews_ranked {
+        return Ok(());
+    }
+    let counts = queue.queue.counts()?;
+    state.col.record_step_counts(mata_core::StepCounts {
+        revlog_id,
+        new_count: counts.new_count,
+        learn_count: counts.learn_count,
+        review_count: counts.review_count,
+    })?;
+    Ok(())
 }
 
 // ---- queue -----------------------------------------------------------------------------

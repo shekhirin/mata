@@ -37,6 +37,7 @@ pub use format::media::{
     MediaNameCollision, MediaReconcileReport, MediaRecorded, MediaScan, MediaSha1, media_sha1,
     media_sha1_from_hex, media_sha1_hex,
 };
+pub use format::step_counts::StepCounts;
 pub use format::upstream::{
     NoteUpstream, UpstreamCollision, UpstreamFieldOutcome, UpstreamFieldReport, UpstreamSource,
 };

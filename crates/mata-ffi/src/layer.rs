@@ -8,12 +8,32 @@ use mata_core::format::conflicts::{ConflictPart, LostValue, SyncConflict};
 use mata_core::format::field_types::{FieldKind, FieldType, GroupField, ScalarKind};
 use mata_core::format::links::{LinkKind, NoteLink};
 use mata_core::format::merge::{CardPart, NoteConflictPart, Side};
-use mata_core::{CardRecord, Collection, NoteRevision, strip_html_for_checksum};
+use mata_core::{CardRecord, Collection, NoteRevision, StepCounts, strip_html_for_checksum};
 
 use crate::collection::{MataCollection, note_info};
 use crate::error::{FfiResult, MataFfiError};
 use crate::types::{CardFlag, NoteInfo};
 use crate::worker::State;
+
+/// Collection-wide queue counts recorded immediately after one review step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ReviewStepCounts {
+    pub revlog_id: i64,
+    pub new_count: u32,
+    pub learn_count: u32,
+    pub review_count: u32,
+}
+
+impl From<StepCounts> for ReviewStepCounts {
+    fn from(s: StepCounts) -> Self {
+        Self {
+            revlog_id: s.revlog_id,
+            new_count: s.new_count,
+            learn_count: s.learn_count,
+            review_count: s.review_count,
+        }
+    }
+}
 
 /// A version of a note that was replaced or deleted.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -750,6 +770,26 @@ impl MataCollection {
                     kind.into(),
                     state.clock.as_ref(),
                 )?)
+            })
+            .await
+    }
+
+    // ---- review step counts ------------------------------------------------------------
+
+    /// Collection-wide queue counts recorded after each review in `[from_ms, to_ms)`.
+    pub async fn review_step_counts(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> FfiResult<Vec<ReviewStepCounts>> {
+        self.worker
+            .call(move |state| {
+                Ok(state
+                    .col
+                    .step_counts_in_range(from_ms, to_ms)?
+                    .into_iter()
+                    .map(ReviewStepCounts::from)
+                    .collect())
             })
             .await
     }

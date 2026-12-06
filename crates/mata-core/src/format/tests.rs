@@ -822,6 +822,44 @@ fn same_second_lww_edits_advance_mod_and_replicate() -> MataResult<()> {
 }
 
 #[test]
+fn step_counts_replicate_across_devices() -> MataResult<()> {
+    use crate::StepCounts;
+    let mut f = fixture()?;
+    let (_, cards_a) = f.add(&["a", "1"], &[])?;
+    let (_, cards_b) = f.add(&["b", "2"], &[])?;
+    f.sync_at(4)?;
+    let server = twin(&f)?;
+    let mut other = twin(&f)?;
+    let now = f.clock.now_epoch_ms();
+
+    let s1 = StepCounts {
+        revlog_id: now + 100,
+        new_count: 10,
+        learn_count: 1,
+        review_count: 25,
+    };
+    let s2 = StepCounts {
+        revlog_id: now + 200,
+        new_count: 9,
+        learn_count: 2,
+        review_count: 24,
+    };
+    let _ = (cards_a, cards_b);
+    f.col.record_step_counts(s1)?;
+    other.record_step_counts(s2)?;
+
+    exchange(&f.col, &server, now)?;
+    exchange(&other, &server, now)?;
+    exchange(&f.col, &server, now)?;
+
+    let expected = vec![s1, s2];
+    assert_eq!(server.step_counts_in_range(now, now + 1_000)?, expected);
+    assert_eq!(f.col.step_counts_in_range(now, now + 1_000)?, expected);
+    assert_eq!(other.step_counts_in_range(now, now + 1_000)?, expected);
+    Ok(())
+}
+
+#[test]
 fn server_restamps_winning_row_for_losing_sender_and_client_keeps_pending_lusn() -> MataResult<()> {
     use crate::format::field_types::FieldKind;
     use crate::format::replicate;

@@ -2860,3 +2860,109 @@ async fn undo_and_prepare_scheduler_restore_instant_ranking() -> Result<(), Mata
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn review_step_counts_record_undo_and_sync() -> Result<(), MataFfiError> {
+    let dir = TempDir::new("step-counts");
+    let clock = TestClock(Arc::new(AtomicI64::new(START_MS)));
+    let a = open_at(dir.path("a"), &clock)?;
+    clock.advance_ms(1_000);
+    let b = open_at(dir.path("b"), &clock)?;
+    let http: Arc<dyn SyncHttpTransport> = Arc::new(MemoryHttp::new(&clock)?);
+    let settings = logged_in(&http).await?;
+    without_repeat_spacing(&a).await?;
+    let basic_id = notetype_id(&a, "Basic").await?;
+
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            a.add_note(basic(1, basic_id, &format!("sc{i}"), "ans"))
+                .await?
+                .card_ids[0],
+        );
+    }
+    a.prepare_scheduler(None).await?;
+    let col_session = a.study_session(StudyScope::Collection).await?;
+
+    // Answer card 0 as Good (moves to learning) and check recorded counts match the queue.
+    let r0 = col_session.answer(ids[0], Rating::Good, 1_000).await?;
+    let c0 = col_session.counts().await?;
+    clock.advance_ms(1_000);
+
+    // Answer card 1 as Easy (graduates) and check recorded counts match the queue.
+    let r1 = col_session.answer(ids[1], Rating::Easy, 1_000).await?;
+    let c1 = col_session.counts().await?;
+    clock.advance_ms(1_000);
+
+    let recorded = a.review_step_counts(0, i64::MAX).await?;
+    assert_eq!(
+        recorded,
+        vec![
+            crate::ReviewStepCounts {
+                revlog_id: r0.revlog_id,
+                new_count: c0.new_count,
+                learn_count: c0.learn_count,
+                review_count: c0.review_count,
+            },
+            crate::ReviewStepCounts {
+                revlog_id: r1.revlog_id,
+                new_count: c1.new_count,
+                learn_count: c1.learn_count,
+                review_count: c1.review_count,
+            },
+        ]
+    );
+
+    // Undoing r1 drops its step count atomically.
+    col_session.undo().await?;
+    let after_undo = a.review_step_counts(0, i64::MAX).await?;
+    assert_eq!(after_undo.len(), 1);
+    assert_eq!(after_undo[0].revlog_id, r0.revlog_id);
+
+    // Syncing through a Mata server replicates step counts to device B.
+    a.sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    a.full_sync(
+        settings.clone(),
+        FullSyncDirection::Upload,
+        Some(http.clone()),
+        None,
+        None,
+    )
+    .await?;
+    b.sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    b.full_sync(
+        settings.clone(),
+        FullSyncDirection::Download,
+        Some(http.clone()),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(b.review_step_counts(0, i64::MAX).await?, after_undo);
+
+    // A subsequent delta sync carries new step counts from B back to A.
+    b.prepare_scheduler(None).await?;
+    let b_session = b.study_session(StudyScope::Collection).await?;
+    clock.advance_ms(1_000);
+    let r2 = b_session.answer(ids[2], Rating::Easy, 1_000).await?;
+    let c2 = b_session.counts().await?;
+    b.sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+    a.sync(settings.clone(), Some(http.clone()), None, None)
+        .await?;
+
+    let expected = vec![
+        after_undo[0],
+        crate::ReviewStepCounts {
+            revlog_id: r2.revlog_id,
+            new_count: c2.new_count,
+            learn_count: c2.learn_count,
+            review_count: c2.review_count,
+        },
+    ];
+    assert_eq!(a.review_step_counts(0, i64::MAX).await?, expected);
+    assert_eq!(b.review_step_counts(0, i64::MAX).await?, expected);
+    Ok(())
+}

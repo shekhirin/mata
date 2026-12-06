@@ -35,7 +35,8 @@ pub use collection::{MataCollection, StudyOverview};
 pub use error::MataFfiError;
 pub use layer::{
     CardHiddenState, ConflictSubject, ConflictValue, FieldKindInfo, GroupFieldInfo, NoteLinkInfo,
-    NoteLinkKind, NoteRevisionInfo, NotetypeFieldInfo, ScalarKindInfo, SyncConflictInfo,
+    NoteLinkKind, NoteRevisionInfo, NotetypeFieldInfo, ReviewStepCounts, ScalarKindInfo,
+    SyncConflictInfo,
 };
 pub use review::{IntervalPreview, LeechAction, NextCard, ReviewResult, ReviewSession, UndoInfo};
 pub use scheduling::{
