@@ -7,6 +7,8 @@ An Anki replacement built on a shared Rust core, a standalone Rust sync server, 
 Read this before running anything; each item cost earlier sessions real time.
 
 - The repo lives at `~/projects/oss/mata` (the `default` jj workspace). Start sessions there so this file loads.
+- **The `default` checkout is not `main`.** Sessions start in `default`, but nobody updates its working copy (agents must not edit it), so it is often dozens of commits behind `main`. Before saying how the code works or whether something exists, check the gap with `jj log -r '@..main'` and read `main` rather than the files on disk: `jj file show -r main <path>`, or `scripts/new-workspace <topic>` for anything beyond a few files. Before saying a feature is missing, search what has landed: `jj log -r '::main & description(substring-i:"<keyword>")'`. Tell the user which revision your answer is based on.
+- Earlier threads may be in nanocode (`nc sessions`) or Antigravity CLI (`~/.gemini/antigravity-cli/conversations/*.db`); search both.
 - Run `nix develop -c …` from a workspace root only (from `apple/MataIOS` use `nix develop ../.. -c …`). Nix prints `warning: unknown setting 'eval-cores'` on every call: it is harmless, so ignore it.
 - Inside the dev shell `sed` is GNU: use `sed -i 's/…/…/' file`, never `sed -i ''`. A failed `sed` in a `&&` chain once uploaded a TestFlight build with a stale number. Prefer the Edit tool, or `perl -pi`, which behaves the same everywhere.
 - `python3` in the dev shell is Nix's. Outside it `/usr/bin/python3` works too, but under a Nix `DEVELOPER_DIR` it fails with `tool 'python3' not found`.
