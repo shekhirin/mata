@@ -95,9 +95,11 @@ public protocol MataCoreClient: Sendable {
     ) async throws -> FindReplaceResult
     func cardDetail(cardID: CardID) async throws -> CardDetail
     func renderCard(cardID: CardID) async throws -> StudyCard
+    func canAddNote(deckID: DeckID, notetypeID: NotetypeID, fields: [String], tags: [String]) async throws -> DuplicateCheckResult
 
-    // Media (`MediaStore::get_media`); `nil` when the file is absent.
+    // Media (`MediaStore::get_media` / `store_media`); `nil` when the file is absent.
     func mediaData(named filename: String) async throws -> Data?
+    func storeMedia(filename: String, data: Data) async throws
 
     // Sync (`mata-sync` client). The stream finishes after `.finished` or throws.
     func sync() -> AsyncThrowingStream<SyncProgress, Error>

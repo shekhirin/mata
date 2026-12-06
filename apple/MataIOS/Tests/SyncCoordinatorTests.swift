@@ -91,7 +91,11 @@ final class ScriptedSyncClient: MataCoreClient, @unchecked Sendable {
     ) async throws -> FindReplaceResult { FindReplaceResult(updatedNotes: 0, replacements: 0) }
     func cardDetail(cardID: CardID) async throws -> CardDetail { throw MataCoreError.notFound("unused") }
     func renderCard(cardID: CardID) async throws -> StudyCard { throw MataCoreError.notFound("unused") }
+    func canAddNote(deckID: DeckID, notetypeID: NotetypeID, fields: [String], tags: [String]) async throws -> DuplicateCheckResult {
+        DuplicateCheckResult(canAdd: true)
+    }
     func mediaData(named filename: String) async throws -> Data? { nil }
+    func storeMedia(filename: String, data: Data) async throws {}
 }
 
 /// Stands in for UIKit's background task grants: the first `expiringGrants` grants expire

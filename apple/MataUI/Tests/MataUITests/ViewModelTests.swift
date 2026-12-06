@@ -513,7 +513,11 @@ private actor PhaseProbeClient: MataCoreClient {
     }
     func cardDetail(cardID: CardID) async throws -> CardDetail { try await inner.cardDetail(cardID: cardID) }
     func renderCard(cardID: CardID) async throws -> StudyCard { try await inner.renderCard(cardID: cardID) }
+    func canAddNote(deckID: DeckID, notetypeID: NotetypeID, fields: [String], tags: [String]) async throws -> DuplicateCheckResult {
+        try await inner.canAddNote(deckID: deckID, notetypeID: notetypeID, fields: fields, tags: tags)
+    }
     func mediaData(named filename: String) async throws -> Data? { try await inner.mediaData(named: filename) }
+    func storeMedia(filename: String, data: Data) async throws { try await inner.storeMedia(filename: filename, data: data) }
     nonisolated func sync() -> AsyncThrowingStream<SyncProgress, Error> { inner.sync() }
     nonisolated func fullSync(_ direction: FullSyncDirection) -> AsyncThrowingStream<SyncProgress, Error> {
         inner.fullSync(direction)
@@ -641,5 +645,53 @@ private actor PhaseProbeClient: MataCoreClient {
         let updated = try await client.note(id: 10)
         #expect(updated.fields == ["猫", "cat (neko)"])
         #expect(updated.tags == ["animals", "n5"])
+    }
+
+    @Test func formattingClozeAndMediaMarkupHelpers() {
+        #expect(FieldEditorFormatting.apply(.bold, to: "word") == "<b>word</b>")
+        #expect(FieldEditorFormatting.apply(.italic, to: "word") == "<i>word</i>")
+        #expect(FieldEditorFormatting.apply(.code, to: "x") == "<code>x</code>")
+        #expect(FieldEditorFormatting.apply(.clozeNext, to: "Tokyo") == "{{c1::Tokyo}}")
+        let withTwo = "{{c1::Tokyo}} is in Japan"
+        #expect(FieldEditorFormatting.nextClozeIndex(in: withTwo) == 2)
+        let r = withTwo.range(of: "Japan")
+        #expect(FieldEditorFormatting.apply(.clozeNext, to: withTwo, range: r) == "{{c1::Tokyo}} is in {{c2::Japan}}")
+        #expect(FieldEditorFormatting.apply(.clozeSame, to: withTwo, range: r) == "{{c1::Tokyo}} is in {{c1::Japan}}")
+        #expect(FieldEditorFormatting.apply(.clearFormatting, to: "<b>hi</b> <img src=\"a.png\">") == "hi <img src=\"a.png\">")
+        #expect(FieldEditorFormatting.mediaMarkup(for: "clip.mp3") == "[sound:clip.mp3]")
+        #expect(FieldEditorFormatting.mediaMarkup(for: "photo.jpg") == "<img src=\"photo.jpg\">")
+    }
+
+    @Test func stickyPinnedFieldsDuplicateWarningAndAttachMedia() async throws {
+        let basic = Notetype(id: 1, name: "Basic", fields: ["Front", "Back"], templates: [])
+        let client = FakeMataCoreClient(
+            decks: [DeckSummary(id: 1, name: "Default", newCount: 1, learnCount: 0, reviewCount: 0, cardCount: 1)],
+            notetypes: [basic],
+            cards: [],
+            notes: [Note(id: 10, notetypeID: 1, fields: ["猫", "cat"], tags: ["n5"])]
+        )
+        let vm = NoteEditorViewModel(target: .new(notetypeID: 1, deckID: 1), client: client) { _, _, _, _ in 99 }
+        await vm.load()
+        #expect(vm.availableTags == ["n5"])
+
+        // Live duplicate check flags existing first field.
+        vm.fields[0].value = "猫"
+        await vm.checkDuplicateNow()
+        #expect(vm.duplicateWarning != nil)
+
+        vm.fields[0].value = "犬"
+        vm.fields[1].value = "Source: Genki 1"
+        await vm.checkDuplicateNow()
+        #expect(vm.duplicateWarning == nil)
+
+        // Pin Back field, save, startAnother: Back stays, Front clears.
+        vm.togglePin(fieldName: "Back")
+        let markup = try await vm.attachMedia(filename: "dog.png", data: Data([1, 2, 3]))
+        #expect(markup == "<img src=\"dog.png\">")
+        #expect(try await client.mediaData(named: "dog.png") == Data([1, 2, 3]))
+
+        vm.startAnother()
+        #expect(vm.fields[0].value.isEmpty)
+        #expect(vm.fields[1].value == "Source: Genki 1")
     }
 }

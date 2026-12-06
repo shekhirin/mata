@@ -55,6 +55,12 @@ public final class NoteEditorViewModel {
     public var deckID: DeckID?
     /// Fields offering "Find Audio", by index. Empty when the client cannot look up audio.
     public private(set) var audioFields: Set<Int> = []
+    /// Existing collection tags for autocomplete in `TagChipsEditor`.
+    public private(set) var availableTags: [String] = []
+    /// Field names kept across consecutive `startAnother()` adds (Add Note sticky fields).
+    public private(set) var pinnedFields: Set<String> = []
+    /// Non-nil when `canAddNote` reports a duplicate while composing a new note.
+    public private(set) var duplicateWarning: String?
 
     public let target: NoteEditorTarget
     private let client: any MataCoreClient
@@ -62,6 +68,7 @@ public final class NoteEditorViewModel {
     private var originalTags: [String] = []
     private var originalFields: [String] = []
     private var autoSaveTask: Task<Void, Never>?
+    private var duplicateCheckTask: Task<Void, Never>?
 
     public init(target: NoteEditorTarget, client: any MataCoreClient, adder: NoteAdder? = nil) {
         self.target = target
@@ -126,6 +133,7 @@ public final class NoteEditorViewModel {
                 originalTags = []
             }
             originalFields = fields.map(\.value)
+            availableTags = (try? await client.tags()) ?? []
             phase = .editing
             await refreshAudioFields()
         } catch {
@@ -305,13 +313,72 @@ public final class NoteEditorViewModel {
         }
     }
 
-    /// Prepares a blank form for the next note, keeping notetype, deck and tags (Anki's
-    /// "add" dialog behaves the same so a mining session needs no re-selection).
+    /// Prepares a blank form for the next note, keeping notetype, deck, tags, and any
+    /// pinned/sticky fields (Anki's sticky fields + add dialog behavior).
     public func startAnother() {
         guard isNew else { return }
-        fields = fields.map { EditableField(name: $0.name, value: "") }
+        fields = fields.map { field in
+            EditableField(name: field.name, value: pinnedFields.contains(field.name) ? field.value : "")
+        }
         originalFields = fields.map(\.value)
+        duplicateWarning = nil
         phase = .editing
+    }
+
+    public func togglePin(fieldName: String) {
+        if pinnedFields.contains(fieldName) {
+            pinnedFields.remove(fieldName)
+        } else {
+            pinnedFields.insert(fieldName)
+        }
+    }
+
+    /// Stores a media file via `MataCoreClient.storeMedia` and returns its Anki field markup.
+    public func attachMedia(filename: String, data: Data) async throws -> String {
+        try await client.storeMedia(filename: filename, data: data)
+        return FieldEditorFormatting.mediaMarkup(for: filename)
+    }
+
+    /// Runs a debounced `canAddNote` duplicate check when composing a new note.
+    public func scheduleDuplicateCheck(debounceMs: UInt64 = 250) {
+        guard isNew else {
+            duplicateWarning = nil
+            return
+        }
+        duplicateCheckTask?.cancel()
+        guard let first = fields.first?.value.trimmingCharacters(in: .whitespacesAndNewlines), !first.isEmpty else {
+            duplicateWarning = nil
+            return
+        }
+        duplicateCheckTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.checkDuplicateNow()
+        }
+    }
+
+    public func checkDuplicateNow() async {
+        guard isNew, let deckID, let notetypeID else {
+            duplicateWarning = nil
+            return
+        }
+        let values = fields.map(\.value)
+        let first = (values.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !first.isEmpty else {
+            duplicateWarning = nil
+            return
+        }
+        do {
+            let result = try await client.canAddNote(
+                deckID: deckID,
+                notetypeID: notetypeID,
+                fields: values,
+                tags: Self.parseTags(tagsText)
+            )
+            duplicateWarning = result.isDuplicate ? "A note with this first field already exists." : nil
+        } catch {
+            duplicateWarning = nil
+        }
     }
 
     static func parseTags(_ text: String) -> [String] {

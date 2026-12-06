@@ -496,9 +496,34 @@ public actor FakeMataCoreClient: MataCoreClient {
         return card
     }
 
+    public func canAddNote(
+        deckID: DeckID,
+        notetypeID: NotetypeID,
+        fields: [String],
+        tags: [String]
+    ) async throws -> DuplicateCheckResult {
+        let first = (fields.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if first.isEmpty {
+            return DuplicateCheckResult(canAdd: false, reason: "cannot create note because it is empty")
+        }
+        let hasDup = notes.values.contains {
+            $0.notetypeID == notetypeID
+                && ($0.fields.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == first
+        }
+        if hasDup {
+            return DuplicateCheckResult(canAdd: false, reason: "cannot create note because it is a duplicate")
+        }
+        return DuplicateCheckResult(canAdd: true)
+    }
+
     public func mediaData(named filename: String) async throws -> Data? {
         guard MediaURL.isValidFilename(filename) else { throw MataCoreError.invalidInput("unsafe media filename") }
         return media[filename]
+    }
+
+    public func storeMedia(filename: String, data: Data) async throws {
+        guard MediaURL.isValidFilename(filename) else { throw MataCoreError.invalidInput("unsafe media filename") }
+        media[filename] = data
     }
 
     public nonisolated func sync() -> AsyncThrowingStream<SyncProgress, Error> {

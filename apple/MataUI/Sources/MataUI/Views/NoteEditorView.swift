@@ -51,37 +51,45 @@ public struct NoteEditorView: View {
             Section("Fields") {
                 ForEach(Array($model.fields.enumerated()), id: \.element.id) { index, $field in
                     VStack(alignment: .leading, spacing: Spacing.xs) {
-                        HStack {
-                            Text(field.name).font(TypeScale.caption).foregroundStyle(theme.palette.secondaryText)
-                            if model.audioFields.contains(index) {
-                                Spacer()
-                                Button {
-                                    Task {
-                                        if let picker = await model.audioPicker(forField: index, sources: audioSources.sources) {
-                                            audioPick = AudioPick(field: index, model: picker)
-                                        }
+                        FieldEditorRow(
+                            name: field.name,
+                            value: $field.value,
+                            accessibilityPrefix: "noteEditor",
+                            showPin: model.isNew,
+                            isPinned: model.pinnedFields.contains(field.name),
+                            onTogglePin: { model.togglePin(fieldName: field.name) },
+                            showFindAudio: model.audioFields.contains(index),
+                            onFindAudio: {
+                                Task {
+                                    if let picker = await model.audioPicker(forField: index, sources: audioSources.sources) {
+                                        audioPick = AudioPick(field: index, model: picker)
                                     }
-                                } label: {
-                                    Label("Find Audio", systemImage: "waveform.badge.magnifyingglass")
-                                        .font(TypeScale.caption)
                                 }
-                                .buttonStyle(.borderless)
-                                .accessibilityIdentifier("noteEditor.findAudio.\(field.name)")
+                            },
+                            onAttachMedia: { filename, data in
+                                try await model.attachMedia(filename: filename, data: data)
+                            },
+                            onEdited: {
+                                if index == 0 && model.isNew {
+                                    model.scheduleDuplicateCheck()
+                                }
                             }
+                        )
+                        if index == 0, let warning = model.duplicateWarning {
+                            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                .font(TypeScale.caption)
+                                .foregroundStyle(.orange)
+                                .accessibilityIdentifier("noteEditor.duplicateWarning")
                         }
-                        TextField(field.name, text: $field.value, axis: .vertical)
-                            .lineLimit(1...8)
-                            .accessibilityIdentifier("noteEditor.field.\(field.name)")
                     }
                 }
             }
             Section("Tags") {
-                TextField("space separated", text: $model.tagsText)
-                    .accessibilityIdentifier("noteEditor.tags")
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                    .autocorrectionDisabled()
+                TagChipsEditor(
+                    tagsText: $model.tagsText,
+                    allTags: model.availableTags,
+                    accessibilityIdentifier: "noteEditor.tags"
+                )
             }
             if let links {
                 NoteLinksSection(model: links)

@@ -369,3 +369,26 @@ private func estimateAfterOneAnswer(
     let updatedPreview = try await client.renderCard(cardID: cardID)
     #expect(updatedPreview.answerHTML.contains("ichidan"))
 }
+
+@Test @MainActor func duplicateCheckAndMediaAttachmentThroughRealFFI() async throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let client = try await openScheduled(dir)
+    let deck = try await client.createDeck(named: "Mining")
+    _ = try await addBasic(client, deck: deck.id, front: "飲む", back: "to drink")
+
+    let editor = NoteEditorViewModel(target: .new(notetypeID: nil, deckID: deck.id), client: client) { _, _, _, _ in 0 }
+    await editor.load()
+    editor.fields[0].value = "飲む"
+    await editor.checkDuplicateNow()
+    #expect(editor.duplicateWarning != nil)
+
+    editor.fields[0].value = "走る"
+    await editor.checkDuplicateNow()
+    #expect(editor.duplicateWarning == nil)
+
+    let payload = Data([0x89, 0x50, 0x4E, 0x47])
+    let markup = try await editor.attachMedia(filename: "run.png", data: payload)
+    #expect(markup == "<img src=\"run.png\">")
+    #expect(try await client.mediaData(named: "run.png") == payload)
+}

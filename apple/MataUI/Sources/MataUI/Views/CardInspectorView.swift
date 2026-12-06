@@ -147,36 +147,28 @@ public struct CardInspectorView: View {
         Form {
             Section {
                 ForEach(Array($editor.fields.enumerated()), id: \.element.id) { index, $field in
-                    VStack(alignment: .leading, spacing: Spacing.xs) {
-                        HStack {
-                            Text(field.name)
-                                .font(TypeScale.caption)
-                                .foregroundStyle(theme.palette.secondaryText)
-                            if editor.audioFields.contains(index) {
-                                Spacer()
-                                Button {
-                                    Task {
-                                        if let picker = await editor.audioPicker(forField: index, sources: audioSources.sources) {
-                                            audioPick = InspectorAudioPick(field: index, model: picker)
-                                        }
-                                    }
-                                } label: {
-                                    Label("Find Audio", systemImage: "waveform.badge.magnifyingglass")
-                                        .font(TypeScale.caption)
+                    FieldEditorRow(
+                        name: field.name,
+                        value: $field.value,
+                        accessibilityPrefix: "inspector",
+                        showFindAudio: editor.audioFields.contains(index),
+                        onFindAudio: {
+                            Task {
+                                if let picker = await editor.audioPicker(forField: index, sources: audioSources.sources) {
+                                    audioPick = InspectorAudioPick(field: index, model: picker)
                                 }
-                                .buttonStyle(.borderless)
                             }
+                        },
+                        onAttachMedia: { filename, data in
+                            try await editor.attachMedia(filename: filename, data: data)
+                        },
+                        onEdited: {
+                            editor.scheduleAutoSave(onSaved: onChanged)
+                        },
+                        onSubmitField: {
+                            Task { await editor.flushAutoSave(onSaved: onChanged) }
                         }
-                        TextField(field.name, text: $field.value, axis: .vertical)
-                            .lineLimit(1...8)
-                            .accessibilityIdentifier("inspector.field.\(field.name)")
-                            .onChange(of: field.value) { _, _ in
-                                editor.scheduleAutoSave(onSaved: onChanged)
-                            }
-                            .onSubmit {
-                                Task { await editor.flushAutoSave(onSaved: onChanged) }
-                            }
-                    }
+                    )
                 }
             } header: {
                 HStack {
@@ -187,18 +179,13 @@ public struct CardInspectorView: View {
             }
 
             Section("Tags") {
-                TextField("space separated", text: $editor.tagsText)
-                    .accessibilityIdentifier("inspector.tags")
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                    .autocorrectionDisabled()
-                    .onChange(of: editor.tagsText) { _, _ in
-                        editor.scheduleAutoSave(onSaved: onChanged)
-                    }
-                    .onSubmit {
-                        Task { await editor.flushAutoSave(onSaved: onChanged) }
-                    }
+                TagChipsEditor(
+                    tagsText: $editor.tagsText,
+                    allTags: editor.availableTags,
+                    accessibilityIdentifier: "inspector.tags",
+                    onChanged: { editor.scheduleAutoSave(onSaved: onChanged) },
+                    onCommit: { Task { await editor.flushAutoSave(onSaved: onChanged) } }
+                )
             }
 
             if let links {

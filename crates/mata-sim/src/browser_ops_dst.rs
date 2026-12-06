@@ -53,7 +53,12 @@ fn check_seed(seed: u64, fault: Fault) -> Result<Vec<CardBrowserRow>, String> {
     for i in 0..count {
         let deck_id = decks[rng.next_range_u64(decks.len() as u64) as usize];
         let word = vocab[rng.next_range_u64(vocab.len() as u64) as usize];
-        let front = format!("<b>{word}_{i}</b>");
+        // Include pure numeric sort fields so SQLite's `sfld integer` affinity is exercised.
+        let front = if i == 0 {
+            format!("{}", 100 + seed % 900)
+        } else {
+            format!("<b>{word}_{i}</b>")
+        };
         let back = format!("def_{i}_{word}");
         let tag = format!("t{}", i % 3);
         let fields = vec![front, back];

@@ -519,6 +519,21 @@ public struct FindReplaceResult: Sendable, Hashable {
     }
 }
 
+/// Live check from `Collection::can_add_note` for empty-first-field or duplicate detection.
+public struct DuplicateCheckResult: Sendable, Hashable {
+    public var canAdd: Bool
+    public var reason: String?
+
+    public var isDuplicate: Bool {
+        !canAdd && (reason?.localizedCaseInsensitiveContains("duplicate") ?? false)
+    }
+
+    public init(canAdd: Bool, reason: String? = nil) {
+        self.canAdd = canAdd
+        self.reason = reason
+    }
+}
+
 /// One chronological review log entry from Anki's `revlog` table.
 public struct CardReviewLogEntry: Sendable, Hashable, Identifiable {
     public var id: Int64

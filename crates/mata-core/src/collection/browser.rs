@@ -8,7 +8,7 @@ use rusqlite::OptionalExtension;
 use unicase::UniCase;
 
 use super::card_states::CardFlag;
-use super::{CardRecord, Collection, ReviewLogRecord, parse_anki_tags};
+use super::{CardRecord, Collection, ReviewLogRecord, parse_anki_tags, read_sort_field};
 use crate::error::{MataError, MataResult};
 use crate::platform::Clock;
 use crate::schema11::human_deck_name;
@@ -328,7 +328,7 @@ impl Collection {
                     let flags: i64 = r.get(10)?;
                     let mod_secs: i64 = r.get(11)?;
                     let notetype_id: i64 = r.get(12)?;
-                    let sort_field: String = r.get(13)?;
+                    let sort_field = read_sort_field(r, 13)?;
                     let raw_tags: String = r.get(14)?;
                     Ok((
                         card_id,
@@ -480,7 +480,7 @@ impl Collection {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
+                        read_sort_field(r, 2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
                     ))
@@ -796,6 +796,50 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn browse_reads_numeric_sfld_stored_with_integer_or_real_affinity() -> MataResult<()> {
+        let clock = DeterministicClock::new(1_700_000_000_000);
+        let mut rng = DeterministicRng::from_seed(9);
+        let mut col = Collection::open_in_memory(&clock)?;
+
+        // Anki Schema v18 declares `notes.sfld integer NOT NULL`, so SQLite stores
+        // numeric sort fields as INTEGER / REAL rather than TEXT.
+        add_basic(&mut col, 1, "42", "integer sfld", &[], &clock, &mut rng)?;
+        add_basic(&mut col, 1, "3.14", "real sfld", &[], &clock, &mut rng)?;
+        add_basic(&mut col, 1, "text", "text sfld", &[], &clock, &mut rng)?;
+
+        let cards = col.browse_cards(
+            "",
+            SearchMode::Smart,
+            BrowserSortField::SortField,
+            SortOrder::Asc,
+            0,
+            None,
+            &clock,
+        )?;
+        assert_eq!(cards.total_count, 3);
+        let card_sflds: Vec<&str> = cards.rows.iter().map(|r| r.sort_field.as_str()).collect();
+        assert!(card_sflds.contains(&"42"));
+        assert!(card_sflds.contains(&"3.14"));
+        assert!(card_sflds.contains(&"text"));
+
+        let notes = col.browse_notes(
+            "",
+            SearchMode::Anki,
+            BrowserSortField::SortField,
+            SortOrder::Asc,
+            0,
+            None,
+            &clock,
+        )?;
+        assert_eq!(notes.total_count, 3);
+        let note_sflds: Vec<&str> = notes.rows.iter().map(|r| r.sort_field.as_str()).collect();
+        assert!(note_sflds.contains(&"42"));
+        assert!(note_sflds.contains(&"3.14"));
+        assert!(note_sflds.contains(&"text"));
         Ok(())
     }
 }

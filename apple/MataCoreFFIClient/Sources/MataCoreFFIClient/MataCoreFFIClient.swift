@@ -730,8 +730,30 @@ public actor MataCoreFFIClient: MataCoreClient {
         )
     }
 
+    public func canAddNote(
+        deckID: DeckID,
+        notetypeID: NotetypeID,
+        fields: [String],
+        tags: [String]
+    ) async throws -> DuplicateCheckResult {
+        let status = try await mapped {
+            try await collection.canAddNote(input: NewNoteInput(
+                deckId: deckID,
+                notetypeId: notetypeID,
+                fields: fields,
+                tags: tags,
+                allowDuplicate: false
+            ))
+        }
+        return DuplicateCheckResult(canAdd: status.canAdd, reason: status.reason)
+    }
+
     public func mediaData(named filename: String) async throws -> Data? {
         try await mapped { try await collection.media(filename: filename) }
+    }
+
+    public func storeMedia(filename: String, data: Data) async throws {
+        try await mapped { try await collection.storeMedia(filename: filename, data: data) }
     }
 
     // MARK: Sync
