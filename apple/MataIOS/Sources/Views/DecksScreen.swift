@@ -3,19 +3,21 @@ import MataUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Where the Study tab can navigate.
-enum StudyRoute: Hashable {
+/// Destinations pushed onto the main navigation stack from Today and deck pages.
+enum AppRoute: Hashable {
     case deck(DeckID)
     case study(StudyScope, title: String)
+    case browse
+    case settings
 }
 
-/// The Study tab: Today (the whole collection) at the root, each deck one level deeper.
+/// Today (the whole collection) at the root, with decks, study, browse and settings pushed on top.
 /// One `DeckListViewModel` serves every page so counts agree across the stack.
-struct StudyTab: View {
+struct CollectionNavigation: View {
     let client: MataCoreFFIClient
     @Environment(AppModel.self) private var app
     @State private var decks: DeckListViewModel
-    @State private var path: [StudyRoute] = []
+    @State private var path: [AppRoute] = []
 
     init(client: MataCoreFFIClient) {
         self.client = client
@@ -25,12 +27,16 @@ struct StudyTab: View {
     var body: some View {
         NavigationStack(path: $path) {
             DeckPage(client: client, decks: decks, deckID: nil, path: $path)
-                .navigationDestination(for: StudyRoute.self) { route in
+                .navigationDestination(for: AppRoute.self) { route in
                     switch route {
                     case .deck(let id):
                         DeckPage(client: client, decks: decks, deckID: id, path: $path)
                     case .study(let scope, let title):
                         StudyScreen(client: client, decks: decks, scope: scope, title: title)
+                    case .browse:
+                        BrowseScreen(client: client)
+                    case .settings:
+                        SettingsScreen()
                     }
                 }
         }
@@ -44,7 +50,7 @@ struct DeckPage: View {
     let decks: DeckListViewModel
     /// `nil` is the collection root.
     let deckID: DeckID?
-    @Binding var path: [StudyRoute]
+    @Binding var path: [AppRoute]
     @Environment(AppModel.self) private var app
     @Environment(\.mataTheme) private var theme
     @Environment(\.dismiss) private var dismiss
@@ -247,7 +253,7 @@ struct DeckPage: View {
     private func row(_ child: DeckSummary) -> some View {
         let paused = child.isPaused(in: decks.decks)
         let subdecks = child.children(in: decks.decks).count
-        return NavigationLink(value: StudyRoute.deck(child.id)) {
+        return NavigationLink(value: AppRoute.deck(child.id)) {
             HStack(spacing: Spacing.m) {
                 Image(systemName: paused ? "pause.circle" : subdecks > 0 ? "folder.fill" : "rectangle.stack.fill")
                     .font(.title3)
@@ -297,10 +303,31 @@ struct DeckPage: View {
         return parts.joined(separator: " · ")
     }
 
+    private var settingsAttentionCount: Int {
+        (app.backup.needsReview == nil ? 0 : 1) + app.layer.conflicts.count
+    }
+
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         if isRoot {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItemGroup(placement: .topBarLeading) {
+                Button {
+                    path.append(.settings)
+                } label: {
+                    Image(systemName: "gearshape")
+                        .overlay(alignment: .topTrailing) {
+                            if settingsAttentionCount > 0 {
+                                Circle()
+                                    .fill(.red)
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: 2, y: -2)
+                            }
+                        }
+                }
+                .accessibilityLabel("Settings")
+                .accessibilityValue(settingsAttentionCount > 0 ? "\(settingsAttentionCount) need attention" : "")
+                .accessibilityIdentifier("decks.settings")
+
                 if app.isLoggedIn, let sync = app.sync {
                     Button {
                         Task { await sync.sync() }
@@ -311,6 +338,10 @@ struct DeckPage: View {
                     .disabled(sync.isRunning)
                     .accessibilityIdentifier("decks.sync")
                 }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Browse", systemImage: "magnifyingglass") { path.append(.browse) }
+                    .accessibilityIdentifier("decks.browse")
             }
         } else {
             ToolbarItem(placement: .topBarTrailing) {

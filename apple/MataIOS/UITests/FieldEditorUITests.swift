@@ -21,7 +21,9 @@ final class FieldEditorUITests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 30), "import did not complete")
         alert.buttons["OK"].tap()
 
-        app.tabBars.buttons["Settings"].tap()
+        let settings = app.navigationBars.buttons["decks.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
         let fields = app.buttons["settings.fields"]
         scrollTo(fields)
         fields.tap()

@@ -23,7 +23,9 @@ final class WordAudioUITests: XCTestCase {
         alert.buttons["OK"].tap()
 
         // Settings ▸ Word Audio: JapanesePod101 by default; replace it with a local source.
-        app.tabBars.buttons["Settings"].tap()
+        let settings = app.navigationBars.buttons["decks.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
         let wordAudio = app.buttons["settings.wordAudio"]
         scrollTo(wordAudio)
         wordAudio.tap()
@@ -70,8 +72,10 @@ final class WordAudioUITests: XCTestCase {
         audio.tap()
         XCTAssertTrue(app.staticTexts["Audio"].waitForExistence(timeout: 10), "Back is not an Audio field")
 
-        // Study ▸ edit the card ▸ Find Audio on Back.
-        app.tabBars.buttons.element(boundBy: 0).tap()
+        // Back to Today (Mata UI Test → Fields → Settings → Today), then study and edit.
+        for _ in 0..<3 {
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
         let deck = app.buttons["deck.iOS UI Test"]
         XCTAssertTrue(deck.waitForExistence(timeout: 10))
         deck.tap()

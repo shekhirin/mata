@@ -26,6 +26,7 @@ final class StudyFlowUITests: XCTestCase {
         // Today counts the whole collection: the fixture's three new cards.
         XCTAssertTrue(app.staticTexts["study.dueCount"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["study.dueCount"].label, "3")
+        XCTAssertFalse(app.tabBars.firstMatch.exists, "Today should not show a tab bar")
         snapshot("01-decks")
 
         // Open the imported deck's page, then study it.
@@ -85,7 +86,10 @@ final class StudyFlowUITests: XCTestCase {
         wait(for: [expectation(for: studied, evaluatedWith: caption)], timeout: 10)
 
         // Browser lists the imported notes.
-        app.tabBars.buttons["Browse"].tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let browse = app.navigationBars.buttons["decks.browse"]
+        XCTAssertTrue(browse.waitForExistence(timeout: 10))
+        browse.tap()
         XCTAssertTrue(app.staticTexts["山"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["猫"].exists)
         XCTAssertTrue(app.staticTexts["犬"].exists)
@@ -112,7 +116,9 @@ final class StudyFlowUITests: XCTestCase {
         confirm.tap()
 
         XCTAssertTrue(deck.waitForNonExistence(timeout: 10), "deck still listed after deleting")
-        app.tabBars.buttons["Browse"].tap()
+        let browse = app.navigationBars.buttons["decks.browse"]
+        XCTAssertTrue(browse.waitForExistence(timeout: 5))
+        browse.tap()
         XCTAssertFalse(app.staticTexts["山"].waitForExistence(timeout: 3), "deleted deck's cards remain")
     }
 

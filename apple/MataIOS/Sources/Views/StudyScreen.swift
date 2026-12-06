@@ -20,8 +20,6 @@ struct StudyScreen: View {
         )
             .navigationTitle(display.deckName ? title : "")
             .navigationBarTitleDisplayMode(.inline)
-            // A session is full-screen: the tab bar would cover the end of long answers.
-            .toolbar(.hidden, for: .tabBar)
             // Leaving the session changes due counts; refresh the deck pages.
             .onDisappear {
                 app.collectionChanged()
